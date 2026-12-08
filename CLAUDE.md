@@ -13,6 +13,11 @@ order, before doing anything:
 
 Deferred ideas are GitHub issues labelled by phase; [docs/BACKLOG.md](docs/BACKLOG.md) says how.
 
+Two agents, Claude and Astra (Codex), work on this repository at once. [AGENTS.md](AGENTS.md)
+says how they share the work, sign what they write and review each other, and it binds every
+agent session alongside this file. Where it narrows a rule here (the authorship check, the next
+DECISIONS.md number), it says so.
+
 ## Working agreements
 
 - **Read SPEC.md and DECISIONS.md before writing code.** If a design question is not
