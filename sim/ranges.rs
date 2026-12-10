@@ -1593,6 +1593,105 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // PROPOSED(D-118), PROPOSED(D-151): the net task stamps each datagram as it receives it.
+    #[test]
+    fn two_datagrams_queued_during_start_keep_their_own_receipt_times() {
+        let mut config = SimConfig::new(7);
+        config.fs.latency_min = Duration::from_millis(1);
+        config.fs.latency_max = Duration::from_millis(1);
+        let mut sim = Sim::new(config);
+        let node = sim.add_node();
+        let peer = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("server", async move {
+            let config = server_config(
+                1,
+                Variants::default(),
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
+            ananke_shard::server::run(env, config)
+                .await
+                .expect("the server runs");
+        });
+        let env = sim.env(peer);
+        env.clone().spawn("sender", async move {
+            let socket = env
+                .net()
+                .bind(server_addr(2))
+                .await
+                .expect("the peer binds");
+            for term in [101, 102] {
+                env.clock().sleep(Duration::from_millis(2)).await;
+                let frame = ananke_raft::Frame {
+                    from: ServerId(2),
+                    message: ananke_raft::Message::AppendEntries {
+                        term,
+                        prev_index: 0,
+                        prev_term: 0,
+                        entries: Vec::new(),
+                        commit: 0,
+                        sent: 0,
+                    },
+                };
+                let mut batch = ananke_shard::frame::Builder::new(1024);
+                batch.push(RangeId(FIRST_RANGE), &frame.encode());
+                socket
+                    .send(server_addr(1), batch.finish())
+                    .await
+                    .expect("the peer sends");
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let trace = sim.trace();
+        let deliveries: Vec<_> = trace
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::MessageDelivered { from, to, .. }
+                    if from == server_addr(2) && to == server_addr(1) =>
+                {
+                    Some(record.at)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deliveries.len(), 2);
+        assert!(deliveries[0] < deliveries[1]);
+        let recovered = trace
+            .iter()
+            .find(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftRecovered {
+                        server: 1,
+                        range: FIRST_RANGE,
+                        ..
+                    }
+                )
+            })
+            .expect("the receiving range recovered during startup");
+        assert!(
+            deliveries[1] < recovered.at,
+            "the second datagram arrived at {:?}, but both must be queued before recovery at {:?}",
+            deliveries[1],
+            recovered.at
+        );
+        for (term, arrival) in [101, 102].into_iter().zip(deliveries) {
+            let change = trace.iter().find(|record| matches!(record.event,
+                TraceEvent::RaftTerm { server: 1, range: FIRST_RANGE, term: seen, received: Some(_), .. } if seen == term
+            )).expect("the peer's append raised the term");
+            assert_eq!(
+                change.received(),
+                Some(arrival),
+                "term {term} carries its own datagram's receipt"
+            );
+            assert!(
+                arrival < change.decided,
+                "the datagram waited in the inbox during startup"
+            );
+        }
+    }
+
     #[test]
     fn the_map_puts_two_keys_in_each_of_four_contiguous_ranges() {
         let spans = ranges();

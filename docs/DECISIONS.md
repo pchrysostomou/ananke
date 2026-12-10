@@ -29197,4 +29197,89 @@ Nothing. The test is a unit test of the crate's lib and runs no schedule, so it 
 
 ---
 
+## PROPOSED D-151 — Directed tests for Stage C mechanisms whose seed pins now record their absence (S13 PR-K)
+
+The Stage C integration changed the schedules on which several seed pins first saw their
+mechanisms. Issue #269 identifies four gaps. These tests exercise the existing host, report
+readings and network receiver on the integrated tree at `2615d06`.
+
+### The install hold (D-133 and D-134)
+
+`server::tests::each_install_answer_releases_the_held_work_on_the_right_replica` gives the
+Raft task a live core at snapshot index 28, a `Ready` for index 30, and a transfer request.
+It takes the decision from the host's `Finish` job and completes the install five simulated
+milliseconds later. The request is held until then. Each of the three completions answers
+the transfer once, to its asker with its original client and sequence number.
+
+| Completion | What the test observes |
+|---|---|
+| `Switched` restores the replica | Both the task's and the store's applied index reach 30 while the switch still holds the range. The restored core has snapshot 30 and emits `RaftRecovered` at 30. |
+| `Switched` finds no span | The old core keeps snapshot 28, the range is released and one `RaftSnapshotReleased` carries the decision that took the hold. |
+| `Abandoned` | The old core keeps snapshot 28 and resumes. The same release event carries the hold's decision. |
+
+Deleting the host's `switched` left the range held after restoration. Moving it into the
+`Some` arm alone left the no-span case held. Moving it ahead of `installed` released the
+range before both indices were restated. Making `Abandoned` take an ordinary step left its
+core held. Stamping the release when it was traced gave a delay of zero where the test
+requires five milliseconds. Each change failed the directed test on its own. Dropping the
+install task's guard at the durable switch also failed D-133's existing install test in its
+`AfterTheNumbering` case at snapshot 30, where the split job must wait for `Switched`.
+
+### The sharded report (D-137 and D-113 §8)
+
+- Range 2 owns `k05` when its asker starts. Before the answer, a split at `k04` narrows
+  range 2's descriptor. `Report::split_fate` dates `outside` at that descriptor on the
+  admin's clock, and finds no apply of a split at `k05`. Requiring the new end to equal
+  the asker's key lost the observation and failed the test.
+- Range 0 grants a block to restarted node 2. Its answer is in flight when the split
+  asker records the refusal. The trace then delivers the grant, the retry splits at
+  `k04`, and D-092 checks that asker. `Report::no_range_ids` counts the grant since
+  restart and zero ids taken at refusal. Making it ignore the grant failed the test.
+  The test compares the delivery of this grant to node 2 with the refusal and the
+  split on the admin's clock. Moving the delivery from 1250 ms to 1100 ms put it
+  before the refusal at 1150 ms. The report's grant count and D-092 still passed
+  alone. The delivery check failed there and also when the split moved to 1200 ms,
+  before delivery.
+  The times in this fixture are separated by more than the clock skew. On the correct
+  system's seed 781 a grant and a refusal fall close enough that the report reverses
+  their order by comparing the admin's clock with global trace time. Issue #275 gives
+  both readings from that run.
+
+### The receipt stamp (D-118)
+
+Two datagrams raise the same range's term to 101 and 102. Both arrive through the server's
+socket during startup. Each term event carries its own datagram's delivery time, earlier
+than the decision that drained it. Hoisting the receiver's stamp outside the loop made
+term 101 report zero instead of its delivery at 3.00056 ms.
+
+The test also compares the later delivery with the receiving range's first
+`RaftRecovered`. Extending the sender's second sleep from 2 ms to 37 ms moved its
+delivery to 40.00056 ms. The range had recovered at 40 ms and took that step at 42 ms.
+Both receipt stamps were still correct. The recovery check rejects this schedule.
+
+The four additions are crate unit tests. The sharded reports use seed 0's clock and
+replace its event history for the directed cases. The host and network tests use seed 7.
+
+### Checks on the existing tests
+
+The optional cases in #269 have tests on the integrated tree. Each passed its clean run.
+
+- **D-112, seeds 1817 and 248.** Suppressing the install's term as a source made the
+  first directed test report that server 1 raised its term from 0 to 5 during its
+  isolation. Pairing chunks up to the creation's trace time let a chunk delivered after
+  the switch decision win. The second test then found term 6 where it requires 5.
+- **D-102, seed 2809.** Removing the pending write's allowance for its client's 60 ms
+  wait made the existing test report that no write to `k1` completed. That write was
+  only 20 ms old when the simulation ended.
+- **D-111, seed 57.** The pair sweep's comparison passed on seeds 0–19. As a check on
+  the comparison, a temporary probe added one uncompleted write at the last heal to
+  the pair's observed history on uniform runs whose liveness check had passed. The
+  individual halves kept their original histories. The liveness check reported the
+  pending key, and the sweep rejected the unexplained differences on seeds 0, 9, 13
+  and 17. Neither run of those seeds refused a store, and the stream half's leader
+  never reset a follower's progress past its placeholder. D-111 records seed 57's
+  historical schedule.
+
+---
+
 _Next entry: D-153. Add one before implementing anything not covered above._
