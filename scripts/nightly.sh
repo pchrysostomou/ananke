@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 test_command=(cargo test)
 workspace=(--workspace --all-features --all-targets)
 harness=(--exact)
-if [ "${1:-}" = --ci ]; then
+if [[ ${1:-} == --ci ]]; then
     tier=ci
     shift
 else
