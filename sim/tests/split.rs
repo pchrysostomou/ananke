@@ -786,8 +786,8 @@ fn a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice() {
 
 /// What one late-copy run measured: the hold on `L`'s links to P's followers, the client's
 /// writes to P's left half before `L` compacted past W's entry, the proposals of W's
-/// `(client, seq)`, the entries W's operation took effect at, and node 4's refusals of
-/// copy (iv) at receipt.
+/// `(client, seq)`, the entries W's operation took effect at, and the messages node 4 sent
+/// copy (iv)'s copier.
 #[derive(Default)]
 struct LateMeasured {
     hold_ms: usize,
@@ -807,7 +807,7 @@ fn late_measured(report: &split::LateCopy) -> LateMeasured {
         took_effect: report.took_effect().len(),
         no_replica_answered: report
             .copy(split::CopyTo::NoReplica)
-            .map_or(0, |copy| report.answered(copy).at_receipt),
+            .map_or(0, |copy| report.answered(copy).replies.len()),
     }
 }
 
@@ -831,14 +831,16 @@ fn late_line(measured: &[&LateMeasured]) -> String {
     )
 }
 
-/// Copies (i) to (iii) were refused at receipt by their targets, copy (iv) was not
-/// proposed, and nothing proposed W's `(client, seq)` but `L`, once, for W itself.
+/// Copies (i) to (iii) were refused at receipt by their targets, and each copier got that
+/// refusal and nothing else: one message, from its target, a `RangeMismatch` for P and W's
+/// `(client, seq)`, delivered. Copy (iv) was not proposed, and nothing proposed W's
+/// `(client, seq)` but `L`, once, for W itself.
 ///
 /// Copy (iv) is not held to a refusal. Node 4 holds no core of P, and the node drops a
 /// client's request for a range it holds no core of before the receipt check is reached,
 /// counting it as an input for a range not held (`ananke_shard::node`, D-076), so it answers
 /// nothing: PROPOSED D-147 records this against SHARD.md §3's "A node with no replica of
-/// `range` answers `RangeMismatch`".
+/// `range` answers `RangeMismatch`" (#276).
 fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String> {
     let seed = report.seed;
     for copy in &report.copies {
@@ -854,6 +856,24 @@ fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String>
                 answered.at_receipt,
                 answered.proposed
             ));
+        }
+        if copy.to == split::CopyTo::NoReplica {
+            continue;
+        }
+        match answered.replies.as_slice() {
+            [refusal] if refusal.is_mismatch_of_the_original_from(copy.target) => {}
+            replies => {
+                return Err(format!(
+                    "seed {seed}: copy {}'s copier got {replies:?}, where its one answer is its \
+                     target's refusal at receipt: from server {}, RangeMismatch for range {} and \
+                     W's (client, seq) ({}, {}), delivered (SHARD.md §3)",
+                    copy.to.name(),
+                    copy.target,
+                    split::PARENT,
+                    split::LATE_COPY_CLIENT,
+                    split::ORIGINAL_SEQ
+                ));
+            }
         }
     }
     let proposals = report.proposals_of_the_original();
@@ -874,8 +894,9 @@ fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String>
 /// compaction, to P's next leader after a transfer, and to node 4, which holds no P. On every
 /// seed: the shape is built; W applied `out_of_span` on `L` and was answered `RangeMismatch`
 /// at apply, once in the run; copies (i) to (iii) were refused at receipt by their targets,
-/// copy (iv) was not proposed, and nothing proposed W's `(client, seq)` again; W's operation
-/// took effect at exactly one entry, its
+/// and each copier got that refusal and no other message, matched by the copier's address
+/// and decoded for P and W's `(client, seq)`; copy (iv) was not proposed, and nothing
+/// proposed W's `(client, seq)` again; W's operation took effect at exactly one entry, its
 /// resend's in R, counted from every `RaftProposed` and every `RaftApply`, since the history
 /// closes an operation at its first apply and would not see a second (D-131); the read after
 /// the copies found the overwrite; and the run's checks and the history pass.
@@ -1007,8 +1028,10 @@ fn w_and_the_copies_past_the_window(
 }
 
 /// The leader's record under `TrustStaleDescriptor`: copy (i) is neither proposed nor
-/// answered; copies (ii) and (iii) are each proposed once, by their target, and apply
-/// `out_of_span` on every replica; copy (iv) is not proposed by a node with no P.
+/// refused, and its copier gets no message of any kind to the end of the run; copies (ii)
+/// and (iii) are each proposed once, by their target, apply `out_of_span` on every replica,
+/// and their copiers each get one message, from the target, a `RangeMismatch` for P and
+/// W's `(client, seq)`, delivered; copy (iv) is not proposed by a node with no P.
 fn the_record_holds_inside_its_window(report: &split::LateCopy) -> Result<(), String> {
     let seed = report.seed;
     let within = copy_to(report, split::CopyTo::LeaderInWindow)?;
@@ -1016,12 +1039,28 @@ fn the_record_holds_inside_its_window(report: &split::LateCopy) -> Result<(), St
     if answered != split::CopyAnswered::default() {
         return Err(format!(
             "seed {seed}: copy (i), delivered to L with W's entry still in its log, was \
-             answered {answered:?}, where L keeps its record of W and neither proposes nor \
-             answers a copy of it (SHARD.md §3, Q10)"
+             answered {answered:?}, where L keeps its record of W, neither proposes nor \
+             refuses a copy of it, and sends its copier nothing (SHARD.md §3, Q10)"
         ));
     }
     for (past, proposal) in copies_past_the_window(report)? {
         applied_out_of_span(report, &past, proposal)?;
+        let replies = report.answered(&past).replies;
+        match replies.as_slice() {
+            [refusal] if refusal.is_mismatch_of_the_original_from(past.target) => {}
+            _ => {
+                return Err(format!(
+                    "seed {seed}: copy {}'s copier got {replies:?}, where its one answer is its \
+                     target's refusal at apply: from server {}, RangeMismatch for range {} and \
+                     W's (client, seq) ({}, {}), delivered (SHARD.md §3)",
+                    past.to.name(),
+                    past.target,
+                    split::PARENT,
+                    split::LATE_COPY_CLIENT,
+                    split::ORIGINAL_SEQ
+                ));
+            }
+        }
     }
     let none = copy_to(report, split::CopyTo::NoReplica)?;
     let answered = report.answered(&none);
@@ -1063,13 +1102,16 @@ fn proposed_only_at_w_and_past_the_window(report: &split::LateCopy) -> Result<()
 /// every tier. The variant skips the receipt check (SHARD.md §10, Q38), which on the
 /// correct node refuses every copy before the record is read; here the record is what
 /// stands. The same run as the correct node's test beside it. On every seed: the shape is
-/// built and W was refused at apply on `L`. Copy (i), delivered to `L` after W applied
-/// `out_of_span` there with W's entry still in `L`'s log, is neither proposed nor answered:
-/// `L` kept its record of W, Q10's "keeps (does not forget) its record of the original".
-/// Copy (ii), past `L`'s compaction, and copy (iii), at P's next leader, which holds no
-/// record of W, are each proposed again and apply `out_of_span` on every replica, never
-/// `applied`: the window D-104's note on D-097 names, made concrete, with the apply check
-/// behind receipt. Over the whole run W's `(client, seq)` was proposed at those three
+/// built and W was refused at apply on `L`. Copy (i), delivered to `L` while `L` led P,
+/// after W applied `out_of_span` there with W's entry still in `L`'s log, is neither
+/// proposed nor refused, and no message of any kind is sent to its copier to the end of the
+/// run, read from the network's trace to the copier's address: `L` kept its record of W,
+/// Q10's "keeps (does not forget) its record of the original". Copy (ii), past `L`'s
+/// compaction, and copy (iii), at P's next leader, which holds no record of W, are each
+/// proposed again and apply `out_of_span` on every replica, never `applied`, and each
+/// copier gets its target's `RangeMismatch` for P and W's `(client, seq)` and nothing else:
+/// the window D-104's note on D-097 names, made concrete, with the apply check behind
+/// receipt. Over the whole run W's `(client, seq)` was proposed at those three
 /// entries and no other, each answered `RangeMismatch` at apply once. W's operation still
 /// took effect at exactly one entry, its resend's in R, the read found the overwrite, and
 /// the run's checks and the history pass.

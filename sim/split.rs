@@ -1454,9 +1454,10 @@ pub struct CopySent {
     pub until: usize,
 }
 
-/// What a copy's target did with it, inside the copy's records: the proposals of W's
+/// What a copy's target did with it: inside the copy's records, the proposals of W's
 /// `(client, seq)`, by any server, as (server, index, term), and the `RangeMismatchSent` of
-/// it the target traced at receipt and at apply.
+/// it the target traced at receipt and at apply; and from the copy's send to the end of
+/// the run, every message sent to the copy's copier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyAnswered {
     /// The proposals of W's `(client, seq)`.
@@ -1465,6 +1466,88 @@ pub struct CopyAnswered {
     pub at_receipt: usize,
     /// The target's refusals of it at apply.
     pub at_apply: usize,
+    /// The messages sent to the copier, in trace order.
+    pub replies: Vec<CopyReply>,
+}
+
+/// One message sent to a copy's copier, as the network traced it: its `MessageSent` to
+/// the copier's address, and whether a `MessageDelivered` of it followed. The copier's
+/// address is its own and nothing but an answer is sent to it, so every such message is
+/// an answer to the copy, of whatever kind. `response` is its payload decoded, which
+/// names the range and the `(client, seq)` it answers and the reply.
+// PROPOSED(D-147)
+#[derive(Clone, PartialEq, Eq)]
+pub struct CopyReply {
+    /// The sending socket's address.
+    pub from: std::net::SocketAddr,
+    /// The payload as a ranged response, if it decodes as one.
+    pub response: Option<RangedResponse>,
+    /// Whether it reached the copier's socket.
+    pub delivered: bool,
+}
+
+/// A reply as a report names it: a `RangeMismatch`'s descriptors as (range, generation).
+struct ReplyName<'a>(Option<&'a Reply>);
+
+impl std::fmt::Debug for ReplyName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => write!(f, "undecodable"),
+            Some(Reply::RangeMismatch { descriptors }) => {
+                let named: Vec<Option<(u64, u64)>> = descriptors
+                    .iter()
+                    .map(|bytes| {
+                        RangeDescriptor::decode(bytes.clone())
+                            .ok()
+                            .map(|descriptor| (descriptor.range.get(), descriptor.generation))
+                    })
+                    .collect();
+                write!(f, "RangeMismatch {named:?}")
+            }
+            Some(other) => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::fmt::Debug for CopyReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyReply")
+            .field("from", &self.from)
+            .field("answers", &self.answers())
+            .field("reply", &ReplyName(self.reply()))
+            .field("delivered", &self.delivered)
+            .finish()
+    }
+}
+
+impl CopyReply {
+    /// The range and the `(client, seq)` it answers, if it decodes.
+    #[must_use]
+    pub fn answers(&self) -> Option<(u64, u64, u64)> {
+        self.response.as_ref().map(|answer| {
+            (
+                answer.range.get(),
+                answer.response.client,
+                answer.response.seq,
+            )
+        })
+    }
+
+    /// The reply it carries, if it decodes.
+    #[must_use]
+    pub fn reply(&self) -> Option<&Reply> {
+        self.response.as_ref().map(|answer| &answer.response.reply)
+    }
+
+    /// It is the one answer a refusal of W's copy gives: from server `target`'s address,
+    /// for P and W's `(client, seq)`, a `RangeMismatch`, delivered to the copier.
+    #[must_use]
+    pub fn is_mismatch_of_the_original_from(&self, target: u64) -> bool {
+        self.from == server_addr(target)
+            && self.answers() == Some((PARENT, LATE_COPY_CLIENT, ORIGINAL_SEQ))
+            && matches!(self.reply(), Some(Reply::RangeMismatch { .. }))
+            && self.delivered
+    }
 }
 
 /// One entry proposed for W's operation, `invoked` [`ORIGINAL_SEQ`]: W's own, its resend's,
@@ -1516,6 +1599,23 @@ pub struct LateCopy {
     pub copies: Vec<CopySent>,
     /// What the driver could not build, if anything.
     pub unbuilt: Option<String>,
+}
+
+/// Whether `server` led `range` at the end of `records`, by the trace's records of
+/// leadership: its last `RaftTerm` for the range took the role `leader`, and the latest
+/// `RaftLeader` of the range by term names it at that term.
+fn leads_at(records: &[TraceRecord], server: u64, range: u64) -> bool {
+    let role = records.iter().rev().find_map(|record| match &record.event {
+        TraceEvent::RaftTerm {
+            server: by,
+            range: of,
+            term,
+            role,
+            ..
+        } if (*by, *of) == (server, range) => Some((*term, *role)),
+        _ => None,
+    });
+    matches!(role, Some((term, "leader")) if leader_and_term(records, range) == Some((server, term)))
 }
 
 /// One server's apply of `index` in `range`, if `records` hold one: (record index, term, effect).
@@ -1597,12 +1697,17 @@ impl LateCopy {
     /// - The hold lasted under a minimum election timeout. `L` proposed the split and then
     ///   W above it, at `i_s < i_w`, in its term. The split that applied is the one `L`
     ///   proposed, and `L` applied W's entry, of W's term.
-    /// - Copy (i) went to `L` after it applied W, and no compaction of `L`'s log past W's
-    ///   entry came before the driver moved on.
-    /// - Copy (ii) went to `L` after its log was compacted past W's entry, and `L` still led
-    ///   P when the driver moved on.
-    /// - Copy (iii) went to `F` after `F` led P at a term above `L`'s and had applied the
-    ///   split, and `F` still led P when the driver moved on.
+    /// - Each copy's message, from its copier and carrying W's bytes, was delivered before
+    ///   the driver moved on, to the address of the server the copy is for, read from the
+    ///   trace's `MessageDelivered` and not from the driver's target: `L` for (i) and
+    ///   (ii), `F` for (iii), node 4 for (iv).
+    /// - Copy (i) reached `L` after it applied W, with `L` leading P at the delivery by the
+    ///   trace's `RaftTerm` and `RaftLeader` records, and no compaction of `L`'s log past
+    ///   W's entry came before the driver moved on.
+    /// - Copy (ii) reached `L` after its log was compacted past W's entry, with `L` leading
+    ///   P at the delivery and still when the driver moved on.
+    /// - Copy (iii) reached `F` after `F` led P at a term above `L`'s and had applied the
+    ///   split, with `F` leading P at the delivery and still when the driver moved on.
     /// - Copy (iv) went to node 4, which never created P.
     ///
     /// # Errors
@@ -1666,14 +1771,28 @@ impl LateCopy {
                 "seed {seed}: the copies delivered were {order:?}, not {expected:?}"
             ));
         }
-        if let Some(copy) = self.copies.iter().find(|copy| !self.delivered(copy)) {
-            return Err(format!(
-                "seed {seed}: copy {} was not delivered to server {} with W's bytes before the \
-                 driver moved on",
-                copy.to.name(),
-                copy.target
-            ));
+        let mut reached = Vec::with_capacity(self.copies.len());
+        for copy in &self.copies {
+            let (server, who) = match copy.to {
+                CopyTo::LeaderInWindow | CopyTo::LeaderPastCompaction => (leader, "L"),
+                CopyTo::NextLeader => (self.next_leader, "P's next leader"),
+                CopyTo::NoReplica => (NODES, "node 4"),
+            };
+            match self.delivery(copy) {
+                Some((at, to)) if to == server_addr(server) => reached.push(at),
+                delivered => {
+                    return Err(format!(
+                        "seed {seed}: the message of copy {}, from its copier with W's bytes, \
+                         was delivered to {:?} before the driver moved on, where it goes to \
+                         {who}, server {server}, at {}",
+                        copy.to.name(),
+                        delivered.map(|(_, to)| to),
+                        server_addr(server)
+                    ));
+                }
+            }
         }
+        let leading = |server: u64, at: usize| leads_at(&self.records[..=at], server, PARENT);
         let within = self.copies[0];
         if within.from <= applied || compacted.is_some_and(|at| at < within.until) {
             return Err(format!(
@@ -1681,8 +1800,16 @@ impl LateCopy {
                  compaction past it"
             ));
         }
+        if !leading(leader, reached[0]) {
+            return Err(format!(
+                "seed {seed}: copy (i) reached L, server {leader}, when L did not lead P by the \
+                 trace's RaftTerm and RaftLeader records, where it is delivered to P's leader \
+                 with W's entry in its log"
+            ));
+        }
         let past = self.copies[1];
         if compacted.is_none_or(|at| at >= past.from)
+            || !leading(leader, reached[1])
             || leader_of(&self.records[..past.until], PARENT) != Some(leader)
         {
             return Err(format!(
@@ -1700,6 +1827,7 @@ impl LateCopy {
         if !(led
             && took_split
             && next.target == self.next_leader
+            && leading(self.next_leader, reached[2])
             && leader_of(&self.records[..next.until], PARENT) == Some(self.next_leader))
         {
             return Err(format!(
@@ -1723,28 +1851,34 @@ impl LateCopy {
         Ok(())
     }
 
-    /// Whether `copy` reached its target inside its records: a message from its copier's
-    /// address to the target's carrying W's first send byte for byte, delivered.
+    /// Where `copy`'s message arrived inside its records: a message from its copier's
+    /// address carrying W's first send byte for byte, as (the index in
+    /// [`LateCopy::records`] of its `MessageDelivered`, the address it was delivered to).
+    /// The driver's target is not read: [`LateCopy::built`] compares the address with the
+    /// server the copy is for.
     #[must_use]
-    pub fn delivered(&self, copy: &CopySent) -> bool {
-        let Some(original) = &self.original_bytes else {
-            return false;
-        };
-        let (from, to) = (copier_addr(copy.copier), server_addr(copy.target));
+    pub fn delivery(&self, copy: &CopySent) -> Option<(usize, std::net::SocketAddr)> {
+        let original = self.original_bytes.as_ref()?;
+        let from = copier_addr(copy.copier);
         let records = &self.records[copy.from..copy.until];
-        records.iter().any(|record| match &record.event {
+        records.iter().find_map(|record| match &record.event {
             TraceEvent::MessageSent {
                 id,
                 from: sender,
-                to: receiver,
                 payload,
-            } if (*sender, *receiver) == (from, to) && payload == original => {
-                records.iter().any(|later| {
-                    matches!(&later.event, TraceEvent::MessageDelivered { id: got, .. }
-                        if got == id)
-                })
+                ..
+            } if *sender == from && payload == original => {
+                records
+                    .iter()
+                    .enumerate()
+                    .find_map(|(at, later)| match &later.event {
+                        TraceEvent::MessageDelivered { id: got, to, .. } if got == id => {
+                            Some((copy.from + at, *to))
+                        }
+                        _ => None,
+                    })
             }
-            _ => false,
+            _ => None,
         })
     }
 
@@ -1828,10 +1962,32 @@ impl LateCopy {
             .collect()
     }
 
-    /// What `copy`'s target did with it, inside its records.
+    /// What `copy`'s target did with it: its proposals and refusals inside the copy's
+    /// records, and every message sent to its copier from its send to the end of the run.
     #[must_use]
     pub fn answered(&self, copy: &CopySent) -> CopyAnswered {
         let mut answered = CopyAnswered::default();
+        let copier = copier_addr(copy.copier);
+        let after = &self.records[copy.from..];
+        for (at, record) in after.iter().enumerate() {
+            if let TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            } = &record.event
+                && *to == copier
+            {
+                answered.replies.push(CopyReply {
+                    from: *from,
+                    response: RangedResponse::decode(payload.clone()).ok(),
+                    delivered: after[at..].iter().any(|later| {
+                        matches!(&later.event, TraceEvent::MessageDelivered { id: got, to, .. }
+                            if got == id && *to == copier)
+                    }),
+                });
+            }
+        }
         for record in &self.records[copy.from..copy.until] {
             if let TraceEvent::RaftProposed {
                 server,
@@ -2233,9 +2389,10 @@ fn copier_addr(n: u64) -> std::net::SocketAddr {
 }
 
 /// Delivers `bytes`, W's first send byte for byte, to server `target` from the `n`th copier
-/// address, and takes whatever answers it within [`COPY_WAIT`]. Nothing is traced: a copy is
-/// the network's, not the client's, so no `ClientSend` or `ClientMismatch` names it, and
-/// check 17 and the history see only the client's own sends.
+/// address, and takes whatever answers it within [`COPY_WAIT`]. The copier traces nothing: a
+/// copy is the network's, not the client's, so no `ClientSend` or `ClientMismatch` names
+/// it, and check 17 and the history see only the client's own sends. The network traces
+/// each answer sent to the copier's address, and [`LateCopy::answered`] reads them there.
 async fn copier<E: Environment>(env: E, n: u64, target: u64, bytes: Bytes) {
     let Ok(sock) = env.net().bind(copier_addr(n)).await else {
         return;
