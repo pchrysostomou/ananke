@@ -29210,6 +29210,7 @@ Raft task a live core at snapshot index 28, a `Ready` for index 30, and a transf
 It takes the decision from the host's `Finish` job and completes the install five simulated
 milliseconds later. The request is held until then. Each of the three completions answers
 the transfer once, to its asker with its original client and sequence number.
+The existing D-126 test uses the same setup through `install_host` and keeps its original checks.
 
 | Completion | What the test observes |
 |---|---|
@@ -29230,7 +29231,10 @@ install task's guard at the durable switch also failed D-133's existing install 
 - Range 2 owns `k05` when its asker starts. Before the answer, a split at `k04` narrows
   range 2's descriptor. `Report::split_fate` dates `outside` at that descriptor on the
   admin's clock, and finds no apply of a split at `k05`. Requiring the new end to equal
-  the asker's key lost the observation and failed the test.
+  the asker's key lost the observation and failed the test. After the answer, a second
+  descriptor narrows the range to `k03`. The first descriptor still dates the exclusion. Keeping
+  the last descriptor made the test read 1.16180582 s on the admin's clock where it
+  requires 1.06182772 s.
 - Range 0 grants a block to restarted node 2. Its answer is in flight when the split
   asker records the refusal. The trace then delivers the grant, the retry splits at
   `k04`, and D-092 checks that asker. `Report::no_range_ids` counts the grant since
@@ -29262,7 +29266,7 @@ replace its event history for the directed cases. The host and network tests use
 
 ### Checks on the existing tests
 
-The optional cases in #269 have tests on the integrated tree. Each passed its clean run.
+The existing D-112 and D-102 tests and the D-111 pair sweep passed their clean runs.
 
 - **D-112, seeds 1817 and 248.** Suppressing the install's term as a source made the
   first directed test report that server 1 raised its term from 0 to 5 during its
@@ -29271,14 +29275,15 @@ The optional cases in #269 have tests on the integrated tree. Each passed its cl
 - **D-102, seed 2809.** Removing the pending write's allowance for its client's 60 ms
   wait made the existing test report that no write to `k1` completed. That write was
   only 20 ms old when the simulation ended.
-- **D-111, seed 57.** The pair sweep's comparison passed on seeds 0–19. As a check on
+- **D-111, pair comparison.** The pair sweep's comparison passed on seeds 0–19. As a check on
   the comparison, a temporary probe added one uncompleted write at the last heal to
   the pair's observed history on uniform runs whose liveness check had passed. The
   individual halves kept their original histories. The liveness check reported the
   pending key, and the sweep rejected the unexplained differences on seeds 0, 9, 13
   and 17. Neither run of those seeds refused a store, and the stream half's leader
-  never reset a follower's progress past its placeholder. D-111 records seed 57's
-  historical schedule.
+  never reset a follower's progress past its placeholder. The sweep excuses differences
+  once such a reset occurs. The probe therefore exercises only the comparison before
+  that exception. Seed 57's historical reset remains recorded in D-111.
 
 ---
 

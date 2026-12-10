@@ -4208,6 +4208,7 @@ mod tests {
                 left(1000, b"k09", 1, SPLIT_AT - 1),
                 split_at_k04(1100, SPLIT_AT),
                 left(1100, b"k04", 2, SPLIT_AT),
+                left(1200, b"k03", 3, SPLIT_AT + 1),
             ],
             0,
         );
@@ -4234,6 +4235,7 @@ mod tests {
     }
 
     // PROPOSED(D-151): a grant on range 0 can precede the refusal at its holder (D-113 §8).
+    // PROPOSED(D-137): the retry applies before its answer.
     #[test]
     fn a_grant_can_precede_the_empty_block_refusal_and_the_retry_can_take_effect() {
         use ananke_shard::system::LeaseRecord;
