@@ -851,6 +851,16 @@
 # and 28.4 at load averages 31 to 61. The test as it stood measured 11.8 (11.80, 11.90, 10.31) against its row's 10.8,
 # at load averages 15 to 20 just after. It keeps its shard, shard 5 at 2461.0 -> 2473.0, still the heaviest. No other
 # row moved. Shard 5's header is recomputed.
+# PROPOSED D-148 (S13: checks 9 and 10 against `ApplyIgnoresSpan` alone under the equivalence test) added one `node`
+# row, the fold-by-fold comparison on the sharded sweep's trace under the variant, each run taken to its end, which
+# compares min(seeds, 100) seeds. Weighed on its tree from the built release binary (`node-<hash> <test> --exact`) at
+# ANANKE_SEEDS=1000 ANANKE_DEEP_SEEDS=100, as user + sys, three runs, the median rounded up to a tenth, on an Apple M2
+# of 8 cores on AC under load averages of 45 to 51 from the slices building beside it: 22.4 (21.70 + 0.70,
+# 22.47 + 0.73, 20.75 + 0.74). Re-weighed the same way after the review's fixes, which add an assertion of every seed
+# and no run, under load averages of 8 to 10, it came out higher at the lower load: 22.6 (21.48 + 0.75,
+# 22.47 + 0.60, 21.98 + 0.60). The higher figure is the one kept, as for the sweep D-076's adversarial review added,
+# because over-weighting a shard is the safe direction. Into the lightest shard, shard 3 at 2428.8 -> 2451.4. No other
+# row moved or was re-weighed.
 # shard 1: 2430.6 cpu s
 1	shard	311.8	every_seed_passes_on_the_correct_sharded_sweep
 # D-095 added two rows, both `node`, weighed on its tree from the built release binary
@@ -904,7 +914,7 @@
 2	ranges	0.1	the_ranges_of_one_node_draw_their_own_election_timeouts
 2	node	179.0	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node
 2	shard	187.1	a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20
-# shard 3: 2428.8 cpu s
+# shard 3: 2451.4 cpu s
 3	echo	0.2	trace_hash_matches_the_pinned_golden
 3	engine	417.5	the_range_delete_crash_test_passes_every_seed
 3	engine	235.9	the_seek_crash_test_passes_every_seed
@@ -931,6 +941,7 @@
 3	split	318.8	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half
 3	shard	243.6	a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect
 3	shard	0.2	seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound
+3	node	22.6	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep
 # shard 4: 2452.0 cpu s
 4	shard	14.9	clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal
 4	shard	146.2	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep
