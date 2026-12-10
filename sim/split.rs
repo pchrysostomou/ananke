@@ -1810,7 +1810,7 @@ impl LateCopy {
         let past = self.copies[1];
         if compacted.is_none_or(|at| at >= past.from)
             || !leading(leader, reached[1])
-            || leader_of(&self.records[..past.until], PARENT) != Some(leader)
+            || !leads_at(&self.records[..past.until], leader, PARENT)
         {
             return Err(format!(
                 "seed {seed}: copy (ii) was not delivered to L leading P past its compaction \
@@ -1828,7 +1828,7 @@ impl LateCopy {
             && took_split
             && next.target == self.next_leader
             && leading(self.next_leader, reached[2])
-            && leader_of(&self.records[..next.until], PARENT) == Some(self.next_leader))
+            && leads_at(&self.records[..next.until], self.next_leader, PARENT))
         {
             return Err(format!(
                 "seed {seed}: copy (iii) was not delivered to node {} leading P after the \
