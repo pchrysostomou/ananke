@@ -344,8 +344,8 @@ scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, ever
 scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in release, catch rates printed
 ```
 
-`scripts/gate.sh` is the one command that precedes every commit. Any tier can be run by
-hand:
+CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
+local command. Any tier can be run by hand:
 
 ```sh
 ANANKE_SEEDS=500 cargo test --release -p ananke-sim --test engine
@@ -413,11 +413,11 @@ scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: run `scripts/gate.sh` before
-every commit; route all I/O through the `Environment`; ship every fault-model test as a
-pair; trace every state transition; pin seeds by their mechanism; and record any
-decision the documents do not settle in [DECISIONS.md](docs/DECISIONS.md) before
-implementing it.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: get CI green on your pull
+request's exact head, with `scripts/gate.sh` to check a change before you push it; route
+all I/O through the `Environment`; ship every fault-model test as a pair; trace every
+state transition; pin seeds by their mechanism; and record any decision the documents do
+not settle in [DECISIONS.md](docs/DECISIONS.md) before implementing it.
 
 ## License
 

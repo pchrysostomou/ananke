@@ -29161,4 +29161,40 @@ Nothing. The test is a unit test of the crate's lib and runs no schedule, so it 
 
 ---
 
-_Next entry: D-146. Add one before implementing anything not covered above._
+## D-152 — The gate is `scripts/gate.sh` run by CI on a pull request's exact head, beside CI's own jobs, not a run on the laptop before each commit; the workflow change that makes it exact is assigned to Astra (the owner's ruling of 2026-12-10)
+
+**Decided** — the owner's, of 2026-12-10, in chat, relayed on the board (#266). What is built is the narrowest reading of its words, below. The one text of the owner's that it touches, `docs/SHARD.md:2078`, is put to the owner, not changed.
+
+**The number.** D-144 to D-151 are reserved for S13's PRs, and D-146 to D-151 are in flight or still to come. So this takes the first free number, D-152, reserved on the board. The footer moves to D-153. The S13 PRs' merges recompute it (AGENTS.md §6.4).
+
+**The ruling, verbatim.** The question was whether the gate could run off the laptop, on GitHub Actions or a stronger machine in the cloud, so that several gates run at once. The rule that made a commit wait for `scripts/gate.sh` on the exact tree was named as the cost. The owner answered: "nai mporoume na to kanoume auto simfono mazi sou epd tora exoume kai to astra prp na vroume ena tropo na kanoume tis diadikasia pio grigori na grigorepsoume xoris na xanoume omos kai to simantika pou ine na gini sosto to project". That is: yes, we can do this, agreed; now that Astra is here too, find a way to make the process faster without losing what matters, that the project is right. On the second agent, the owner said: "pleon mporis na valis kai to astra na s kani doulies tis opies mpori na min skeftikes i na pernan xrono exis +1 voitho dld ci more test ktlp". That is: Astra can now take work that would be missed or that takes time, CI and more tests included.
+
+**What it rules.**
+1. **The gate is `scripts/gate.sh`, at its 20 seeds, run by CI on a pull request's exact head, beside CI's 100-seed jobs. CI green on that head, both tiers, is what the gate was.** A branch may be pushed before any local run.
+   - Its PR opens as a draft and is marked ready only when CI is green on its head.
+   - Nothing is approved or merged on a head without that green.
+   - A commit CI finds red is fixed by a new commit, never by rewriting the pushed one.
+2. **A green run counts for a head only if it checked out that head's tree.** Actions checks out a pull request's synthetic merge commit, `refs/pull/<n>/merge`. Its tree is the head's only when the head already contains its base. #264's head `7766c10` and its checkout `7ead8f9` both had tree `2623e2d` (Astra, on #266). Until the change in 4 is in, the reviewer reads the checkout's commit from the log and compares its tree with the head's.
+3. **`scripts/gate.sh` stays one command,** which CI runs (4 (d)) and anyone can run locally to check a change before it is pushed. On the laptop it runs through `heavy.sh` (AGENTS.md §5). Until 4 (d) is in, the 20-seed run on the head that merges next is the reviewer's, in its own environment, beside the premerge.
+4. **One workflow change, assigned to Astra, reviewed by Claude, in one PR after this entry is on main.** AGENTS.md §5 forbids both agents to change CI except as an entry like this names. The change:
+   - **(a)** Every job checks out `${{ github.event.pull_request.head.sha }}` on a pull request and prints `git rev-parse HEAD HEAD^{tree}`.
+   - **(b)** Every push to main gets a CI run that finishes. Cancelling stays for a pull request's superseded heads only. On 2026-12-09, four of the five merges' runs on main were cancelled by the next push, and only `2615d06`'s finished.
+   - **(c)** `cargo test` may be split into parallel jobs, `node` by whole tests along `scripts/nightly-shards.txt`, under one required job that fails if any shard is unsuccessful or skipped. The commands, the flags, `ANANKE_SEEDS=100`, the doctests and `scripts/check-nightly-shards.sh` stay as they are.
+   - **(d)** One job runs `scripts/gate.sh` itself, unchanged, on the same checkout, so that the gate's 20-seed tier, with its assertions over the group, runs on every head.
+   - Nothing else in the workflows, Sonar or the repository's settings changes under this entry.
+5. **What does not change:** the premerge, the 10 000-seed nightly, Sonar, one adversarial review per PR, the merge rule's "the head contains the current main", and the four tiers (D-040).
+
+**Why it keeps the checks.**
+- The gate's own command still runs on every head (4 (d)), with nothing removed from it, and CI's 100-seed jobs run beside it as before. CI has always run every check `scripts/gate.sh` runs: fmt, clippy with `-D warnings`, the direct-I/O check, docs with warnings as errors, every test, the shard-table check and the doctests (`.github/workflows/ci.yml`).
+- CI's 100 seeds alone would not stand for the gate's 20. They include seeds 0 to 19, since a sweep runs `0..count` (`sim/parallel.rs:29`), so every per-seed assertion holds. An assertion over the group can differ, though: for example, `sim/tests/wal.rs:54-67` needs at least one seed to catch the variant. Astra showed that a variant caught only from seed 20 passes at 100 and fails at 20 (review of #273 at `28df2a3`). So the 20-seed run stays a run of its own.
+- What is given up is the order: a pushed commit can be red before its fix. Main receives only heads that are green.
+
+**Left to the owner.**
+- `docs/SHARD.md:2078`, among what every stage's exit asks, reads "`scripts/gate.sh` exits 0 on the tree of every commit". Under this ruling, a branch can hold a commit CI found red, followed by its fix, and a merge brings both into main's history. The options:
+  - (a) "CI is green on every merged head", recommended;
+  - (b) squash merges, so main holds only green commits.
+- `docs/SHARD.md:2080`'s run "at the gate's 20, CI's 100 and the premerge's 1 000" is still met: CI runs the first two (4 (d)), and the premerge the third. Only line 2078 is put.
+
+---
+
+_Next entry: D-153. Add one before implementing anything not covered above._
