@@ -38,11 +38,18 @@ DECISIONS.md number), it says so.
   `deny(unsafe_code)`; `ananke-storage` is the only crate permitted to
   `#![allow(unsafe_code)]`. Every `unsafe` block carries a `// SAFETY:` comment and
   gets a Miri run in CI.
-- **The gate is one command.** `scripts/gate.sh` runs rustfmt, clippy, the direct-I/O
-  check, `cargo doc` and every test in sequence under `set -euo pipefail`. No commit is
-  made unless `scripts/gate.sh` has exited 0 on the exact tree being committed, run as
-  that single command, never as separate shell lines whose failures can be missed. CI
-  runs the same checks as parallel jobs.
+- **The gate is CI on the exact head** (the owner's ruling of 2026-12-10, D-152). CI runs
+  `scripts/gate.sh` itself at its 20 seeds and, beside it, rustfmt, clippy, the direct-I/O
+  check, `cargo doc`, every test at 100 seeds, the shard-table check and the doctests, on
+  GitHub's machines. A branch may be pushed before
+  any local run. Its PR opens as a draft and is marked ready only when CI is green on its
+  head. A green run counts for a head only if the run checked out that head's tree, as its
+  log shows (D-152). No PR is approved or merged on a
+  head without that green. A commit that CI finds red is fixed by a new commit, never by
+  rewriting the pushed one. `scripts/gate.sh` runs those checks at 20 seeds as one
+  command, in sequence under `set -euo pipefail`. Run it as that single command,
+  never as separate shell lines whose failures can be missed, when a change must be
+  checked before it is pushed.
 - **Never leave a killed gate's children running.** `scripts/gate.sh` spawns `cargo`,
   which spawns test binaries that bind ports and hold the build lock; killing the script
   leaves them, and the next run in that worktree blocks on the lock or fails on a bound
@@ -113,7 +120,7 @@ crates/ananke-raft/    Raft: core (pure step function), message (codec, studio d
 crates/ananke-shard/   The range layer (Phase 3): the node's wire — range-tagged batch frames, the per-peer outbox, the node's inbox; the node's tasks and Q41's round (round.rs, node.rs, variant.rs)
 sim/                   Simulation scenarios; scenario files sit directly in sim/ (echo.rs, engine.rs, wal.rs, raft.rs) with the linearizability checker lin.rs
 docs/                  SPEC, DECISIONS, BACKLOG, BOOTSTRAP_PROMPT, devlog/
-scripts/               gate.sh (run before every commit), check-direct-io.sh
+scripts/               gate.sh (CI's checks as one local command), check-direct-io.sh
 clippy.toml            Banned I/O paths (disallowed-methods / disallowed-types)
 .github/workflows/     CI: rustfmt, clippy + direct-io check, cargo doc, cargo test
 ```
@@ -121,7 +128,7 @@ clippy.toml            Banned I/O paths (disallowed-methods / disallowed-types)
 ## Verification commands
 
 ```
-scripts/gate.sh          # the only command that precedes a commit: 20 seeds, debug
+scripts/gate.sh          # CI's checks as one local command: 20 seeds, debug (CI on the exact head is the gate)
 scripts/premerge.sh      # before asking for a merge: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), release, ~15 min
 git log --format='%an %cn' main..HEAD | sort -u   # before any push: one line, pchrysostomou pchrysostomou
 ```

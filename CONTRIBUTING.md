@@ -28,9 +28,9 @@ scripts/gate.sh
 
 runs rustfmt, clippy with warnings denied, the direct-I/O check, `cargo doc` with
 warnings as errors, every test, and the check that the nightly's shard table names every
-sweep once, in that order, under `set -euo pipefail`. No commit is made unless it has
-exited 0 on the exact tree being committed, run as that one command. CI runs the same
-checks as parallel jobs on every push; the nightly runs the simulation sweeps at ten
+sweep once, in that order, under `set -euo pipefail`. CI runs the same checks as parallel
+jobs on every push, at 100 seeds, and CI green on a pull request's exact head is the gate:
+the pull request stays a draft until it is, and nothing merges without it; the nightly runs the simulation sweeps at ten
 thousand seeds in release, as seven jobs at once (D-064). A new sweep in `sim/tests` names
 its shard in `scripts/nightly-shards.txt`; `scripts/nightly.sh <shard>` runs one job here.
 
