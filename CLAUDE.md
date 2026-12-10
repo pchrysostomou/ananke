@@ -38,15 +38,16 @@ DECISIONS.md number), it says so.
   `deny(unsafe_code)`; `ananke-storage` is the only crate permitted to
   `#![allow(unsafe_code)]`. Every `unsafe` block carries a `// SAFETY:` comment and
   gets a Miri run in CI.
-- **The gate is CI on the exact head** (the owner's ruling of 2026-12-10, #266). CI runs
-  rustfmt, clippy, the direct-I/O check, `cargo doc`, every test at 100 seeds, the
-  shard-table check and the doctests on GitHub's machines. A branch may be pushed before
+- **The gate is CI on the exact head** (the owner's ruling of 2026-12-10, D-152). CI runs
+  `scripts/gate.sh` itself at its 20 seeds and, beside it, rustfmt, clippy, the direct-I/O
+  check, `cargo doc`, every test at 100 seeds, the shard-table check and the doctests, on
+  GitHub's machines. A branch may be pushed before
   any local run. Its PR opens as a draft and is marked ready only when CI is green on its
   head. A green run counts for a head only if the run checked out that head's tree, as its
   log shows (D-152). No PR is approved or merged on a
   head without that green. A commit that CI finds red is fixed by a new commit, never by
-  rewriting the pushed one. `scripts/gate.sh` runs the same checks at 20 seeds as one
-  local command, in sequence under `set -euo pipefail`. Run it as that single command,
+  rewriting the pushed one. `scripts/gate.sh` runs those checks at 20 seeds as one
+  command, in sequence under `set -euo pipefail`. Run it as that single command,
   never as separate shell lines whose failures can be missed, when a change must be
   checked before it is pushed.
 - **Never leave a killed gate's children running.** `scripts/gate.sh` spawns `cargo`,
