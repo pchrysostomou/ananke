@@ -9,11 +9,11 @@
 # tests shard 3 runs without running them. CI (D-152) selects the same whole tests with
 # `--ci` before the shard, using its debug profile and ordinary test output capture.
 #
-# A failing test does not stop the job: every binary of a shard runs, and `rest` runs with
-# `--no-fail-fast`, so the night's log holds every sweep's verdict and rate, and the job
-# fails at the end if any of them did. Before a shard runs a binary it checks that the
-# binary has every test its rows name, since a filter that matches nothing passes: a row
-# pointing at the wrong binary would otherwise run its test nowhere on a green night.
+# Each numbered shard runs every selected binary and reports failures at the end. In
+# nightly mode, `rest` uses `--no-fail-fast` so its log holds every verdict and rate.
+# Before a shard runs a binary it checks that the binary has every test its rows name.
+# A filter that matches nothing passes, so a row pointing at the wrong binary would
+# otherwise run its test nowhere on a green night.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test_command=(cargo test)
