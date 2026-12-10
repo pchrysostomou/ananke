@@ -413,11 +413,11 @@ scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: run `scripts/gate.sh` before
-every commit; route all I/O through the `Environment`; ship every fault-model test as a
-pair; trace every state transition; pin seeds by their mechanism; and record any
-decision the documents do not settle in [DECISIONS.md](docs/DECISIONS.md) before
-implementing it.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short: get CI green on your pull
+request's exact head, with `scripts/gate.sh` to check a change before you push it; route
+all I/O through the `Environment`; ship every fault-model test as a pair; trace every
+state transition; pin seeds by their mechanism; and record any decision the documents do
+not settle in [DECISIONS.md](docs/DECISIONS.md) before implementing it.
 
 ## License
 

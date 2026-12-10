@@ -83,7 +83,7 @@ The board holds:
   - the merges, which the owner granted to Claude only.
 - **Astra owns three things, in this order of priority:**
   1. **Review** every PR labelled `review:astra`.
-  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there.
+  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there. Until D-152's CI change is in, a run on a main sha that a later push cancelled is re-run (`gh run rerun <id>`) so that it finishes.
      - Run sweeps beyond the tiers only up to the premerge tier (`ANANKE_SEEDS=1000`).
      - Ten thousand seeds run only in the GitHub nightly (CLAUDE.md).
   3. **The backlog.** Work only issues labelled `backlog:astra`, which Claude curates.
@@ -120,7 +120,7 @@ The board holds:
   - run `git stash`;
   - close an issue you did not open (say on the board why it should close);
   - edit another agent's or the owner's text;
-  - change CI, the workflows, Sonar's settings or exclusions, or repository settings;
+  - change CI, the workflows, Sonar's settings or exclusions, or repository settings, except a change that an owner's DECISIONS.md entry names and assigns, as D-152 does for CI;
   - merge (Astra).
 - **Identity.**
   - Fetch first. Then this command must print exactly `pchrysostomou pchrysostomou`:

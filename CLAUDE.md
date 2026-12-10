@@ -42,8 +42,8 @@ DECISIONS.md number), it says so.
   rustfmt, clippy, the direct-I/O check, `cargo doc`, every test at 100 seeds, the
   shard-table check and the doctests on GitHub's machines. A branch may be pushed before
   any local run. Its PR opens as a draft and is marked ready only when CI is green on its
-  head. A green run counts for a head only if the run checked out that head's tree, so
-  every CI log prints `git rev-parse HEAD HEAD^{tree}`. No PR is approved or merged on a
+  head. A green run counts for a head only if the run checked out that head's tree, as its
+  log shows (D-152). No PR is approved or merged on a
   head without that green. A commit that CI finds red is fixed by a new commit, never by
   rewriting the pushed one. `scripts/gate.sh` runs the same checks at 20 seeds as one
   local command, in sequence under `set -euo pipefail`. Run it as that single command,
