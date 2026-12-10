@@ -344,8 +344,8 @@ scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, ever
 scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in release, catch rates printed
 ```
 
-`scripts/gate.sh` is the one command that precedes every commit. Any tier can be run by
-hand:
+CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
+local command. Any tier can be run by hand:
 
 ```sh
 ANANKE_SEEDS=500 cargo test --release -p ananke-sim --test engine

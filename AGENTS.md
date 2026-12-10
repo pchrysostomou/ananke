@@ -83,7 +83,7 @@ The board holds:
   - the merges, which the owner granted to Claude only.
 - **Astra owns three things, in this order of priority:**
   1. **Review** every PR labelled `review:astra`.
-  2. **Test.** After every merge, run the gate on the new main.
+  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there.
      - Run sweeps beyond the tiers only up to the premerge tier (`ANANKE_SEEDS=1000`).
      - Ten thousand seeds run only in the GitHub nightly (CLAUDE.md).
   3. **The backlog.** Work only issues labelled `backlog:astra`, which Claude curates.
@@ -142,7 +142,7 @@ The board holds:
   - Claude works only in `~/code/ananke-work/ananke-*`. A laptop Astra works only in `~/code/ananke-work/astra-*`.
   - Never build in, edit, remove or prune the other agent's worktrees, and never kill processes running in them.
   - Remove your own worktree once its PR is merged or closed. Each `target/` takes several GB.
-- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
+- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
   - waits its turn fairly;
   - breaks stale locks;
   - honours the STOP file;
@@ -160,15 +160,15 @@ The board holds:
 
 1. **The author opens the PR.**
    - Each PR makes one change.
-   - The gate exits 0 on the exact tree that is committed (CLAUDE.md).
+   - The PR opens as a draft. Its gate is CI on its exact head (CLAUDE.md). The author marks it ready once CI is green on the head and the run's log names the head's tree.
    - The body is signed and says:
      - what changes and why;
      - the issue it closes;
-     - `gate exit 0 on tree <hash>`;
+     - `CI green on <head sha>, tree <hash>`, filled in once it is;
      - `Reviewer: Claude` or `Reviewer: Astra`.
    - The labels are `agent:<author>` and `review:<other>`.
 2. **The reviewer writes one adversarial review of one exact commit.**
-   - Fetch the PR's head without touching the author's branch, and gate that exact sha when the PR touches code:
+   - Check that CI is green on the exact head sha and that the run's log names the head's tree. Fetch the PR's head without touching the author's branch when the review needs to run something, such as a plant or a seed:
 
      ```
      git fetch origin pull/<n>/head
@@ -190,7 +190,7 @@ The board holds:
        - no agent settles the owner's choice from a measurement.
      - **The determinism and `unsafe` rules hold.**
      - **A fault-model test runs both a buggy variant and a correct one.**
-     - **The PR's gate line names its head's tree.**
+     - **The PR's CI line names its head and its tree.**
      - **The PR makes one change, and its prose matches its code.**
    - Post one comment whose first line is:
      - `**<You>:** REVIEW — APPROVE <full head sha>`, or
@@ -211,12 +211,12 @@ The board holds:
    - **A re-review covers only what changed since the reviewed sha,** plus the replies. It does not re-review the whole PR.
    - **After two rounds, a dispute that remains goes on the board for the owner.** Both agents carry on with other work.
 4. **Bringing a PR up to date.** A force-push is never allowed, so when main moves the author merges `origin/main` into the branch.
-   - The author re-gates and pushes. The `_Next entry_` footer and the headers of `scripts/nightly-shards.txt` are recomputed in that merge.
+   - The author pushes the merge, and CI on the new head is its gate. The `_Next entry_` footer and the headers of `scripts/nightly-shards.txt` are recomputed in that merge.
    - The reviewer then checks only the merge's delta, and re-approves the new sha.
 5. **Claude merges** only when all of these hold:
    - the APPROVE names the current head;
-   - the head contains the current `origin/main`, so the merged tree is the tree that was gated;
-   - every check the owner requires is green on that head: gate, CI, premerge, the 10k nightly, Sonar.
+   - the head contains the current `origin/main`, so the merged tree is the tree CI checked;
+   - every check the owner requires is green on that head: CI (the gate), premerge, the 10k nightly, Sonar.
 
    **Claude merges nothing while main is red,** except the fix for the red.
 
@@ -236,7 +236,7 @@ The board holds:
 - **A measured bound tripping beyond its tier is reported once,** and never widened.
 - **Re-run a failure of a timing-sensitive test once, alone, before filing it.** One example is `echo_cluster`, #257, which fails when the machine is loaded.
 - **Do not fix a bug in the PR that reports it.** The fix is its own PR, with a test that fails without it. Show that failure in the PR.
-- **A failure of the gate on a new main goes on the board at once.** Claude stops merging until it is fixed.
+- **A red CI, premerge or nightly on a new main goes on the board at once.** Claude stops merging until it is fixed.
 
 ## 8. Sessions die. Restart cleanly
 
