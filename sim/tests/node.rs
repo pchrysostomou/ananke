@@ -3025,7 +3025,9 @@ fn at_apply(violation: &str) -> bool {
 /// check 10's 2.6 % is under D-061's 5 % and the comparison never sees a thousand seeds
 /// of it, so alone's trips are printed at every tier and not asserted, and the variant's
 /// own catch stays asserted from the nightly's share (D-100); the split it needs, which
-/// took effect on 999 of the 1 000, is asserted at every tier.
+/// took effect on 999 of the 1 000, is asserted at every tier. On the sharded sweep's
+/// trace the variant alone trips both far more often, and the comparison there asserts
+/// them at every tier (the test below, PROPOSED D-148).
 // D-106: the range layer's folds compared fold by fold, per pair.
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span() {
@@ -3086,6 +3088,79 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_
             );
         }
     }
+}
+
+/// Checks 9 and 10 against `ApplyIgnoresSpan` **alone**, over the sharded sweep's own trace
+/// (SHARD.md §12, Stage C's exit), what §10's row says the variant needs: the sharded
+/// sweep's split under a pending right-half burst. A write proposed under P's span and
+/// appended above the split's index applies in P, outside its span — check 9 at the apply
+/// — and where R has written the key at the same generation, or writes it next, check 10.
+/// Each run is taken to its end (`shard::run_to_the_end`), since check 9 would otherwise
+/// stop it at the first misapplied write, before R writes the key where R writes it next:
+/// stopped there, check 10 trips on 1 of the gate's twenty and 9 of the first hundred.
+/// On the node sweep's arms, whose runs stop at their first violation, the variant alone
+/// trips check 9 at an apply on 2 of the first twenty, 12 of the first hundred and 74 of
+/// the thousand of this tree, and check 10 on 2, 5 and 22; the comparison above asserts
+/// neither catch of it, and both only with `TrustStaleDescriptor` and from CI's hundred.
+///
+/// Measured before asserted, on this tree in release, the compared seeds being the tier's
+/// first hundred at most: check 9 at an apply on 17 of the gate's twenty and 83 of the
+/// first hundred, check 10 on 17 and 78, every check-10 trip on a seed check 9 tripped at
+/// an apply too; check 9 first at a read and every other fold on none; a split on every
+/// seed. Both catches are asserted at every tier, where twenty seeds at check 10's 78 %
+/// miss it about once in 10^13 redraws (D-061). That check 9 never trips first at a read
+/// is asserted of every compared seed, as the comparison above asserts it of its own runs
+/// of the variant alone: the variant does not touch the read path, so a read served out
+/// of span here is the read path's defect. Check 9 keeps its first violation only, so a
+/// read out of span after a misapplied write on the same seed is not seen here.
+// PROPOSED(D-148)
+#[test]
+fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep()
+ {
+    let compared = range_folds_compared();
+    let found = range_folds_under("ApplyIgnoresSpan on the sharded sweep", compared, |seed| {
+        ananke_sim::shard::run_to_the_end(
+            seed,
+            Variants::default(),
+            NodeVariants::correct(),
+            RangeVariants::of(&[RangeVariant::ApplyIgnoresSpan]),
+        )
+        .checked
+        .records
+    });
+    let at_an_apply = found
+        .iter()
+        .filter(|seed| {
+            seed.tripped
+                .get(&Fold::ServingWithinSpan)
+                .is_some_and(|words| at_apply(words))
+        })
+        .count();
+    let by_check_10 = tripped_on(&found, Fold::GenerationsRise);
+    println!(
+        "range folds: ApplyIgnoresSpan on the sharded sweep: check 9 at an apply on \
+         {at_an_apply}/{compared}, check 10 on {by_check_10}/{compared}"
+    );
+    for (seed, seen) in found.iter().enumerate() {
+        if let Some(words) = seen.tripped.get(&Fold::ServingWithinSpan) {
+            assert!(
+                at_apply(words),
+                "seed {seed}: ApplyIgnoresSpan alone tripped check 9 at a read on the sharded \
+                 sweep, which the variant does not touch: {words}"
+            );
+        }
+    }
+    assert!(
+        at_an_apply > 0,
+        "check 9 tripped at an apply on no compared seed of ApplyIgnoresSpan's {compared} on \
+         the sharded sweep: the writes applied outside their range's span went unseen by the \
+         fold written for them"
+    );
+    assert!(
+        by_check_10 > 0,
+        "check 10 tripped on no compared seed of ApplyIgnoresSpan's {compared} on the sharded \
+         sweep: a key written by two ranges at one generation went unseen"
+    );
 }
 
 /// Check 9 against `TrustStaleDescriptor` (SHARD.md §12, Stage C's exit): a stale

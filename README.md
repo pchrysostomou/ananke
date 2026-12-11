@@ -52,7 +52,7 @@ machines runs inside a deterministic simulator, which injects the faults under a
 | **Code** | About 128 000 lines of Rust: 72 000 in the crates, 56 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A and B are done (tag `phase-3-stage-b`). Stage C (descriptors, routing, the meta range and split) is nearly done |
-| **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night in seven parallel jobs; a variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
+| **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night across 16 simulation groups and one workspace group. A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
 | **Known-buggy variants** | 20 in the Raft core, 56 in the node and 14 in the range layer, plus 4 in the WAL and 12 in the engine |
 | **Checks read off the trace** | 15 of the 22 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 16 to 20, the tiling check (19) among them since S7. The move and merge checks (11 to 15, 21, 22) come with Stages D and E |
 

@@ -29434,9 +29434,76 @@ Three `split` rows, weighed from the built release binary at ANANKE_SEEDS=1000 A
 
 ---
 
+## PROPOSED D-148 — Checks 9 and 10 against `ApplyIgnoresSpan` alone under the equivalence test: compared fold by fold on the sharded sweep's trace, each run taken to its end, and asserted at every tier (S13)
+
+**The number.** Off 2615d06 (main after #267), whose footer read D-146. D-144 to D-147 were reserved for S13's PRs A to D: D-144 (#261) and D-145 (#262) were in that tree, and D-146 and D-147 were in flight beside this one; this is PR E's, D-148. Main `aa4b7de` (after #270, #280 and #271) was merged in since: it appended D-152, D-146 and D-147 before this entry, which cites files and no line numbers, and the footer names D-157, one above the highest number reserved on the board (D-156, #283). The code site carries `// PROPOSED(D-148)`, and the nightly row's note names it. The test's messages name no entry, so an approval moves nothing a test prints (D-139).
+
+**What it answers.** SHARD.md §12, Stage C's exit, asks the equivalence test of "checks 9 and 10 against `ApplyIgnoresSpan`". On 2615d06 it is met only in part, as on 6b870f9:
+- `the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span` (`sim/tests/node.rs`) compares the node sweep's arms fold by fold (D-106). With `TrustStaleDescriptor` beside the variant it asserts check 9 at an apply and check 10, from CI's hundred. Under the variant alone it asserts at every tier that a split took effect and, of every seed, that check 9 never trips at a read; it prints the two catches and asserts neither. Its doc comment gives the variant alone's rates over seeds 0 to 999 of an older tree, check 10 on 26 of the thousand, and PROPOSED D-127's answers have moved every node scenario's schedule since. On this tree, measured in release by a probe not kept that ran the node sweep under the variant alone over seeds 0 to 999 and folded each run whole (`invariants::folded`): check 9 at an apply on 2 of the first twenty, 12 of the first hundred and 74 of the thousand, and check 10 on 2, 5 and 22, every check-10 trip on a seed check 9 tripped at an apply too. These runs stop at their first violation (`raft::run_on` leaves its arms once its watch's `stopped` is set), and the 74 runs check 9 tripped are the 74 that stopped.
+- The shard binary's tests of the variant, `a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep` and `a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep` (`sim/tests/shard.rs`), assert both catches at every tier, but by the folds over the whole trace, not by the incremental checker fed in chunks.
+
+So no test asserted that the comparison saw checks 9 and 10 in violation under the variant alone.
+
+### Decision
+
+1. **One test**, `the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep`, in `sim/tests/node.rs` beside the node sweep's pair. It runs the sharded sweep (`sim/shard.rs`) under `ApplyIgnoresSpan` alone, on the sweep's own schedule, each run taken to its end (`shard::run_to_the_end`), and compares each trace fold by fold with `range_folds_under`: at eight prefixes, thirty-seven records a chunk, over `range_folds_compared()`, the tier's first hundred seeds at most, as every pair there is. At every tier it asserts check 9 in violation at an apply (`at_apply`) on some compared seed, and check 10 in violation on some compared seed, and prints both counts beside `range_folds_under`'s line of every fold. It is modelled on check 16's comparison on the sharded sweep (PROPOSED D-135), which runs the sweep stopped at its first violation (`shard::run_of`); this one runs to the end (question 2).
+2. **Check 9 is counted at an apply, and asserted never to trip first at a read.** The catch is counted at an apply, as the pair with trust counts it, so a trip at a read cannot stand in for it. On every compared seed whose check 9 tripped, the test asserts that it tripped at an apply, as the node sweep's pair asserts of its own runs of the variant alone: the variant does not touch the read path, so check 9 at a read here would be a defect of the read path, and without this assertion it would pass unseen while some other seed tripped check 9 at an apply. Made of every seed, the assertion is outside D-061's tiers.
+3. **The node sweep's pair is unchanged.** Its doc comment gains one sentence pointing at this test.
+
+No fold, check, variant, schedule or system code changes.
+
+### Measured (D-061)
+
+On this tree in release, at the gate's twenty compared seeds and at the hundred every tier from CI's up compares:
+
+| the compared seeds | the gate's 20 | the first 100 |
+|---|---|---|
+| a split took effect | 20 | 100 |
+| check 9 at an apply | 17 | 83 |
+| check 10 | 17 | 78 |
+| check 9 first at a read (asserted of every seed) | 0 | 0 |
+| any other fold | 0 | 0 |
+
+- Every seed check 10 tripped on, check 9 tripped at an apply too. On seed 0, the first of each: server 1 applied index 67 of range 35 for `k14`, which range 35's descriptor in force there does not serve; then range 37 wrote `k14` at index 68 at generation 3, after range 35 had written it at generation 3.
+- The whole-trace folds read the same runs the same way. On this tree the shard binary's `a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep`, which folds each run to its end whole over `share()` (a hundred at ANANKE_SEEDS=1000), prints check 9 on 83, check 10 on 78 and linearizability on 0. The check-10 test's doc comment gives 72 of the hundred and 13 of the twenty, and the check-9 test's (`a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep`) 81 of the hundred and 11; both are an older tree's figures and are not edited here.
+- With each run stopped at its first violation (`shard::run_of`, measured by a probe not kept): check 9 at an apply on the same 17 and 83, check 10 on 1 of the twenty and 9 of the hundred.
+
+**Tiers.** Both are asserted at every tier. At the hundred's rates, the gate's twenty seeds miss check 9 at an apply (83 %) about once in 10^15 redraws and check 10 (78 %) about once in 10^13.
+
+### The plants
+
+Each applied alone, the first three to `crates/ananke-shard/src/invariants.rs` and the fourth to `crates/ananke-shard/src/server.rs`, the test run at the gate's twenty in release and seen to fail, then the file restored with `git checkout` and `git diff` showing only this change's files:
+
+| plant | the test's failure |
+|---|---|
+| check 10 never reports (`GenerationsRise::verdict` returns `Ok`) | "check 10 tripped on no compared seed of ApplyIgnoresSpan's 20 on the sharded sweep: a key written by two ranges at one generation went unseen", with check 9 at an apply still on 17 |
+| check 9 never reports at an apply (the `Applied` arm of `ServingWithinSpan::push` turned off) | "check 9 tripped at an apply on no compared seed of ApplyIgnoresSpan's 20 on the sharded sweep: the writes applied outside their range's span went unseen by the fold written for them", with check 10 still on 17 |
+| check 10 loses its state between chunks (`Checker::extend` clears `GenerationsRise`'s map of each key's last writer) | the comparison: "seed 0: under ApplyIgnoresSpan on the sharded sweep, over the first 49257 of 131354 records, check 10 (owners' generations) fed in chunks said Ok(()) and folded over the whole prefix said Err(…)", with the 16 other seeds check 10 trips on failing too |
+| a read served out of span (the serving check in `ServerHost`'s read path skipped on every read, as `ReadCheckAtReceiptOnly` skips it) | "seed 1: ApplyIgnoresSpan alone tripped check 9 at a read on the sharded sweep, which the variant does not touch: serving within span: server 2 served a read of b"k06" from range 2 at applied index 69, whose descriptor there (…) does not serve it (SHARD.md §3, at serving)", with check 9 at an apply down to 14 and check 10 on 16, which the two counts alone would have passed |
+
+The first holds check 10's assertion and the second check 9's; the third is what the comparison is for, a fold fed in chunks that lost its state between them reading `Ok` (#166's review, N7), seen on this trace; the fourth holds the assertion of every seed, with the fault in the system's read path, not in the checker.
+
+### What moves
+
+No schedule, no trace and no pinned hash: the test only reads runs. No bound or assertion is widened or removed.
+
+**D-064's row.** One `node` row, weighed as `scripts/nightly-shards.txt` says, from the built release binary (`node-<hash> <test> --exact`) at ANANKE_SEEDS=1000 ANANKE_DEEP_SEEDS=100, as user + sys, three runs, the median rounded up to a tenth, on an Apple M2 of 8 cores on AC under load averages of 45 to 51 from the slices building beside it: 22.4 (21.70 + 0.70, 22.47 + 0.73, 20.75 + 0.74). Re-weighed the same way after the review's fixes, which add an assertion of every seed and no run, under load averages of 8 to 10, it came out higher at the lower load: 22.6 (21.48 + 0.75, 22.47 + 0.60, 21.98 + 0.60). The row takes the higher figure, as the sweep D-076's adversarial review added took its own, because over-weighting a shard is the safe direction. Into the lightest shard, shard 3 at 2428.8 -> 2451.4. No other row moved or was re-weighed. `scripts/check-nightly-shards.sh` passes. When main brought D-147's three `split` rows in, this row kept its shard, as the table's merges keep theirs, and shard 3 came to 2481.2 with D-147's pair. Every header is recomputed.
+
+### What it does not do
+
+- §10's third catch for the variant, linearizability ("a write P acknowledged that R's readers never see"), is still reached on no seed (0 of the hundred, by the shard binary's test above). It is D-131's question 1, the owner's.
+- The node sweep's comparison still asserts neither catch of the variant alone (question 1). Its doc comment's figures for the variant alone, check 9 on 1, 5 and 82 and check 10 on 1, 3 and 26, are an older tree's, as are those of the shard binary's two tests above; none is edited here. They are left to #219, the re-measure of Stage C's figures at the close, as the owner rules on it.
+
+### For the owner (PROPOSED)
+
+1. **The sharded sweep's trace as the place the exit line is met for the variant alone.** The line names no scenario. §10's row says the variant needs "the sharded sweep's split under a pending right-half burst", and that is the trace this test reads, where check 10 trips on 78 of the hundred. On the node sweep's arms, whose runs stop at their first violation, the variant alone trips check 10 on 22 of this tree's thousand, 2.2 %, and on 5 of the first hundred, the most seeds the comparison there sees. Over that hundred the rate is at D-061's line by its letter ("A rate at or above 5 % stays at its tier"), but only by the draw: at the thousand's 2.2 %, a hundred seeds miss it about one redraw in nine. Check 9 at an apply is steadier there, 74 of the thousand (7.4 %) and 12 of the hundred, and could be asserted from CI's hundred, which at 7.4 % would miss it about one redraw in two thousand. **Recommended:** the sharded sweep, as built, with the node sweep's pair kept as it is: this test holds both catches at every tier, by the same folds under the same variant; an assertion of check 10 on the node sweep would rest on a hundred seeds' 5 against a rate under 5 %, and one of check 9 there would hold again, from CI's hundred only, a catch this test holds at every tier.
+2. **Each run taken to its end** (`shard::run_to_the_end`, D-113), not stopped at its first violation as check 16's and `ReadCheckAtReceiptOnly`'s comparisons on the sharded sweep are. Stopped, the misapplied write ends the run before R writes the key where R writes it next, and check 10 trips on 1 of the twenty and 9 of the hundred, a rate at which the gate's twenty seeds miss it about one redraw in seven (D-061). The shard binary's check-10 test runs to the end for the same reason. **Recommended:** to the end, as built.
+
+---
+
 ## PROPOSED D-156 — Sixteen whole-test nightly shards and four concurrent CI jobs
 
-**Owner ruling, 2026-12-11.** Claude asked, “Αναθέτεις στην Astra να μοιράσει το nightly σε 16 παράλληλα κομμάτια (#283), με τα ίδια 10.000 seeds και τα ίδια τεστ;” The owner answered, “ana tha voithisi auto pou les me to xrono kai den tha xasoume kati aplos tha kanoume eksikonomisi xronou kanto". In English: "if what you say helps with the time and we lose nothing, we just save time, do it."” The assignment is to Astra. Every existing test, assertion, seed tier and release setting must be preserved. The owner authorized the change on the condition that it saves time and loses nothing. The hosted comparison will establish the wall-time change. [Verbatim ruling on #283](https://github.com/pchrysostomou/ananke/issues/283#issuecomment-7609517880)
+**Owner ruling, 2026-12-11.** Claude asked, “Αναθέτεις στην Astra να μοιράσει το nightly σε 16 παράλληλα κομμάτια (#283), με τα ίδια 10.000 seeds και τα ίδια τεστ;” The owner answered, “ana tha voithisi auto pou les me to xrono kai den tha xasoume kati aplos tha kanoume eksikonomisi xronou kanto”. The owner assigned the change to Astra on the condition that it saves time and preserves coverage. Every existing test, assertion, seed tier and release setting must be preserved. The hosted comparison will establish the wall-time change. [Verbatim ruling on #283](https://github.com/pchrysostomou/ananke/issues/283#issuecomment-7609619692)
 
 **Context.** D-064 put every simulation integration test in one of six shards. D-152 keeps the ten-thousand-seed nightly as a check on each head before merge. The slowest job on `83cde58` took 119m53s. Its workspace job took about three minutes. [Nightly](https://github.com/pchrysostomou/ananke/actions/runs/48640466280) The six table totals on that tree sum to 14,654.2 CPU seconds for 246 tests. [Issue #283](https://github.com/pchrysostomou/ananke/issues/283)
 
@@ -29461,6 +29528,10 @@ For a timing check, I replayed the seven 100-seed jobs across three slots in the
 The table checker compares its numbered groups with the workflow matrix, including one workspace job. It also checks that both group columns cover their full range and retains the compiled test-name, duplicate, workspace collision and CPU-total checks. The workspace reader takes its exact skip names from field four.
 
 The initial weights come from the previous table and give 921.1 to 921.2 CPU seconds per group on this parent. New measurements run on the 250-case inventory of #272 so the final table can be checked on the merged tree. Each measured test runs alone from its release binary. The existing and proposed full nightlies supply the test-by-test and elapsed-time comparison. [Measurement run](https://github.com/pchrysostomou/ananke/actions/runs/48712231367)
+
+**Measured assignment on E.** The timing branch was cut from `3a0ef35065516e80586ffb0aae8bfd64b8ac20ed` with the same Rust sources, toolchain and 250-row inventory. Four hosted runners each built the release integration binaries and ran each assigned case alone by exact name. Every case passed. The initial CPU costs ordered the four measurement batches. The final nightly assignment uses the measured child-process user plus system CPU time for each case, rounded upward to the next tenth with a minimum of 0.1 seconds. Build and queue time are outside those weights. [Four measurement jobs](https://github.com/pchrysostomou/ananke/actions/runs/48712231367)
+
+The row weights sum to 14893.8 CPU seconds. The sixteen groups range from 930.8 to 930.9 CPU seconds. The three heaviest individual cases were `node::every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms` (839.2 CPU s), `node::a_leader_that_trusts_the_clock_is_caught_on_the_node` (675.2 CPU s), `node::a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node` (641.5 CPU s). The six CI assignments equal E’s assignments, including its new `node` test. The workspace group keeps the other 650 cases. These are 1,000-seed CPU measurements. The full ten-thousand-seed run measures the nightly’s contribution to the merge wait.
 
 ---
 
