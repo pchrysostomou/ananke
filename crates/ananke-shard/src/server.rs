@@ -1612,14 +1612,15 @@ impl<E: Environment> Host for ServerHost<E> {
             // and the right half's id taken from the node's block. With no id left the
             // split is refused `NoRangeId`, as Stage C's question 1 proposes (D-092,
             // A), and the asker retries; the block's refill is already outstanding.
-            // A change is under way while servers catch up as learners or while the joint
-            // configuration is in force (`Raft::changing`; Q23). Because these checks are
-            // for liveness only, every replica re-checks at the apply that the key is
-            // inside P's span, that P is `Live` and that the latest configuration entry at
-            // or below `s` is plain (D-100 items 2 and 3). A copy of a split whose entry is
-            // in the log is answered when that entry applies, once.
-            // PROPOSED(D-145): §5's "plain and committed" is not asked here: a split is
-            // accepted while `C_new` is appended and uncommitted.
+            // A change is under way while servers catch up as learners, while the joint
+            // configuration is in force, and until the configuration in force is committed
+            // (`Raft::changing`; Q23). Because these checks are for liveness only, every
+            // replica re-checks at the apply that the key is inside P's span, that P is
+            // `Live` and that the latest configuration entry at or below `s` is plain (D-100
+            // items 2 and 3). A copy of a split whose entry is in the log is answered when
+            // that entry applies, once.
+            // D-155: §5's "plain and committed" is asked here, through `changing()`, so a
+            // split is refused while `C_new` is appended and uncommitted.
             Command::Split { key, .. } => {
                 if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
                     && core.term_at(index) == Some(term)
@@ -1644,9 +1645,10 @@ impl<E: Environment> Host for ServerHost<E> {
                     Some(SplitRefusal::SystemRange)
                 } else if core.changing() {
                     // Q23: a split is refused at proposal while a change is under way
-                    // — servers catching up as learners, or the joint configuration in
-                    // force — so that a split's right half inherits a plain
-                    // configuration and a learner does not replay the split.
+                    // — servers catching up as learners, the joint configuration in
+                    // force, or a configuration in force not yet committed — so that a
+                    // split's right half inherits a plain committed configuration and a
+                    // learner does not replay the split.
                     Some(SplitRefusal::ConfigurationChanging)
                 } else {
                     match &held {
@@ -5519,15 +5521,19 @@ mod tests {
     /// Q23 at proposal (SHARD.md §5; D-100 item 2): a leader with a change under way refuses
     /// a split `ConfigurationChanging`. The refusal is answered at once, nothing is handed to
     /// the core, and no id is taken from the node's block. A change is under way while the
-    /// servers being added catch up as learners, before any joint entry, and while the joint
-    /// configuration is in force (`Raft::changing`). The test drives the host's own
-    /// `local_input` with a core in each state, beside a leader with no change under way,
-    /// whose split takes an id and is proposed. No schedule reaches this refusal: no scenario
-    /// of the tree both changes a range's configuration and splits it.
+    /// servers being added catch up as learners, before any joint entry, while the joint
+    /// configuration is in force, committed or not, and while the configuration in force is
+    /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
+    /// not a later entry follows it, or an earlier term's `C_new` that a newly elected
+    /// leader has not yet seen commit (`Raft::changing`). The test drives the host's own
+    /// `local_input` with a core in each state, beside two leaders with no change under
+    /// way, whose splits take an id and are proposed: one before any change, and the newly
+    /// elected leader once its first commit covers `C_new`. No schedule reaches this
+    /// refusal: no scenario of the tree both changes a range's configuration and splits it.
     ///
     /// The block holds ids throughout, so "no id taken" reads the ids left, not an empty
     /// block's zero. Each answer is read before `changing()` is asked, so a core that stops
-    /// counting either state as a change fails here on the host's answer.
+    /// counting any of these states as a change fails here on the host's answer.
     // PROPOSED(D-145)
     #[test]
     fn a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id() {
@@ -5680,37 +5686,68 @@ mod tests {
         );
         assert!(core.changing());
 
-        // (c) A leader of two, elected by server 2's pre-vote and vote, removes server 2. A
-        // change that only removes appends the joint entry at once (`Raft::on_change`), and
-        // it stays uncommitted while server 2 is silent.
-        let mut core = Raft::new(
-            ServerId(1),
-            Configuration::of(&[ServerId(1), ServerId(2)]),
-            config,
-            7,
-        );
-        core.step(Input::Campaign);
-        core.step(Input::Message {
-            from: ServerId(2),
-            message: Message::PreVoteResponse {
-                term: 1,
-                granted: true,
-            },
-            now: 0,
-        });
-        core.step(Input::Message {
-            from: ServerId(2),
-            message: Message::RequestVoteResponse {
-                term: 1,
-                granted: true,
-            },
-            now: 0,
-        });
-        assert_eq!(
-            core.role(),
-            Role::Leader,
-            "server 2's pre-vote and vote elect 1"
-        );
+        // `core` elected in the term after its own, by its `Campaign` and server 2's pre-vote
+        // and vote, delivered by hand.
+        let elect = |mut core: Raft| -> Raft {
+            let term = core.term() + 1;
+            core.step(Input::Campaign);
+            for message in [
+                Message::PreVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::RequestVoteResponse {
+                    term,
+                    granted: true,
+                },
+            ] {
+                core.step(Input::Message {
+                    from: ServerId(2),
+                    message,
+                    now: 0,
+                });
+            }
+            assert_eq!(
+                (core.role(), core.term()),
+                (Role::Leader, term),
+                "server 2's pre-vote and vote elect 1"
+            );
+            core
+        };
+        // A fresh leader of `voters`, two or three, elected in term 1.
+        let elected = |voters: &[ServerId]| {
+            elect(Raft::new(
+                ServerId(1),
+                Configuration::of(voters),
+                config.clone(),
+                7,
+            ))
+        };
+        // Server 2's acknowledgement, in `term`, of an AppendEntries after `prev_index` whose
+        // entries end at `match_index`: what server 2's core answers once it holds them
+        // (`Raft::on_append_entries`).
+        let ack = |core: &mut Raft, term: Term, prev_index: Index, match_index: Index| {
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index,
+                    match_index,
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                },
+                now: 0,
+            });
+        };
+
+        // (c) A leader of two removes server 2. A change that only removes appends the joint
+        // entry at once (`Raft::on_change`), and it stays uncommitted while server 2 is
+        // silent.
+        let mut core = elected(&[ServerId(1), ServerId(2)]);
         let outputs = core.step(Input::Change(vec![ServerId(1)]));
         assert!(!rejected(&outputs), "the change is accepted");
         assert_eq!(
@@ -5729,6 +5766,162 @@ mod tests {
              takes no id"
         );
         assert!(core.changing());
+
+        // D-155
+        // (d) A leader of three removes server 3. The joint entry, appended at 2 after the
+        // leader's no-op at 1, commits on server 2's acknowledgement of it, and the leader
+        // appends `C_new`, `{1, 2}`, at 3 (`Raft::after_commit`). With server 2 silent again
+        // `C_new` stays uncommitted: the configuration in force is plain and not committed.
+        // Then an ordinary write is appended after it, so `C_new` is no longer the last
+        // entry, and both stay uncommitted.
+        let mut core = elected(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let outputs = core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        assert_eq!(
+            (core.membership_index(), core.commit()),
+            (2, 0),
+            "the joint entry is appended at 2, uncommitted"
+        );
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&Configuration::of(&[ServerId(1), ServerId(2)]), 3, 2, 3),
+            "the joint entry is committed and C_new is appended at 3, the last entry, \
+             uncommitted"
+        );
+        assert_eq!(
+            ask(&core, 4),
+            (None, Some(refused(4)), 9),
+            "a split asked while C_new is appended and uncommitted is refused at once, and \
+             takes no id"
+        );
+        assert!(core.changing());
+        core.step(Input::Propose(
+            Command::Put {
+                key: Bytes::from_static(b"k1"),
+                value: Bytes::from_static(b"v1"),
+            }
+            .encode(),
+        ));
+        assert_eq!(
+            (core.membership_index(), core.commit(), core.last_index()),
+            (3, 2, 4),
+            "a write is appended at 4, after C_new, both uncommitted"
+        );
+        assert_eq!(
+            ask(&core, 5),
+            (None, Some(refused(5)), 9),
+            "a split asked while C_new is uncommitted under a later write is refused at once, \
+             and takes no id"
+        );
+        assert!(core.changing());
+
+        // D-155
+        // (e) The joint configuration committed, and `C_new` not yet appended: a server
+        // restored from a snapshot at 2 whose record carries the joint configuration, `{1, 2}`
+        // to `{1}`, starts with its commit index at 2, and is elected in term 2. Its no-op at
+        // 3 is uncommitted, and `after_commit` appends `C_new` only at its first commit in
+        // that term. No server catches up, and the configuration in force lies at the commit
+        // index, not past it, so the joint configuration alone makes this a change under way.
+        let joint = Configuration {
+            voters: vec![ServerId(1), ServerId(2)],
+            new_voters: Some(vec![ServerId(1)]),
+            learners: Vec::new(),
+        };
+        let core = elect(Raft::restore_compacted(
+            ServerId(1),
+            Configuration::of(&[ServerId(1), ServerId(2)]),
+            config.clone(),
+            7,
+            1,
+            None,
+            2,
+            1,
+            Some(joint.clone()),
+            Vec::new(),
+            false,
+        ));
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&joint, 2, 2, 3),
+            "the joint configuration is in force and committed at 2, under the no-op at 3"
+        );
+        assert_eq!(
+            ask(&core, 6),
+            (None, Some(refused(6)), 9),
+            "a split asked while a committed joint configuration is in force is refused at \
+             once, and takes no id"
+        );
+        assert!(core.changing());
+
+        // D-155
+        // (f) An earlier term's `C_new`, not yet seen committed: a server restored at term 1
+        // with a log of the no-op at 1 and `C_new`, `{1, 2}`, at 2, both of term 1, starts
+        // with its commit index at 0, and is elected in term 2. `C_new` is neither the
+        // leader's last entry, its no-op at 3 following it, nor of the leader's term. Server
+        // 2's acknowledgement of the no-op commits through 3, `C_new` with it, and the split
+        // is then proposed.
+        let c_new = Configuration::of(&[ServerId(1), ServerId(2)]);
+        let mut core = elect(Raft::restore(
+            ServerId(1),
+            Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+            config.clone(),
+            7,
+            1,
+            None,
+            vec![
+                Entry {
+                    term: 1,
+                    index: 1,
+                    payload: Payload::Noop,
+                },
+                Entry {
+                    term: 1,
+                    index: 2,
+                    payload: Payload::Config(c_new.clone()),
+                },
+            ],
+        ));
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&c_new, 2, 0, 3),
+            "term 1's C_new is in force at 2, uncommitted as the leader knows it, under the \
+             no-op at 3"
+        );
+        assert_eq!(
+            ask(&core, 7),
+            (None, Some(refused(7)), 9),
+            "a split asked of a newly elected leader that has not seen an earlier term's C_new \
+             commit is refused at once, and takes no id"
+        );
+        assert!(core.changing());
+        ack(&mut core, 2, 2, 3);
+        assert_eq!(core.commit(), 3, "the no-op commits, and C_new with it");
+        let proposed = Command::Split {
+            key: Bytes::from_static(b"k5"),
+            right: 11,
+        };
+        assert_eq!(
+            ask(&core, 8),
+            (Some(Input::Propose(proposed.encode())), None, 8),
+            "once C_new is committed the split takes the next id and is proposed"
+        );
+        assert!(!core.changing());
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect

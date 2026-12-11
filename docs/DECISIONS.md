@@ -29197,4 +29197,129 @@ Nothing. The test is a unit test of the crate's lib and runs no schedule, so it 
 
 ---
 
-_Next entry: D-153. Add one before implementing anything not covered above._
+## D-155 — Q23 at proposal asks "committed" (O1 = (a), decided under the owner's delegation): a leader refuses a split until the configuration in force is committed, `Raft::changing()` holding while the latest configuration entry lies past the commit index (S13)
+
+**Decided** — 2026-12-10, by Claude under the owner's delegation, on the board (#266, comment 7602855745). It answers O1, the question D-145 §4 put to the owner, with that section's option (a), and builds (a) as §4 describes it. D-145 is not edited and stays PROPOSED as a whole. This entry records its question's answer, as D-139 recorded the approvals of 2026-11-14.
+
+**The number.** Cut from main `734145a`, whose footer reads D-153. Three other numbers are reserved on the board and are not in this tree: D-153, Astra's, in flight in #284; D-154, Claude's, the premerge tier, on hold (comment 7604652079); and D-156, Astra's, for #283 (comment 7604906542). D-155 was reserved for this PR, S13's PR-J, on the board (comment 7603118245). The footer names D-156, the number after this entry. A merge that brings in another entry resolves the footer, which becomes D-157 where D-156 lands first. The board's decision said PR-J would mark D-145 Decided, as D-139 marked its rulings. DECISIONS.md is append-only, so this entry records the answer instead, and D-145 reads as written. Line numbers are this tree's.
+
+**The delegation, verbatim.** On 2026-12-10, in chat, the owner answered the five decisions then open, O1 among them: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided each on its merits and posted the decisions on the board. On O1: "(a). A split is refused at proposal until the configuration in force is committed, as SHARD.md §5 and `on_change` already say. Between C_new's append and its commit the group's membership is still in flux, and a split there gains nothing worth that risk." The choice is Claude's, under that delegation. The owner's own words are the delegation alone.
+
+**What it answers.** §5 has the leader check "the configuration in force plain and committed, and no change in flight, catch-up included" (SHARD.md:624-625). `Raft::changing()` read the catch-up and the joint configuration, and not whether a plain configuration in force was committed. Once the joint entry commits, `after_commit` appends `C_new`, which is plain. Until `C_new` committed, `changing()` was false and a split was accepted, while `on_change` refused a change in the same state (D-145 §4). Option (a) refuses until the configuration in force is committed. Option (b) would have had the owner drop "and committed" from §5.
+
+**Why (a).**
+- The proposal now asks what §5 says, and what `on_change` already asks in the same state (`core.rs:2341`).
+- Q23 gives its strict rules this reason: "every descriptor stays a plain committed voter set, which can be loosened later but not easily tightened" (SHARD.md:3169-3170). (b) loosens the text to fit the code. (a) keeps the strict reading, which can still be loosened later.
+- The cost is liveness only. A split asked while the configuration in force is uncommitted is refused `ConfigurationChanging`, and its asker retries, as one asked while the joint entry is uncommitted always was. On a leader with followers the wait is the round trip `C_new` takes to commit, or a newly elected leader's first commit in its term. A leader of one is the exception: it commits its term's no-op only when something is proposed, so when its log holds a configuration entry past its commit index, its splits are refused until a write arrives (§2). Safety held either way (D-145 §4).
+
+### 1. What is built
+
+- **`Raft::changing()`** (`crates/ananke-raft/src/core.rs:1209-1224`) adds a third clause, `|| self.membership_index > self.commit`. A change is now also under way while the latest configuration entry in the log lies past this server's commit index, as `C_new` does from its append until it commits. The doc says so, and says that §5 asks it and that `on_change` refuses a change in the same state. A `// D-155` line sits beside D-100's marker.
+- **The Split arm of `ServerHost::local_input`** (`crates/ananke-shard/src/server.rs:1609-1652`) is unchanged in code. The comment over it lists the third state. Its `// PROPOSED(D-145)` line said that §5's "plain and committed" is not asked there; it is now a `// D-155` line saying that it is asked, through `changing()`. The comment beside the check names the third state, and says the right half inherits a plain committed configuration.
+- **The tests** (§3): a new core test, and cases (d) to (f) in D-145's test. Nothing else changes.
+
+Six sites carry `// D-155`: `changing()`, the Split arm's comment, the new core test, and cases (d), (e) and (f) of D-145's test, the last three each on a line of its own above the case's comment. The other lines changed are the comments and docs beside them (the comment beside the check, D-145's test's doc, `membership.rs`'s module doc, and the docs of `before_the_change` and `grown_to_joint`) and two test refactors: `before_the_change` split out of `grown_to_joint`, which changes no assertion, and (c)'s election moved into the closures `elect` and `elected`, which (d) to (f) share and whose check of the election also reads the term. Nothing here is PROPOSED: the choice is made, and the build is §4 (a) as D-145 wrote it. No site carries `// PROPOSED(D-155)`. D-145's test keeps its `// PROPOSED(D-145)` (`server.rs:5537`), since D-145 stays PROPOSED.
+
+### 2. The callers
+
+`changing()` has one caller in `crates/` and `sim/`: the Split arm (`server.rs:1646`). `on_change` does not call it. It reads the same state itself (`core.rs:2341`), and is unchanged. The only other uses are the assertions of D-145's test and of the new core test (§3).
+
+The Split arm now refuses in one more state: the leader's latest configuration entry lies past its commit index, with no catch-up and no joint configuration. That is `C_new` appended and uncommitted, whether or not entries follow it. It is also a configuration entry of an earlier term that a newly elected leader has not yet seen committed: its commit index reaches that entry at its first commit in its own term, when its no-op commits.
+- With followers, that commit is one round trip away.
+- A leader of one commits its no-op only when something is proposed. `become_leader` does not call `maybe_commit` (`core.rs:1927-1981`). `maybe_commit` runs only on a proposal, on a change's own entries, at an install's end and on an acknowledgement (`core.rs:2304`, `2431`, `2507`, `2192`, `3123`), and a leader of one has no follower to acknowledge.
+- So a leader of one whose log holds a configuration entry past its commit index refuses every split until a write is proposed, however long it leads, and the refusal steps nothing into the core. A single-voter range restarted with `C_new` in its log tail, before a snapshot covers it, is one. Before this entry `changing()` was false there, and the split's own proposal committed the no-op.
+- The wait itself is older than this entry: in that state `on_change` already refused a change, and a read already waited for the no-op's commit (`lease_holds` and `serve_reads`, `core.rs:1325`, `1472`).
+
+No run reaches that state with a split asked:
+- A configuration entry enters a log only through a `Change`. `append_joint` and `after_commit` append the only ones (`core.rs:2416`, `2486`), and a follower stores what a leader sent.
+- A restored core's `membership_index` is its log's latest configuration entry, or the snapshot's index, and its commit index starts at the snapshot's index (`restore_compacted`, `core.rs:994`). Only a configuration entry in the log past the snapshot puts it past the commit index.
+- No scenario both changes a range's configuration and splits it. `sim/install.rs` and `sim/membership.rs` send `Command::Change` and no split. `sim/raft.rs`, `sim/reseed.rs`, `sim/shard.rs` and `sim/split.rs` send `Command::Split` and no change.
+
+So in every run that asks a split, `membership_index` is 0 or a snapshot's index, never past the commit index, and the Split arm decides as before. D-145's assertions on (a) to (c) read as before. (c)'s joint entry is uncommitted, so its state now holds by two clauses; (e) holds the joint clause alone (§3, §4).
+
+### 3. The tests
+
+**`a_change_is_under_way_from_its_acceptance_until_its_c_new_commits`** (`crates/ananke-raft/tests/membership.rs:514-622`). The group is {1, 2, 3}, with servers 4 and 5 waiting outside; leader 1 is elected and one command is committed. The test follows one change to {1, 2, 3, 4, 5}, and then a command. At each state it reads `changing()` on the leader, beside the configuration in force, that configuration's index, the commit index and the last index:
+1. Plain and committed: `{1, 2, 3}` at 0, commit 2, last 2. Not changing.
+2. `Input::Change` accepted. The learners catch up and nothing is appended: the same four values. Changing.
+3. The learners caught up over their links (`settle_where(|from, to, m| learner_link(from, to) && !carries_config(m))`): the joint entry in force at 3, commit 2, last 3. Changing.
+4. What was in flight delivered once (`deliver_where(&|_, _, _| true)`), then everything but a configuration entry (`settle_where(|_, _, m| !carries_config(m))`): the joint entry committed, and `C_new`, plain `{1, 2, 3, 4, 5}`, appended at 4 and held back in flight. At 4, commit 3, last 4. Changing.
+5. `settle()`: `C_new` committed. At 4, commit 4, last 4. Not changing.
+6. A command proposed, and its AppendEntries held back in flight: at 4, commit 4, last 5. Not changing. A last `settle()` commits it at 5.
+
+It ends with `invariants::all` and `commit_majority` over the trace. States 4 to 6 answer Astra's control for PR-J (#266, comment 7603259604). As (membership index, commit, last index), it asks that `(3, 2, 3)` refuse and that `(3, 3, 3)` and `(3, 3, 4)` not: the last two catch a `>=` at the commit boundary and a check against the last index that refuses unrelated writes in flight. Here the three are `(4, 3, 4)`, `(4, 4, 4)` and `(4, 4, 5)`. The group is built as `grown_to_joint` builds it. The first two states come before `grown_to_joint` returns, so its first half is now a helper of its own, `before_the_change`, which `grown_to_joint` calls (`membership.rs:186-229`). `grown_to_joint` builds what it built, and the file's nine other tests pass unchanged. The module doc names the property.
+
+**D-145's test** (`crates/ananke-shard/src/server.rs:5521-5925`, `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`) gains cases (d) to (f). Each split refused there is answered `Refused(ConfigurationChanging)` at once, with 9 ids left, and `changing()` holds after it.
+- **(d)** (`server.rs:5770-5822`). A leader of `{1, 2, 3}` steps `Change([1, 2])`. That change only removes, so the joint entry is appended at once, at 2, after the no-op at 1. Server 2's acknowledgement is delivered by hand: `AppendEntriesResponse { term: 1, success: true, prev_index: 1, match_index: 2 }`, with every other field 0 or false. That is what server 2's core sends for the joint entry's AppendEntries once it holds the no-op (`on_append_entries`, `core.rs:2872`). The joint entry commits, and `after_commit` appends `C_new`, `{1, 2}`, at 3: in force at 3, commit 2, last 3. The split is refused. Then an ordinary write, an encoded `Put`, is proposed and appended at 4, so `C_new` is no longer the last entry: at 3, commit 2, last 4. The split is refused again.
+- **(e)** (`server.rs:5824-5865`). A server restored from a snapshot at 2, of term 1, whose record carries the joint configuration `{1, 2}` to `{1}` (`Raft::restore_compacted`), starts with its commit index at 2 and is elected in term 2. The joint configuration is in force and committed at 2, under its no-op at 3. `after_commit` appends `C_new` only at the leader's first commit in term 2. No server catches up, and nothing in force lies past the commit index, so the joint clause alone holds. The split is refused.
+- **(f)** (`server.rs:5867-5924`). A server restored at term 1 with a log of the no-op at 1 and `C_new`, `{1, 2}`, at 2, both of term 1 (`Raft::restore`), starts with its commit index at 0. It is elected in term 2 and appends its no-op at 3. `C_new` is in force at 2, uncommitted as this leader knows it, and is neither its last entry nor of its term. The split is refused. Then server 2's acknowledgement of the no-op, `AppendEntriesResponse { term: 2, prev_index: 2, match_index: 3 }` and the rest as in (d), commits through 3. The split asked again takes the next id, 11, and is proposed with 8 ids left, and `changing()` no longer holds.
+
+The elections of (c) to (f) go through one closure, `elect` (`server.rs:5689-5716`), which campaigns and delivers server 2's pre-vote and vote for the term after the core's. `elected` (`5717-5725`) elects a fresh leader of two or three in term 1, and `ack` (`5726-5745`) delivers server 2's acknowledgement. (c) asserts what it asserted, and its election's check now reads the term too. The test's doc names the states.
+
+### 4. Plants
+
+Each plant changes `changing()` alone, on this tree. Under each, `membership.rs` and all of `ananke-shard`'s lib were run in debug, through `heavy.sh`. Then `core.rs` was restored from a copy: `cmp` found it identical, and the whole `git diff` and `git status` were identical to before. Under every plant, every other test of `membership.rs` and of the lib passes.
+
+| Plant | The core test | D-145's test |
+|---|---|---|
+| P1. The third clause taken out | Fails at state 4 | Fails at (d)'s first split |
+| P2. The joint clause, `self.membership.new_voters.is_some()`, taken out | Passes | Fails at (e) |
+| P3. `>=` for `>` in the third clause | Fails at state 5 | Fails at (a) |
+| P4. The third clause as `self.last_index() > self.commit`, any uncommitted entry | Fails at state 6 | Fails at (a) |
+| P5. The third clause as `self.membership_index > 0 && self.commit < self.last_index()` | Fails at state 6 | Passes |
+| P6. The third clause as `self.membership_index > self.commit && self.membership_index == self.last_index()` | Passes | Fails at (d)'s second split |
+| P7. The third clause as `self.membership_index > self.commit && self.term_at(self.membership_index) == Some(self.term)` | Passes | Fails at (f)'s first split |
+| P8. The third clause as `self.membership_index > self.applied` | Fails at state 5 | Fails at (f)'s second split |
+
+The messages. Where a split was proposed that should have been refused, the host handed the core the encoded `Split { key: k5, right: 11 }`, printed `Propose(b"\t\x02\0\0\0k5\x0b\0\0\0\0\0\0\0")`, answered nothing, and left 8 ids where the refusal with 9 left was asserted. P8's (f) is the reverse.
+- The core test, under P1:
+
+  ```
+  panicked at crates/ananke-raft/tests/membership.rs:589:5:
+  C_new appended and uncommitted: the change is still under way
+  ```
+
+- The core test, under P3 and P8: `panicked at crates/ananke-raft/tests/membership.rs:601:5:` "plain and committed again: no change under way".
+- The core test, under P4 and P5: `panicked at crates/ananke-raft/tests/membership.rs:614:5:` "a command in flight after C_new committed: no change under way".
+- D-145's test, under P1:
+
+  ```
+  panicked at crates/ananke-shard/src/server.rs:5797:9:
+  assertion `left == right` failed: a split asked while C_new is appended and uncommitted is refused at once, and takes no id
+    left: (Some(Propose(b"\t\x02\0\0\0k5\x0b\0\0\0\0\0\0\0")), None, 8)
+   right: (None, Some(RangedResponse { range: RangeId(2), response: Response { client: 1, seq: 4, reply: Outcome(Refused(ConfigurationChanging)) } }), 9)
+  ```
+
+- D-145's test, under P2: `panicked at crates/ananke-shard/src/server.rs:5859:9:` "a split asked while a committed joint configuration is in force is refused at once, and takes no id", the same `left`, and `right` refused for seq 6.
+- D-145's test, under P3 and P4: `panicked at crates/ananke-shard/src/server.rs:5661:9:` "assertion failed: !core.changing()", (a)'s precondition. D-145's leader of one has its no-op appended at 1 and uncommitted, `(0, 0, 1)`.
+- D-145's test, under P6: `panicked at crates/ananke-shard/src/server.rs:5816:9:` "a split asked while C_new is uncommitted under a later write is refused at once, and takes no id", the same `left`, and `right` refused for seq 5.
+- D-145's test, under P7: `panicked at crates/ananke-shard/src/server.rs:5906:9:` "a split asked of a newly elected leader that has not seen an earlier term's C_new commit is refused at once, and takes no id", the same `left`, and `right` refused for seq 7.
+- D-145's test, under P8: `panicked at crates/ananke-shard/src/server.rs:5919:9:` "once C_new is committed the split takes the next id and is proposed", with `left` the refusal for seq 8 and 9 ids left, and `right` the proposal with 8 left.
+
+P1 is the plant S13's plan names: each test fails where the third clause first counts. P2, P5, P6 and P7 each fail one assertion only, the state added for it: (e), state 6, (d)'s second split and (f)'s first split. P3 and P4 are the two that Astra's control names (§3). Before state 6, P4 failed only (a), where D-145's leader of one reads `(0, 0, 1)` with its no-op uncommitted, and P5, the same check confined to a configuration in force at a nonzero index, failed nothing.
+
+D-145's plant table stays true as written. Each of its plants fails at (b) or (c), before (d) is reached. Its first plant deletes the Split arm's branch, and its other two replace the whole body of `changing()`, so the third clause is in none of them.
+
+### 5. What moves
+
+Nothing. In every run that asks a split, `changing()` decides as before (§2). On the tree as cut from `734145a`, in debug at the gate's 20 seeds (`ANANKE_SEEDS` unset), through `heavy.sh`, these pass:
+- every test of `ananke-raft`: 138 tests in its lib and nine test files, and 2 doctests;
+- `ananke-shard`'s lib: 222 tests, D-145's among them;
+- `cargo fmt --all -- --check`, and `cargo clippy -p ananke-raft -p ananke-shard --all-targets --all-features -- -D warnings`.
+
+With `server.rs` as `git merge-file` merges it with main `7e24f5b`, which adds #270's three tests after every line this entry cites and conflicts nowhere, `ananke-shard`'s lib passes its 225 tests and `cargo clippy -p ananke-shard` with the same flags is clean. The worktree's `server.rs` was put back after that run and compared.
+
+On this `core.rs`, byte for byte, and the first build of the two tests, these passed as well:
+- the pins of `sim/tests/raft.rs`, `node.rs` and `shard.rs`, selected by name (`seed_`, `seeds_`, `pinned`, `golden`) with the `every_seed_passes` sweeps skipped: 22, 22 and 25 tests. Among them are seed 42's body hash (`the_seed_42_trace_is_written_for_the_studio`, `SEED_42_BODY_HASH`, `63099038ab531265`), `same_seed_gives_byte_identical_trace`, and the node's two replay tests;
+- all 8 tests of `sim/tests/split.rs`.
+
+Since then only `membership.rs`, the `mod tests` of `server.rs` and this entry have changed, and the simulator builds none of them. No trace, schedule, pinned hash, pinned seed, bound or nightly row moves, and no assertion is widened, so no pin is re-audited (SHARD.md:2102-2105). Both tests sit outside `sim/tests` and run in the nightly's `rest` job, so they need no row (D-064). No name in `scripts/nightly-shards.txt` is part of either test's name, so the `rest` job's `--skip` passes over both. This PR's gate is CI on its exact head (D-152).
+
+### 6. What it leaves
+
+- **A leader of one commits its no-op only when something is proposed** (§2). Under this entry, such a leader whose log holds a configuration entry past its commit index refuses every split until a write arrives. Its reads and changes already waited for the same commit. Calling `maybe_commit` at the end of `become_leader` would commit a leader of one's no-op at once. That moves the trace of every single-voter group, so it is a change of its own, named here for an issue and not built. No run reaches the state today (§2).
+- **Q23's own line** names only the catch-up: "a split refused at proposal while a change is catching up" (SHARD.md:3164-3165). The code now asks what §5 asks, which is more. D-145 §4 noted the same gap. The line is not edited here.
+
+---
+
+_Next entry: D-156. Add one before implementing anything not covered above._
