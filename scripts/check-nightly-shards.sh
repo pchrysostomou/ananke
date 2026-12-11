@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Holds the nightly's shard table (scripts/nightly-shards.txt, D-064) to the tests that
 # exist, so a sweep can neither fall out of the nightly nor run in it twice. It fails when
-# a row names a shard outside 1-6, a binary outside sim/tests, or a test that binary does
+# a row has an invalid nightly or CI shard, names a binary outside sim/tests, or a test it does
 # not have; when a row appears twice; when a test of sim/tests/*.rs is in no row; and when
 # a name in the table also names a test outside the table, which the `rest` job's
 # `--skip`, matching by name alone, would then skip. It lists tests from the binaries the
@@ -15,12 +15,38 @@ trap 'rm -rf "$work"' EXIT
 fail=0
 
 grep -v '^#' "$table" | awk -F'\t' '{ print $2 "\t" $4 }' | sort > "$work/table"
-grep -v '^#' "$table" | awk -F'\t' '$1 !~ /^[1-6]$/ || NF != 4 { print }' > "$work/malformed"
+# PROPOSED(D-156): every row assigns its test to both tiers.
+awk -F'\t' '!/^#/ && (NF != 5 || $1 !~ /^([1-9]|1[0-6])$/ ||
+    $5 !~ /^[1-6]$/ || $3 !~ /^[0-9]+[.][0-9]$/) { print }' "$table" > "$work/malformed"
 if [ -s "$work/malformed" ]; then
-    echo "check-nightly-shards: rows that are not <shard 1-6> <binary> <cpu_s> <test>:" >&2
+    echo "check-nightly-shards: rows that are not <nightly 1-16> <binary> <cpu_s> <test> <CI 1-6>:" >&2
     cat "$work/malformed" >&2
     fail=1
 fi
+# A missing group can silently shrink a workflow matrix when its tests are moved.
+for column in 1 5; do
+    if [ "$column" -eq 1 ]; then
+        groups=16
+    else
+        groups=6
+    fi
+    awk -v n="$groups" 'BEGIN { for (i = 1; i <= n; i++) print i }' > "$work/groups"
+    if ! diff -u "$work/groups" <(awk -F'\t' -v c="$column" '!/^#/ {print $c}' "$table" | sort -nu); then
+        echo "check-nightly-shards: column $column must contain every group from 1 to $groups" >&2
+        fail=1
+    fi
+done
+# The workflow keeps the nightly matrix on one line. Check its actual jobs too:
+# a row can be valid in the table while its job is absent from the workflow.
+sed -n 's/^[[:space:]]*shard: \[\(.*\)\]$/\1/p' .github/workflows/nightly.yml |
+    tr ',' '\n' | sed -E 's/^[[:space:]]*"([^"]+)"[[:space:]]*$/\1/' |
+    sort > "$work/nightly-jobs"
+printf '%s\n' {1..16} rest | sort > "$work/expected-jobs"
+if ! diff -u "$work/expected-jobs" "$work/nightly-jobs"; then
+    echo "check-nightly-shards: the nightly matrix must run each numbered group and rest once" >&2
+    fail=1
+fi
+
 uniq -d "$work/table" > "$work/twice"
 if [ -s "$work/twice" ]; then
     echo "check-nightly-shards: rows listed twice:" >&2
@@ -67,16 +93,16 @@ if [ -s "$work/shadowed" ]; then
     fail=1
 fi
 
-# The six `# shard N: X cpu s` headers are the table's own summary and nothing recomputed
+# The `# shard N: X cpu s` headers are the table's own summary and nothing recomputed
 # them: PROPOSED D-086 added four rows, moved four shards' totals and left all six headers
 # reading the figures from before, which the prose two lines above them then contradicted.
 # The gate could not see it, so it checks it now. A tenth of a CPU second of slack absorbs
 # the rounding of the rows themselves.
 # PROPOSED(D-086): the shard headers are checked against the rows they summarise.
-for shard in 1 2 3 4 5 6; do
+for shard in {1..16}; do
     declared=$(sed -n "s/^# shard $shard: \([0-9.]*\) cpu s\$/\1/p" "$table")
-    if [ -z "$declared" ]; then
-        echo "check-nightly-shards: no '# shard $shard: <cpu_s> cpu s' header in $table" >&2
+    if [[ ! "$declared" =~ ^[0-9]+[.][0-9]$ ]]; then
+        echo "check-nightly-shards: expected one '# shard $shard: <cpu_s> cpu s' header in $table" >&2
         fail=1
         continue
     fi
@@ -90,4 +116,4 @@ done
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "check-nightly-shards: $(wc -l < "$work/table" | tr -d ' ') tests in six shards, none missing, none twice"
+echo "check-nightly-shards: $(wc -l < "$work/table" | tr -d ' ') tests in 16 nightly shards and six CI shards, none missing, none twice"
