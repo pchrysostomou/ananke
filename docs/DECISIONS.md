@@ -29161,9 +29161,282 @@ Nothing. The test is a unit test of the crate's lib and runs no schedule, so it 
 
 ---
 
+## D-152 — The gate is `scripts/gate.sh` run by CI on a pull request's exact head, beside CI's own jobs, not a run on the laptop before each commit; the workflow change that makes it exact is assigned to Astra (the owner's ruling of 2026-12-10)
+
+**Decided** — the owner's, of 2026-12-10, in chat, relayed on the board (#266). What is built is the narrowest reading of its words, below. The one text of the owner's that it touches, `docs/SHARD.md:2078`, is put to the owner, not changed.
+
+**The number.** D-144 to D-151 are reserved for S13's PRs, and D-146 to D-151 are in flight or still to come. So this takes the first free number, D-152, reserved on the board. The footer moves to D-153. The S13 PRs' merges recompute it (AGENTS.md §6.4).
+
+**The ruling, verbatim.** The question was whether the gate could run off the laptop, on GitHub Actions or a stronger machine in the cloud, so that several gates run at once. The rule that made a commit wait for `scripts/gate.sh` on the exact tree was named as the cost. The owner answered: "nai mporoume na to kanoume auto simfono mazi sou epd tora exoume kai to astra prp na vroume ena tropo na kanoume tis diadikasia pio grigori na grigorepsoume xoris na xanoume omos kai to simantika pou ine na gini sosto to project". That is: yes, we can do this, agreed; now that Astra is here too, find a way to make the process faster without losing what matters, that the project is right. On the second agent, the owner said: "pleon mporis na valis kai to astra na s kani doulies tis opies mpori na min skeftikes i na pernan xrono exis +1 voitho dld ci more test ktlp". That is: Astra can now take work that would be missed or that takes time, CI and more tests included.
+
+**What it rules.**
+1. **The gate is `scripts/gate.sh`, at its 20 seeds, run by CI on a pull request's exact head, beside CI's 100-seed jobs. CI green on that head, both tiers, is what the gate was.** A branch may be pushed before any local run.
+   - Its PR opens as a draft and is marked ready only when CI is green on its head.
+   - Nothing is approved or merged on a head without that green.
+   - A commit CI finds red is fixed by a new commit, never by rewriting the pushed one.
+2. **A green run counts for a head only if it checked out that head's tree.** Actions checks out a pull request's synthetic merge commit, `refs/pull/<n>/merge`. Its tree is the head's only when the head already contains its base. #264's head `7766c10` and its checkout `7ead8f9` both had tree `2623e2d` (Astra, on #266). Until the change in 4 is in, the reviewer reads the checkout's commit from the log and compares its tree with the head's.
+3. **`scripts/gate.sh` stays one command,** which CI runs (4 (d)) and anyone can run locally to check a change before it is pushed. On the laptop it runs through `heavy.sh` (AGENTS.md §5). Until 4 (d) is in, the 20-seed run on the head that merges next is the reviewer's, in its own environment, beside the premerge.
+4. **One workflow change, assigned to Astra, reviewed by Claude, in one PR after this entry is on main.** AGENTS.md §5 forbids both agents to change CI except as an entry like this names. The change:
+   - **(a)** Every job checks out `${{ github.event.pull_request.head.sha }}` on a pull request and prints `git rev-parse HEAD HEAD^{tree}`.
+   - **(b)** Every push to main gets a CI run that finishes. Cancelling stays for a pull request's superseded heads only. On 2026-12-09, four of the five merges' runs on main were cancelled by the next push, and only `2615d06`'s finished.
+   - **(c)** `cargo test` may be split into parallel jobs, `node` by whole tests along `scripts/nightly-shards.txt`, under one required job that fails if any shard is unsuccessful or skipped. The commands, the flags, `ANANKE_SEEDS=100`, the doctests and `scripts/check-nightly-shards.sh` stay as they are.
+   - **(d)** One job runs `scripts/gate.sh` itself, unchanged, on the same checkout, so that the gate's 20-seed tier, with its assertions over the group, runs on every head.
+   - Nothing else in the workflows, Sonar or the repository's settings changes under this entry.
+5. **What does not change:** the premerge, the 10 000-seed nightly, Sonar, one adversarial review per PR, the merge rule's "the head contains the current main", and the four tiers (D-040).
+
+**Why it keeps the checks.**
+- The gate's own command still runs on every head (4 (d)), with nothing removed from it, and CI's 100-seed jobs run beside it as before. CI has always run every check `scripts/gate.sh` runs: fmt, clippy with `-D warnings`, the direct-I/O check, docs with warnings as errors, every test, the shard-table check and the doctests (`.github/workflows/ci.yml`).
+- CI's 100 seeds alone would not stand for the gate's 20. They include seeds 0 to 19, since a sweep runs `0..count` (`sim/parallel.rs:29`), so every per-seed assertion holds. An assertion over the group can differ, though: for example, `sim/tests/wal.rs:54-67` needs at least one seed to catch the variant. Astra showed that a variant caught only from seed 20 passes at 100 and fails at 20 (review of #273 at `28df2a3`). So the 20-seed run stays a run of its own.
+- What is given up is the order: a pushed commit can be red before its fix. Main receives only heads that are green.
+
+**Left to the owner.**
+- `docs/SHARD.md:2078`, among what every stage's exit asks, reads "`scripts/gate.sh` exits 0 on the tree of every commit". Under this ruling, a branch can hold a commit CI found red, followed by its fix, and a merge brings both into main's history. The options:
+  - (a) "CI is green on every merged head", recommended;
+  - (b) squash merges, so main holds only green commits.
+- `docs/SHARD.md:2080`'s run "at the gate's 20, CI's 100 and the premerge's 1 000" is still met: CI runs the first two (4 (d)), and the premerge the third. Only line 2078 is put.
+
+---
+
+## PROPOSED D-146 — Q23 at the apply, held by unit tests of `ServerApplier::split`: a split whose index lies under a joint configuration applies as nothing, and a replica that is not a voter of P at `s` writes no right half and removes the right span's keys and no others; no run of Stage C reaches either (S13)
+
+**The number.** Off 2615d06 (main after #267), whose footer reads D-146. S13's close-out reserves D-144 to D-148 for its PRs A to E in that order. This is PR-C, so it is **D-146**. D-144 (#261) and D-145 (#262) are in this tree. Main `734145a` (after #273) was merged in since; it appended D-152 before this entry, so the footer stays at D-153. Every code site carries `// PROPOSED(D-146)`. Only `crates/ananke-shard/src/server.rs`'s `mod tests` changes, so no trace, schedule or pinned hash moves.
+
+**What S13 asks.** #162's S13 lists, among its directed tests, "Q23 at proposal and at apply" and "the non-voter path". Q23 (SHARD.md:3164-3170) names two rules for a split's apply:
+- a split is refused "at apply while the configuration at or below the split index is joint";
+- "a replica that is not a voter of P at `s` creates no R and range-deletes the right span".
+
+§5 states both, at SHARD.md:668-672 ("the latest configuration entry at or below `s` plain"; "A split that fails any check applies as nothing") and at 685-693. Stage C's list carries both (SHARD.md:2524-2527). This entry covers the apply's half of Q23 and the non-voter's path. The proposal's half is D-145's.
+
+**What was there.** D-100 item 3 built both rules in `ServerApplier::split`. The refusal is at server.rs:2298-2299, before the choice between a voter and a non-voter at 2338. D-107 §1 made the non-voter's removal one engine step with its batch (2372-2395). Nothing ran the refusal: no test named `ConfigurationChanging`, and every unit test of the split used the plain configuration {1, 2, 3}. One test ran the non-voter's branch: D-114's `a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition` (server.rs:5161). Its store holds no user key, and it asserts the effect, the host's table and the table's one acquisition. Nothing read the engine after a non-voter's apply.
+
+### 1. What is built (`crates/ananke-shard/src/server.rs`, `mod tests`)
+
+- **`split_on(id, config)`.** It generalises D-138's `split_with_no_descriptor` (server.rs:5750-5838) on D-114's `split_case()`: P is range 4 over `[k0, k9)`, cut at `k5` into R, range 9, and range 5 lies beside P over `[k9, kz)`.
+  - Node `id`'s replica of P applies index 1, which writes P's descriptor and the user keys `k0` to `k8`, each with its own value (`split_on_keys`). Indices 2 to 8 are empty.
+  - Index 1 also writes two keys of range 5 on the node's one engine, where range 5's own applies would write them, each with its own value (`beside_keys`): `k9`, range 5's first key and P's end, and `ka` inside range 5. A removal of the right span that runs past P's end takes one or both.
+  - The `apply` task's state for P is `Applied { index: 8, term: 1, config }`, so `config` is the configuration at or below the split. The host's table starts as `case.before`.
+  - It runs the real `ServerApplier::split` of P at 9 under the simulator. It returns (`SplitOn`) the answer; P's and R's descriptors as the store holds them; every key under R's prefix, `KeyPrefix::group(9)`, with its value, found by a bounded engine seek, which is R's descriptor and its Raft state; each user key's value, P's and range 5's; the host's table and the store's applied index; the trace; how many `Local::RangeAdded` the apply queued; and the applied index and current term of R's store, where one was opened.
+- **`a_split_applied_under_a_joint_configuration_is_refused_and_writes_nothing`.** The configuration at or below the split is {1, 2, 3} joint with {1, 2, 4}. The test runs it on node 1, a voter of both of its halves, and on node 4, a voter of its new half only. Node 4 is not in the `voters` that the choice at server.rs:2338 reads, so without the refusal it would take the non-voter's branch; node 1 would take the voter's. On each node:
+  - the answer is `(Refused, Refused(ConfigurationChanging))`;
+  - P's stored descriptor is unchanged, and R has none;
+  - no key lies under R's prefix;
+  - the host's table is `case.before`;
+  - the store's applied index is 9, so the entry applied as nothing;
+  - each of `k0` to `k8` keeps its value, and so do range 5's `k9` and `ka`;
+  - neither `RangeSplit` nor `RangeCreated` is traced;
+  - no core is queued and no store of R is opened.
+
+  The pair is inside the test. On node 1, the same store under the plain configuration the joint one leads to, {1, 2, 4}, takes the split. R's voters are {1, 2, 4}, those of P's plain configuration at `s` (server.rs:2335). P's stored descriptor is `case.after`'s: `[k0, k5)` at the next generation with P's voters, {1, 2, 3} (server.rs:2317). Check 18 states both halves' voters (SHARD.md:1350-1353): P's value at `s` is `[x, k)` at g + 1 "with P's voters", and R's are "the voters of P's plain configuration in force at `s`". D-100 item 8 says the same (DECISIONS.md:18901-18905), and `invariants::SplitLineage` checks the left half against the voters of P's descriptor before `s` (crates/ananke-shard/src/invariants.rs:1915-1921). In the pair's store, P's descriptor names {1, 2, 3} under the configuration {1, 2, 4}. No correct run reaches that: voters change only by joint consensus (RAFT.md:171-172), and check 18 gives a descriptor the voters of the plain configuration that follows a joint one (SHARD.md:1357-1358). Only in such a store do the two halves' sources of voters differ, so the pair is what holds each half to its own (P14 below).
+- **`a_non_voters_split_writes_no_right_half_and_removes_only_the_right_spans_keys`.** Node 4 under the plain {1, 2, 3}:
+  - the answer is `(Took, Done)`, and the applied index is 9;
+  - P's stored descriptor is shrunk to `[k0, k5)` at the next generation;
+  - `k0` to `k4` keep their values, and `k5` to `k8` are gone;
+  - range 5's `k9`, at P's end, and `ka` keep their values, so the removal takes the right span's keys and no others;
+  - R has no descriptor and no key under its prefix;
+  - `RangeSplit` and P's shrunk `RangeDescriptor` are traced, with no `RangeCreated` and no `RaftReseeded` or `RaftRecovered` of range 9;
+  - no `RangeAdded` is queued and no store of R is opened;
+  - the host's table holds P shrunk and no R.
+- **`a_voters_split_keeps_the_right_spans_keys_and_writes_the_right_half`**, its twin. Node 1 under {1, 2, 3}:
+  - every key keeps its value, the right span's and range 5's included (Q2: no key moves);
+  - R's stored descriptor is `case.right`;
+  - the keys under R's prefix are R's descriptor and R's Raft state and nothing else. R's Raft state is SHARD.md §5's list (SHARD.md:677-682), as RAFT.md §3 lays out its keys (RAFT.md:676-682): the hard state, the applied index, the incarnation, the configuration and the snapshot record, with no quarantine flag, since P's replica has none. The test names these keys itself, from `KeyPrefix::key` and the purposes, since `KeyPrefix`'s methods for them are `pub(crate)` in `ananke-raft`;
+  - each of those keys holds what `split_state_into` writes from P's configuration at `s`, the index 9 and the incarnation that `RangeCreated` states, beside `case.right`'s encoding. That expected set comes from `split_state_into` itself, so it holds the apply's call and its arguments, not what `split_state_into` writes; the named keys hold that (P11 and P13 below);
+  - R's store is open at applied index 9 and current term 1, from its floor (9, 1);
+  - `RangeSplit` and `RangeCreated` are traced, one `RangeAdded` is queued, and the table holds both halves.
+
+### 2. The plants
+
+Each plant was applied alone to `ServerApplier::split`, or, for P11 and P13, to `split_state_into` (crates/ananke-raft/src/store.rs:1469-1495). The crate's lib tests were run in release at ANANKE_SEEDS=20. Then the plant was reverted, and the file compared with its copy from before the plant.
+
+| Plant | What fails, and its message |
+|---|---|
+| P1. The refusal at server.rs:2298-2299 deleted | The joint test, on node 1: "node 1: a split under a joint configuration is refused", the answer `Some((Took, Done))`. With the test run on node 4 alone, the same on node 4. |
+| P2. `let voter = true` at 2338 | The non-voter's test: "k0 to k4 keep their values and k5 to k8 are removed", all nine present. Also D-114's test, on the host's table. |
+| P3. The non-voter's branch writes its batch with `store.apply`, with no removal | The non-voter's test, the same message, all nine present. |
+| P4. The removal covers `parent.start..parent.end` | The non-voter's test, the same message, none present. |
+| P5. The non-voter's batch also writes R's descriptor | The non-voter's test: "no descriptor of R". |
+| P6. The non-voter's batch also carries `split_state_into` | The non-voter's test: "nothing of R's Raft state", with R's five keys and their values listed. |
+| P7. `RangeCreated` traced outside `if voter` (2427) | The non-voter's test: "RangeSplit, and no RangeCreated", the pair `(true, true)`. |
+| P8. The voter's branch range-deletes the right span | The voter's test: "no key moves or goes (Q2)", `k5` to `k8` gone. Also a test of D-132's and one of D-133's in `install.rs`. |
+| P9. The non-voter's removal ends at P's end followed by a zero byte, so it takes the key at P's end (server.rs:2389) | The non-voter's test: "range 5's k9 and ka keep their values", `k9` gone. |
+| P10. The non-voter's removal ends at range 5's end, `kz` | The non-voter's test, the same message, `k9` and `ka` gone. |
+| P11. `split_state_into` writes no configuration key and no incarnation key (store.rs:1493-1494) | The voter's test: "R's descriptor and its Raft state are RAFT.md §3's keys, and nothing else is under R's prefix", the configuration key missing. The incarnation key is there, the first incarnation that R's store writes at its open when it finds none (store.rs:882-893). |
+| P12. The voter's branch passes `split_state_into` an empty configuration | The voter's test: "each of R's keys holds R's state at the split, from P's configuration at s, the split's index and the incarnation RangeCreated states", the configuration key and the snapshot record differing. |
+| P13. `split_state_into` writes no configuration key (store.rs:1493) | The voter's test, P11's message, the configuration key missing. An expected set built from `split_state_into` alone would pass under it. |
+| P14. The left half takes the configuration's voters, `config.voters`, in place of P's descriptor's (server.rs:2317) | The joint test's pair: "P's descriptor is shrunk to [k0, k5) at the next generation and keeps P's voters, not the configuration's (check 18)", the left half's voters {1, 2, 4}. |
+
+Before this entry, P1 and P3 to P7 failed no test of the crate. P2 failed only D-114's test, on the host's table. P8 failed D-132's `a_split_applied_through_the_log_before_a_switch_leaves_the_right_halfs_keys` and D-133's `a_split_applied_inside_a_switch_of_its_range_waits_for_it_or_is_waited_for`, both in `install.rs`, which read the engine's switches beside a split's apply and see the voter's removal as a switch of its own: the first in what the switch replaced, the second in where the split lands among the switch's events. P9 to P14 fail no other test of the crate; `ananke-raft`'s own tests were not run under P11 and P13. D-107 §1's store test, `a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step` (crates/ananke-raft/tests/store.rs:839), runs `RaftStore::apply_removing` alone, so no plant here reaches it. The sweeps were not run under the plants.
+
+### 3. Why only a unit test reaches the refusal at the apply
+
+No correct schedule applies a split under a joint configuration:
+- The leader refuses a split at proposal while `Raft::changing()` holds (server.rs:1645-1650; crates/ananke-raft/src/core.rs:1214-1216). That covers a joint configuration, since `Raft::membership` is the latest configuration entry in the leader's log, committed or not.
+- The node steps the proposal in the step that checked it: `local_input`, then `Cores::messages` (crates/ananke-shard/src/node.rs:622-628). So nothing comes between the check and the `Split` appended at `s`.
+- Every replica that applies `s` holds the leader's log up to `s` (Log Matching). The `apply` task's configuration is the latest `Payload::Config` it applied (server.rs:3035-3037), or an install's, which lies at or below the install's index. So at `s` it is the plain configuration the leader read.
+
+So the refusal at server.rs:2298-2299 re-checks what the proposal has already refused. §5 asks for it because the leader's check is "for liveness only" (SHARD.md:623). Only a unit test, or an instrument that skips the check at proposal, can reach it, and no instrument is built (§5 below, item 1).
+
+Separately, no scenario of Stage C both changes a range's configuration and splits it. `Command::Change` is sent only by `sim/install.rs` and `sim/membership.rs`, and `Command::Split` only by `sim/raft.rs`, `sim/reseed.rs`, `sim/shard.rs` and `sim/split.rs`.
+
+### 4. The non-voter's path: Stage C's evidence, and what Stage D keeps
+
+No run of Stage C reaches the non-voter's branch. D-107 §1 says so (DECISIONS.md:21131), and D-140 finds no scenario of Stage C that drives splits with learners (DECISIONS.md:28581). Stage C's evidence for the path is therefore at unit level:
+- D-107's `a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step` (crates/ananke-raft/tests/store.rs:839): the store's one step across a crash;
+- D-107's `a_non_voters_split_that_waits_for_the_engine_leaves_an_entry_an_install_moved_past` (server.rs:4706): the wait for the engine;
+- D-114's `a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition` (server.rs:5161): the host's table;
+- this entry's non-voter's test and its voter's twin: what the apply writes and traces.
+
+Stage D keeps:
+- check 8's clause that a node that is not a voter of P at `s` traces no `RangeCreated` of R (SHARD.md:2543, 2680);
+- `SplitCreatesRightOnNonVoter`, §10's variant against that clause (SHARD.md:2750-2752), which today is only a name in `range_variant.rs:416`;
+- the sharded sweep's coverage of learners that apply `s` and range-delete the right span (SHARD.md:2703-2706), and the move onto a range just after its split that draws them (2682-2684);
+- #169, the cost of the non-voter's step;
+- D-140's question 6 (DECISIONS.md:28640), on how check 19's gap clause reads a non-voter's apply. It must be ruled before any run puts a non-voter's apply ahead of every voter's.
+
+### 5. For the owner (PROPOSED)
+
+1. **In Stage C, the refusal at the apply is held by this unit test alone.** The documents ask Stage C for the refusal (SHARD.md:2524-2527) and do not say how it is shown. Stage D's exit asks the sharded sweep to count "splits applied as `refused` because the configuration at or below `s` was joint" non-zero over CI's hundred (SHARD.md:2703-2706), and plans a draw for it (2685-2687). §3 shows that no correct run can make that count. An instrument outside §10's count that skips the check at proposal would let a run reach the refusal end to end; where such instruments sit is D-108's open question (DECISIONS.md:28540). **Recommended:** no instrument in Stage C. At Stage D, as a question before code, amend that coverage line and its draw to the refusal at proposal, with the refusal at the apply held by this test.
+
+### 6. Measured, and what it costs
+
+- The three tests are lib unit tests of `ananke-shard`, run in the `rest` job at every tier. They run no sweep, so they need no nightly row (D-064). Each runs one simulated node for one second of virtual time. From the built release binary, each took under the timer's resolution of 0.01 s, user and sys, at load averages of about 31 and, after the review's fixes, 6.5 from other builds on the machine; the harness reported 0.00 s for each. The crate's lib tests, 224 with these three, pass in release at ANANKE_SEEDS=20.
+- Nothing outside the tests changes. No trace, schedule, pinned hash or nightly row moves.
+
+---
+
+## PROPOSED D-147 — Q10's late copy as far as a split reaches it: copies of a write refused at apply are refused at receipt and the operation takes effect once; under `TrustStaleDescriptor` the leader keeps its record past the out-of-span apply while the entry is in its log; the merge half is Stage E's (S13)
+
+**The number.** Off 2615d06 (main after #267). Its footer read D-146. S13's plan gives its PRs A to E the numbers D-144 to D-148 in list order, and this is PR-D's: **D-147**. D-144 (#261) and D-145 (#262) were in that tree; D-146 and D-148 belonged to other S13 PRs in flight. Main `3139f96` (after #270 and #280) was merged in since: it appended D-152 and D-146 before this entry, no line this entry cites moved, and the footer names D-157, one above the highest number reserved on the board (D-156, #283). Every code site carries a `// PROPOSED(D-147)` line. Line numbers of DECISIONS.md here are this tree's, which up to this entry are 2615d06's, since this change only appends to the log; code line numbers are 2615d06's, which this change leaves as they were. D-097 is not edited: what this run adds to D-104's note on D-097 is §7 below, which names D-097 (the review of 61d9942, finding 3).
+
+**What it answers.** #162's S13 asks for a directed test of "Q10's late copy". The phrase comes from D-104's correction of D-097: "no directed test reaches Q10's late copy yet" (DECISIONS.md:18163). Q10 (SHARD.md:3056-3067) and §3's "Why a resend takes a fresh `seq`" (SHARD.md:266-282) give the mechanism. A write is refused at apply in P after a split, resent under a fresh `seq` and applied in R. A delayed copy of the original then reaches a leader of P. The leader keeps (does not forget) its record of the original, so that the copy is not applied a second time.
+
+### 1. What a split can show, and what it cannot
+
+- **On the correct node, every late copy that reaches a replica of P is refused at receipt, before the leader's record is read.** `ServerHost::local_input` checks the key against the node's own descriptor at receipt (crates/ananke-shard/src/server.rs:1477-1524). Only after that does it reach the `_ =>` arm's record check, `Replica::proposed` against `core.term_at` (1704-1711). The run puts W's entry above the split's in `L`'s log. So by W's apply, and at every copy after it, `L`'s copy of P in the host table has already been narrowed by the split's apply, and a copy of W is refused at receipt. A leader that forgot its record passes the correct node's test: plants P1 and P2 (§4) leave it green. That test shows receipt and apply doing their work. It does not show the record.
+- **The record is seen only with the receipt check off.** `TrustStaleDescriptor` (§10, Q38) skips that check (server.rs:1502-1506) and keeps the apply check. Under it, a copy that `L` gets while W's entry is still in `L`'s log is held by the record: nothing is proposed and nothing is answered, and no message of any kind goes back to the copy's sender. That is Q10's "keeps (does not forget) its record of the original" (SHARD.md:3060-3061). The record is inserted at proposal and trimmed past `PROPOSED_REMEMBERED` (server.rs:1861-1865). It is never removed at an out-of-span apply (the comment at 3066-3071).
+- **The window, made concrete.** The record deduplicates only while the original's entry is in the log of the leader that recorded it: `term_at` is `None` below the snapshot's index (crates/ananke-raft/src/core.rs:1188-1198), and the record lives in one node's memory. D-104's note on D-097 gives this window (DECISIONS.md:18160-18163). Under `TrustStaleDescriptor` a copy delivered to `L` after its compaction past W's entry is proposed again. So is a copy delivered to P's next leader, which never recorded W. Both apply `out_of_span` on every replica, because the apply check is behind receipt.
+- **The merge half is Stage E's.** The hole Q10 names is a copy after R merges back into P. There P's span covers the key again, receipt and apply both pass it, and only the kept record stops it. No split reaches that, so no Stage C run can. It needs Stage E's merge (`sim/merge.rs`), and S13's plan files it as issue 4 for after #259 merges: refused at apply in P, resent and applied in R, R merged into P with P's leader unchanged and the original's entry uncompacted, then the copy delivered; asserted not proposed and taking effect once, counted as below; and a check of whether a merge's apply rebuilds `Replica::proposed`. Past D-026's window, after a merge, a copy would apply twice. That is #21's residual, which D-104's note already carries (SHARD.md:2622-2625; DECISIONS.md:18160-18166).
+
+### 2. What is built
+
+`sim/split.rs`, `run_late_copy(seed, range_variants) -> LateCopy`, modelled on `run_cut_from_the_start`. It is no shape of §10's. It runs on the file's four nodes and simulator (no drops, no duplicates, 1 to 4 ms delays), with no writer, so P's log stays short.
+
+1. The cluster settles (`SETTLE`, 2 s). `L` is P's leader. `F`, the transferee, is drawn from P's two followers on stream `split-late-copy`.
+2. **The hold.** `L`'s links to both followers are blocked in one direction, and the split of P at `k1` is asked of `L` (`split_range`). Once `L` traces the split's `RaftProposed` at `i_s`, the client sends W to `L`: a put of `v1` to `k1-q10`, in R's span, under P at the first generation, as `(1 << 32, 0)`. `L` still holds P whole, so W passes receipt and is proposed at `i_w`. Then the links heal. Each wait is at most 20 ms in 1 ms slices. So W lies above the split in `L`'s term, uncommitted until the heal, and is refused at apply on every replica. Without the hold, W still landed above the split on each of the first thousand seeds, reaching `L` inside the split's commit round trip (plant P4). The hold makes the order the construction's, where without it the order is only the network's timing.
+3. The client takes `L`'s `RangeMismatch` at apply and resends W to R under `seq` 1, whose `ClientSend` names `invoked` 0, and has `Done`. Then it puts `v2` to the key where its cache routes it, R.
+4. **The copies.** Each copy is W's first send byte for byte, sent from an address of its own on the client's node (`10.0.4.<n>`), with 200 ms given after each:
+   - (i) to `L`, after `L` applied W, with W's entry still in its log;
+   - the client then writes to P's left half (`k0-q10`) until `L` traces `RaftCompacted` past `i_w`;
+   - (ii) to `L`, still P's leader, past its compaction;
+   - `Command::Transfer` hands P to `F` (`transfer_range`, new here: `sim/shard.rs`'s `transfer_admin` is private and takes that driver's stats). Once `F` traces `RaftLeader` for P above `L`'s term and has applied the split, (iii) goes to `F`;
+   - (iv) to node 4, which holds no P.
+5. The client reads the key.
+
+The server reads `(client, seq)` from the bytes and never the source address, so a copy from another address is the original to it. The copier traces nothing: no `ClientSend` and no `ClientMismatch` names a copy, so check 17 and the history see only the client's own sends. The network traces what is sent to the copier's address, its `MessageSent` and, if it arrives, its `MessageDelivered`. `LateCopy::answered` reads every such message from the copy's send to the end of the run as a `CopyReply`: the sender's address, the range and `(client, seq)` it answers and its reply, decoded, and whether it was delivered. Nothing but an answer is sent to that address.
+
+**The client** traces as the sweep's client does (`raft::client_over`): `ClientInvoke`, a `ClientSend` per send carrying the operation's `invoked`, `ClientMismatch` and a resend under a fresh `seq` on `RangeMismatch`, the same `seq` again on `NotLeader`, and `ClientReturn`. It is one process for all its operations, each spawned when the driver gets to it, with an `ananke_shard::client::Cache` kept between them. A write waits on one server for its whole 2 s budget. A read waits `raft::TRY_TIMEOUT` and goes to the next server, as the sweep's client does, because a follower refuses a read without answering it (`ServerHost::rejected`, server.rs:2070-2101). An operation not answered within its budget fails the build. Nothing in the run drops a message, and no seed of 10 000 hit that.
+
+**`LateCopy::built`**, asserted first by every test, under every variant set. A step the driver could not take within its budget fails here as unbuilt, so no seed is skipped. It asserts:
+- The hold lasted under a minimum election timeout.
+- `L` proposed the split and then W at `i_s < i_w`, both in `L`'s term. The split that applied is the one `L` proposed, and `L` applied W's entry in W's term.
+- Each copy's message, from its copier and carrying W's bytes, was delivered before the driver moved on, to the address of the server the copy is for: `L` for (i) and (ii), `F` for (iii), node 4 for (iv). The address is read from the trace's `MessageDelivered`, never from the driver's target. The review of 61d9942 asked for this: the check had compared the delivery with the driver's target, so copy (i) sent to a follower left all three tests green (P9, §4).
+- Copy (i) came after `L`'s apply of W, and no compaction of `L`'s log past `i_w` came before the driver moved on. `L` led P at the delivery, by the trace's records of leadership: `L`'s last `RaftTerm` for P took the role `leader`, and the latest `RaftLeader` of P names `L` at that term (P10, §4).
+- Copy (ii) came after that compaction, with `L` leading P at the delivery and still when the driver moved on, both by the same records of leadership.
+- Copy (iii) came after `F` led P above `L`'s term and had applied the split, with `F` leading P at the delivery and still when the driver moved on, both by the same records of leadership (P11).
+- Copy (iv) went to node 4, which never created P.
+
+**The effect count.** `LateCopy::effects` joins every `RaftProposed` of the client's, through its `ClientSend`'s `invoked`, to every replica's `RaftApply` of that `(range, index, term)`. `took_effect_once` asks that W's operation took effect (`applied` on some replica) at exactly one entry, the resend's in R. The history cannot ask this. `lin::History::from_trace` closes an abandoned operation at its earliest `applied` entry (sim/lin.rs:201), and W returned in any case, so a second effect is not modelled. D-131 recorded writes applied twice with no check tripping (DECISIONS.md:27546-27562).
+
+### 3. The tests
+
+Three tests in `sim/tests/split.rs`, each over every seed of `seeds()`, every assertion at every tier: each holds on every seed, so no catch rate is involved (D-061).
+
+1. **`a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once`**, the correct node. On every seed:
+   - the shape is built;
+   - W applied `out_of_span` on `L` and `L` answered it `RangeMismatch` at apply before copy (i);
+   - copies (i) to (iii) were each refused at receipt (`RangeMismatchSent { at: receipt }` for `(range P, client, seq 0)` on the target), and each copier got that refusal and no other message: one `CopyReply`, from its target, a `RangeMismatch` for P and W's `(client, seq)`, delivered. Copy (iv) was not proposed;
+   - nothing proposed W's `(client, seq)` but `L`, once, for W, and it was answered `RangeMismatch` at apply once in the run;
+   - W's operation took effect once, at its resend's entry in R;
+   - the read found `v2`;
+   - `check()` passes (checks 1 to 4, the folds 7 to 20, no node stopped), and so does `lin::check` of the history.
+
+   Its documentation says what the test does not show: the record, and the merge half (§1).
+2. **`under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log`**. On every seed:
+   - the shape is built, and W was refused at apply on `L`;
+   - copy (i) was neither proposed nor refused, and nothing was sent to its copier's address to the end of the run: its `CopyAnswered` is the default, with no `CopyReply` of any kind. The review of 61d9942 asked for the replies. The assertion had counted proposals and `RangeMismatchSent` alone, so a copy answered `Done` passed it (P8, §4);
+   - copies (ii) and (iii) were each proposed once, by their target, and applied `out_of_span` on every replica that applied them, never `applied`. Each copier got one `CopyReply`, from its target, a `RangeMismatch` for P and W's `(client, seq)`, delivered, and nothing else;
+   - copy (iv) was not proposed;
+   - over the whole run, not only inside the copies' records, W's `(client, seq)` was proposed at exactly three entries, W's own by `L` and copies (ii)'s and (iii)'s by their targets, and answered `RangeMismatch` at apply once for each. Review added this: a copy proposed outside its records, or by another server between the driver's steps, passed the per-copy assertions (P7, §4);
+   - W's operation still took effect once;
+   - the read found `v2`;
+   - `check()` and the history pass. The plan asked only that a trip be reported; there is none on any of 10 000 seeds, so both are asserted.
+3. **`a_late_copy_where_the_apply_ignores_span_takes_effect_again`**, the effect count's pair, under `TrustStaleDescriptor` and `ApplyIgnoresSpan` together. On every seed the shape is built, `took_effect_once` fails, and W's operation took effect at exactly three entries, in trace order: W's own, by `L` in P at `i_w`, past the split and answered `Done`; then the one proposal each of copies (ii) and (iii), by its target inside its copy's records. Review tightened this from "two entries or more", which a record that outlived its window passed (P6, §4), and renamed the test from `..._takes_effect_twice`. The run's checks' verdict and the history's are printed, not asserted. The history fails this run only through the later read, which finds `v1` after `v2`'s put returned: it closes W at its first apply and does not see the second effect as such, where the count sees each effect directly.
+
+`sim/tests/parallel.rs`'s `a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace` gains the run on the correct node: seed 42 alone gives the same JSONL as inside the driver. S13's PR-F (#263, merged since) edits the same test, and this line follows its two.
+
+### 4. The plants
+
+Each plant was applied alone, the three tests were run at the gate's twenty in release, the plant was reverted, and `git diff` confirmed `crates/` clean (P4 and P5, in `sim/split.rs`, were restored from a copy and compared byte for byte). No record-forgetting instrument is built (the plan's O3). P1 and P2 are temporary plants, not variants. After review tightened tests 2 and 3, P1 to P4 were run again on the final tests, and review's P6 and P7 were added; the results below are the final tests' unless marked. P5 fails at `built`, which every test asserts first and review did not change, so it was not run again. P4, P5 and P7 were reverted by restoring `sim/split.rs` from the index, with `git diff` then showing nothing unstaged in it.
+
+The review of 61d9942 added the copiers' replies and the delivery's destination and leadership. After that, P1 to P4 and P6 were run again on the final tests, and P8 to P10 were added. That round ran the three tests at the gate's twenty in the dev profile, as the gate runs them. Each plant in `crates/` was reverted by restoring `server.rs` from a copy, and each in the driver by restoring `sim/split.rs` from a copy, compared byte for byte; `git diff` then showed `crates/` clean. The messages below are that round's. P5 was not run again: it fails at `built` before anything the round changed. Nor was P7, whose driver change is not kept in the tree. The round only adds assertions, so tests 2 and 3, which failed under P7, still fail, perhaps at an earlier assertion.
+
+- **P1, the record's early return deleted** in the `_ =>` arm (server.rs:1710). Test 2 failed on 20 of 20: "seed 0: copy (i), delivered to L with W's entry still in its log, was answered CopyAnswered { proposed: [(1, 4, 1)], at_receipt: 0, at_apply: 1, replies: [CopyReply { from: 10.0.0.1:7000, answers: Some((2, 4294967296, 0)), reply: RangeMismatch [Some((2, 2)), Some((22, 2))], delivered: true }] }, where L keeps its record of W, neither proposes nor refuses a copy of it, and sends its copier nothing (SHARD.md §3, Q10)". Test 1 passed, which is §1's point: on the correct node the record is never read. Test 3 passed before review. It now fails on 20 of 20, copy (i) taking effect at a fourth entry: "seed 0: under TrustStaleDescriptor and ApplyIgnoresSpan W's operation took effect at [(1, 2, 3, 1), (1, 2, 5, 1), (1, 2, 15, 1), (2, 2, 17, 2)], where it takes effect at W's own entry and at copies (ii)'s and (iii)'s, each proposed once by its target past the record's window, [(1, 2, 3, 1), (1, 2, 15, 1), (2, 2, 17, 2)], and nowhere else".
+- **P2, the leader forgets its record of a write refused at apply**, the design SHARD.md:272-277 rejected: `(client, seq)` removed from `Replica::proposed` beside the `RangeMismatch` at apply (server.rs:3066-3071). Test 2 failed on 20 of 20 with the same words as P1. Tests 1 and 3 passed: under the pair W applies `applied`, so no out-of-span answer comes for P2 to forget the record at.
+- **P3, the receipt span check deleted** (server.rs:1502-1524, made unreachable). Test 1 failed on 20 of 20: "seed 0: copy (i) to L inside the window to server 1 was refused at receipt 0 times and proposed at [], where the correct node refuses it at receipt and proposes nothing (SHARD.md §3)". The record held copy (i). Copies (ii) and (iii) were proposed and refused at apply, which the next assertion, one `RangeMismatch` at apply, also catches; the receipt assertion is ordered first so the failure names receipt. Tests 2 and 3 passed: they run with that check off already.
+- **P4, the hold taken out** (driver). Nothing failed, at twenty seeds or at a thousand (test 1, before review), nor at twenty on the final tests. This is recorded in §2: the hold makes the order the construction's.
+- **P5, W sent before the split is asked** (driver). All three tests failed on 20 of 20 at `built`: "seed 0: L proposed the split at (3, 1) and W at (2, 1) in its term 1, where W lies above the split in L's term". A seed whose shape is not built fails rather than passing.
+- **P6 (review), the record never expires**: the `_ =>` arm's `&& core.term_at(index) == Some(term)` (server.rs:1706) made `&& (core.term_at(index) == Some(term) || index > 0)`. Test 2 failed on 20 of 20: "seed 0: copy (ii) to L past its compaction to server 1 was proposed at [], where past the record's window its target proposes it once (D-104's note on D-097)". Test 3 failed on 20 of 20 with the same words; before review it passed, since W and copy (iii) still made two entries. Test 1 passed.
+- **P7 (review), a copy proposed outside the copies' records** (driver). After copy (ii), the client writes the left half again until `L` compacts past copy (ii)'s entry too, and one more copy of W, recorded as none of the four, goes to `L`. On the tests before review all three passed. On the final tests, test 2 failed on 20 of 20: "seed 0: W's (client, seq) was proposed at [(1, 2, 3, 1), (1, 2, 14, 1), (1, 2, 29, 1), (2, 2, 31, 2)] in the run, where it is proposed at W's own entry and once by each of copies (ii)'s and (iii)'s targets, [(1, 2, 3, 1), (1, 2, 14, 1), (2, 2, 31, 2)], and nowhere else (D-104's note on D-097)". Test 3 failed on 20 of 20, the extra copy taking effect at a fourth entry. Test 1 passed: the correct node refuses the extra copy at receipt. The second compaction is needed. A first try sent the extra copy to `L` straight after copy (ii). It was not proposed, because copy (ii)'s own entry was still in `L`'s log and `L`'s record of it held the extra copy, so all three tests passed.
+- **P8 (review of 61d9942), a copy whose entry is in the log answered `Done`**: in the `_ =>` arm's branch for a copy whose entry is in the log (server.rs:1708-1710), `Reply::Outcome(Outcome::Done)` queued to the sender (`answer_later`) before the return. Before the round all three tests passed (the review's finding 1). Test 2 failed on 20 of 20: "seed 0: copy (i), delivered to L with W's entry still in its log, was answered CopyAnswered { proposed: [], at_receipt: 0, at_apply: 0, replies: [CopyReply { from: 10.0.0.1:7000, answers: Some((2, 4294967296, 0)), reply: Outcome(Done), delivered: true }] }, where L keeps its record of W, neither proposes nor refuses a copy of it, and sends its copier nothing (SHARD.md §3, Q10)". Tests 1 and 3 passed. On the correct node receipt refuses the copy before the record is read. Test 3 asserts the effect count, which an answer does not change.
+- **P9 (review of 61d9942), copy (i) sent to a follower** (driver): (i)'s target in `run_late_copy` changed from `leader` to `followers[0]`. Before the round all three tests passed (the review's finding 2). All three failed on 20 of 20 at `built`: "seed 0: the message of copy (i) to L inside the window, from its copier with W's bytes, was delivered to Some(10.0.0.2:7000) before the driver moved on, where it goes to L, server 1, at 10.0.0.1:7000".
+- **P10, `L` unseated before copy (i)** (driver). `L`'s links to both followers were blocked both ways for three maximum election timeouts and healed, and the run went on for one more maximum election timeout before copy (i) went to `L`. The transfer's wait for `F`'s leadership read the trace from its start, so that a run whose new leader was already `F` could still be built. Tests 1 and 2 failed on 20 of 20 at `built`: "seed 0: copy (i) reached L, server 1, when L did not lead P by the trace's RaftTerm and RaftLeader records, where it is delivered to P's leader with W's entry in its log". Test 3 failed on 20 of 20 as unbuilt: "seed 0: the late copy was not built: server 2 did not lead P within 2s of the transfer". P9 trips the destination first, so P10 shows that the leadership clause fails on its own.
+- **P11 (review of 00911e0), the target steps down before the driver moves on** (driver; Astra's plant). Copy (iii)'s window kept its 200 ms. The request and its reply went through for 20 ms, then every server was cut off from every other for the remaining 180 ms, and the links were healed before copy (iv). When the endpoint was checked by the latest election alone, all three tests passed on seeds 0 to 19: at the endpoint, the target was a `pre-candidate` on all 60 observations, still the last one elected. With the endpoints of (ii) and (iii) checked by `leads_at`, as the delivery is, all three tests failed on every seed (Astra's run). On the unchanged driver, the role check at both endpoints held on all 120 observations across the three variant sets.
+- **The pair**, test 3, is the effect count's plant made permanent: with the apply check off as well, the count sees 3 entries on every seed of 10 000.
+
+### 5. Measured
+
+In release, on an Apple M2 of 8 cores, all three tests at ANANKE_SEEDS=10000 in one run with one test thread, 796.87 s user + 25.52 s sys, 215 s of wall, under load averages of 35 to 42 from other agents' runs. All passed. Every seed of every variant set:
+- the hold lasted 4 to 8 ms;
+- the client's writes to the left half before `L` compacted past `i_w` were 10 to 14 (9 to 13 under the pair);
+- proposals of W's `(client, seq)`: 1 on the correct node, 3 under `TrustStaleDescriptor` and under the pair (W's, then copies (ii) and (iii));
+- entries W's operation took effect at: 1, 1 and 3;
+- node 4 answered copy (iv) on none (§6). This counted node 4's refusals at receipt. Since the review of 61d9942 the tests count every message sent to copy (iv)'s copier, and there is none on any of the gate's twenty.
+
+Under the pair, the run's checks failed on 10 000 of 10 000, at check 9's apply clause ("serving within span: server 1 applied index 3 of range 2 for key b"k1-q10", which its descriptor in force there ... does not serve (SHARD.md §3, at apply)" on seed 0). The history failed on 10 000, because the read found `v1` after `v2`'s put had returned. At the gate's twenty the three tests take 0.4 s of wall together.
+
+After review, tests 2 and 3 as tightened were run again at ANANKE_SEEDS=10000 in release with one test thread, under load averages of 20 to 39. Both passed on every seed: 3 proposals of W's `(client, seq)` under each, and under the pair 3 entries taking effect.
+
+### 6. Found, not changed: a node with no core of the range answers nothing
+
+Copy (iv) is not refused at receipt, and the plan expected it to be. The node drops a client's request for a range it holds no core of before the host's receipt check is reached. `Node::local` (crates/ananke-shard/src/node.rs:572-618) finds no core. `ServerHost::local_insert` makes none for a request. The input is counted (`count_input_for_a_range_not_held`, node.rs:616; D-076) and dropped. `ServerHost::local_input`'s branch for a node with no replica, which answers `RangeMismatch` with every descriptor the node holds for the key (server.rs:1487-1501), is reached only where a core exists without a replica (a placeholder, D-109). The documents say otherwise:
+- SHARD.md §3, item 1: "A node with no replica of `range` answers `RangeMismatch` with every descriptor it holds whose span contains the key" (SHARD.md:226-227);
+- D-097's Consequences: "the node answers `RangeMismatch`" (DECISIONS.md:18135-18136), and D-097's commit message.
+
+Node 4 answered no copy on any of 10 000 seeds, counted as its refusals at receipt. The review of 61d9942 found that node 4 sent the copier no datagram at all through the end of the run, on the gate's twenty, and tracks the drop as #276, outside this PR. Nothing is proposed, so this is not a safety matter, and copy (iv)'s assertion is only that it was not proposed, which holds either way. The cost is to the client: one that asks such a node hears nothing, abandons a write as pending and asks a read elsewhere.
+
+### 7. On D-097: Q10's late copy as far as a split reaches it, after #259 merged
+
+D-104's note on D-097 says that no directed test reaches Q10's late copy (DECISIONS.md:18163). One now does, up to the merge: `sim/split.rs`'s `run_late_copy` and its three tests in `sim/tests/split.rs`. A write is refused at apply in P, resent under a fresh `seq` and applied in R. Copies of its bytes then go to P's leader inside the record's window and past it, to P's next leader and to a node without P. On the correct node every copy that reaches a replica of P is refused at receipt, before the leader's record is read, and the write takes effect once. With the receipt check off (`TrustStaleDescriptor`), the leader's record holds the copy inside the window. Past the window the copy is proposed again and the apply check refuses it. That is the window D-104's note on D-097 gives (DECISIONS.md:18160-18163), made concrete. The hole Q10 names, a copy after R merges back into P that only the record stops, needs Stage E's merge and stays open.
+
+One sentence of D-097's Consequences does not hold of every node: "the node answers `RangeMismatch`" for a range it does not host (DECISIONS.md:18135-18136). A node with no core of the range drops the request before the receipt check is reached (§6; #276).
+
+This change's first build inserted these two paragraphs inside D-097, after D-104's notes, marked "Added by PROPOSED D-147, after #259 merged". The review of 61d9942 (finding 3) found that this broke AGENTS.md §6.2, under which a PR only appends to DECISIONS.md and updates its footer. So the note is here, beside the run it reports, and D-097 is as it was, with no pointer to it.
+
+### For the owner (PROPOSED)
+
+1. **§6.** (a) The node hands a request for a range it holds no core of to the host's receipt check, so that it answers `RangeMismatch` as §3 says. That moves the schedule of every run in which a client asks a node without the range. (b) The owner amends SHARD.md §3's item 1, and D-097 is corrected, to the node as built. **Recommended: (a)**, in its own issue (#276), PR and entry after Stage C's tag, since it changes released Stage C code and moves schedules. It is to be named in the tag beside the other known items.
+2. **The record's window in SHARD.md** (the plan's O4). §3 already gives the window for the skip: "A leader skips a request whose `(client, seq)` it recorded while that entry is still in its log" (SHARD.md:266-267). The sentences that say the leader keeps its record give none. These are §3's "So the leader keeps its record of the original, which goes on deduplicating copies of it as D-026 does" (279-281) and Q10's "the leader keeps (does not forget) its record of the original" (3060-3061). Q10's reason goes on to say that the kept record answers the resend "without letting a copy of the original apply twice" (3066-3067). D-104 qualified D-097 alone. **Recommended:** the owner adds "while the original's entry is in that leader's log (D-026's window); past it, #21" to those two sentences, §3's at 279-281 and Q10's at 3060-3061. This run shows that window (test 2).
+3. **A record-forgetting instrument** (the plan's O3). **Recommended: none in Stage C.** P1 and P2 stay temporary plants. The instrument goes into Stage E's question before code for the merge half, after D-108's question on where instruments sit is answered (D-139, DECISIONS.md:28540).
+
+### The nightly's rows (D-064)
+
+Three `split` rows, weighed from the built release binary at ANANKE_SEEDS=1000 ANANKE_DEEP_SEEDS=100, as user + sys, three runs each, the median rounded up to a tenth, under load averages of 37 to 51, so if anything high: the correct node's 26.8, `TrustStaleDescriptor`'s 27.7, the pair's 29.8. They go longest-first into the lightest shard, leaving out shard 1, which is near its timeout (#233): the pair's into shard 3 (2428.8 -> 2458.6), `TrustStaleDescriptor`'s into shard 6 (2429.3 -> 2457.0), and the correct node's into shard 2 (2440.5 -> 2467.3). The determinism test measured 11.1 the same way against its row's 10.8, under 10 %, so the row keeps its figure. After review tightened tests 2 and 3 and renamed the pair's row in place, the two were weighed again the same way, under load averages of 16 to 32: `TrustStaleDescriptor`'s 29.2 against 27.7 (+5.4 %) and the pair's 29.3 against 29.8. Both are under 10 %, so both rows keep their figures and shards. The review of 61d9942's changes add assertions, which make a few more passes over each seed's trace, and no run. They were timed rather than weighed again. The three tests ran at the gate's twenty in the dev profile, one test thread, five runs each of the test binary before and after, alternating, under load averages of 1.6 to 3.1. The medians of user + sys were 10.07 s before and 10.16 s after, +0.9 % for the three together, or under 3 % for one test if the whole increase were its. So no row moves by 10 %, and the rows keep their figures. `scripts/nightly-shards.txt` gives every figure, and `scripts/check-nightly-shards.sh` passes.
+
+---
+
 ## PROPOSED D-148 — Checks 9 and 10 against `ApplyIgnoresSpan` alone under the equivalence test: compared fold by fold on the sharded sweep's trace, each run taken to its end, and asserted at every tier (S13)
 
-**The number.** Off 2615d06 (main after #267), whose footer reads D-146. D-144 to D-147 are reserved for S13's PRs A to D: D-144 (#261) and D-145 (#262) are in this tree, and D-146 and D-147 are in flight beside this one and are not; this is PR E's, D-148, and the footer names D-149, which the merges settle. The code site carries `// PROPOSED(D-148)`, and the nightly row's note names it. The test's messages name no entry, so an approval moves nothing a test prints (D-139).
+**The number.** Off 2615d06 (main after #267), whose footer read D-146. D-144 to D-147 were reserved for S13's PRs A to D: D-144 (#261) and D-145 (#262) were in that tree, and D-146 and D-147 were in flight beside this one; this is PR E's, D-148. Main `aa4b7de` (after #270, #280 and #271) was merged in since: it appended D-152, D-146 and D-147 before this entry, which cites files and no line numbers, and the footer names D-157, one above the highest number reserved on the board (D-156, #283). The code site carries `// PROPOSED(D-148)`, and the nightly row's note names it. The test's messages name no entry, so an approval moves nothing a test prints (D-139).
 
 **What it answers.** SHARD.md §12, Stage C's exit, asks the equivalence test of "checks 9 and 10 against `ApplyIgnoresSpan`". On 2615d06 it is met only in part, as on 6b870f9:
 - `the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span` (`sim/tests/node.rs`) compares the node sweep's arms fold by fold (D-106). With `TrustStaleDescriptor` beside the variant it asserts check 9 at an apply and check 10, from CI's hundred. Under the variant alone it asserts at every tier that a split took effect and, of every seed, that check 9 never trips at a read; it prints the two catches and asserts neither. Its doc comment gives the variant alone's rates over seeds 0 to 999 of an older tree, check 10 on 26 of the thousand, and PROPOSED D-127's answers have moved every node scenario's schedule since. On this tree, measured in release by a probe not kept that ran the node sweep under the variant alone over seeds 0 to 999 and folded each run whole (`invariants::folded`): check 9 at an apply on 2 of the first twenty, 12 of the first hundred and 74 of the thousand, and check 10 on 2, 5 and 22, every check-10 trip on a seed check 9 tripped at an apply too. These runs stop at their first violation (`raft::run_on` leaves its arms once its watch's `stopped` is set), and the 74 runs check 9 tripped are the 74 that stopped.
@@ -29214,7 +29487,7 @@ The first holds check 10's assertion and the second check 9's; the third is what
 
 No schedule, no trace and no pinned hash: the test only reads runs. No bound or assertion is widened or removed.
 
-**D-064's row.** One `node` row, weighed as `scripts/nightly-shards.txt` says, from the built release binary (`node-<hash> <test> --exact`) at ANANKE_SEEDS=1000 ANANKE_DEEP_SEEDS=100, as user + sys, three runs, the median rounded up to a tenth, on an Apple M2 of 8 cores on AC under load averages of 45 to 51 from the slices building beside it: 22.4 (21.70 + 0.70, 22.47 + 0.73, 20.75 + 0.74). Re-weighed the same way after the review's fixes, which add an assertion of every seed and no run, under load averages of 8 to 10, it came out higher at the lower load: 22.6 (21.48 + 0.75, 22.47 + 0.60, 21.98 + 0.60). The row takes the higher figure, as the sweep D-076's adversarial review added took its own, because over-weighting a shard is the safe direction. Into the lightest shard, shard 3 at 2428.8 -> 2451.4. No other row moved or was re-weighed. `scripts/check-nightly-shards.sh` passes.
+**D-064's row.** One `node` row, weighed as `scripts/nightly-shards.txt` says, from the built release binary (`node-<hash> <test> --exact`) at ANANKE_SEEDS=1000 ANANKE_DEEP_SEEDS=100, as user + sys, three runs, the median rounded up to a tenth, on an Apple M2 of 8 cores on AC under load averages of 45 to 51 from the slices building beside it: 22.4 (21.70 + 0.70, 22.47 + 0.73, 20.75 + 0.74). Re-weighed the same way after the review's fixes, which add an assertion of every seed and no run, under load averages of 8 to 10, it came out higher at the lower load: 22.6 (21.48 + 0.75, 22.47 + 0.60, 21.98 + 0.60). The row takes the higher figure, as the sweep D-076's adversarial review added took its own, because over-weighting a shard is the safe direction. Into the lightest shard, shard 3 at 2428.8 -> 2451.4. No other row moved or was re-weighed. `scripts/check-nightly-shards.sh` passes. When main brought D-147's three `split` rows in, this row kept its shard, as the table's merges keep theirs, and shard 3 came to 2481.2 with D-147's pair. Every header is recomputed.
 
 ### What it does not do
 
@@ -29228,4 +29501,4 @@ No schedule, no trace and no pinned hash: the test only reads runs. No bound or 
 
 ---
 
-_Next entry: D-149. Add one before implementing anything not covered above._
+_Next entry: D-157. Add one before implementing anything not covered above._
