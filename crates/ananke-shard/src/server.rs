@@ -5524,11 +5524,11 @@ mod tests {
     /// servers being added catch up as learners, before any joint entry, while the joint
     /// configuration is in force, committed or not, and while the configuration in force is
     /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
-    /// not a later entry follows it, or an earlier term's `C_new` that a newly elected
-    /// leader has not yet seen commit (`Raft::changing`). The test drives the host's own
-    /// `local_input` with a core in each state, beside two leaders with no change under
-    /// way, whose splits take an id and are proposed: one before any change, and the newly
-    /// elected leader once its first commit covers `C_new`. No schedule reaches this
+    /// not a later entry follows it or the leader is in it, or an earlier term's `C_new` that
+    /// a newly elected leader has not yet seen commit (`Raft::changing`). The test drives the
+    /// host's own `local_input` with a core in each state, beside two leaders with no change
+    /// under way, whose splits take an id and are proposed: one before any change, and the
+    /// newly elected leader once its first commit covers `C_new`. No schedule reaches this
     /// refusal: no scenario of the tree both changes a range's configuration and splits it.
     ///
     /// The block holds ids throughout, so "no id taken" reads the ids left, not an empty
@@ -5922,6 +5922,44 @@ mod tests {
             "once C_new is committed the split takes the next id and is proposed"
         );
         assert!(!core.changing());
+
+        // D-155
+        // (g) A leader that `C_new` removes. A leader of three steps `Change([2])`, which
+        // removes itself and server 3. The joint entry, appended at 2 after the leader's
+        // no-op at 1, commits on server 2's acknowledgement of it, which puts it on a
+        // majority of `{1, 2, 3}` and of `{2}`, and the leader appends `C_new`, `{2}`, at 3
+        // (`Raft::after_commit`). The leader does not count itself for `C_new`, so with
+        // server 2 silent again `C_new` stays uncommitted, and 1 still leads: `after_commit`
+        // steps it down only once `C_new` commits. The configuration in force is plain and
+        // not committed, and the leader is not a voter of it.
+        let mut core = elected(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let outputs = core.step(Input::Change(vec![ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        assert_eq!(
+            (core.membership_index(), core.commit()),
+            (2, 0),
+            "the joint entry is appended at 2, uncommitted"
+        );
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&Configuration::of(&[ServerId(2)]), 3, 2, 3),
+            "the joint entry is committed and C_new, which removes the leader, is appended at \
+             3, the last entry, uncommitted"
+        );
+        assert_eq!(core.role(), Role::Leader, "1 leads until C_new commits");
+        assert_eq!(
+            ask(&core, 9),
+            (None, Some(refused(9)), 8),
+            "a split asked of a leader that C_new removes, while C_new is uncommitted, is \
+             refused at once, and takes no id"
+        );
+        assert!(core.changing());
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect
