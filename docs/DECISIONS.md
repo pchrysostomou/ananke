@@ -29439,14 +29439,14 @@ Three `split` rows, weighed from the built release binary at ANANKE_SEEDS=1000 A
 **The number.** Cut from main `7e24f5b` (after #270), whose footer reads D-153. D-144 to D-151 are S13's (#266, comment 7525902656). D-150 was named for PR-I when PR-I was announced (comment 7526173150). D-144 to D-147 and D-152 are in this tree: D-147 came with main `aa4b7de` (after #280 and #271), merged in since. Every other number from D-148 to D-156 is reserved on the board and is not in this tree:
 - D-148, D-149 and D-151, for S13's other PRs;
 - D-153, Astra's (#284);
-- D-154, Claude's, the premerge tier, on hold;
+- D-154, Claude's, the premerge tier;
 - D-155, PR-J's (#286);
 - D-156, Astra's (#283).
 
-D-156 is the highest, so the footer names D-157 (AGENTS.md §4). A merge that brings in another entry recomputes the footer. Line numbers are this tree's. Main `aa4b7de` changed none of the files this entry cites except DECISIONS.md, where it appended D-147 after every line cited here, so no cited line moved.
+D-156 is the highest, so the footer names D-157 (AGENTS.md §4). A merge that brings in another entry recomputes the footer. Line numbers are this tree's. Main `aa4b7de` changed none of the files this entry cites by line except DECISIONS.md, where it appended D-147 after every line cited here, so no cited line moved. The files it changed that this entry names without a line are `scripts/nightly.sh`, `scripts/nightly-shards.txt`, `sim/split.rs`, `sim/tests/split.rs` and `sim/tests/parallel.rs`.
 
 **The markers.** Every code site that assumes this entry's reading is marked, so that a grep for `D-150` under `sim/` finds each one: ten comment lines in two files.
-- `// PROPOSED(D-150)` stands above `Report::meta_lags` (`sim/shard.rs:3568`), above this entry's test (4274) and above the re-measured `MetaOverwritesByArrival` test (`sim/tests/shard.rs:1536`).
+- `// PROPOSED(D-150)` stands above `Report::meta_lags` (`sim/shard.rs:3568`), above this entry's test (4275) and above the re-measured `MetaOverwritesByArrival` test (`sim/tests/shard.rs:1536`).
 - "PROPOSED D-150" stands in the docs that state the reading: `meta_convergence_bound` (`sim/shard.rs:198`), `Report::last_fault_healed` (1674), `MetaLag::due` (2757), `meta_lags_of` (2905), `meta_converges` (3647), this entry's test (4266) and the re-measured test (`sim/tests/shard.rs:1531`).
 
 **The decision, and the delegation, verbatim.** O8 asked the owner whether #231 joins S13 as PR-I. On 2026-12-10, in chat, the owner left the open decisions to Claude: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided O8 under that delegation and posted it on the board (#266, comment 7602855745): "#231 joins S13 as PR-I." The owner's own words are the delegation alone.
@@ -29506,8 +29506,8 @@ After the change, each reader reads the following.
 - **`checked.last_heal`**, the window's start. The bound no longer reads it. It is read by:
   - `sim/raft.rs`'s liveness checks: the write bound, the recoveries, the timer gaps and `leader_at_last_heal`;
   - `sim/tests/shard.rs`, for the recoveries' printed figures (236-237) and seed 6773's writes after the heal (2559);
-  - this entry's test, which reads it to show the old reading (4302, 4323); `report_over` sets it (5157);
-  - #223's test `right_halves_read_the_last_faults_heal_and_not_the_liveness_windows_start` (5166), which reads it (5176) to show what `right_halves` would excuse if it read the window's start;
+  - this entry's test, which reads it to show the old reading (4303, 4324); `report_over` sets it (5185);
+  - #223's test `right_halves_read_the_last_faults_heal_and_not_the_liveness_windows_start` (5194), which reads it (5204) to show what `right_halves` would excuse if it read the window's start;
   - `sim/tests/ranges.rs:326` and `427`, which read a `ranges::Report`'s, another sweep's.
 - **Nothing else reads the bound.**
   - `sim/tests/node.rs` runs `shard::run_of` for its trace alone (3129, 3155).
@@ -29517,10 +29517,10 @@ After the change, each reader reads the following.
 
 ### 3. The directed case
 
-**`meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound`** (`sim/shard.rs:4266-4362`) sits beside the bound's other unit cases in `mod tests`.
+**`meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound`** (`sim/shard.rs:4266-4390`) sits beside the bound's other unit cases in `mod tests`.
 
-**The setup.** It takes one run of seed 0, uniformly scheduled, through `report_over` (5152-5160). The last fault heals at `HEAL`, 1 000 ms, and the window opens 3 s after it, as a 3 s drain would leave it. The trace is replaced by hand:
-- a leader of ranges 1 (meta's), 2 and 19, so that each has a majority up and is asked of;
+**The setup.** It takes one run of seed 0, uniformly scheduled, through `report_over` (5180-5188). The last fault heals at `HEAL`, 1 000 ms, and the window opens 3 s after it, as a 3 s drain would leave it. The trace is replaced by hand:
+- a leader of ranges 1 (meta's), 2 and 19, so that each has a majority up: the bound asks of 2 and 19, and of nothing unless meta has one;
 - range 2's split into 2 `[a, m)` and 19 `[m, z)` at generation 2, before the heal (`split()`);
 - meta naming the left half 100 ms after the heal.
 
@@ -29532,34 +29532,42 @@ After the change, each reader reads the following.
 2. **At the bound.** Meta names 19 2 s after the heal, the bound itself. The lag is exactly `meta_convergence_bound()`, and the bound passes, since it is inclusive.
 3. **A millisecond past the bound.** Meta names 19 2.001 s after the heal. `meta_converges` fails by its lateness arm: "meta came to name range 19 at generation 2 2.001s after it was owed".
    - With case 2, this holds the threshold to the millisecond from both sides. A tolerance of 1 ms or more added to the comparison fails here, and a bound made exclusive fails case 2.
-   - A tolerance under 1 ms would pass. The hand-built traces are in whole milliseconds, as in the module's other case past a bound, a retry that ends 1 ms past the write bound (`sim/shard.rs:4176`).
+   - A tolerance under 1 ms would pass. The hand-built traces are in whole milliseconds, as in the module's other cases past a bound, three retries that each end 1 ms past the write bound (`sim/shard.rs:4090`, `4094` and `4176`).
    - Before this case was added, the verifiers' plant of a 400 ms tolerance passed every test of `shard::tests`, and of `sim/tests/shard.rs` at 20 seeds: case 1 held the threshold only to its 500 ms margin (P4, §4).
-4. **Stated in the drain.** 19 splits again 1.5 s after the heal, inside the drain, into 19 `[m, t)` and 20 `[t, z)` at generation 3, and 20 is led. Meta names 19 at 1.6 s and 20 at 3.2 s after the heal.
-   - 20 is owed from its first statement, so its lag is 1.7 s and the bound passes.
-   - Read from the heal alone, the lag would be 3.2 s.
+4. **Stated in the drain.** 19 splits again 1.5 s after the heal, inside the drain, into 19 `[m, t)` and 20 `[t, z)` at generation 3. 20 is led from 1 ms after that statement. Meta names 19 at 1.6 s after the heal. It names 20 at one of two times, one trace each:
+   - **At 3.2 s.** 20 is owed from its first statement, so its lag is 1.7 s and the bound passes. Read from the heal alone, the lag would be 3.2 s.
+   - **At 3.501 s, 2.001 s past its statement.** `meta_converges` fails by its lateness arm: "meta came to name range 20 at generation 3 2.001s after it was owed". So the bound must ask a descriptor first stated after the heal.
+   - **Why the second time.** Astra proposed this half at review of `db6729a` (#288, comment 7609458022), with meta naming 20 2 s and 1 ns past its first statement. Claude added it a millisecond past the bound, since the hand-built traces are in whole milliseconds (case 3). The half above passes whether or not the bound asks 20. So before this half was added, an asked set that left out every descriptor first stated after the heal passed every test of `shard::tests` (P6, §4).
+   - **20's leader record.** Before that review it carried 1 ms, the time the test's `led` closure gave every leader record, out of the trace's order. Claude moved it to 1 ms after the statement. Astra checked that a time just after the statement gives the same result.
+5. **Stated in the window.** The same split 3.1 s after the heal, 100 ms after the window opens, with each later record as far from the statement as in case 4: 20 is led 1 ms after it, and meta names 19 100 ms after it and 20 2.001 s after it. `meta_converges` fails by its lateness arm with case 4's message.
+   - **Why.** Every due in cases 1 to 4 is at most 1.5 s past the heal, and no other test of `shard::tests` reaches the asked set. So those cases hold a cut-off of the asked set only if it leaves out a descriptor owed 1.5 s past the heal. An asked set that keeps only the descriptors owed by the heal plus the bound (P7, §4), or only those owed before the window opens (P8), keeps 20 in case 4, and before case 5 was added each passed every test of `shard::tests`.
+   - Case 5 holds any cut-off of the asked set that leaves out a descriptor owed 3.1 s past the heal, those two among them. The verifiers found the gap at review of case 4's second half.
 
 **Why it is built by hand.**
 - No variant or instrument delays meta's applies. A real run that names a descriptor late after the heal would need one, and building one is a change of its own.
 - A trace edit of a real run would depend on that seed's schedule, which a redraw moves.
 - The test runs the real `meta_converges` on a real report whose trace is replaced, as #220's cases do.
 
-**Its cost.** It takes 1.03 s alone in debug, run from the built binary, most of it seed 0's run. `shard::tests`' 38 tests take 1.22 s together in debug and 0.25 s in release.
+**Its cost.** It takes 1.03 s alone in debug, run from the built binary, most of it seed 0's run. `shard::tests`' 38 tests take 1.22 s together in debug and 0.25 s in release. Case 4's second half and case 5 replace the trace again and run nothing new: the module took 0.24 s in release with them.
 
 ### 4. Plants
 
-**How they were run.** Each plant was applied alone to `sim/shard.rs`. Then `cargo test -p ananke-sim --all-features --release --lib shard::tests` was run with `RUSTFLAGS="-D warnings"`, through `heavy.sh`. Afterwards the file was restored from a copy: `cmp` found it identical, and `git diff` and `git status` matched what they were before the plant.
+**How they were run.** Each plant was applied alone to `sim/shard.rs`. Then `cargo test -p ananke-sim --all-features --release --lib shard::tests` was run with `RUSTFLAGS="-D warnings"`, through `heavy.sh`. Afterwards the file was restored from a copy, and `cmp` found it identical. The line numbers below are this tree's, from the last such run, where all eight were run with case 5 in place. After its last plant, `git status` showed only `docs/DECISIONS.md` and `sim/shard.rs` modified.
 
 | Plant | What fails, and its message |
 |---|---|
-| P1. `Report::meta_lags` reads `self.checked.last_heal` again (3571), as main does | This entry's test, alone of the module's 38, at `sim/shard.rs:4312:14`: "meta named range 19 2.5 s after the last fault's heal: ()". That is case 1's `expect_err`: under P1, case 1's trace passes the bound. |
-| P2. The bound made exclusive: `took < bound` for `took <= bound` (3674) | This entry's test, alone, at 4333:9, case 2: `left: Err("seed 0: meta convergence: meta came to name range 19 at generation 2 2s after it was owed at Instant(1s), over 2s")`, `right: Ok(())`. |
-| P3. `due: heal`, the statement's clause dropped (2941) | This entry's test, at 4356:9, case 4: "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal", `left: Some(3.2s)`, `right: Some(1.7s)`. Also `meta_names_a_descriptor_from_the_apply_that_covers_its_whole_span`, at 4213:9: `left: Some(100ms)`, `right: Some(50ms)`. |
-| P4. A tolerance of 400 ms: `took <= bound + Duration::from_millis(400)` (3674), the verifiers' plant | This entry's test, alone, at 4340:14: "meta named range 19 a millisecond past the bound: ()". That is case 3's `expect_err`. Before case 3 was added, the same plant passed the module's 38 tests, and `sim/tests/shard.rs`'s 46 at 20 seeds. |
-| P5. A tolerance of 1 ms: `took <= bound + Duration::from_millis(1)` (3674) | This entry's test, alone, at 4340:14, case 3, with the same message as P4. |
+| P1. `Report::meta_lags` reads `self.checked.last_heal` again (3571), as main does | This entry's test, alone of the module's 38, at `sim/shard.rs:4313:14`: "meta named range 19 2.5 s after the last fault's heal: ()". That is case 1's `expect_err`: under P1, case 1's trace passes the bound. |
+| P2. The bound made exclusive: `took < bound` for `took <= bound` (3674) | This entry's test, alone, at 4334:9, case 2: `left: Err("seed 0: meta convergence: meta came to name range 19 at generation 2 2s after it was owed at Instant(1s), over 2s")`, `right: Ok(())`. |
+| P3. `due: heal`, the statement's clause dropped (2941) | This entry's test, at 4360:9, case 4: "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal", `left: Some(3.2s)`, `right: Some(1.7s)`. Also `meta_names_a_descriptor_from_the_apply_that_covers_its_whole_span`, at 4213:9: `left: Some(100ms)`, `right: Some(50ms)`. |
+| P4. A tolerance of 400 ms: `took <= bound + Duration::from_millis(400)` (3674), the verifiers' plant | This entry's test, alone, at 4341:14: "meta named range 19 a millisecond past the bound: ()". That is case 3's `expect_err`. Before case 3 was added, the same plant passed the module's 38 tests, and `sim/tests/shard.rs`'s 46 at 20 seeds. |
+| P5. A tolerance of 1 ms: `took <= bound + Duration::from_millis(1)` (3674) | This entry's test, alone, at 4341:14, case 3, with the same message as P4. |
+| P6. The asked set leaves out every descriptor first stated after the heal: `meta_lags_of_live_ranges`'s filter (3601) also asks `lag.due <= self.last_fault_healed`. Astra's plant at review | This entry's test, alone, at 4373:14: "meta named range 20 a millisecond past the bound from its statement: ()". That is the `expect_err` of case 4's second half. Before that half was added, the same plant passed the module's 38 tests (#288, comment 7609458022). |
+| P7. The asked set keeps only the descriptors owed by the heal plus the bound: the filter (3601) also asks `lag.due <= self.last_fault_healed + meta_convergence_bound()`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14: "meta named range 20 a millisecond past the bound, stated in the window: ()". That is case 5's `expect_err`. Before case 5 was added, the same plant passed the module's 38 tests. |
+| P8. The asked set keeps only the descriptors owed before the window opens, the clock the bound read until #231: the filter (3601) also asks `lag.due < self.checked.last_heal`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14, case 5, with the same message as P7. Before case 5 was added, the same plant passed the module's 38 tests. |
 
 P1 is the plant S13's plan names. It failed the same way on this tree and twice before case 3 was added, each time at case 1's `expect_err` with the same message.
 
-Before this entry, nothing in `shard::tests` held P1, P2, P4 or P5. The module's other 37 tests are main's unchanged, and they pass under each of the five plants but P3. Under P3 one of main's tests fails as well.
+Before this entry, nothing in `shard::tests` held P1, P2, P4, P5, P6, P7 or P8. The module's other 37 tests are main's unchanged, and they pass under each of the eight plants but P3. Under P3 one of main's tests fails as well.
 
 ### 5. Measured
 

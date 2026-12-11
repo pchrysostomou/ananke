@@ -4269,16 +4269,17 @@ mod tests {
     /// the liveness window 3 s past the heal, and read from there, as the bound read it until
     /// #231, meta named 19 before it was owed: a lag of zero, and the bound passes. One named at
     /// the bound itself is in time and one named a millisecond past it is late, so the threshold
-    /// is held from both sides; a descriptor first stated in the drain is owed from its statement.
+    /// is held from both sides. A descriptor first stated after the heal, in the drain or once the
+    /// window is open, is owed from its statement; named a millisecond past the bound, it is late.
     /// One run of seed 0 carries every case, its trace replaced each time.
     // PROPOSED(D-150): the lateness read from the last fault's heal, not the drain's end (#231).
     #[test]
     fn meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound() {
         const DRAIN: u64 = 3000;
-        // Ranges 1, 2 and 19 in the trace, each with a majority up: asked of by the bound.
-        let led = |range| {
+        // Ranges 1, 2 and 19, each with a majority up: the bound asks of 2 and 19, if meta has one.
+        let led = |ms, range| {
             record(
-                1,
+                ms,
                 1,
                 TraceEvent::RaftLeader {
                     server: 1,
@@ -4288,7 +4289,7 @@ mod tests {
                 },
             )
         };
-        let mut before = vec![led(META_RANGE), led(2), led(19)];
+        let mut before = vec![led(1, META_RANGE), led(1, 2), led(1, 19)];
         before.extend(split());
         before.push(meta(HEAL + 100, 1, 2, ("a", "m"), 2));
         let right_named_at = |named: u64| {
@@ -4343,22 +4344,49 @@ mod tests {
             "the lateness arm: {over}"
         );
 
-        // A right half first stated in the drain is owed from its statement, not the heal.
-        let mut records = before;
-        records.extend([
-            descriptor(HEAL + 1500, 19, ("m", "t"), 3),
-            descriptor(HEAL + 1500, 20, ("t", "z"), 3),
-            led(20),
-            meta(HEAL + 1600, 2, 19, ("m", "t"), 3),
-            meta(HEAL + 3200, 3, 20, ("t", "z"), 3),
-        ]);
-        report.checked.records = records;
+        // A right half first stated after the heal is owed from its statement, not the heal.
+        let stated_at = |stated: u64, named: u64| {
+            let mut records = before.clone();
+            records.extend([
+                descriptor(stated, 19, ("m", "t"), 3),
+                descriptor(stated, 20, ("t", "z"), 3),
+                led(stated + 1, 20),
+                meta(stated + 100, 2, 19, ("m", "t"), 3),
+                meta(named, 3, 20, ("t", "z"), 3),
+            ]);
+            records
+        };
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3200);
         assert_eq!(
             lag_of(&report.meta_lags(), 20),
             Some(Duration::from_millis(1700)),
             "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal"
         );
         assert_eq!(report.meta_converges(), Ok(()));
+
+        // Named a millisecond past the bound from its statement: late. The bound asks 20 though
+        // it was first stated after the heal, so an asked set that left such a descriptor out
+        // fails here, where the case above passes either way.
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3501);
+        let late = report
+            .meta_converges()
+            .expect_err("meta named range 20 a millisecond past the bound from its statement");
+        assert!(
+            late.contains("meta came to name range 20 at generation 3 2.001s after it was owed"),
+            "the lateness arm: {late}"
+        );
+
+        // Stated 3.1 s past the heal, after the window opens, and named a millisecond past the
+        // bound from there: late too. An asked set cut off between the two statements, as at the
+        // heal plus the bound or at the window's start, keeps 20 above and fails here.
+        report.checked.records = stated_at(HEAL + DRAIN + 100, HEAL + DRAIN + 2101);
+        let late = report
+            .meta_converges()
+            .expect_err("meta named range 20 a millisecond past the bound, stated in the window");
+        assert!(
+            late.contains("meta came to name range 20 at generation 3 2.001s after it was owed"),
+            "the lateness arm: {late}"
+        );
     }
 
     // --- #220's exception to the meta convergence bound, one condition each. Range 2 splits at
