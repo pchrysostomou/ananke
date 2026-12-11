@@ -6,12 +6,28 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use ananke_env::real::RealClock;
-use ananke_env::{Clock, Environment, FileSystem, Instant, RealEnv};
+use ananke_env::{Clock, Environment, FileSystem, Instant, OpenOptions, RealEnv};
 
 const OBSERVATION: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Children(Vec<Child>);
+
+impl Children {
+    fn report_early_exit(&mut self, index: usize, reason: &str) -> ! {
+        let output = self
+            .0
+            .remove(index)
+            .wait_with_output()
+            .expect("collect early peer output");
+        panic!(
+            "{reason}: node {index} ({})\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
 
 impl Drop for Children {
     fn drop(&mut self) {
@@ -99,16 +115,9 @@ fn delay_last_peer(directory: &Path, early: &[String], children: &mut Children) 
         (exited, deadline.duration_since(env.clock().now()))
     });
     if let Some(i) = exited {
-        let output = children
-            .0
-            .remove(i)
-            .wait_with_output()
-            .expect("collect early peer output");
-        panic!(
-            "an early peer used its observation window before the last peer joined: node {i} ({})\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        children.report_early_exit(
+            i,
+            "an early peer used its observation window before the last peer joined",
         );
     }
     remaining
@@ -116,27 +125,30 @@ fn delay_last_peer(directory: &Path, early: &[String], children: &mut Children) 
 
 // A child's observation can start only after the last peer is launched.
 fn wait_for_exit(children: &mut Children, clock: RealClock, earliest: Instant, deadline: Instant) {
-    RealEnv::run(|_| async {
+    let early_exit = RealEnv::run(|_| async {
         loop {
-            let exited = children
-                .0
-                .iter_mut()
-                .map(|child| child.try_wait().expect("poll echo child"))
-                .filter(Option::is_some)
-                .count();
-            if exited > 0 {
-                assert!(
-                    clock.now() >= earliest,
-                    "echo child exited before its observation window elapsed"
-                );
+            let mut exited = 0;
+            for (index, child) in children.0.iter_mut().enumerate() {
+                if child.try_wait().expect("poll echo child").is_some() {
+                    if clock.now() < earliest {
+                        return Some(index);
+                    }
+                    exited += 1;
+                }
             }
             if exited == children.0.len() {
-                break;
+                return None;
             }
             assert!(clock.now() < deadline, "echo children did not exit");
             clock.sleep(Duration::from_millis(20)).await;
         }
     });
+    if let Some(index) = early_exit {
+        children.report_early_exit(
+            index,
+            "echo child exited before its observation window elapsed",
+        );
+    }
 }
 
 fn count(line: &str, field: &str) -> u64 {
@@ -144,6 +156,24 @@ fn count(line: &str, field: &str) -> u64 {
         .find_map(|word| word.strip_prefix(field))
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| panic!("missing {field} count in {line}"))
+}
+
+fn run_one(command: &mut Command, minimum: Duration) -> Output {
+    let clock = RealEnv::run(|env| std::future::ready(*env.clock()));
+    let start = clock.now();
+    let mut children = Children(vec![command.spawn().expect("spawn echo")]);
+    wait_for_exit(
+        &mut children,
+        clock,
+        start + minimum,
+        start + Duration::from_secs(60),
+    );
+    children
+        .0
+        .pop()
+        .unwrap()
+        .wait_with_output()
+        .expect("collect echo output")
 }
 
 fn check_output(i: usize, output: &Output) -> u64 {
@@ -196,9 +226,51 @@ fn three_processes_echo_each_other() {
             .lines()
             .find(|line| line.starts_with("startup pongs="))
             .expect("startup report");
+        let release_pongs = count(release, "pongs=");
         assert!(
-            final_pongs > count(release, "pongs="),
+            release_pongs > 0,
+            "node {i} reported zero pongs at release: {stdout}"
+        );
+        assert!(
+            final_pongs > release_pongs,
             "node {i} served no more pongs during observation: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn echo_names_the_stale_marker_or_missing_startup_directory() {
+    let directory = tempfile::tempdir().expect("fresh startup directory");
+    let port = 60_000 + u16::try_from(std::process::id() % 5_000).unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let marker = format!("ready-{address}");
+    let stale = directory.path().join(&marker);
+    RealEnv::run(|env| async move {
+        env.fs()
+            .open(&stale, OpenOptions::new().write(true).create_new(true))
+            .await
+            .expect("plant a stale marker");
+    });
+    let missing = directory.path().join("missing");
+    for startup in [directory.path(), missing.as_path()] {
+        let mut command = echo_command(
+            &address,
+            &address,
+            OBSERVATION,
+            &directory.path().join("journal"),
+        );
+        let output = run_one(command.arg("--startup-dir").arg(startup), Duration::ZERO);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        let create = format!("violation: create {}:", startup.join(&marker).display());
+        let read = format!("violation: read {}:", startup.display());
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with(&create)
+                    || (startup == missing && line.starts_with(&read))),
+            "startup error should name its failing path: {stdout}\n{stderr}"
         );
     }
 }
@@ -209,26 +281,10 @@ fn echo_without_a_startup_directory_serves_and_exits() {
     let port = 40_000 + u16::try_from(std::process::id() % 20_000).unwrap();
     let address = format!("127.0.0.1:{port}");
     let duration = Duration::from_secs(1);
-    let clock = RealEnv::run(|env| std::future::ready(*env.clock()));
-    let start = clock.now();
-    let mut children = Children::default();
-    children.0.push(
-        echo_command(&address, &address, duration, directory.path())
-            .spawn()
-            .expect("spawn echo"),
+    let output = run_one(
+        &mut echo_command(&address, &address, duration, directory.path()),
+        duration,
     );
-    wait_for_exit(
-        &mut children,
-        clock,
-        start + duration,
-        start + Duration::from_secs(60),
-    );
-    let output = children
-        .0
-        .pop()
-        .unwrap()
-        .wait_with_output()
-        .expect("collect echo output");
     check_output(0, &output);
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("startup "),

@@ -29314,6 +29314,8 @@ The fixture gives its three `ananke-server echo` processes the same fresh direct
 
 The integration test starts two peers and waits until both have published their markers. It holds the third back for more than the early pair's two-second window, then starts it and checks that every node reports a positive pong count, positive journal writes, zero unknown pongs, zero garbage and zero journal corruption. The barrier lives in the real command's runner. Running echo without `--startup-dir` uses its existing duration semantics.
 
+With the startup directory configured, the process prints `startup pongs=N` when the barrier releases. The fixture checks that this count is positive and that the final count is greater. It also checks that every child stays alive until at least two seconds after the late peer’s launch. That lower bound uses the parent’s clock. Each child times its own observation from release. A separate self-peering process test exercises ordinary startup, serves for its configured second, reports a clean journal and exits. The invalid-directory test checks that a stale marker or a missing startup directory exits with status 1 and that the report names the path that failed.
+
 ---
 
 _Next entry: D-156. Add one before implementing anything not covered above._
