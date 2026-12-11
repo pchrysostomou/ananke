@@ -44,7 +44,8 @@ struct EchoArgs {
     /// Directory to journal the pings sent in; created if missing.
     #[arg(long)]
     journal: Option<PathBuf>,
-    /// Wait for the test cluster to make progress in a fresh shared directory before timing the run.
+    /// Wait for all test peers before timing the run. Use a fresh shared directory for each run:
+    /// leftover markers count as ready peers.
     #[arg(long)]
     startup_dir: Option<PathBuf>,
 }
@@ -80,29 +81,43 @@ async fn wait_for_cluster(
         .collect();
     expected.push(own.clone());
     let deadline = env.clock().now() + Duration::from_secs(30);
+    let marker = directory.join(&own);
     let mut published = false;
     loop {
         if !published && ready_to_publish(&echo::lock(stats), config.journal.is_some()) {
             env.fs()
-                .open(
-                    &directory.join(&own),
-                    OpenOptions::new().write(true).create_new(true),
-                )
-                .await?;
+                .open(&marker, OpenOptions::new().write(true).create_new(true))
+                .await
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("create {}: {error}", marker.display()),
+                    )
+                })?;
             published = true;
         }
-        let names = env.fs().read_dir(directory).await?;
+        let names = env.fs().read_dir(directory).await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("read {}: {error}", directory.display()),
+            )
+        })?;
         let missing: Vec<_> = expected
             .iter()
             .filter(|name| !names.contains(name))
             .collect();
         if published && missing.is_empty() {
+            let pongs = echo::lock(stats).pongs_received;
+            println!("startup pongs={pongs}");
             return Ok(());
         }
         if env.clock().now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("startup timed out waiting for {missing:?}"),
+                format!(
+                    "startup timed out in {}: published own marker={published}, missing {missing:?}",
+                    directory.display()
+                ),
             ));
         }
         env.clock().sleep(Duration::from_millis(20)).await;
