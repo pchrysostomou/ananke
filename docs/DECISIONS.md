@@ -29574,7 +29574,7 @@ The correct sweep prints: "asked of 57 descriptors: 0 never named, median Some(0
 
 **The correct sweep's two schedules, from the probe.** The probe is a test file that is not merged, `sim/tests/zz_probe_d150.rs`, at git blob `0aa97ba251473962f10cfc3bc60dfc5f870a1225` (`git hash-object`). It reads the lags from the heal and, on the same runs, from the window's start. On each schedule it runs every seed of the tier, of which half are uniformly scheduled. It was run in release.
 - It asks the bound as `Report::check` does: only of a run that was not stopped, whose descriptors would otherwise read as never named. A stopped run fails its verdict line and is printed on a line of its own. Neither reading of the bound counts it.
-- Its tests are in no row of `scripts/nightly-shards.txt`. So it is run by its own command, below, and not through `scripts/gate.sh`, CI or the nightly. While it sits in `sim/tests`, `scripts/check-nightly-shards.sh` fails.
+- It never joins this PR: its tests are in no row of `scripts/nightly-shards.txt`, and while it sits in `sim/tests`, `scripts/check-nightly-shards.sh` fails. The 20 and the 100 were run on the laptop by the command below. The ten thousand were run by the nightly's `rest` job, which runs every test that has no row.
 - Every figure here from the probe was run at that blob: the table's rows and the `MetaOverwritesByArrival` count below.
 
 | Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
@@ -29605,10 +29605,28 @@ For comparison, D-113 §6 measured the bound as it then read: at 1 000 seeds, p9
 
 The test's doc said 29 of 1 000, 24 of them reordered. Those figures are D-135's tree's, and the doc now gives both. At the gate's 20, the bound catches the variant on 0, as before.
 
-**The ten thousand, on both schedules.** Measured on GitHub from the probe at blob `0aa97ba251473962f10cfc3bc60dfc5f870a1225`, on this tree with the probe added on a measurement branch of its own, by the command below and not through CI or the nightly. The figures name that branch, its commit and the Actions run ids, as D-102 names its probes' trees and runs:
-`ANANKE_SEEDS=10000 RUSTFLAGS="-D warnings" cargo test -p ananke-sim --all-features --release --test zz_probe_d150 -- --nocapture --exact --test-threads=1 probe_correct_draw probe_correct_plain`
+**The ten thousand, on both schedules.** These were run on GitHub, in the nightly's `rest` job (D-064), as `scripts/nightly.sh rest`. That job runs every test that has no row in the table, at `ANANKE_SEEDS=10000`, in release, with `--nocapture` and libtest's default threads. Each probe line starts with its test's short name (`probe draw:`, `probe plain:`, `probe MOB:`, `probe 1137:`), so the four tests' lines stay apart when libtest runs them at once.
+- **The branch.** The measurement branch `s13/pri-probe`, which is never merged, is this PR's `c4ffb4b` with the probe (blob `0aa97ba`) added: commit `e7fa93fc5fa3f7950f45427c4e634d05b225f635`.
+- **The run.** Its workflow and scripts are main's at `7e24f5b`, unchanged, dispatched as "Nightly sweep": run 48706728981, `rest` job 149719678074, 03:33:58 to 04:00:13 UTC on 2026-12-11.
+- **This head.** Main `aa4b7de`, merged into this PR afterwards, changes nothing the sharded sweep runs. Under `sim/` it changes only `sim/split.rs` and `sim/tests/{split,parallel}.rs`, and `sim/shard.rs` uses neither.
 
-<<PROBE-10K: draw and plain; max lateness from the heal; min margin to the bound; seeds near the bound>>
+The 20 and the 100 above were run by:
+`ANANKE_SEEDS=<n> RUSTFLAGS="-D warnings" cargo test -p ananke-sim --all-features --release --test zz_probe_d150 -- --nocapture --exact --test-threads=1 probe_correct_draw probe_correct_plain`
+
+| Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
+|---|---|---|---|---|---|
+| draw, 10 000 | 27 663 (4 650) | 81.0 ms, 1.198 s (4361, 2, 4) | 801.6 ms | 834.0 ms | 3 195, 5.573 s |
+| plain, 10 000 | 23 040 (4 838) | 257.2 ms, 1.209 s (8861, 19, 3) | 791.4 ms | 1.209 s | 4 293, 5.148 s |
+
+On both schedules:
+- the corrected arm failed no seed, and neither did the old one, so this entry does not stop;
+- no run was stopped and no descriptor was left unnamed; #220's exception (D-113 §6, as D-142 reads it) excused 64 descriptors on draw and 38 on plain, where the 20 and the 100 had none;
+- no lag from the heal was over 1.5 s; over 500 ms there were 9 lags on draw and 35 on plain, and over 1 s, 1 and 5;
+- p99.9 from the heal was 385.8 ms on draw and 657.6 ms on plain.
+
+Every verdict passed but one: plain's seed 6773, whose `check()` fails at liveness with "no client write to k08 completed after the last heal at Instant(4.152s)". That is the failure `seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge` pins (`sim/tests/shard.rs:2550`) for the owner's open question on it (D-127, #250). It is not the bound: the run was not stopped, so the probe asked the bound of it too, and it held.
+
+In the same job, the probe's thousand under `MetaOverwritesByArrival` printed the figures above again: check 16 on 357, reordered on 298, the bound on 27 by either reading, 19 of them reordered, none by the lateness arm, no seed gained or lost. Seed 1137's lines are as above.
 
 If a correct seed trips the corrected arm at any tier, this entry stops there, and the seed and its mechanism are recorded here. The bound is not widened, and no exception is added.
 
@@ -29617,7 +29635,7 @@ If a correct seed trips the corrected arm at any tier, this entry stops there, a
 **What moves.**
 - No trace, schedule, pinned hash, pinned seed, tier or nightly row moves. The change is in what a check reads after the run.
 - The bound stays 2 s, inclusive. No exception is added or widened.
-- The asked set and the never-named arm are unchanged, and no lag is shorter, so the change can only add failures. On the seeds run here it adds none: 20 and 100 of each schedule, and the thousand under `MetaOverwritesByArrival`.
+- The asked set and the never-named arm are unchanged, and no lag is shorter, so the change can only add failures. On the seeds run here it adds none: 20, 100 and 10 000 of each schedule, and the thousand under `MetaOverwritesByArrival`.
 - The new test is a unit test of `ananke-sim`'s lib, so it runs in the nightly's `rest` job and needs no row (D-064).
 - This PR's gate is CI on its exact head (D-152).
 
