@@ -3125,8 +3125,8 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_
             NodeVariants::correct(),
             RangeVariants::of(&[RangeVariant::ApplyIgnoresSpan]),
         )
-        .records()
-        .to_vec()
+        .checked
+        .records
     });
     let at_an_apply = found
         .iter()
