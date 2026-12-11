@@ -991,8 +991,7 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
 /// **The bug's half is not here**, and the test asserts the absence with its reason: no
 /// engine on the run as built reports lost state at all, so there is no refusal for a
 /// flush to launder, and `Fault::CrashRefused` lands on no refused server. The variant's
-/// catch is pinned with its mechanism on seed 102, the first seed of the first thousand
-/// on which it is caught on this tree.
+/// catch was pinned on seed 102, the first of the thousand seeds to reach it under D-069.
 ///
 /// (Before D-069 the halves were the other way about on this seed: as built, server 1
 /// was refused for lost state over table 44 at 18.109367393 s and crashed twice while
@@ -1040,8 +1039,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
     };
 
     // The bug's half, absent with its reason: nothing is dropped, so no engine reports
-    // lost state and there is no refusal for a flush to launder. Seed 102 pins the
-    // catch.
+    // lost state and there is no refusal for a flush to launder.
     let built = raft::run(687, Variant::RefusalNotDurable);
     assert_eq!(
         built.check().err(),
@@ -1067,9 +1065,9 @@ fn seed_687_which_the_premerge_found_stays_green() {
          the pin"
     );
 
-    // The fix's half, which this seed does reach: the loss, the quiesce, the durable
-    // mark honoured by the open after the crash, and no work by the quiesced engine
-    // until the leader's install replaces the store.
+    // Server 1 quiesces the damaged engine. After the restart its next open finds the
+    // loss again and refuses the store. The engine does no work between the quiesce
+    // and that refusal.
     let correct = raft::run(687, Variant::Correct);
     assert_eq!(
         correct.check().err(),
@@ -1101,7 +1099,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
         .find(|r| r.node == node && matches!(r.event, TraceEvent::EngineQuiesced { .. }))
         .map(|r| r.at)
         .expect(
-            "seed 687 under the correct server no longer quiesces server 3's engine over a \
+            "seed 687 under the correct server no longer quiesces server 1's engine over a \
              recovery that lost writes: re-audit the pin",
         );
     // PROPOSED(D-078): the second open finds the loss itself, so it refuses for lost
@@ -2703,11 +2701,9 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
     // 5 % rule rather than the coin-flip it was, and only the gate's twenty still
     // needs the pin. **Where the assertion sits is the owner's** (D-056): it stays at
     // the thousand-seed tier until the owner moves it, and this note records that the
-    // reason for putting it there has gone rather than moving it. Seed 102 is pinned
-    // with its mechanism at every tier:
-    // `seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss`.
-    // Seeds 119 and 158, which held that pin before and which the moved schedules took
-    // the situation off, are kept beside it as asserted absences.
+    // reason for putting it there has gone rather than moving it. Seed 21 pins the
+    // second first rise of a refused follower's match at every tier. Seeds 102, 119
+    // and 158 still assert the absence of the situations they once reached.
     if released_seeds() >= 1000 {
         assert!(!caught.is_empty(), "RefusalNotDurable was never caught");
     }
@@ -2822,7 +2818,7 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
 /// runs: what is absent is the lost-state refusal, not every refusal.
 #[test]
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
-fn seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss() {
+fn seed_102_no_longer_reaches_a_lost_state_refusal() {
     let lost_state = |report: &raft::Report| -> Vec<(u64, ananke_env::Instant)> {
         report
             .records
@@ -2890,8 +2886,9 @@ fn seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss(
 /// simply has no laundered store to expose.
 ///
 /// The test asserts that absence with its reason, so the day an open drops a table again
-/// it says so and the pin can assert what each server does with it. The mechanism itself
-/// is pinned on seed 102 above, the bug's half, and on seed 687, the fix's.
+/// it says so and the pin can assert what each server does with it. Seed 102 also checks
+/// for the absence of a lost-state refusal. On seed 687 the correct server quiesces the
+/// damaged engine.
 ///
 /// Its companion for non-vacuity is the refusal matcher, which is asserted non-empty on
 /// both runs here: what is absent is the lost-state refusal, not every refusal, so a
