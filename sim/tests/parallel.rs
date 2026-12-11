@@ -149,6 +149,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("split's follower cut from the start", |seed| {
         split::run_cut_from_the_start(seed).jsonl()
     });
+    // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
+    same_inside_the_driver("split's late copy", |seed| {
+        split::run_late_copy(seed, range).jsonl()
+    });
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
