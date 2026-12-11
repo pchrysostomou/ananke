@@ -1270,6 +1270,8 @@ mod tests {
         Asked(RangeId),
         /// The host asked for a range to be held across its live install.
         Held(RangeId),
+        /// The host abandoned the install and released the original replica.
+        Abandoned(RangeId),
         /// The host handed back the replica a switch built.
         Restored(RangeId),
     }
@@ -1282,6 +1284,7 @@ mod tests {
         Step,
         Hold,
         Restore,
+        Abandon,
     }
 
     /// The term the replica a switch builds carries, so a check can tell it from the
@@ -1398,7 +1401,7 @@ mod tests {
         }
 
         fn local_releases(&self, mine: &Self::Local) -> bool {
-            matches!(mine.work, Work::Restore)
+            matches!(mine.work, Work::Restore | Work::Abandon)
         }
 
         fn local_core(&self, mine: &Self::Local, _core: &Raft) -> CoreWork {
@@ -1408,6 +1411,11 @@ mod tests {
                 Work::Hold => {
                     self.note(Note::Held(mine.range));
                     CoreWork::Hold
+                }
+                // PROPOSED(D-134): the server returns Release for SnapAnswer::Abandoned.
+                Work::Abandon => {
+                    self.note(Note::Abandoned(mine.range));
+                    CoreWork::Release
                 }
                 Work::Restore => {
                     self.note(Note::Restored(mine.range));
@@ -1600,6 +1608,16 @@ mod tests {
             commit: 0,
             sent: 0,
         }
+    }
+
+    /// An AppendEntries that commits the entry it carries. The follower requests
+    /// a persist and an apply in the same step.
+    fn committing(index: Index) -> Received {
+        let mut message = append(index, 1);
+        if let Message::AppendEntries { commit, .. } = &mut message {
+            *commit = index;
+        }
+        arrival(R1, message)
     }
 
     fn arrival(range: RangeId, message: Message) -> Received {
@@ -2120,6 +2138,64 @@ mod tests {
             one_buggy.terms.get(&R1),
             "with one range the two runs left different replicas running"
         );
+    }
+
+    /// The first held append needs entry 1 on the old replica. The second needs
+    /// entry 2 from the first, so reversing their order loses the last append.
+    // PROPOSED(D-134): release the install hold when the switch was abandoned.
+    #[test]
+    fn an_abandoned_install_replays_its_inbox_messages_once_in_arrival_order() {
+        let hold = Mine {
+            range: R1,
+            n: 0,
+            work: Work::Hold,
+        };
+        let abandon = Mine {
+            work: Work::Abandon,
+            ..hold
+        };
+        let run = run_with(Setup {
+            cores: one_range,
+            arrivals: &[committing(1)],
+            feed: &[
+                (Duration::from_millis(3), committing(2)),
+                (Duration::from_millis(4), committing(3)),
+            ],
+            locals: &[
+                (Duration::from_millis(2), hold),
+                (Duration::from_millis(6), abandon),
+            ],
+            duration: Duration::from_millis(12),
+            ..Setup::new(NodeVariants::correct(), &[(R1, Duration::from_millis(1))])
+        });
+
+        assert_eq!(run.fed, [true, true]);
+        assert_eq!(
+            run.held_bytes_seen, 128,
+            "both 64-byte appends were held together"
+        );
+        let steps: Vec<_> = run
+            .log
+            .into_iter()
+            .filter(|note| {
+                matches!(
+                    note,
+                    Note::Held(_) | Note::Abandoned(_) | Note::Applied(_, _)
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                Note::Applied(R1, Job::Entries(vec![1])),
+                Note::Held(R1),
+                Note::Abandoned(R1),
+                Note::Applied(R1, Job::Entries(vec![2])),
+                Note::Applied(R1, Job::Entries(vec![3])),
+            ]
+        );
+        // A duplicate append can be acknowledged without applying the entry again.
+        assert_eq!(run.sent, [(R1, "append-response"); 3]);
     }
 
     #[test]
@@ -2895,16 +2971,6 @@ mod tests {
     /// again at the first index. The same check catches both.
     #[test]
     fn the_applies_reach_the_task_after_their_persists_and_partition_the_log() {
-        /// An AppendEntries that commits what it carries: the follower appends and
-        /// pushes an `Apply` in the same step (core.rs:2514-2522).
-        fn committing(index: Index) -> Received {
-            let mut message = append(index, 1);
-            if let Message::AppendEntries { commit, .. } = &mut message {
-                *commit = index;
-            }
-            arrival(R1, message)
-        }
-
         let arrivals = [committing(1)];
         // Each append reaches a core whose previous persist has resolved, so each is
         // its own round and each names one more index.
