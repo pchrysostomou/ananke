@@ -29197,11 +29197,118 @@ Nothing. The test is a unit test of the crate's lib and runs no schedule, so it 
 
 ---
 
+## PROPOSED D-146 — Q23 at the apply, held by unit tests of `ServerApplier::split`: a split whose index lies under a joint configuration applies as nothing, and a replica that is not a voter of P at `s` writes no right half and removes the right span's keys and no others; no run of Stage C reaches either (S13)
+
+**The number.** Off 2615d06 (main after #267), whose footer reads D-146. S13's close-out reserves D-144 to D-148 for its PRs A to E in that order. This is PR-C, so it is **D-146**. D-144 (#261) and D-145 (#262) are in this tree. Main `734145a` (after #273) was merged in since; it appended D-152 before this entry, so the footer stays at D-153. Every code site carries `// PROPOSED(D-146)`. Only `crates/ananke-shard/src/server.rs`'s `mod tests` changes, so no trace, schedule or pinned hash moves.
+
+**What S13 asks.** #162's S13 lists, among its directed tests, "Q23 at proposal and at apply" and "the non-voter path". Q23 (SHARD.md:3164-3170) names two rules for a split's apply:
+- a split is refused "at apply while the configuration at or below the split index is joint";
+- "a replica that is not a voter of P at `s` creates no R and range-deletes the right span".
+
+§5 states both, at SHARD.md:668-672 ("the latest configuration entry at or below `s` plain"; "A split that fails any check applies as nothing") and at 685-693. Stage C's list carries both (SHARD.md:2524-2527). This entry covers the apply's half of Q23 and the non-voter's path. The proposal's half is D-145's.
+
+**What was there.** D-100 item 3 built both rules in `ServerApplier::split`. The refusal is at server.rs:2298-2299, before the choice between a voter and a non-voter at 2338. D-107 §1 made the non-voter's removal one engine step with its batch (2372-2395). Nothing ran the refusal: no test named `ConfigurationChanging`, and every unit test of the split used the plain configuration {1, 2, 3}. One test ran the non-voter's branch: D-114's `a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition` (server.rs:5161). Its store holds no user key, and it asserts the effect, the host's table and the table's one acquisition. Nothing read the engine after a non-voter's apply.
+
+### 1. What is built (`crates/ananke-shard/src/server.rs`, `mod tests`)
+
+- **`split_on(id, config)`.** It generalises D-138's `split_with_no_descriptor` (server.rs:5750-5838) on D-114's `split_case()`: P is range 4 over `[k0, k9)`, cut at `k5` into R, range 9, and range 5 lies beside P over `[k9, kz)`.
+  - Node `id`'s replica of P applies index 1, which writes P's descriptor and the user keys `k0` to `k8`, each with its own value (`split_on_keys`). Indices 2 to 8 are empty.
+  - Index 1 also writes two keys of range 5 on the node's one engine, where range 5's own applies would write them, each with its own value (`beside_keys`): `k9`, range 5's first key and P's end, and `ka` inside range 5. A removal of the right span that runs past P's end takes one or both.
+  - The `apply` task's state for P is `Applied { index: 8, term: 1, config }`, so `config` is the configuration at or below the split. The host's table starts as `case.before`.
+  - It runs the real `ServerApplier::split` of P at 9 under the simulator. It returns (`SplitOn`) the answer; P's and R's descriptors as the store holds them; every key under R's prefix, `KeyPrefix::group(9)`, with its value, found by a bounded engine seek, which is R's descriptor and its Raft state; each user key's value, P's and range 5's; the host's table and the store's applied index; the trace; how many `Local::RangeAdded` the apply queued; and the applied index and current term of R's store, where one was opened.
+- **`a_split_applied_under_a_joint_configuration_is_refused_and_writes_nothing`.** The configuration at or below the split is {1, 2, 3} joint with {1, 2, 4}. The test runs it on node 1, a voter of both of its halves, and on node 4, a voter of its new half only. Node 4 is not in the `voters` that the choice at server.rs:2338 reads, so without the refusal it would take the non-voter's branch; node 1 would take the voter's. On each node:
+  - the answer is `(Refused, Refused(ConfigurationChanging))`;
+  - P's stored descriptor is unchanged, and R has none;
+  - no key lies under R's prefix;
+  - the host's table is `case.before`;
+  - the store's applied index is 9, so the entry applied as nothing;
+  - each of `k0` to `k8` keeps its value, and so do range 5's `k9` and `ka`;
+  - neither `RangeSplit` nor `RangeCreated` is traced;
+  - no core is queued and no store of R is opened.
+
+  The pair is inside the test. On node 1, the same store under the plain configuration the joint one leads to, {1, 2, 4}, takes the split. R's voters are {1, 2, 4}, those of P's plain configuration at `s` (server.rs:2335). P's stored descriptor is `case.after`'s: `[k0, k5)` at the next generation with P's voters, {1, 2, 3} (server.rs:2317). Check 18 states both halves' voters (SHARD.md:1350-1353): P's value at `s` is `[x, k)` at g + 1 "with P's voters", and R's are "the voters of P's plain configuration in force at `s`". D-100 item 8 says the same (DECISIONS.md:18901-18905), and `invariants::SplitLineage` checks the left half against the voters of P's descriptor before `s` (crates/ananke-shard/src/invariants.rs:1915-1921). In the pair's store, P's descriptor names {1, 2, 3} under the configuration {1, 2, 4}. No correct run reaches that: voters change only by joint consensus (RAFT.md:171-172), and check 18 gives a descriptor the voters of the plain configuration that follows a joint one (SHARD.md:1357-1358). Only in such a store do the two halves' sources of voters differ, so the pair is what holds each half to its own (P14 below).
+- **`a_non_voters_split_writes_no_right_half_and_removes_only_the_right_spans_keys`.** Node 4 under the plain {1, 2, 3}:
+  - the answer is `(Took, Done)`, and the applied index is 9;
+  - P's stored descriptor is shrunk to `[k0, k5)` at the next generation;
+  - `k0` to `k4` keep their values, and `k5` to `k8` are gone;
+  - range 5's `k9`, at P's end, and `ka` keep their values, so the removal takes the right span's keys and no others;
+  - R has no descriptor and no key under its prefix;
+  - `RangeSplit` and P's shrunk `RangeDescriptor` are traced, with no `RangeCreated` and no `RaftReseeded` or `RaftRecovered` of range 9;
+  - no `RangeAdded` is queued and no store of R is opened;
+  - the host's table holds P shrunk and no R.
+- **`a_voters_split_keeps_the_right_spans_keys_and_writes_the_right_half`**, its twin. Node 1 under {1, 2, 3}:
+  - every key keeps its value, the right span's and range 5's included (Q2: no key moves);
+  - R's stored descriptor is `case.right`;
+  - the keys under R's prefix are R's descriptor and R's Raft state and nothing else. R's Raft state is SHARD.md §5's list (SHARD.md:677-682), as RAFT.md §3 lays out its keys (RAFT.md:676-682): the hard state, the applied index, the incarnation, the configuration and the snapshot record, with no quarantine flag, since P's replica has none. The test names these keys itself, from `KeyPrefix::key` and the purposes, since `KeyPrefix`'s methods for them are `pub(crate)` in `ananke-raft`;
+  - each of those keys holds what `split_state_into` writes from P's configuration at `s`, the index 9 and the incarnation that `RangeCreated` states, beside `case.right`'s encoding. That expected set comes from `split_state_into` itself, so it holds the apply's call and its arguments, not what `split_state_into` writes; the named keys hold that (P11 and P13 below);
+  - R's store is open at applied index 9 and current term 1, from its floor (9, 1);
+  - `RangeSplit` and `RangeCreated` are traced, one `RangeAdded` is queued, and the table holds both halves.
+
+### 2. The plants
+
+Each plant was applied alone to `ServerApplier::split`, or, for P11 and P13, to `split_state_into` (crates/ananke-raft/src/store.rs:1469-1495). The crate's lib tests were run in release at ANANKE_SEEDS=20. Then the plant was reverted, and the file compared with its copy from before the plant.
+
+| Plant | What fails, and its message |
+|---|---|
+| P1. The refusal at server.rs:2298-2299 deleted | The joint test, on node 1: "node 1: a split under a joint configuration is refused", the answer `Some((Took, Done))`. With the test run on node 4 alone, the same on node 4. |
+| P2. `let voter = true` at 2338 | The non-voter's test: "k0 to k4 keep their values and k5 to k8 are removed", all nine present. Also D-114's test, on the host's table. |
+| P3. The non-voter's branch writes its batch with `store.apply`, with no removal | The non-voter's test, the same message, all nine present. |
+| P4. The removal covers `parent.start..parent.end` | The non-voter's test, the same message, none present. |
+| P5. The non-voter's batch also writes R's descriptor | The non-voter's test: "no descriptor of R". |
+| P6. The non-voter's batch also carries `split_state_into` | The non-voter's test: "nothing of R's Raft state", with R's five keys and their values listed. |
+| P7. `RangeCreated` traced outside `if voter` (2427) | The non-voter's test: "RangeSplit, and no RangeCreated", the pair `(true, true)`. |
+| P8. The voter's branch range-deletes the right span | The voter's test: "no key moves or goes (Q2)", `k5` to `k8` gone. Also a test of D-132's and one of D-133's in `install.rs`. |
+| P9. The non-voter's removal ends at P's end followed by a zero byte, so it takes the key at P's end (server.rs:2389) | The non-voter's test: "range 5's k9 and ka keep their values", `k9` gone. |
+| P10. The non-voter's removal ends at range 5's end, `kz` | The non-voter's test, the same message, `k9` and `ka` gone. |
+| P11. `split_state_into` writes no configuration key and no incarnation key (store.rs:1493-1494) | The voter's test: "R's descriptor and its Raft state are RAFT.md §3's keys, and nothing else is under R's prefix", the configuration key missing. The incarnation key is there, the first incarnation that R's store writes at its open when it finds none (store.rs:882-893). |
+| P12. The voter's branch passes `split_state_into` an empty configuration | The voter's test: "each of R's keys holds R's state at the split, from P's configuration at s, the split's index and the incarnation RangeCreated states", the configuration key and the snapshot record differing. |
+| P13. `split_state_into` writes no configuration key (store.rs:1493) | The voter's test, P11's message, the configuration key missing. An expected set built from `split_state_into` alone would pass under it. |
+| P14. The left half takes the configuration's voters, `config.voters`, in place of P's descriptor's (server.rs:2317) | The joint test's pair: "P's descriptor is shrunk to [k0, k5) at the next generation and keeps P's voters, not the configuration's (check 18)", the left half's voters {1, 2, 4}. |
+
+Before this entry, P1 and P3 to P7 failed no test of the crate. P2 failed only D-114's test, on the host's table. P8 failed D-132's `a_split_applied_through_the_log_before_a_switch_leaves_the_right_halfs_keys` and D-133's `a_split_applied_inside_a_switch_of_its_range_waits_for_it_or_is_waited_for`, both in `install.rs`, which read the engine's switches beside a split's apply and see the voter's removal as a switch of its own: the first in what the switch replaced, the second in where the split lands among the switch's events. P9 to P14 fail no other test of the crate; `ananke-raft`'s own tests were not run under P11 and P13. D-107 §1's store test, `a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step` (crates/ananke-raft/tests/store.rs:839), runs `RaftStore::apply_removing` alone, so no plant here reaches it. The sweeps were not run under the plants.
+
+### 3. Why only a unit test reaches the refusal at the apply
+
+No correct schedule applies a split under a joint configuration:
+- The leader refuses a split at proposal while `Raft::changing()` holds (server.rs:1645-1650; crates/ananke-raft/src/core.rs:1214-1216). That covers a joint configuration, since `Raft::membership` is the latest configuration entry in the leader's log, committed or not.
+- The node steps the proposal in the step that checked it: `local_input`, then `Cores::messages` (crates/ananke-shard/src/node.rs:622-628). So nothing comes between the check and the `Split` appended at `s`.
+- Every replica that applies `s` holds the leader's log up to `s` (Log Matching). The `apply` task's configuration is the latest `Payload::Config` it applied (server.rs:3035-3037), or an install's, which lies at or below the install's index. So at `s` it is the plain configuration the leader read.
+
+So the refusal at server.rs:2298-2299 re-checks what the proposal has already refused. §5 asks for it because the leader's check is "for liveness only" (SHARD.md:623). Only a unit test, or an instrument that skips the check at proposal, can reach it, and no instrument is built (§5 below, item 1).
+
+Separately, no scenario of Stage C both changes a range's configuration and splits it. `Command::Change` is sent only by `sim/install.rs` and `sim/membership.rs`, and `Command::Split` only by `sim/raft.rs`, `sim/reseed.rs`, `sim/shard.rs` and `sim/split.rs`.
+
+### 4. The non-voter's path: Stage C's evidence, and what Stage D keeps
+
+No run of Stage C reaches the non-voter's branch. D-107 §1 says so (DECISIONS.md:21131), and D-140 finds no scenario of Stage C that drives splits with learners (DECISIONS.md:28581). Stage C's evidence for the path is therefore at unit level:
+- D-107's `a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step` (crates/ananke-raft/tests/store.rs:839): the store's one step across a crash;
+- D-107's `a_non_voters_split_that_waits_for_the_engine_leaves_an_entry_an_install_moved_past` (server.rs:4706): the wait for the engine;
+- D-114's `a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition` (server.rs:5161): the host's table;
+- this entry's non-voter's test and its voter's twin: what the apply writes and traces.
+
+Stage D keeps:
+- check 8's clause that a node that is not a voter of P at `s` traces no `RangeCreated` of R (SHARD.md:2543, 2680);
+- `SplitCreatesRightOnNonVoter`, §10's variant against that clause (SHARD.md:2750-2752), which today is only a name in `range_variant.rs:416`;
+- the sharded sweep's coverage of learners that apply `s` and range-delete the right span (SHARD.md:2703-2706), and the move onto a range just after its split that draws them (2682-2684);
+- #169, the cost of the non-voter's step;
+- D-140's question 6 (DECISIONS.md:28640), on how check 19's gap clause reads a non-voter's apply. It must be ruled before any run puts a non-voter's apply ahead of every voter's.
+
+### 5. For the owner (PROPOSED)
+
+1. **In Stage C, the refusal at the apply is held by this unit test alone.** The documents ask Stage C for the refusal (SHARD.md:2524-2527) and do not say how it is shown. Stage D's exit asks the sharded sweep to count "splits applied as `refused` because the configuration at or below `s` was joint" non-zero over CI's hundred (SHARD.md:2703-2706), and plans a draw for it (2685-2687). §3 shows that no correct run can make that count. An instrument outside §10's count that skips the check at proposal would let a run reach the refusal end to end; where such instruments sit is D-108's open question (DECISIONS.md:28540). **Recommended:** no instrument in Stage C. At Stage D, as a question before code, amend that coverage line and its draw to the refusal at proposal, with the refusal at the apply held by this test.
+
+### 6. Measured, and what it costs
+
+- The three tests are lib unit tests of `ananke-shard`, run in the `rest` job at every tier. They run no sweep, so they need no nightly row (D-064). Each runs one simulated node for one second of virtual time. From the built release binary, each took under the timer's resolution of 0.01 s, user and sys, at load averages of about 31 and, after the review's fixes, 6.5 from other builds on the machine; the harness reported 0.00 s for each. The crate's lib tests, 224 with these three, pass in release at ANANKE_SEEDS=20.
+- Nothing outside the tests changes. No trace, schedule, pinned hash or nightly row moves.
+
+---
+
 ## D-155 — Q23 at proposal asks "committed" (O1 = (a), decided under the owner's delegation): a leader refuses a split until the configuration in force is committed, `Raft::changing()` holding while the latest configuration entry lies past the commit index (S13)
 
 **Decided** — 2026-12-10, by Claude under the owner's delegation, on the board (#266, comment 7602855745). It answers O1, the question D-145 §4 put to the owner, with that section's option (a), and builds (a) as §4 describes it. D-145 is not edited and stays PROPOSED as a whole. This entry records its question's answer, as D-139 recorded the approvals of 2026-11-14.
 
-**The number.** Cut from main `734145a`, whose footer reads D-153. Three other numbers are reserved on the board and are not in this tree: D-153, Astra's, in flight in #284; D-154, Claude's, the premerge tier, on hold (comment 7604652079); and D-156, Astra's, for #283 (comment 7604906542). D-155 was reserved for this PR, S13's PR-J, on the board (comment 7603118245). The footer names D-156, the number after this entry. A merge that brings in another entry resolves the footer, which becomes D-157 where D-156 lands first. The board's decision said PR-J would mark D-145 Decided, as D-139 marked its rulings. DECISIONS.md is append-only, so this entry records the answer instead, and D-145 reads as written. Line numbers are this tree's.
+**The number.** Cut from main `734145a`, whose footer reads D-153. Main `7e24f5b` (after #270) was merged in since: it appended D-146 before this entry, and the footer stays at D-156. #270's lines in `server.rs` all land after every line this entry cites, so none moved. Three other numbers are reserved on the board and are not in this tree: D-153, Astra's, in flight in #284; D-154, Claude's, the premerge tier, on hold (comment 7604652079); and D-156, Astra's, for #283 (comment 7604906542). D-155 was reserved for this PR, S13's PR-J, on the board (comment 7603118245). The footer names D-156, the number after this entry. A merge that brings in another entry resolves the footer, which becomes D-157 where D-156 lands first. The board's decision said PR-J would mark D-145 Decided, as D-139 marked its rulings. DECISIONS.md is append-only, so this entry records the answer instead, and D-145 reads as written. Line numbers are this tree's.
 
 **The delegation, verbatim.** On 2026-12-10, in chat, the owner answered the five decisions then open, O1 among them: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided each on its merits and posted the decisions on the board. On O1: "(a). A split is refused at proposal until the configuration in force is committed, as SHARD.md §5 and `on_change` already say. Between C_new's append and its commit the group's membership is still in flux, and a split there gains nothing worth that risk." The choice is Claude's, under that delegation. The owner's own words are the delegation alone.
 
