@@ -72,12 +72,17 @@ jobs:
       - run: scripts/gate.sh
 
   shards:
+    # PROPOSED(D-156): keep room for the nightly. Run the simulation checks even
+    # if a short check fails, then let the required aggregate report that failure.
+    needs: [fmt, clippy, doc]
+    if: ${{ !cancelled() }}
     name: ${{ matrix.shard == 'rest' && 'Workspace tests and doctests' || format('Simulation tests {0}/6', matrix.shard) }} (100 seeds)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        shard: ['1', '2', '3', '4', '5', '6', 'rest']
+        shard: ['1', '4', '5', '6', '3', '2', 'rest']
     env:
       ANANKE_SEEDS: 100
       SHARD: ${{ matrix.shard }}

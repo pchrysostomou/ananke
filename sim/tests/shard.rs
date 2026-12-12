@@ -1525,8 +1525,15 @@ fn a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sh
 /// newer one (`shard::meta_resends_stored_of`), 993 of 1 000 seeds, the correct meta range storing
 /// none; the arm's reorder; and check 16 on every seed the arm reordered, since the first split's
 /// left half, applied over the second's records, lowers the generation meta names.
+///
+/// Those figures are D-135's tree's. Re-measured on main `7e24f5b` once the bound reads its
+/// lateness from the last fault's heal and not from the end of the driver's drain (#231;
+/// PROPOSED D-150), both readings on the same thousand runs: the bound on the same 27 of 1 000
+/// either way, 19 of them reordered, each failing first on a descriptor meta does not name where
+/// the run stops; check 16 on 357, the arm's reorder on 298 and the shape on 995.
 // D-113: §10, the shape at every tier.
 // PROPOSED(D-135): check 16 at every tier under `Fault::MetaReorder`.
+// PROPOSED(D-150): the bound re-measured with its lateness read from the last fault's heal.
 #[test]
 fn a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep() {
     let run = if seeds() >= 1000 {

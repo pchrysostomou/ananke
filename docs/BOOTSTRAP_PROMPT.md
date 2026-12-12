@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+- S13 PR-K (#269, PROPOSED D-151) covers the host's install hold on restoration, a
+  switch that finds no span, and abandonment. Two directed sharded traces cover a
+  superseded retry and an id grant still in flight at refusal. A simulated server
+  receives two datagrams during startup and retains a distinct receipt stamp for each.
+  D-151 records the isolated mutations that each test caught.
 - D-143 (2026-11-16), one scratch commit on `integ-final` off #259's pushed tip b635f4e: the owner's ruling
   after #259's 10k nightly failed seed 781 under `ReadCheckAtReceiptOnly` by D-092's check, a defect of
   the harness's asker and not of the system. `sim/shard.rs`'s `split_admin` reads no answer queued before

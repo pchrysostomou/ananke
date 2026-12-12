@@ -29501,4 +29501,500 @@ No schedule, no trace and no pinned hash: the test only reads runs. No bound or 
 
 ---
 
+## PROPOSED D-156 — Sixteen whole-test nightly shards and four concurrent CI jobs
+
+**Owner ruling, 2026-12-11.** Claude asked, “Αναθέτεις στην Astra να μοιράσει το nightly σε 16 παράλληλα κομμάτια (#283), με τα ίδια 10.000 seeds και τα ίδια τεστ;” The owner answered, “ana tha voithisi auto pou les me to xrono kai den tha xasoume kati aplos tha kanoume eksikonomisi xronou kanto”. The owner assigned the change to Astra on the condition that it saves time and preserves coverage. Every existing test, assertion, seed tier and release setting must be preserved. The hosted comparison will establish the wall-time change. [Verbatim ruling on #283](https://github.com/pchrysostomou/ananke/issues/283#issuecomment-7609619692)
+
+**Context.** D-064 put every simulation integration test in one of six shards. D-152 keeps the ten-thousand-seed nightly as a check on each head before merge. The slowest job on `83cde58` took 119m53s. Its workspace job took about three minutes. [Nightly](https://github.com/pchrysostomou/ananke/actions/runs/48640466280) The six table totals on that tree sum to 14,654.2 CPU seconds for 246 tests. [Issue #283](https://github.com/pchrysostomou/ananke/issues/283)
+
+The `scripts/nightly.sh` steps used 452, 507 and 566 runner-minutes in three completed runs, summing the six shards and the workspace job. At unchanged total work and perfect balance, sixteen slots would take 28, 32 and 35 minutes respectively before setup or queueing. Twelve slots would take 38, 42 and 47. Separate job startups and the longest whole test still affect elapsed time. [First run](https://github.com/pchrysostomou/ananke/actions/runs/48353677417) · [Second run](https://github.com/pchrysostomou/ananke/actions/runs/48613812702) · [Third run](https://github.com/pchrysostomou/ananke/actions/runs/48640466280)
+
+On those three runs, nightly shard 2 ran the correct-node Raft sweep and the apply-lag fault test together in the same test binary. Rust reported 34m31s, 40m20s and 54m10s for the pair. The existing weights put 678.8 CPU seconds on the first and 179.0 on the second. The preliminary 16-shard assignment puts them on separate runners. The earlier times cover both tests, so only the new hosted run can establish how long the heavier test takes with its new neighbours. [First job](https://github.com/pchrysostomou/ananke/actions/runs/48353677417/job/148480862956) · [Second job](https://github.com/pchrysostomou/ananke/actions/runs/48613812702/job/149393079838) · [Third job](https://github.com/pchrysostomou/ananke/actions/runs/48640466280/job/149488337541)
+
+**Proposed implementation.** Re-weigh each simulation test in release by running its binary with the exact test name. Use D-064's measurement environment, `ANANKE_SEEDS=1000` and `ANANKE_DEEP_SEEDS=100`, with `ANANKE_RELEASED_SEEDS` unset. Store user plus system CPU seconds. Assign the tests from heaviest to lightest to the lightest of sixteen shards, breaking ties by shard number. The hosted nightly still runs every test whole at 10,000 seeds and the deep sweep at 1,000. Its workspace job still runs everything outside the table.
+
+Preserve the six existing 100-seed CI assignments in a separate column of the same table. The table check validates each nightly and CI group and continues to compare every test with the compiled binaries. CI keeps its 20-seed gate, seven 100-seed groups, doctests and required aggregate check. This leaves CI's own proposed rebalancing to #282.
+
+The workspace job reads skip names from the fourth field. I tested the proposed five-column format against the 37 compiled workspace targets from `7e24f5b`, whose Rust sources are identical to #280’s. With the current four-column table, `rest` selects the expected 650 tests. Feeding the five-column preview to the existing reader selects all 896, because Bash gives the last variable the test name and the CI column together. Reading field four explicitly selects exactly 650 again. Dropping the skip for the correct-node Raft sweep made that sweep appear in both groups. The new table and its reader must land together. [Workspace selection controls](https://github.com/pchrysostomou/ananke/issues/283#issuecomment-7606432197)
+
+Cap the nightly matrix at sixteen simultaneous jobs and list the short workspace job first. CI can use four slots alongside it. Start its gate, formatting, lint and documentation jobs together. Once the latter three finish, run up to three 100-seed groups alongside the gate. A failed prerequisite still allows those groups to produce their test results, and makes the required aggregate fail. Cancellation stops the superseded run. The aggregate runs after all its prerequisites finish. These limits cover one CI run alongside one nightly. Other active PRs or main runs share the account's runner allowance.
+
+For a timing check, I replayed the seven 100-seed jobs across three slots in the fixed order 1, 4, 5, 6, 3, 2, rest. The replay starts those jobs after the slowest of the three short checks, overlaps them with the gate and includes the final aggregate job. The first two trials give 30m18s and 29m23s. On the next head, which was not used to choose the order, the replay gives 30m25s and the actual uncapped CI took 30m32s. Runner availability, job startup and cache state can change those times. [First CI](https://github.com/pchrysostomou/ananke/actions/runs/48643648342) · [Second CI](https://github.com/pchrysostomou/ananke/actions/runs/48649779404) · [CI on the next head](https://github.com/pchrysostomou/ananke/actions/runs/48677399938)
+
+**Before merge.** Check every assigned binary and case against the existing inventory at 20, 100 and 10,000 seeds, including the deep tier, the workspace cases and the doctests where they run. Verify that an omitted case or group fails the table or the aggregate. The exact head must also pass the full release premerge at 1,000 seeds with released sweeps at 100. Report the actual nightly and premerge times separately. The forty-minute nightly in #283 is a target until a complete hosted run measures it. On #270 the Linux premerge took 85m12s. The time until a head can merge includes whichever required check finishes last. [Premerge measurement](https://github.com/pchrysostomou/ananke/pull/270#issuecomment-7604036554)
+
+**First layout.** On main `aa4b7de` the table contains 249 simulation tests. The fifth field preserves each test’s 100-seed CI group. The nightly uses the first field and lists the workspace first among its 17 jobs, with at most 16 running at once. The six CI groups and the workspace jobs keep their test commands and seed settings. CI runs at most three of them alongside the 20-seed gate after the formatting, lint and documentation jobs finish. An unsuccessful short job still fails the required aggregate.
+
+The table checker compares its numbered groups with the workflow matrix, including one workspace job. It also checks that both group columns cover their full range and retains the compiled test-name, duplicate, workspace collision and CPU-total checks. The workspace reader takes its exact skip names from field four.
+
+The initial weights come from the previous table and give 921.1 to 921.2 CPU seconds per group on this parent. New measurements run on the 250-case inventory of #272 so the final table can be checked on the merged tree. Each measured test runs alone from its release binary. The existing and proposed full nightlies supply the test-by-test and elapsed-time comparison. [Measurement run](https://github.com/pchrysostomou/ananke/actions/runs/48712231367)
+
+**Measured assignment on E.** The timing branch was cut from `3a0ef35065516e80586ffb0aae8bfd64b8ac20ed` with the same Rust sources, toolchain and 250-row inventory. Four hosted runners each built the release integration binaries and ran each assigned case alone by exact name. Every case passed. The initial CPU costs ordered the four measurement batches. The final nightly assignment uses the measured child-process user plus system CPU time for each case, rounded upward to the next tenth with a minimum of 0.1 seconds. Build and queue time are outside those weights. [Four measurement jobs](https://github.com/pchrysostomou/ananke/actions/runs/48712231367)
+
+The row weights sum to 14893.8 CPU seconds. The sixteen groups range from 930.8 to 930.9 CPU seconds. The three heaviest individual cases were `node::every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms` (839.2 CPU s), `node::a_leader_that_trusts_the_clock_is_caught_on_the_node` (675.2 CPU s), `node::a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node` (641.5 CPU s). The six CI assignments equal E’s assignments, including its new `node` test. The workspace group keeps the other 650 cases. These are 1,000-seed CPU measurements. The full ten-thousand-seed run measures the nightly’s contribution to the merge wait.
+
+---
+
+## PROPOSED D-151 — Directed tests for Stage C mechanisms whose seed pins now record their absence (S13 PR-K)
+
+The Stage C integration changed the schedules on which several seed pins first saw their
+mechanisms. Issue #269 identifies four gaps. These tests exercise the existing host, report
+readings and network receiver on the integrated tree at `2615d06`.
+
+### The install hold (D-133 and D-134)
+
+`server::tests::each_install_answer_releases_the_held_work_on_the_right_replica` gives the
+Raft task a live core at snapshot index 28, a `Ready` for index 30, and a transfer request.
+It takes the decision from the host's `Finish` job and completes the install five simulated
+milliseconds later. The request is held until then. Each of the three completions answers
+the transfer once, to its asker with its original client and sequence number.
+The existing D-126 test uses the same setup through `install_host` and keeps its original checks.
+
+| Completion | What the test observes |
+|---|---|
+| `Switched` restores the replica | Both the task's and the store's applied index reach 30 while the switch still holds the range. The restored core has snapshot 30 and emits `RaftRecovered` at 30. |
+| `Switched` finds no span | The old core keeps snapshot 28, the range is released and one `RaftSnapshotReleased` carries the decision that took the hold. |
+| `Abandoned` | The old core keeps snapshot 28 and resumes. The same release event carries the hold's decision. |
+
+Deleting the host's `switched` left the range held after restoration. Moving it into the
+`Some` arm alone left the no-span case held. Moving it ahead of `installed` released the
+range before both indices were restated. Making `Abandoned` take an ordinary step left its
+core held. Stamping the release when it was traced gave a delay of zero where the test
+requires five milliseconds. Each change failed the directed test on its own. Dropping the
+install task's guard at the durable switch also failed D-133's existing install test in its
+`AfterTheNumbering` case at snapshot 30, where the split job must wait for `Switched`.
+
+### The sharded report (D-137 and D-113 §8)
+
+- Range 2 owns `k05` when its asker starts. Before the answer, a split at `k04` narrows
+  range 2's descriptor. `Report::split_fate` dates `outside` at that descriptor on the
+  admin's clock, and finds no apply of a split at `k05`. Requiring the new end to equal
+  the asker's key lost the observation and failed the test. After the answer, a second
+  descriptor narrows the range to `k03`. The first descriptor still dates the exclusion. Keeping
+  the last descriptor made the test read 1.16180582 s on the admin's clock where it
+  requires 1.06182772 s.
+- Range 0 grants a block to restarted node 2. Its answer is in flight when the split
+  asker records the refusal. The trace then delivers the grant, the retry splits at
+  `k04`, and D-092 checks that asker. `Report::no_range_ids` counts the grant since
+  restart and zero ids taken at refusal. Making it ignore the grant failed the test.
+  The test compares the delivery of this grant to node 2 with the refusal and the
+  split on the admin's clock. Moving the delivery from 1250 ms to 1100 ms put it
+  before the refusal at 1150 ms. The report's grant count and D-092 still passed
+  alone. The delivery check failed there and also when the split moved to 1200 ms,
+  before delivery.
+  The times in this fixture are separated by more than the clock skew. On the correct
+  system's seed 781 a grant and a refusal fall close enough that the report reverses
+  their order by comparing the admin's clock with global trace time. Issue #275 gives
+  both readings from that run.
+
+### The receipt stamp (D-118)
+
+Two datagrams raise the same range's term to 101 and 102. Both arrive through the server's
+socket during startup. Each term event carries its own datagram's delivery time, earlier
+than the decision that drained it. Hoisting the receiver's stamp outside the loop made
+term 101 report zero instead of its delivery at 3.00056 ms.
+
+The test also compares the later delivery with the receiving range's first
+`RaftRecovered`. Extending the sender's second sleep from 2 ms to 37 ms moved its
+delivery to 40.00056 ms. The range had recovered at 40 ms and took that step at 42 ms.
+Both receipt stamps were still correct. The recovery check rejects this schedule.
+
+The four additions are crate unit tests. The sharded reports use seed 0's clock and
+replace its event history for the directed cases. The host and network tests use seed 7.
+
+### Checks on the existing tests
+
+The existing D-112 and D-102 tests and the D-111 pair sweep passed their clean runs.
+
+- **D-112, seeds 1817 and 248.** Suppressing the install's term as a source made the
+  first directed test report that server 1 raised its term from 0 to 5 during its
+  isolation. Pairing chunks up to the creation's trace time let a chunk delivered after
+  the switch decision win. The second test then found term 6 where it requires 5.
+- **D-102, seed 2809.** Removing the pending write's allowance for its client's 60 ms
+  wait made the existing test report that no write to `k1` completed. That write was
+  only 20 ms old when the simulation ended.
+- **D-111, pair comparison.** The pair sweep's comparison passed on seeds 0–19. As a check on
+  the comparison, a temporary probe added one uncompleted write at the last heal to
+  the pair's observed history on uniform runs whose liveness check had passed. The
+  individual halves kept their original histories. The liveness check reported the
+  pending key, and the sweep rejected the unexplained differences on seeds 0, 9, 13
+  and 17. Neither run of those seeds refused a store, and the stream half's leader
+  never reset a follower's progress past its placeholder. The sweep excuses differences
+  once such a reset occurs. The probe therefore exercises only the comparison before
+  that exception. Seed 57's historical reset remains recorded in D-111.
+
+---
+
+## D-153 — start the real echo test's observation window after all three nodes have exchanged traffic
+
+**Decided** — 2026-12-10, by Claude under the owner's delegation. The three-process test may opt into a startup barrier in the real echo CLI (SPEC §9.3). [Ruling on #266](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+
+On `734145a`, delaying the first journal open by 3.2 seconds exhausted one node's two-second timer before it sent a ping. In a separate run with ordinary files, a process launched 3.2 seconds late sent 94 pings after its two peers had exited. The simultaneous-start control passed on all three nodes. [Commands and results on #257](https://github.com/pchrysostomou/ananke/issues/257#issuecomment-7602287408)
+
+The fixture gives its three `ananke-server echo` processes the same fresh directory through `--startup-dir`. Each creates its address marker after receiving a matching pong and, when journalling, writing a record. It keeps serving until every configured peer has also published its marker. Then it runs its full two-second observation window and emits the usual protocol and journal reports. A 30-second startup timeout reports the missing markers and exits with failure even if the local node exchanged traffic. The fixture reaps the children before releasing their temporary directory.
+
+The integration test starts two peers and waits until both have published their markers. It holds the third back for more than the early pair's two-second window, then starts it and checks that every node reports a positive pong count, positive journal writes, zero unknown pongs, zero garbage and zero journal corruption. The barrier lives in the real command's runner. Running echo without `--startup-dir` uses its existing duration semantics.
+
+With the startup directory configured, the process prints `startup pongs=N` when the barrier releases. The fixture checks that this count is positive and that the final count is greater. It also checks that every child stays alive until at least two seconds after the late peer’s launch. That lower bound uses the parent’s clock. Each child times its own observation from release. A separate self-peering process test exercises ordinary startup, serves for its configured second, reports a clean journal and exits. The invalid-directory test checks that a stale marker or a missing startup directory exits with status 1 and that the report names the path that failed.
+
+---
+
+## D-155 — Q23 at proposal asks "committed" (O1 = (a), decided under the owner's delegation): a leader refuses a split until the configuration in force is committed, `Raft::changing()` holding while the latest configuration entry lies past the commit index (S13)
+
+**Decided** — 2026-12-10, by Claude under the owner's delegation, on the board (#266, comment 7602855745). It answers O1, the question D-145 §4 put to the owner, with that section's option (a), and builds (a) as §4 describes it. D-145 is not edited and stays PROPOSED as a whole. This entry records its question's answer, as D-139 recorded the approvals of 2026-11-14.
+
+**The number.** Cut from main `734145a`, whose footer reads D-153. Main `7e24f5b` (after #270) was merged in since: it appended D-146 before this entry. #270's lines in `server.rs` all land after every line this entry cites, so none moved. Main `aa4b7de` (after #280 and #271) was merged in after that: it appended D-152 and D-147 before this entry and changed no file this entry cites but DECISIONS.md. Three other numbers are reserved on the board and are not in this tree: D-153, Astra's, in flight in #284; D-154, Claude's, the premerge tier, on hold (comment 7604652079); and D-156, Astra's, for #283 (comment 7604906542). D-155 was reserved for this PR, S13's PR-J, on the board (comment 7603118245). The footer names D-157, the first number the board has not reserved, as the merge of `aa4b7de` recomputed it (Astra's review of `740954d`, point 2). The board's decision said PR-J would mark D-145 Decided, as D-139 marked its rulings. DECISIONS.md is append-only, so this entry records the answer instead, and D-145 reads as written. Line numbers are this tree's.
+
+**The delegation, verbatim.** On 2026-12-10, in chat, the owner answered the five decisions then open, O1 among them: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided each on its merits and posted the decisions on the board. On O1: "(a). A split is refused at proposal until the configuration in force is committed, as SHARD.md §5 and `on_change` already say. Between C_new's append and its commit the group's membership is still in flux, and a split there gains nothing worth that risk." The choice is Claude's, under that delegation. The owner's own words are the delegation alone.
+
+**What it answers.** §5 has the leader check "the configuration in force plain and committed, and no change in flight, catch-up included" (SHARD.md:624-625). `Raft::changing()` read the catch-up and the joint configuration, and not whether a plain configuration in force was committed. Once the joint entry commits, `after_commit` appends `C_new`, which is plain. Until `C_new` committed, `changing()` was false and a split was accepted, while `on_change` refused a change in the same state (D-145 §4). Option (a) refuses until the configuration in force is committed. Option (b) would have had the owner drop "and committed" from §5.
+
+**Why (a).**
+- The proposal now asks what §5 says, and what `on_change` already asks in the same state (`core.rs:2341`).
+- Q23 gives its strict rules this reason: "every descriptor stays a plain committed voter set, which can be loosened later but not easily tightened" (SHARD.md:3169-3170). (b) loosens the text to fit the code. (a) keeps the strict reading, which can still be loosened later.
+- The cost is liveness only. A split asked while the configuration in force is uncommitted is refused `ConfigurationChanging`, and its asker retries, as one asked while the joint entry is uncommitted always was. On a leader with followers the wait is the round trip `C_new` takes to commit, or a newly elected leader's first commit in its term. A leader of one is the exception: it commits its term's no-op only when something is proposed, so when its log holds a configuration entry past its commit index, its splits are refused until a write arrives (§2). Safety held either way (D-145 §4).
+
+### 1. What is built
+
+- **`Raft::changing()`** (`crates/ananke-raft/src/core.rs:1209-1224`) adds a third clause, `|| self.membership_index > self.commit`. A change is now also under way while the latest configuration entry in the log lies past this server's commit index, as `C_new` does from its append until it commits. The doc says so, and says that §5 asks it and that `on_change` refuses a change in the same state. A `// D-155` line sits beside D-100's marker.
+- **The Split arm of `ServerHost::local_input`** (`crates/ananke-shard/src/server.rs:1609-1652`) is unchanged in code. The comment over it lists the third state. Its `// PROPOSED(D-145)` line said that §5's "plain and committed" is not asked there; it is now a `// D-155` line saying that it is asked, through `changing()`. The comment beside the check names the third state, and says the right half inherits a plain committed configuration.
+- **The tests** (§3): a new core test, and cases (d) to (g) in D-145's test. Nothing else changes.
+
+Seven sites carry `// D-155`: `changing()`, the Split arm's comment, the new core test, and cases (d), (e), (f) and (g) of D-145's test, the last four each on a line of its own above the case's comment. The other lines changed are the comments and docs beside them (the comment beside the check, D-145's test's doc, `membership.rs`'s module doc, and the docs of `before_the_change` and `grown_to_joint`) and two test refactors: `before_the_change` split out of `grown_to_joint`, which changes no assertion, and (c)'s election moved into the closures `elect` and `elected`, which (d) to (g) share and whose check of the election also reads the term. Nothing here is PROPOSED: the choice is made, and the build is §4 (a) as D-145 wrote it. No site carries `// PROPOSED(D-155)`. D-145's test keeps its `// PROPOSED(D-145)` (`server.rs:5537`), since D-145 stays PROPOSED.
+
+### 2. The callers
+
+`changing()` has one caller in `crates/` and `sim/`: the Split arm (`server.rs:1646`). `on_change` does not call it. It reads the same state itself (`core.rs:2341`), and is unchanged. The only other uses are the assertions of D-145's test and of the new core test (§3).
+
+The Split arm now refuses in one more state: the leader's latest configuration entry lies past its commit index, with no catch-up and no joint configuration. That is `C_new` appended and uncommitted, whether or not entries follow it. It is also a configuration entry of an earlier term that a newly elected leader has not yet seen committed: its commit index reaches that entry at its first commit in its own term, when its no-op commits.
+- With followers, that commit is one round trip away.
+- A leader of one commits its no-op only when something is proposed. `become_leader` does not call `maybe_commit` (`core.rs:1927-1981`). `maybe_commit` runs only on a proposal, on a change's own entries, at an install's end and on an acknowledgement (`core.rs:2304`, `2431`, `2507`, `2192`, `3123`), and a leader of one has no follower to acknowledge.
+- So a leader of one whose log holds a configuration entry past its commit index refuses every split until a write is proposed, however long it leads, and the refusal steps nothing into the core. A single-voter range restarted with `C_new` in its log tail, before a snapshot covers it, is one. Before this entry `changing()` was false there, and the split's own proposal committed the no-op.
+- The wait itself is older than this entry: in that state `on_change` already refused a change, and a read already waited for the no-op's commit (`lease_holds` and `serve_reads`, `core.rs:1325`, `1472`).
+
+No run reaches that state with a split asked:
+- A configuration entry enters a log only through a `Change`. `append_joint` and `after_commit` append the only ones (`core.rs:2416`, `2486`), and a follower stores what a leader sent.
+- A restored core's `membership_index` is its log's latest configuration entry, or the snapshot's index, and its commit index starts at the snapshot's index (`restore_compacted`, `core.rs:994`). Only a configuration entry in the log past the snapshot puts it past the commit index.
+- No scenario both changes a range's configuration and splits it. `sim/install.rs` and `sim/membership.rs` send `Command::Change` and no split. `sim/raft.rs`, `sim/reseed.rs`, `sim/shard.rs` and `sim/split.rs` send `Command::Split` and no change.
+
+So in every run that asks a split, `membership_index` is 0 or a snapshot's index, never past the commit index, and the Split arm decides as before. D-145's assertions on (a) to (c) read as before. (c)'s joint entry is uncommitted, so its state now holds by two clauses; (e) holds the joint clause alone (§3, §4).
+
+### 3. The tests
+
+**`a_change_is_under_way_from_its_acceptance_until_its_c_new_commits`** (`crates/ananke-raft/tests/membership.rs:514-622`). The group is {1, 2, 3}, with servers 4 and 5 waiting outside; leader 1 is elected and one command is committed. The test follows one change to {1, 2, 3, 4, 5}, and then a command. At each state it reads `changing()` on the leader, beside the configuration in force, that configuration's index, the commit index and the last index:
+1. Plain and committed: `{1, 2, 3}` at 0, commit 2, last 2. Not changing.
+2. `Input::Change` accepted. The learners catch up and nothing is appended: the same four values. Changing.
+3. The learners caught up over their links (`settle_where(|from, to, m| learner_link(from, to) && !carries_config(m))`): the joint entry in force at 3, commit 2, last 3. Changing.
+4. What was in flight delivered once (`deliver_where(&|_, _, _| true)`), then everything but a configuration entry (`settle_where(|_, _, m| !carries_config(m))`): the joint entry committed, and `C_new`, plain `{1, 2, 3, 4, 5}`, appended at 4 and held back in flight. At 4, commit 3, last 4. Changing.
+5. `settle()`: `C_new` committed. At 4, commit 4, last 4. Not changing.
+6. A command proposed, and its AppendEntries held back in flight: at 4, commit 4, last 5. Not changing. A last `settle()` commits it at 5.
+
+It ends with `invariants::all` and `commit_majority` over the trace. States 4 to 6 answer Astra's control for PR-J (#266, comment 7603259604). As (membership index, commit, last index), it asks that `(3, 2, 3)` refuse and that `(3, 3, 3)` and `(3, 3, 4)` not: the last two catch a `>=` at the commit boundary and a check against the last index that refuses unrelated writes in flight. Here the three are `(4, 3, 4)`, `(4, 4, 4)` and `(4, 4, 5)`. The group is built as `grown_to_joint` builds it. The first two states come before `grown_to_joint` returns, so its first half is now a helper of its own, `before_the_change`, which `grown_to_joint` calls (`membership.rs:186-229`). `grown_to_joint` builds what it built, and the file's nine other tests pass unchanged. The module doc names the property.
+
+**D-145's test** (`crates/ananke-shard/src/server.rs:5521-5963`, `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`) gains cases (d) to (g). Each split refused there is answered `Refused(ConfigurationChanging)` at once and takes no id, and `changing()` holds after it. The block has 9 ids left through (d) to (f), and 8 in (g), after (f)'s split took 11.
+- **(d)** (`server.rs:5770-5822`). A leader of `{1, 2, 3}` steps `Change([1, 2])`. That change only removes, so the joint entry is appended at once, at 2, after the no-op at 1. Server 2's acknowledgement is delivered by hand: `AppendEntriesResponse { term: 1, success: true, prev_index: 1, match_index: 2 }`, with every other field 0 or false. That is what server 2's core sends for the joint entry's AppendEntries once it holds the no-op (`on_append_entries`, `core.rs:2872`). The joint entry commits, and `after_commit` appends `C_new`, `{1, 2}`, at 3: in force at 3, commit 2, last 3. The split is refused. Then an ordinary write, an encoded `Put`, is proposed and appended at 4, so `C_new` is no longer the last entry: at 3, commit 2, last 4. The split is refused again.
+- **(e)** (`server.rs:5824-5865`). A server restored from a snapshot at 2, of term 1, whose record carries the joint configuration `{1, 2}` to `{1}` (`Raft::restore_compacted`), starts with its commit index at 2 and is elected in term 2. The joint configuration is in force and committed at 2, under its no-op at 3. `after_commit` appends `C_new` only at the leader's first commit in term 2. No server catches up, and nothing in force lies past the commit index, so the joint clause alone holds. The split is refused.
+- **(f)** (`server.rs:5867-5924`). A server restored at term 1 with a log of the no-op at 1 and `C_new`, `{1, 2}`, at 2, both of term 1 (`Raft::restore`), starts with its commit index at 0. It is elected in term 2 and appends its no-op at 3. `C_new` is in force at 2, uncommitted as this leader knows it, and is neither its last entry nor of its term. The split is refused. Then server 2's acknowledgement of the no-op, `AppendEntriesResponse { term: 2, prev_index: 2, match_index: 3 }` and the rest as in (d), commits through 3. The split asked again takes the next id, 11, and is proposed with 8 ids left, and `changing()` no longer holds.
+- **(g)** (`server.rs:5926-5962`), added after Astra's review of `740954d` (#286, comment 7606907939). Every leader in (d) to (f) is in its own `C_new`; (g)'s is not. A leader of `{1, 2, 3}` steps `Change([2])`, which removes itself and server 3. That change only removes, so the joint entry is appended at once, at 2, after the no-op at 1. Server 2's acknowledgement, the same as in (d), puts the joint entry on a majority of `{1, 2, 3}` and of `{2}`, so it commits, and `after_commit` appends `C_new`, `{2}`, at 3. The leader does not count itself for `C_new` (`maybe_commit`, `core.rs:3158`), so `C_new` stays uncommitted: in force at 3, commit 2, last 3. Server 1 still leads, as the case asserts: `after_commit` steps a leader outside `C_new` down only once `C_new` commits (`core.rs:2508-2509`). The split is refused, with the 8 ids (f) left.
+
+The elections of (c) to (g) go through one closure, `elect` (`server.rs:5689-5716`), which campaigns and delivers server 2's pre-vote and vote for the term after the core's. `elected` (`5717-5725`) elects a fresh leader of two or three in term 1, and `ack` (`5726-5745`) delivers server 2's acknowledgement. (c) asserts what it asserted, and its election's check now reads the term too. The test's doc names the states.
+
+### 4. Plants
+
+Each plant changes `changing()` alone, on this tree. Under each, `membership.rs` and all of `ananke-shard`'s lib were run in debug, through `heavy.sh`. Then `core.rs` was restored from a copy: `cmp` found it identical, and the whole `git diff` and `git status` were identical to before. Under every plant, every other test of `membership.rs` and of the lib passes. P1 to P8 were run before (g) was added, and P9 after. Adding (g) moved no line above it, and (g) comes after every assertion that P1 to P4 and P6 to P8 fail, so their messages stand. P5's clause holds in (g)'s state, `(3, 2, 3)`, so (g) is refused under P5 as well.
+
+| Plant | The core test | D-145's test |
+|---|---|---|
+| P1. The third clause taken out | Fails at state 4 | Fails at (d)'s first split |
+| P2. The joint clause, `self.membership.new_voters.is_some()`, taken out | Passes | Fails at (e) |
+| P3. `>=` for `>` in the third clause | Fails at state 5 | Fails at (a) |
+| P4. The third clause as `self.last_index() > self.commit`, any uncommitted entry | Fails at state 6 | Fails at (a) |
+| P5. The third clause as `self.membership_index > 0 && self.commit < self.last_index()` | Fails at state 6 | Passes |
+| P6. The third clause as `self.membership_index > self.commit && self.membership_index == self.last_index()` | Passes | Fails at (d)'s second split |
+| P7. The third clause as `self.membership_index > self.commit && self.term_at(self.membership_index) == Some(self.term)` | Passes | Fails at (f)'s first split |
+| P8. The third clause as `self.membership_index > self.applied` | Fails at state 5 | Fails at (f)'s second split |
+| P9. The third clause as `self.membership_index > self.commit && self.membership.is_voter(self.id)`, only on a leader that is a voter of the configuration in force | Passes | Fails at (g) |
+
+The messages. Where a split was proposed that should have been refused, the host handed the core the encoded `Split { key: k5, right: 11 }`, printed `Propose(b"\t\x02\0\0\0k5\x0b\0\0\0\0\0\0\0")`, answered nothing, and left 8 ids where the refusal with 9 left was asserted. P8's (f) is the reverse. P9's (g) follows (f)'s split, which took 11: there the host handed the core `Split { key: k5, right: 12 }`, printed `Propose(b"\t\x02\0\0\0k5\x0c\0\0\0\0\0\0\0")`, and left 7 ids where the refusal with 8 left was asserted.
+- The core test, under P1:
+
+  ```
+  panicked at crates/ananke-raft/tests/membership.rs:589:5:
+  C_new appended and uncommitted: the change is still under way
+  ```
+
+- The core test, under P3 and P8: `panicked at crates/ananke-raft/tests/membership.rs:601:5:` "plain and committed again: no change under way".
+- The core test, under P4 and P5: `panicked at crates/ananke-raft/tests/membership.rs:614:5:` "a command in flight after C_new committed: no change under way".
+- D-145's test, under P1:
+
+  ```
+  panicked at crates/ananke-shard/src/server.rs:5797:9:
+  assertion `left == right` failed: a split asked while C_new is appended and uncommitted is refused at once, and takes no id
+    left: (Some(Propose(b"\t\x02\0\0\0k5\x0b\0\0\0\0\0\0\0")), None, 8)
+   right: (None, Some(RangedResponse { range: RangeId(2), response: Response { client: 1, seq: 4, reply: Outcome(Refused(ConfigurationChanging)) } }), 9)
+  ```
+
+- D-145's test, under P2: `panicked at crates/ananke-shard/src/server.rs:5859:9:` "a split asked while a committed joint configuration is in force is refused at once, and takes no id", the same `left`, and `right` refused for seq 6.
+- D-145's test, under P3 and P4: `panicked at crates/ananke-shard/src/server.rs:5661:9:` "assertion failed: !core.changing()", (a)'s precondition. D-145's leader of one has its no-op appended at 1 and uncommitted, `(0, 0, 1)`.
+- D-145's test, under P6: `panicked at crates/ananke-shard/src/server.rs:5816:9:` "a split asked while C_new is uncommitted under a later write is refused at once, and takes no id", the same `left`, and `right` refused for seq 5.
+- D-145's test, under P7: `panicked at crates/ananke-shard/src/server.rs:5906:9:` "a split asked of a newly elected leader that has not seen an earlier term's C_new commit is refused at once, and takes no id", the same `left`, and `right` refused for seq 7.
+- D-145's test, under P8: `panicked at crates/ananke-shard/src/server.rs:5919:9:` "once C_new is committed the split takes the next id and is proposed", with `left` the refusal for seq 8 and 9 ids left, and `right` the proposal with 8 left.
+- D-145's test, under P9:
+
+  ```
+  panicked at crates/ananke-shard/src/server.rs:5956:9:
+  assertion `left == right` failed: a split asked of a leader that C_new removes, while C_new is uncommitted, is refused at once, and takes no id
+    left: (Some(Propose(b"\t\x02\0\0\0k5\x0c\0\0\0\0\0\0\0")), None, 7)
+   right: (None, Some(RangedResponse { range: RangeId(2), response: Response { client: 1, seq: 9, reply: Outcome(Refused(ConfigurationChanging)) } }), 8)
+  ```
+
+P1 is the plant S13's plan names: each test fails where the third clause first counts. P2, P5, P6, P7 and P9 each fail one assertion only, the state added for it: (e), state 6, (d)'s second split, (f)'s first split and (g). P3 and P4 are the two that Astra's control names (§3). Before state 6, P4 failed only (a), where D-145's leader of one reads `(0, 0, 1)` with its no-op uncommitted, and P5, the same check confined to a configuration in force at a nonzero index, failed nothing.
+
+P9 is the plant Astra's review of `740954d` names (#286, comment 7606907939). It counts the third clause only on a leader that is a voter of the configuration in force. The core test and D-145's cases (a) to (f) pass under it, as the review found of both tests as then published, since every leader there is a voter of the configuration in force. (g)'s leader is not, so under P9 it takes an id and proposes the split in the interval before it steps down. The review's own version of the case took id 11 and left 8; (g) follows (f)'s split, so it takes 12 and leaves 7.
+
+D-145's plant table stays true as written. Each of its plants fails at (b) or (c), before (d) is reached. Its first plant deletes the Split arm's branch, and its other two replace the whole body of `changing()`, so the third clause is in none of them.
+
+### 5. What moves
+
+Nothing. In every run that asks a split, `changing()` decides as before (§2). On the tree as cut from `734145a`, in debug at the gate's 20 seeds (`ANANKE_SEEDS` unset), through `heavy.sh`, these pass:
+- every test of `ananke-raft`: 138 tests in its lib and nine test files, and 2 doctests;
+- `ananke-shard`'s lib: 222 tests, D-145's among them;
+- `cargo fmt --all -- --check`, and `cargo clippy -p ananke-raft -p ananke-shard --all-targets --all-features -- -D warnings`.
+
+With `server.rs` as `git merge-file` merges it with main `7e24f5b`, which adds #270's three tests after every line this entry cites and conflicts nowhere, `ananke-shard`'s lib passes its 225 tests and `cargo clippy -p ananke-shard` with the same flags is clean. The worktree's `server.rs` was put back after that run and compared.
+
+With (g) added, in debug through `heavy.sh`: D-145's test, `membership.rs`'s 10 tests and `ananke-shard`'s lib, 225 tests, pass, and `cargo fmt --all -- --check` and `cargo clippy -p ananke-shard --all-targets --all-features -- -D warnings` are clean.
+
+On this `core.rs`, byte for byte, and the first build of the two tests, these passed as well:
+- the pins of `sim/tests/raft.rs`, `node.rs` and `shard.rs`, selected by name (`seed_`, `seeds_`, `pinned`, `golden`) with the `every_seed_passes` sweeps skipped: 22, 22 and 25 tests. Among them are seed 42's body hash (`the_seed_42_trace_is_written_for_the_studio`, `SEED_42_BODY_HASH`, `63099038ab531265`), `same_seed_gives_byte_identical_trace`, and the node's two replay tests;
+- all 8 tests of `sim/tests/split.rs`.
+
+Since then only `membership.rs`, the `mod tests` of `server.rs` and this entry have changed, and the simulator builds none of them. No trace, schedule, pinned hash, pinned seed, bound or nightly row moves, and no assertion is widened, so no pin is re-audited (SHARD.md:2102-2105). Both tests sit outside `sim/tests` and run in the nightly's `rest` job, so they need no row (D-064). No name in `scripts/nightly-shards.txt` is part of either test's name, so the `rest` job's `--skip` passes over both. This PR's gate is CI on its exact head (D-152).
+
+### 6. What it leaves
+
+- **A leader of one commits its no-op only when something is proposed** (§2). Under this entry, such a leader whose log holds a configuration entry past its commit index refuses every split until a write arrives. Its reads and changes already waited for the same commit. Calling `maybe_commit` at the end of `become_leader` would commit a leader of one's no-op at once. That moves the trace of every single-voter group, so it is a change of its own, named here for an issue and not built. No run reaches the state today (§2).
+- **Q23's own line** names only the catch-up: "a split refused at proposal while a change is catching up" (SHARD.md:3164-3165). The code now asks what §5 asks, which is more. D-145 §4 noted the same gap. The line is not edited here.
+
+---
+
+## PROPOSED D-150 — The meta convergence bound reads lateness from the last fault's heal, `Report::last_fault_healed`, not from the liveness window's start after the driver's drain, so its lateness arm trips on any naming over the bound; a directed case trips it (#231; S13)
+
+**The number.** Cut from main `7e24f5b` (after #270), whose footer reads D-153. D-144 to D-151 are S13's (#266, comment 7525902656). D-150 was named for PR-I when PR-I was announced (comment 7526173150). D-144 to D-147 and D-152 are in this tree: D-147 came with main `aa4b7de` (after #280 and #271), merged in since. Every other number from D-148 to D-156 is reserved on the board and is not in this tree:
+- D-148, D-149 and D-151, for S13's other PRs;
+- D-153, Astra's (#284);
+- D-154, Claude's, the premerge tier;
+- D-155, PR-J's (#286);
+- D-156, Astra's (#283).
+
+D-156 is the highest, so the footer names D-157 (AGENTS.md §4). A merge that brings in another entry recomputes the footer. Line numbers are this tree's. Main `aa4b7de` changed none of the files this entry cites by line except DECISIONS.md, where it appended D-147 after every line cited here, so no cited line moved. The files it changed that this entry names without a line are `scripts/nightly.sh`, `scripts/nightly-shards.txt`, `sim/split.rs`, `sim/tests/split.rs` and `sim/tests/parallel.rs`.
+
+**The markers.** Every code site that assumes this entry's reading is marked, so that a grep for `D-150` under `sim/` finds each one: ten comment lines in two files.
+- `// PROPOSED(D-150)` stands above `Report::meta_lags` (`sim/shard.rs:3568`), above this entry's test (4275) and above the re-measured `MetaOverwritesByArrival` test (`sim/tests/shard.rs:1536`).
+- "PROPOSED D-150" stands in the docs that state the reading: `meta_convergence_bound` (`sim/shard.rs:198`), `Report::last_fault_healed` (1674), `MetaLag::due` (2757), `meta_lags_of` (2905), `meta_converges` (3647), this entry's test (4266) and the re-measured test (`sim/tests/shard.rs:1531`).
+
+**The decision, and the delegation, verbatim.** O8 asked the owner whether #231 joins S13 as PR-I. On 2026-12-10, in chat, the owner left the open decisions to Claude: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided O8 under that delegation and posted it on the board (#266, comment 7602855745): "#231 joins S13 as PR-I." The owner's own words are the delegation alone.
+
+This entry is the fix #231 asks for. It stays PROPOSED because it changes the clock of D-113 §6's bound, which D-139 approved as built.
+
+**What #231 found.** #231 came from a read-only audit of main at `c5cd18d`. The bound measured from `checked.last_heal`, which `run_watched` sets after the driver's drain, so "lateness after the last fault's heal therefore reads 0". The issue asks: "measure from `last_fault_healed`, and give the lateness arm a case that trips it."
+
+**The origin.**
+- SHARD.md §8 reads: "After the last fault heals, a client write to every key completes within ten maximum election timeouts", and then "After the last heal, meta names every key's current descriptor within a bound" (SHARD.md:1456-1460).
+- D-113 §6 wrote the reading: each descriptor "is owed from the last heal, or from its first statement if that is later" (DECISIONS.md:23661-23662).
+- The code read "the last heal" as `checked.last_heal`, the start of the raft report's liveness window (main, `sim/shard.rs:3561`).
+- `run_watched` sets that start after the schedule's last step and the driver's drain.
+  - Steps can follow the last heal. The driver's actions are drawn up to 300 ms short of the end of the faults' span, and the last fault's gap is 450 to 700 ms (`sim/shard.rs:550`, `534`). A restart arm's transfer and split fire after its fault's end, and a stale-cache split's transfer and ask after its action (1827-1832, 1853-1859).
+  - The drain then runs while an admin is still asking, in 50 ms slices, for at most `DRIVER_DRAIN`, 5 s (152, 2106-2109).
+  - Then `last_heal = last_heal.max(sim.now())` (2116). The comment above the drain gives the reason: "the window is about a cluster the adversary has stopped touching" (2104-2105).
+- D-113 §8 found the same shape in `retries_take_effect` at #216's review (B6). That check "read `checked.last_heal`, the liveness window's start, which is past the driver's drain"; "it now reads the last fault's heal (`Report::last_fault_healed`)" (DECISIONS.md:23804-23806).
+- `last_fault_healed` is the last fault's heal itself: `last_heal` as the last fault's end set it, read before the line that raises it (`sim/shard.rs:1991`, `2110`). D-143's assertion holds it to the schedule's last heal (2111-2115). #220's exception reads it too (D-113 §6, condition 2).
+- The bound kept the window's start.
+
+**What it let through.**
+- A descriptor owed at the heal and named before the window opened read as owed then and named at once: a lag of zero (`MetaLag::lag`).
+- After the window opens, the settle runs 2.2 s: ten maximum election timeouts and 200 ms (`sim/shard.rs:569`). The bound is 2 s, so the lateness arm could trip only on a naming in the run's last 200 ms.
+- On the correct sweep, the steps after the heal and the drain together move the window past the heal on 33 of 100 seeds of `Schedule::draw` and on 46 of 100 of `Schedule::plain`. The longest moves are 4.243 s and 3.1 s (§5). The probe reads each move whole and does not split it between the two. A move the drain made alone would be a whole number of its 50 ms slices. 4.243 s is not, so on that seed the steps after the heal made part of it.
+- A meta range that named a descriptor at any time before the window opened passed, however long after the heal that was.
+- The never-named arm was not affected: a descriptor that meta does not name where the run stops fails under either reading.
+
+### 1. What is built
+
+- **`Report::meta_lags`** (`sim/shard.rs:3559-3572`) passes `self.last_fault_healed` to `meta_lags_of` instead of `self.checked.last_heal`, under `// PROPOSED(D-150)`. Its doc says what it reads, what it read until #231, and why that hid lateness.
+- **`meta_lags_of`** (2903-2945). Its parameter `last_heal` is renamed `heal`, read as `due: heal.max(span.since)` (2941), and its doc names the heal it is given, marked "PROPOSED D-150". Nothing else in it changes.
+- **Docs** that said "the last heal" now say the last fault's, each marked "PROPOSED D-150": `meta_convergence_bound` (198-199), `MetaLag::due` (2757-2758) and `meta_converges` (3647-3649). The doc of `Report::last_fault_healed` (1671-1674) adds that the bound owes each descriptor from it.
+- **SHARD.md §8 is not edited.** Its "After the last heal" follows "After the last fault heals" and reads as the last fault's heal, which is what the code now reads.
+- **The directed case** (§3), and the doc of the `MetaOverwritesByArrival` test with its figures re-measured (§5).
+
+The bound no longer reads `checked.last_heal`. The heal is at or before the window's start, so no descriptor is owed later than before. Every lag reads at least what it read, and the never-named arm reads as it did.
+
+### 2. The readers
+
+After the change, each reader reads the following.
+- **`Report::meta_lags`** (`sim/shard.rs:3570`) gives the lags from `last_fault_healed`. It is read by `meta_lags_of_live_ranges` (3591) and by this entry's test. `meta_lags_of_live_ranges` keeps the lags only on a uniformly scheduled seed whose meta range has a majority up, and only for the ranges with a majority up.
+- **What is built on it:**
+  - `meta_lags_asked` (3610): the live ranges less #220's exception, `right_halves` (3579), which already read `last_fault_healed`;
+  - `meta_lags_excused` (3621);
+  - `meta_lags_excused_by_the_quarantine` (3635);
+  - `meta_converges_without_the_exception` (3665).
+
+  Which ranges each one asks of does not depend on the heal the lags are read from. Only the lags change.
+- **`meta_converges`** (3654), over `meta_lags_asked`, is the bound. `Report::check` calls it (3984) on a run that was not stopped. It comes after `check_by_final_range` and `shape`, and before `retries_take_effect` and `losses_are_named`, an order this entry keeps.
+- **`sim/tests/shard.rs`:**
+  - `seen_of` (296-306) gathers `meta_lags_asked` and the excused sets for the correct sweep's printed figures, which are now read from the heal;
+  - `every_seed_passes_on_the_correct_sharded_sweep` (411) asserts `check()`;
+  - the `MetaOverwritesByArrival` test (1555) counts `meta_converges().is_err()`;
+  - seed 6773's pin (2631) asserts that `meta_converges()` passes;
+  - seed 2272's two pins (3279, 3370) and seed 1137's (3491) assert that the bound passes with #220's exception. Without the exception, or with an edit that breaks it, they assert the never-named arm. That arm's message ends in the due ("owed since"), and the pins match it only as far as the range, or as far as "where the run stopped";
+  - seed 7949, pinned inside seed 2272's first test (3352-3360), asserts that the bound passes without the exception.
+- **`checked.last_heal`**, the window's start. The bound no longer reads it. It is read by:
+  - `sim/raft.rs`'s liveness checks: the write bound, the recoveries, the timer gaps and `leader_at_last_heal`;
+  - `sim/tests/shard.rs`, for the recoveries' printed figures (236-237) and seed 6773's writes after the heal (2559);
+  - this entry's test, which reads it to show the old reading (4303, 4324); `report_over` sets it (5185);
+  - #223's test `right_halves_read_the_last_faults_heal_and_not_the_liveness_windows_start` (5194), which reads it (5204) to show what `right_halves` would excuse if it read the window's start;
+  - `sim/tests/ranges.rs:326` and `427`, which read a `ranges::Report`'s, another sweep's.
+- **Nothing else reads the bound.**
+  - `sim/tests/node.rs` runs `shard::run_of` for its trace alone (3129, 3155).
+  - `sim/tests/parallel.rs` compares the sweep's traces.
+  - `sim/tests/split.rs`, `install.rs`, `reseed.rs` and `ranges.rs` check reports of their own sweeps.
+  - No crate under `crates/` reads it.
+
+### 3. The directed case
+
+**`meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound`** (`sim/shard.rs:4266-4390`) sits beside the bound's other unit cases in `mod tests`.
+
+**The setup.** It takes one run of seed 0, uniformly scheduled, through `report_over` (5180-5188). The last fault heals at `HEAL`, 1 000 ms, and the window opens 3 s after it, as a 3 s drain would leave it. The trace is replaced by hand:
+- a leader of ranges 1 (meta's), 2 and 19, so that each has a majority up: the bound asks of 2 and 19, and of nothing unless meta has one;
+- range 2's split into 2 `[a, m)` and 19 `[m, z)` at generation 2, before the heal (`split()`);
+- meta naming the left half 100 ms after the heal.
+
+**The cases.**
+1. **Late.** Meta names 19 2.5 s after the heal.
+   - The test checks that `meta_lags_asked` is [2, 19].
+   - `meta_converges` fails by its lateness arm: "meta came to name range 19 at generation 2 2.5s after it was owed". The lags are 100 ms and 2.5 s.
+   - Read from the window's start, as before #231, `meta_lags_of(records, checked.last_heal)` gives 19 a lag of zero, and `meta_converges_over` passes the same trace.
+2. **At the bound.** Meta names 19 2 s after the heal, the bound itself. The lag is exactly `meta_convergence_bound()`, and the bound passes, since it is inclusive.
+3. **A millisecond past the bound.** Meta names 19 2.001 s after the heal. `meta_converges` fails by its lateness arm: "meta came to name range 19 at generation 2 2.001s after it was owed".
+   - With case 2, this holds the threshold to the millisecond from both sides. A tolerance of 1 ms or more added to the comparison fails here, and a bound made exclusive fails case 2.
+   - A tolerance under 1 ms would pass. The hand-built traces are in whole milliseconds, as in the module's other cases past a bound, three retries that each end 1 ms past the write bound (`sim/shard.rs:4090`, `4094` and `4176`).
+   - Before this case was added, the verifiers' plant of a 400 ms tolerance passed every test of `shard::tests`, and of `sim/tests/shard.rs` at 20 seeds: case 1 held the threshold only to its 500 ms margin (P4, §4).
+4. **Stated in the drain.** 19 splits again 1.5 s after the heal, inside the drain, into 19 `[m, t)` and 20 `[t, z)` at generation 3. 20 is led from 1 ms after that statement. Meta names 19 at 1.6 s after the heal. It names 20 at one of two times, one trace each:
+   - **At 3.2 s.** 20 is owed from its first statement, so its lag is 1.7 s and the bound passes. Read from the heal alone, the lag would be 3.2 s.
+   - **At 3.501 s, 2.001 s past its statement.** `meta_converges` fails by its lateness arm: "meta came to name range 20 at generation 3 2.001s after it was owed". So the bound must ask a descriptor first stated after the heal.
+   - **Why the second time.** Astra proposed this half at review of `db6729a` (#288, comment 7609458022), with meta naming 20 2 s and 1 ns past its first statement. Claude added it a millisecond past the bound, since the hand-built traces are in whole milliseconds (case 3). The half above passes whether or not the bound asks 20. So before this half was added, an asked set that left out every descriptor first stated after the heal passed every test of `shard::tests` (P6, §4).
+   - **20's leader record.** Before that review it carried 1 ms, the time the test's `led` closure gave every leader record, out of the trace's order. Claude moved it to 1 ms after the statement. Astra checked that a time just after the statement gives the same result.
+5. **Stated in the window.** The same split 3.1 s after the heal, 100 ms after the window opens, with each later record as far from the statement as in case 4: 20 is led 1 ms after it, and meta names 19 100 ms after it and 20 2.001 s after it. `meta_converges` fails by its lateness arm with case 4's message.
+   - **Why.** Every due in cases 1 to 4 is at most 1.5 s past the heal, and no other test of `shard::tests` reaches the asked set. So those cases hold a cut-off of the asked set only if it leaves out a descriptor owed 1.5 s past the heal. An asked set that keeps only the descriptors owed by the heal plus the bound (P7, §4), or only those owed before the window opens (P8), keeps 20 in case 4, and before case 5 was added each passed every test of `shard::tests`.
+   - Case 5 holds any cut-off of the asked set that leaves out a descriptor owed 3.1 s past the heal, those two among them. The verifiers found the gap at review of case 4's second half.
+
+**Why it is built by hand.**
+- No variant or instrument delays meta's applies. A real run that names a descriptor late after the heal would need one, and building one is a change of its own.
+- A trace edit of a real run would depend on that seed's schedule, which a redraw moves.
+- The test runs the real `meta_converges` on a real report whose trace is replaced, as #220's cases do.
+
+**Its cost.** It takes 1.03 s alone in debug, run from the built binary, most of it seed 0's run. `shard::tests`' 38 tests take 1.22 s together in debug and 0.25 s in release. Case 4's second half and case 5 replace the trace again and run nothing new: the module took 0.24 s in release with them.
+
+### 4. Plants
+
+**How they were run.** Each plant was applied alone to `sim/shard.rs`. Then `cargo test -p ananke-sim --all-features --release --lib shard::tests` was run with `RUSTFLAGS="-D warnings"`, through `heavy.sh`. Afterwards the file was restored from a copy, and `cmp` found it identical. The line numbers below are this tree's, from the last such run, where all eight were run with case 5 in place. After its last plant, `git status` showed only `docs/DECISIONS.md` and `sim/shard.rs` modified.
+
+| Plant | What fails, and its message |
+|---|---|
+| P1. `Report::meta_lags` reads `self.checked.last_heal` again (3571), as main does | This entry's test, alone of the module's 38, at `sim/shard.rs:4313:14`: "meta named range 19 2.5 s after the last fault's heal: ()". That is case 1's `expect_err`: under P1, case 1's trace passes the bound. |
+| P2. The bound made exclusive: `took < bound` for `took <= bound` (3674) | This entry's test, alone, at 4334:9, case 2: `left: Err("seed 0: meta convergence: meta came to name range 19 at generation 2 2s after it was owed at Instant(1s), over 2s")`, `right: Ok(())`. |
+| P3. `due: heal`, the statement's clause dropped (2941) | This entry's test, at 4360:9, case 4: "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal", `left: Some(3.2s)`, `right: Some(1.7s)`. Also `meta_names_a_descriptor_from_the_apply_that_covers_its_whole_span`, at 4213:9: `left: Some(100ms)`, `right: Some(50ms)`. |
+| P4. A tolerance of 400 ms: `took <= bound + Duration::from_millis(400)` (3674), the verifiers' plant | This entry's test, alone, at 4341:14: "meta named range 19 a millisecond past the bound: ()". That is case 3's `expect_err`. Before case 3 was added, the same plant passed the module's 38 tests, and `sim/tests/shard.rs`'s 46 at 20 seeds. |
+| P5. A tolerance of 1 ms: `took <= bound + Duration::from_millis(1)` (3674) | This entry's test, alone, at 4341:14, case 3, with the same message as P4. |
+| P6. The asked set leaves out every descriptor first stated after the heal: `meta_lags_of_live_ranges`'s filter (3601) also asks `lag.due <= self.last_fault_healed`. Astra's plant at review | This entry's test, alone, at 4373:14: "meta named range 20 a millisecond past the bound from its statement: ()". That is the `expect_err` of case 4's second half. Before that half was added, the same plant passed the module's 38 tests (#288, comment 7609458022). |
+| P7. The asked set keeps only the descriptors owed by the heal plus the bound: the filter (3601) also asks `lag.due <= self.last_fault_healed + meta_convergence_bound()`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14: "meta named range 20 a millisecond past the bound, stated in the window: ()". That is case 5's `expect_err`. Before case 5 was added, the same plant passed the module's 38 tests. |
+| P8. The asked set keeps only the descriptors owed before the window opens, the clock the bound read until #231: the filter (3601) also asks `lag.due < self.checked.last_heal`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14, case 5, with the same message as P7. Before case 5 was added, the same plant passed the module's 38 tests. |
+
+P1 is the plant S13's plan names. It failed the same way on this tree and twice before case 3 was added, each time at case 1's `expect_err` with the same message.
+
+Before this entry, nothing in `shard::tests` held P1, P2, P4, P5, P6, P7 or P8. The module's other 37 tests are main's unchanged, and they pass under each of the eight plants but P3. Under P3 one of main's tests fails as well.
+
+### 5. Measured
+
+**The gate's tier.** In release at `ANANKE_SEEDS` unset (20), through `heavy.sh`, `sim/tests/shard.rs`'s 46 tests pass, in 13.51 s by the harness's clock and 34 s of wall time with the build. Among them are:
+- every pin;
+- the correct sweep;
+- the `MetaOverwritesByArrival` test.
+
+The correct sweep prints: "asked of 57 descriptors: 0 never named, median Some(0ns), p99 Some(47.417744ms), worst Some(47.417744ms), against the bound of 2s", with 0 excused.
+
+**Seed 1137's pin (D-142) passes.** On that seed the last fault heals at 8.157 s and the window opens there too, so the two readings agree on it. Its failure without the exception reads as D-135 §5 quotes it (DECISIONS.md:28121-28122): "meta does not name range 51 at generation 3 where the run stopped, owed since Instant(8.157s)". D-142 quotes the same message without the `Instant(...)` (28829), as the pin's doc does (`sim/tests/shard.rs:3474-3475`).
+
+**The correct sweep's two schedules, from the probe.** The probe is a test file that is not merged, `sim/tests/zz_probe_d150.rs`, at git blob `0aa97ba251473962f10cfc3bc60dfc5f870a1225` (`git hash-object`). It reads the lags from the heal and, on the same runs, from the window's start. On each schedule it runs every seed of the tier, of which half are uniformly scheduled. It was run in release.
+- It asks the bound as `Report::check` does: only of a run that was not stopped, whose descriptors would otherwise read as never named. A stopped run fails its verdict line and is printed on a line of its own. Neither reading of the bound counts it.
+- It never joins this PR: its tests are in no row of `scripts/nightly-shards.txt`, and while it sits in `sim/tests`, `scripts/check-nightly-shards.sh` fails. The 20 and the 100 were run on the laptop by the command below. The ten thousand were run by the nightly's `rest` job, which runs every test that has no row.
+- Every figure here from the probe was run at that blob: the table's rows and the `MetaOverwritesByArrival` count below.
+
+| Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
+|---|---|---|---|---|---|
+| draw, 20 | 57 (9) | 47.4 ms, 47.4 ms (9, 5, 5) | 1.953 s | 27.6 ms | 7, 1.5 s |
+| plain, 20 | 48 (10) | 65.6 ms, 65.6 ms (12, 35, 3) | 1.934 s | 0 | 12, 1.9 s |
+| draw, 100 | 260 (44) | 73.1 ms, 157.5 ms (77, 12, 4) | 1.843 s | 157.5 ms | 33, 4.243 s |
+| plain, 100 | 216 (48) | 324.2 ms, 526.8 ms (77, 11, 4) | 1.473 s | 488.5 ms | 46, 3.1 s |
+
+On every row:
+- the corrected arm failed no seed, and neither did the old one;
+- no run was stopped, and no descriptor was left unnamed or excused;
+- no lag from the heal was over 1.5 s;
+- every verdict (`check()` and `right_half_held`) passed.
+
+Over 500 ms from the heal there was one lag, plain's seed 77.
+
+Two seeds show what the window's late start hid:
+- **Plain's seed 92, range 27 at generation 3.** It was owed 19.7 ms after the heal and named 324.2 ms later, 3 ms before the window opened, 347 ms past the heal. That reads as zero from the window's start.
+- **Draw's seed 33, range 35 at generation 3.** It was owed 493 ms after the heal and named 73.1 ms later. That reads as zero from the window's start, which opened 569 ms past the heal.
+
+For comparison, D-113 §6 measured the bound as it then read: at 1 000 seeds, p99 269 ms and worst 587 ms, and at 10 000 on `21b2c78`, worst 1.099 s.
+
+**`MetaOverwritesByArrival`, re-measured.** `sim/tests/shard.rs`'s test ran at `ANANKE_SEEDS=1000`, in release, in 100.3 s. The variant's stored-over shape held on 995 of 1 000 seeds. Check 16 caught it on 357, the arm's reorder happened on 298, and the bound caught it on 27, 19 of them reordered. The probe read the bound both ways on the same thousand runs:
+- it caught the same 27 seeds each way, 19 of them reordered, so the fix gains and loses no seed;
+- on each, the first failure is the never-named arm, and none is the lateness arm;
+- 27 of 1 000 is under D-061's 5 %, so the bound stays asserted from the thousand, as the test asserts it.
+
+The test's doc said 29 of 1 000, 24 of them reordered. Those figures are D-135's tree's, and the doc now gives both. At the gate's 20, the bound catches the variant on 0, as before.
+
+**The ten thousand, on both schedules.** These were run on GitHub, in the nightly's `rest` job (D-064), as `scripts/nightly.sh rest`. That job runs every test that has no row in the table, at `ANANKE_SEEDS=10000`, in release, with `--nocapture` and libtest's default threads. Each probe line starts with its test's short name (`probe draw:`, `probe plain:`, `probe MOB:`, `probe 1137:`), so the four tests' lines stay apart when libtest runs them at once.
+- **The branch.** The measurement branch `s13/pri-probe`, which is never merged, is this PR's `c4ffb4b` with the probe (blob `0aa97ba`) added: commit `e7fa93fc5fa3f7950f45427c4e634d05b225f635`.
+- **The run.** Its workflow and scripts are main's at `7e24f5b`, unchanged, dispatched as "Nightly sweep": run 48706728981, `rest` job 149719678074, 03:33:58 to 04:00:13 UTC on 2026-12-11.
+- **This head.** Main `aa4b7de`, merged into this PR afterwards, changes nothing the sharded sweep runs. Under `sim/` it changes only `sim/split.rs` and `sim/tests/{split,parallel}.rs`, and `sim/shard.rs` uses neither.
+
+The 20 and the 100 above were run by:
+`ANANKE_SEEDS=<n> RUSTFLAGS="-D warnings" cargo test -p ananke-sim --all-features --release --test zz_probe_d150 -- --nocapture --exact --test-threads=1 probe_correct_draw probe_correct_plain`
+
+| Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
+|---|---|---|---|---|---|
+| draw, 10 000 | 27 663 (4 650) | 81.0 ms, 1.198 s (4361, 2, 4) | 801.6 ms | 834.0 ms | 3 195, 5.573 s |
+| plain, 10 000 | 23 040 (4 838) | 257.2 ms, 1.209 s (8861, 19, 3) | 791.4 ms | 1.209 s | 4 293, 5.148 s |
+
+On both schedules:
+- the corrected arm failed no seed, and neither did the old one, so this entry does not stop;
+- no run was stopped and no descriptor was left unnamed; #220's exception (D-113 §6, as D-142 reads it) excused 64 descriptors on draw and 38 on plain, where the 20 and the 100 had none;
+- no lag from the heal was over 1.5 s; over 500 ms there were 9 lags on draw and 35 on plain, and over 1 s, 1 and 5;
+- p99.9 from the heal was 385.8 ms on draw and 657.6 ms on plain.
+
+Every verdict passed but one: plain's seed 6773, whose `check()` fails at liveness with "no client write to k08 completed after the last heal at Instant(4.152s)". That is the failure `seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge` pins (`sim/tests/shard.rs:2550`) for the owner's open question on it (D-127, #250). It is not the bound: the run was not stopped, so the probe asked the bound of it too, and it held.
+
+In the same job, the probe's thousand under `MetaOverwritesByArrival` printed the figures above again: check 16 on 357, reordered on 298, the bound on 27 by either reading, 19 of them reordered, none by the lateness arm, no seed gained or lost. Seed 1137's lines are as above.
+
+If a correct seed trips the corrected arm at any tier, this entry stops there, and the seed and its mechanism are recorded here. The bound is not widened, and no exception is added.
+
+### 6. What moves, and what it leaves
+
+**What moves.**
+- No trace, schedule, pinned hash, pinned seed, tier or nightly row moves. The change is in what a check reads after the run.
+- The bound stays 2 s, inclusive. No exception is added or widened.
+- The asked set and the never-named arm are unchanged, and no lag is shorter, so the change can only add failures. On the seeds run here it adds none: 20, 100 and 10 000 of each schedule, and the thousand under `MetaOverwritesByArrival`.
+- The new test is a unit test of `ananke-sim`'s lib, so it runs in the nightly's `rest` job and needs no row (D-064).
+- This PR's gate is CI on its exact head (D-152).
+
+**What it leaves.**
+- `sim/raft.rs`'s liveness checks, the write bound among them, still read the window's start. `run_watched` places that start after the schedule's last step and the drain, so that "the window is about a cluster the adversary has stopped touching" (`sim/shard.rs:2104-2105`).
+- SHARD.md §8 states the write bound "After the last fault heals". Whether that bound should also read from the heal is not asked here.
+
+---
+
 _Next entry: D-157. Add one before implementing anything not covered above._

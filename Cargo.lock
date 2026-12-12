@@ -38,6 +38,7 @@ dependencies = [
  "ananke-env",
  "bytes",
  "clap",
+ "tempfile",
 ]
 
 [[package]]

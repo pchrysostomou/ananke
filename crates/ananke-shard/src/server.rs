@@ -524,8 +524,8 @@ const PROPOSED_REMEMBERED: usize = 4096;
 /// stands here at any moment is the reads the clients of this range have in flight
 /// with this replica — and, since a client's retry is registered again beside its
 /// first registration (issue #125), as many of them as its clients retried while the
-/// core held the read. It does not grow with the run's length. Measured before it was
-/// asserted, and the bound is twice the measured worst (D-061, D-076 point 12):
+/// core held the read. It does not grow with the run's length. D-076 point 12 set
+/// the bound at twice the largest count measured at the time (D-061).
 ///
 /// - as first written, over `sim/ranges.rs`'s 1000 seeds and 180 222 registrations
 ///   the most any replica held at once was **4**, on a node that never ran
@@ -533,7 +533,11 @@ const PROPOSED_REMEMBERED: usize = 4096;
 /// - re-measured on PR #109's merge with `main` (2026-09-24), which brought that arm
 ///   onto the node, over 1000 seeds of every sweep that runs the node, in release:
 ///   `sim/ranges.rs` 4, `sim/membership.rs` 4, `sim/raft.rs`'s arms on the node
-///   **16** (seed 644), the sharded `sim/quorum.rs` **19** — so the bound is **38**.
+///   **16** (seed 644), the sharded `sim/quorum.rs` **19**, giving the bound of **38**.
+///
+/// D-129 later measured **20** over 1000 seeds of `raft::run_on_the_node`.
+/// On `4df3698` the same sweep peaked at **21** over 1000 seeds (seed 673)
+/// and **22** over 10 000 seeds (seed 4272).
 ///
 /// The bound was never wrong for the tree it was measured on, at the tier it was
 /// measured at: `main`'s own nightly on c178682 (run 36008940158, seed 297) reached
@@ -1612,14 +1616,15 @@ impl<E: Environment> Host for ServerHost<E> {
             // and the right half's id taken from the node's block. With no id left the
             // split is refused `NoRangeId`, as Stage C's question 1 proposes (D-092,
             // A), and the asker retries; the block's refill is already outstanding.
-            // A change is under way while servers catch up as learners or while the joint
-            // configuration is in force (`Raft::changing`; Q23). Because these checks are
-            // for liveness only, every replica re-checks at the apply that the key is
-            // inside P's span, that P is `Live` and that the latest configuration entry at
-            // or below `s` is plain (D-100 items 2 and 3). A copy of a split whose entry is
-            // in the log is answered when that entry applies, once.
-            // PROPOSED(D-145): §5's "plain and committed" is not asked here: a split is
-            // accepted while `C_new` is appended and uncommitted.
+            // A change is under way while servers catch up as learners, while the joint
+            // configuration is in force, and until the configuration in force is committed
+            // (`Raft::changing`; Q23). Because these checks are for liveness only, every
+            // replica re-checks at the apply that the key is inside P's span, that P is
+            // `Live` and that the latest configuration entry at or below `s` is plain (D-100
+            // items 2 and 3). A copy of a split whose entry is in the log is answered when
+            // that entry applies, once.
+            // D-155: §5's "plain and committed" is asked here, through `changing()`, so a
+            // split is refused while `C_new` is appended and uncommitted.
             Command::Split { key, .. } => {
                 if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
                     && core.term_at(index) == Some(term)
@@ -1644,9 +1649,10 @@ impl<E: Environment> Host for ServerHost<E> {
                     Some(SplitRefusal::SystemRange)
                 } else if core.changing() {
                     // Q23: a split is refused at proposal while a change is under way
-                    // — servers catching up as learners, or the joint configuration in
-                    // force — so that a split's right half inherits a plain
-                    // configuration and a learner does not replay the split.
+                    // — servers catching up as learners, the joint configuration in
+                    // force, or a configuration in force not yet committed — so that a
+                    // split's right half inherits a plain committed configuration and a
+                    // learner does not replay the split.
                     Some(SplitRefusal::ConfigurationChanging)
                 } else {
                     match &held {
@@ -5285,6 +5291,76 @@ mod tests {
         assert!(!kept_past_the_switch(380, 383, buggy));
     }
 
+    /// A live replica with its task and store applied through `held`.
+    async fn install_host(
+        env: &ananke_env::sim::SimEnv,
+        held: Index,
+        variants: NodeVariants,
+    ) -> ServerHost<ananke_env::sim::SimEnv> {
+        const R2: RangeId = RangeId(2);
+        let (store, _) = RaftStore::open_dir(
+            env.clone(),
+            EngineConfig::new(PathBuf::from("/n1")),
+            KeyPrefix::group(R2.get()),
+        )
+        .await
+        .expect("the store opens");
+        let store = Arc::new(store);
+        store.installed_at(held);
+        let voters = vec![ServerId(1), ServerId(2), ServerId(3)];
+        let config = Configuration::of(&voters);
+        let descriptor = RangeDescriptor {
+            range: R2,
+            start: Bytes::from_static(b"k0"),
+            end: Bytes::from_static(b"k9"),
+            generation: FIRST_GENERATION,
+            voters: voters.clone(),
+            state: RangeState::Live,
+        };
+        let sock = env
+            .net()
+            .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
+            .await
+            .expect("a bind");
+        ServerHost {
+            env: env.clone(),
+            id: ServerId(1),
+            sock: Arc::new(sock),
+            addrs: BTreeMap::new(),
+            stores: Arc::new(Mutex::new([(R2, store)].into())),
+            replicas: Arc::default(),
+            jobs: Queue::new(),
+            answers: Queue::new(),
+            snaps: Queue::new(),
+            ranges: Vec::new(),
+            initial: voters,
+            raft: RaftConfig::default(),
+            variants: Variants::default(),
+            node: variants,
+            range_variants: RangeVariants::correct(),
+            gaps: Mutex::new(Gaps::default()),
+            descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
+            led: Mutex::new(BTreeMap::new()),
+            meta: Queue::new(),
+            ids: Arc::new(Mutex::new(IdBlocks::new(1))),
+            refill_at: 0,
+            applied: Arc::new(Mutex::new(
+                [(
+                    R2,
+                    Applied {
+                        index: held,
+                        term: 2,
+                        config,
+                    },
+                )]
+                .into(),
+            )),
+            placeholders: Arc::default(),
+            on_a_reseed: false,
+            switching: Arc::default(),
+        }
+    }
+
     /// The restatement at `Switched` through `ServerHost::installed` itself, at both of its
     /// call sites, the `apply` task's applied state and the store's applied index (#113's
     /// review, F2): the test above holds the rule, and either call site made to skip it
@@ -5315,71 +5391,15 @@ mod tests {
             env.clone().spawn("test", {
                 let (env, restated) = (env.clone(), restated.clone());
                 async move {
-                    let (store, _) = RaftStore::open_dir(
-                        env.clone(),
-                        EngineConfig::new(PathBuf::from("/n1")),
-                        KeyPrefix::group(R2.get()),
-                    )
-                    .await
-                    .expect("the store opens");
-                    let store = Arc::new(store);
-                    store.installed_at(held);
-                    let voters = vec![ServerId(1), ServerId(2), ServerId(3)];
-                    let config = Configuration::of(&voters);
-                    let descriptor = RangeDescriptor {
-                        range: R2,
-                        start: Bytes::from_static(b"k0"),
-                        end: Bytes::from_static(b"k9"),
-                        generation: FIRST_GENERATION,
-                        voters: voters.clone(),
-                        state: RangeState::Live,
+                    let variants = if buggy {
+                        NodeVariants::of(&[NodeVariant::SwitchForgetsLateApplies])
+                    } else {
+                        NodeVariants::correct()
                     };
-                    let sock = env
-                        .net()
-                        .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
-                        .await
-                        .expect("a bind");
-                    let host = ServerHost {
-                        env: env.clone(),
-                        id: ServerId(1),
-                        sock: Arc::new(sock),
-                        addrs: BTreeMap::new(),
-                        stores: Arc::new(Mutex::new([(R2, store.clone())].into())),
-                        replicas: Arc::default(),
-                        jobs: Queue::new(),
-                        answers: Queue::new(),
-                        snaps: Queue::new(),
-                        ranges: Vec::new(),
-                        initial: voters.clone(),
-                        raft: RaftConfig::default(),
-                        variants: Variants::default(),
-                        node: if buggy {
-                            NodeVariants::of(&[NodeVariant::SwitchForgetsLateApplies])
-                        } else {
-                            NodeVariants::correct()
-                        },
-                        range_variants: RangeVariants::correct(),
-                        gaps: Mutex::new(Gaps::default()),
-                        descriptors: Arc::new(Mutex::new([(R2, descriptor.clone())].into())),
-                        led: Mutex::new(BTreeMap::new()),
-                        meta: Queue::new(),
-                        ids: Arc::new(Mutex::new(IdBlocks::new(1))),
-                        refill_at: 0,
-                        applied: Arc::new(Mutex::new(
-                            [(
-                                R2,
-                                Applied {
-                                    index: held,
-                                    term: 2,
-                                    config: config.clone(),
-                                },
-                            )]
-                            .into(),
-                        )),
-                        placeholders: Arc::default(),
-                        on_a_reseed: false,
-                        switching: Arc::default(),
-                    };
+                    let host = install_host(&env, held, variants).await;
+                    let store = lock(&host.stores)[&R2].clone();
+                    let descriptor = lock(&host.descriptors)[&R2].clone();
+                    let config = Configuration::of(&host.initial);
                     let core = Raft::new(
                         ServerId(1),
                         config.clone(),
@@ -5414,6 +5434,219 @@ mod tests {
                 "held {held}, buggy: {buggy}: the replica built, the task's applied index and \
                  the store's"
             );
+        }
+    }
+
+    /// D-133 hands a durable switch's hold to the host until restatement. D-134
+    /// releases the old core on abandonment or when the switch builds no replica.
+    // PROPOSED(D-133), PROPOSED(D-134), PROPOSED(D-151)
+    #[test]
+    fn each_install_answer_releases_the_held_work_on_the_right_replica() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R2: RangeId = RangeId(2);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Finish {
+            Restored,
+            NoSpan,
+            Abandoned,
+        }
+
+        let snapshot = Identity {
+            term: 2,
+            last_index: 30,
+            last_term: 2,
+        };
+        for finish in [Finish::Restored, Finish::NoSpan, Finish::Abandoned] {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node_id = sim.add_node();
+            let env = sim.env(node_id);
+            let local = Queue::new();
+            let finished = Arc::new(Mutex::new(false));
+            env.clone().spawn("test", {
+                let (env, local, finished) = (env.clone(), local.clone(), finished.clone());
+                async move {
+                    let host = install_host(&env, 28, NodeVariants::correct()).await;
+                    if finish == Finish::NoSpan {
+                        lock(&host.descriptors).remove(&R2);
+                    }
+                    lock(&host.replicas).insert(R2, Arc::new(Mutex::new(Replica::new())));
+                    let config = Configuration::of(&host.initial);
+                    let core = Raft::restore_compacted(
+                        host.id,
+                        config.clone(),
+                        RaftConfig {
+                            range: R2.get(),
+                            ..host.raft.clone()
+                        },
+                        7,
+                        2,
+                        None,
+                        28,
+                        2,
+                        Some(config.clone()),
+                        Vec::new(),
+                        false,
+                    );
+                    let mut cores = Cores::new(host.node);
+                    cores.insert(R2, core);
+                    let answers = host.answers.clone();
+                    let switching = host.switching.clone();
+                    let snaps = host.snaps.clone();
+                    let store = lock(&host.stores)[&R2].clone();
+                    let applied = host.applied.clone();
+                    let stores = Arc::as_ptr(&host.stores) as usize;
+                    let task = TaskConfig {
+                        id: host.id,
+                        tick: Duration::from_secs(2),
+                        variants: host.node,
+                    };
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    local.push(Local::Snapshot(SnapAnswer::Ready {
+                        range: R2,
+                        from: ServerId(2),
+                        at: snapshot,
+                    }));
+                    // This request must stay queued until the install releases the core.
+                    local.push(Local::Request {
+                        range: R2,
+                        from: client_addr(),
+                        request: Request {
+                            client: 1,
+                            seq: 7,
+                            command: Command::Transfer { to: 2 },
+                        },
+                    });
+                    let restated_while_held = Arc::new(Mutex::new(false));
+                    env.clone().spawn("finish", {
+                        let (env, local, answers, switching) = (
+                            env.clone(),
+                            local.clone(),
+                            answers.clone(),
+                            switching.clone(),
+                        );
+                        let restated_while_held = restated_while_held.clone();
+                        async move {
+                            let Some(SnapJob::Finish { held, .. }) = snaps.pop().await else {
+                                panic!("Ready must take the install hold")
+                            };
+                            assert_eq!(held, env.decision(), "the hold was taken on this step");
+                            env.clock().sleep(Duration::from_millis(5)).await;
+                            assert!(answers.is_empty(), "the transfer stayed behind the hold");
+                            let answer = if finish == Finish::Abandoned {
+                                SnapAnswer::Abandoned {
+                                    range: R2,
+                                    decided: held,
+                                }
+                            } else {
+                                switching.enter(&env, R2).await.until_switched();
+                                if finish == Finish::Restored {
+                                    // Observe both indices at the store lookup that traces the
+                                    // restored replica. A split must still be excluded here.
+                                    LOCK_HOOK.with(|hook| {
+                                        *hook.borrow_mut() = Some(Box::new(move |address| {
+                                            if address == stores
+                                                && store.applied() == 30
+                                                && applied
+                                                    .try_lock()
+                                                    .is_ok_and(|task| task[&R2].index == 30)
+                                                && switching.holds(R2)
+                                            {
+                                                *lock(&restated_while_held) = true;
+                                            }
+                                        }));
+                                    });
+                                }
+                                SnapAnswer::Switched {
+                                    range: R2,
+                                    at: snapshot,
+                                    config: Box::new(config),
+                                    descriptor: None,
+                                    decided: held,
+                                }
+                            };
+                            local.push(Local::Snapshot(answer));
+                            local.close();
+                        }
+                    });
+                    node.raft(&Inbox::new(1024), &local)
+                        .await
+                        .expect("the raft task finished");
+                    LOCK_HOOK.with(|hook| *hook.borrow_mut() = None);
+                    assert!(
+                        !switching.holds(R2),
+                        "{finish:?} left the switch holding the range"
+                    );
+                    assert!(
+                        !node.cores().installing(R2),
+                        "{finish:?} left the core held"
+                    );
+                    assert_eq!(node.meters().locals_held, 1);
+                    let (to, bytes) = answers
+                        .remove_first(|_| true)
+                        .expect("the held transfer was stepped");
+                    assert_eq!(to, client_addr());
+                    assert_eq!(
+                        RangedResponse::decode(bytes).expect("the transfer's answer decodes"),
+                        RangedResponse {
+                            range: R2,
+                            response: Response {
+                                client: 1,
+                                seq: 7,
+                                reply: Reply::Outcome(Outcome::Done),
+                            },
+                        }
+                    );
+                    assert!(answers.is_empty(), "the transfer was answered once");
+                    let restored = finish == Finish::Restored;
+                    let expected = if restored { 30 } else { 28 };
+                    assert_eq!(node.cores().core(R2).unwrap().snapshot(), (expected, 2));
+                    assert_eq!(*lock(&restated_while_held), restored);
+                    *lock(&finished) = true;
+                }
+            });
+            sim.run_for(Duration::from_secs(1));
+            assert!(*lock(&finished), "{finish:?} did not finish");
+            let trace = sim.trace();
+            let restored = trace.iter().any(|r| {
+                matches!(
+                    r.event,
+                    TraceEvent::RaftRecovered {
+                        server: 1,
+                        range: 2,
+                        applied: 30,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(restored, finish == Finish::Restored);
+            let released: Vec<_> = trace
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.event,
+                        TraceEvent::RaftSnapshotReleased {
+                            server: 1,
+                            range: 2
+                        }
+                    )
+                })
+                .collect();
+            if finish == Finish::Restored {
+                assert!(
+                    released.is_empty(),
+                    "RaftRecovered records the restored replica"
+                );
+            } else {
+                let [release] = released.as_slice() else {
+                    panic!("{finish:?} must trace one release")
+                };
+                assert_eq!(
+                    release.at.duration_since(release.decided),
+                    Duration::from_millis(5),
+                    "release carries the decision that took the hold"
+                );
+            }
         }
     }
 
@@ -5519,15 +5752,19 @@ mod tests {
     /// Q23 at proposal (SHARD.md §5; D-100 item 2): a leader with a change under way refuses
     /// a split `ConfigurationChanging`. The refusal is answered at once, nothing is handed to
     /// the core, and no id is taken from the node's block. A change is under way while the
-    /// servers being added catch up as learners, before any joint entry, and while the joint
-    /// configuration is in force (`Raft::changing`). The test drives the host's own
-    /// `local_input` with a core in each state, beside a leader with no change under way,
-    /// whose split takes an id and is proposed. No schedule reaches this refusal: no scenario
-    /// of the tree both changes a range's configuration and splits it.
+    /// servers being added catch up as learners, before any joint entry, while the joint
+    /// configuration is in force, committed or not, and while the configuration in force is
+    /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
+    /// not a later entry follows it or the leader is in it, or an earlier term's `C_new` that
+    /// a newly elected leader has not yet seen commit (`Raft::changing`). The test drives the
+    /// host's own `local_input` with a core in each state, beside two leaders with no change
+    /// under way, whose splits take an id and are proposed: one before any change, and the
+    /// newly elected leader once its first commit covers `C_new`. No schedule reaches this
+    /// refusal: no scenario of the tree both changes a range's configuration and splits it.
     ///
     /// The block holds ids throughout, so "no id taken" reads the ids left, not an empty
     /// block's zero. Each answer is read before `changing()` is asked, so a core that stops
-    /// counting either state as a change fails here on the host's answer.
+    /// counting any of these states as a change fails here on the host's answer.
     // PROPOSED(D-145)
     #[test]
     fn a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id() {
@@ -5680,37 +5917,68 @@ mod tests {
         );
         assert!(core.changing());
 
-        // (c) A leader of two, elected by server 2's pre-vote and vote, removes server 2. A
-        // change that only removes appends the joint entry at once (`Raft::on_change`), and
-        // it stays uncommitted while server 2 is silent.
-        let mut core = Raft::new(
-            ServerId(1),
-            Configuration::of(&[ServerId(1), ServerId(2)]),
-            config,
-            7,
-        );
-        core.step(Input::Campaign);
-        core.step(Input::Message {
-            from: ServerId(2),
-            message: Message::PreVoteResponse {
-                term: 1,
-                granted: true,
-            },
-            now: 0,
-        });
-        core.step(Input::Message {
-            from: ServerId(2),
-            message: Message::RequestVoteResponse {
-                term: 1,
-                granted: true,
-            },
-            now: 0,
-        });
-        assert_eq!(
-            core.role(),
-            Role::Leader,
-            "server 2's pre-vote and vote elect 1"
-        );
+        // `core` elected in the term after its own, by its `Campaign` and server 2's pre-vote
+        // and vote, delivered by hand.
+        let elect = |mut core: Raft| -> Raft {
+            let term = core.term() + 1;
+            core.step(Input::Campaign);
+            for message in [
+                Message::PreVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::RequestVoteResponse {
+                    term,
+                    granted: true,
+                },
+            ] {
+                core.step(Input::Message {
+                    from: ServerId(2),
+                    message,
+                    now: 0,
+                });
+            }
+            assert_eq!(
+                (core.role(), core.term()),
+                (Role::Leader, term),
+                "server 2's pre-vote and vote elect 1"
+            );
+            core
+        };
+        // A fresh leader of `voters`, two or three, elected in term 1.
+        let elected = |voters: &[ServerId]| {
+            elect(Raft::new(
+                ServerId(1),
+                Configuration::of(voters),
+                config.clone(),
+                7,
+            ))
+        };
+        // Server 2's acknowledgement, in `term`, of an AppendEntries after `prev_index` whose
+        // entries end at `match_index`: what server 2's core answers once it holds them
+        // (`Raft::on_append_entries`).
+        let ack = |core: &mut Raft, term: Term, prev_index: Index, match_index: Index| {
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index,
+                    match_index,
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                },
+                now: 0,
+            });
+        };
+
+        // (c) A leader of two removes server 2. A change that only removes appends the joint
+        // entry at once (`Raft::on_change`), and it stays uncommitted while server 2 is
+        // silent.
+        let mut core = elected(&[ServerId(1), ServerId(2)]);
         let outputs = core.step(Input::Change(vec![ServerId(1)]));
         assert!(!rejected(&outputs), "the change is accepted");
         assert_eq!(
@@ -5727,6 +5995,200 @@ mod tests {
             (None, Some(refused(3)), 9),
             "a split asked while the joint configuration is in force is refused at once, and \
              takes no id"
+        );
+        assert!(core.changing());
+
+        // D-155
+        // (d) A leader of three removes server 3. The joint entry, appended at 2 after the
+        // leader's no-op at 1, commits on server 2's acknowledgement of it, and the leader
+        // appends `C_new`, `{1, 2}`, at 3 (`Raft::after_commit`). With server 2 silent again
+        // `C_new` stays uncommitted: the configuration in force is plain and not committed.
+        // Then an ordinary write is appended after it, so `C_new` is no longer the last
+        // entry, and both stay uncommitted.
+        let mut core = elected(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let outputs = core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        assert_eq!(
+            (core.membership_index(), core.commit()),
+            (2, 0),
+            "the joint entry is appended at 2, uncommitted"
+        );
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&Configuration::of(&[ServerId(1), ServerId(2)]), 3, 2, 3),
+            "the joint entry is committed and C_new is appended at 3, the last entry, \
+             uncommitted"
+        );
+        assert_eq!(
+            ask(&core, 4),
+            (None, Some(refused(4)), 9),
+            "a split asked while C_new is appended and uncommitted is refused at once, and \
+             takes no id"
+        );
+        assert!(core.changing());
+        core.step(Input::Propose(
+            Command::Put {
+                key: Bytes::from_static(b"k1"),
+                value: Bytes::from_static(b"v1"),
+            }
+            .encode(),
+        ));
+        assert_eq!(
+            (core.membership_index(), core.commit(), core.last_index()),
+            (3, 2, 4),
+            "a write is appended at 4, after C_new, both uncommitted"
+        );
+        assert_eq!(
+            ask(&core, 5),
+            (None, Some(refused(5)), 9),
+            "a split asked while C_new is uncommitted under a later write is refused at once, \
+             and takes no id"
+        );
+        assert!(core.changing());
+
+        // D-155
+        // (e) The joint configuration committed, and `C_new` not yet appended: a server
+        // restored from a snapshot at 2 whose record carries the joint configuration, `{1, 2}`
+        // to `{1}`, starts with its commit index at 2, and is elected in term 2. Its no-op at
+        // 3 is uncommitted, and `after_commit` appends `C_new` only at its first commit in
+        // that term. No server catches up, and the configuration in force lies at the commit
+        // index, not past it, so the joint configuration alone makes this a change under way.
+        let joint = Configuration {
+            voters: vec![ServerId(1), ServerId(2)],
+            new_voters: Some(vec![ServerId(1)]),
+            learners: Vec::new(),
+        };
+        let core = elect(Raft::restore_compacted(
+            ServerId(1),
+            Configuration::of(&[ServerId(1), ServerId(2)]),
+            config.clone(),
+            7,
+            1,
+            None,
+            2,
+            1,
+            Some(joint.clone()),
+            Vec::new(),
+            false,
+        ));
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&joint, 2, 2, 3),
+            "the joint configuration is in force and committed at 2, under the no-op at 3"
+        );
+        assert_eq!(
+            ask(&core, 6),
+            (None, Some(refused(6)), 9),
+            "a split asked while a committed joint configuration is in force is refused at \
+             once, and takes no id"
+        );
+        assert!(core.changing());
+
+        // D-155
+        // (f) An earlier term's `C_new`, not yet seen committed: a server restored at term 1
+        // with a log of the no-op at 1 and `C_new`, `{1, 2}`, at 2, both of term 1, starts
+        // with its commit index at 0, and is elected in term 2. `C_new` is neither the
+        // leader's last entry, its no-op at 3 following it, nor of the leader's term. Server
+        // 2's acknowledgement of the no-op commits through 3, `C_new` with it, and the split
+        // is then proposed.
+        let c_new = Configuration::of(&[ServerId(1), ServerId(2)]);
+        let mut core = elect(Raft::restore(
+            ServerId(1),
+            Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+            config.clone(),
+            7,
+            1,
+            None,
+            vec![
+                Entry {
+                    term: 1,
+                    index: 1,
+                    payload: Payload::Noop,
+                },
+                Entry {
+                    term: 1,
+                    index: 2,
+                    payload: Payload::Config(c_new.clone()),
+                },
+            ],
+        ));
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&c_new, 2, 0, 3),
+            "term 1's C_new is in force at 2, uncommitted as the leader knows it, under the \
+             no-op at 3"
+        );
+        assert_eq!(
+            ask(&core, 7),
+            (None, Some(refused(7)), 9),
+            "a split asked of a newly elected leader that has not seen an earlier term's C_new \
+             commit is refused at once, and takes no id"
+        );
+        assert!(core.changing());
+        ack(&mut core, 2, 2, 3);
+        assert_eq!(core.commit(), 3, "the no-op commits, and C_new with it");
+        let proposed = Command::Split {
+            key: Bytes::from_static(b"k5"),
+            right: 11,
+        };
+        assert_eq!(
+            ask(&core, 8),
+            (Some(Input::Propose(proposed.encode())), None, 8),
+            "once C_new is committed the split takes the next id and is proposed"
+        );
+        assert!(!core.changing());
+
+        // D-155
+        // (g) A leader that `C_new` removes. A leader of three steps `Change([2])`, which
+        // removes itself and server 3. The joint entry, appended at 2 after the leader's
+        // no-op at 1, commits on server 2's acknowledgement of it, which puts it on a
+        // majority of `{1, 2, 3}` and of `{2}`, and the leader appends `C_new`, `{2}`, at 3
+        // (`Raft::after_commit`). The leader does not count itself for `C_new`, so with
+        // server 2 silent again `C_new` stays uncommitted, and 1 still leads: `after_commit`
+        // steps it down only once `C_new` commits. The configuration in force is plain and
+        // not committed, and the leader is not a voter of it.
+        let mut core = elected(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let outputs = core.step(Input::Change(vec![ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        assert_eq!(
+            (core.membership_index(), core.commit()),
+            (2, 0),
+            "the joint entry is appended at 2, uncommitted"
+        );
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            (
+                core.membership(),
+                core.membership_index(),
+                core.commit(),
+                core.last_index()
+            ),
+            (&Configuration::of(&[ServerId(2)]), 3, 2, 3),
+            "the joint entry is committed and C_new, which removes the leader, is appended at \
+             3, the last entry, uncommitted"
+        );
+        assert_eq!(core.role(), Role::Leader, "1 leads until C_new commits");
+        assert_eq!(
+            ask(&core, 9),
+            (None, Some(refused(9)), 8),
+            "a split asked of a leader that C_new removes, while C_new is uncommitted, is \
+             refused at once, and takes no id"
         );
         assert!(core.changing());
     }

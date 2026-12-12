@@ -1206,13 +1206,21 @@ impl Raft {
         self.log.get((index - self.snap_index) as usize - 1)
     }
 
-    /// Whether a membership change is under way on this server: the configuration in
-    /// force is joint, or this leader is catching servers up as learners before its
-    /// joint entry (D-032). What a leader refuses a split under (SHARD.md §5, Q23).
+    /// Whether a membership change is under way on this server: this leader is catching
+    /// servers up as learners before its joint entry (D-032), the configuration in force
+    /// is joint, or the configuration in force is not yet committed as this server knows
+    /// it, the latest configuration entry in the log lying past its commit index, as
+    /// `C_new` does from its append until it commits. What a leader refuses a split under
+    /// (SHARD.md §5, Q23): §5 asks the configuration in force plain and committed, and
+    /// `on_change` refuses a change in the same uncommitted state.
     // D-100
+    // D-155: "committed" asked at proposal (O1 answered (a)); without the third clause a
+    // split was accepted while `C_new` was appended and uncommitted.
     #[must_use]
     pub fn changing(&self) -> bool {
-        self.change.is_some() || self.membership.new_voters.is_some()
+        self.change.is_some()
+            || self.membership.new_voters.is_some()
+            || self.membership_index > self.commit
     }
 
     /// The configuration in force: the latest configuration entry in the log,
