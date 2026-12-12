@@ -1060,7 +1060,7 @@
 10	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
 10	reseed	0.5	seed_1_pins_the_cap_holding_a_re_seed_back	6
 10	shard	0.4	seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound	4
-10	raft	0.2	seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss	6
+10	raft	0.2	seed_102_no_longer_reaches_a_lost_state_refusal	6
 10	shard	0.2	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 10	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
 # shard 11: 930.8 cpu s
