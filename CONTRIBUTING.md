@@ -31,8 +31,10 @@ warnings as errors, every test, and the check that the nightly's shard table nam
 sweep once, in that order, under `set -euo pipefail`. CI runs the same checks as parallel
 jobs on every push, at 100 seeds, and CI green on a pull request's exact head is the gate:
 the pull request stays a draft until it is, and nothing merges without it; the nightly runs the simulation sweeps at ten
-thousand seeds in release, as seven jobs at once (D-064). A new sweep in `sim/tests` names
-its shard in `scripts/nightly-shards.txt`; `scripts/nightly.sh <shard>` runs one job here.
+thousand seeds in release. Sixteen simulation groups and the workspace group share sixteen runner
+slots (D-064, D-156). A new sweep in `sim/tests` names its nightly and CI groups in
+`scripts/nightly-shards.txt`. Run one group with `scripts/nightly.sh <shard>` or
+`scripts/nightly.sh --ci <shard>`.
 
 ## Determinism first
 
