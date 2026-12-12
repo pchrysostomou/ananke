@@ -29625,4 +29625,18 @@ The existing D-112 and D-102 tests and the D-111 pair sweep passed their clean r
 
 ---
 
+## D-153 — start the real echo test's observation window after all three nodes have exchanged traffic
+
+**Decided** — 2026-12-10, by Claude under the owner's delegation. The three-process test may opt into a startup barrier in the real echo CLI (SPEC §9.3). [Ruling on #266](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+
+On `734145a`, delaying the first journal open by 3.2 seconds exhausted one node's two-second timer before it sent a ping. In a separate run with ordinary files, a process launched 3.2 seconds late sent 94 pings after its two peers had exited. The simultaneous-start control passed on all three nodes. [Commands and results on #257](https://github.com/pchrysostomou/ananke/issues/257#issuecomment-7602287408)
+
+The fixture gives its three `ananke-server echo` processes the same fresh directory through `--startup-dir`. Each creates its address marker after receiving a matching pong and, when journalling, writing a record. It keeps serving until every configured peer has also published its marker. Then it runs its full two-second observation window and emits the usual protocol and journal reports. A 30-second startup timeout reports the missing markers and exits with failure even if the local node exchanged traffic. The fixture reaps the children before releasing their temporary directory.
+
+The integration test starts two peers and waits until both have published their markers. It holds the third back for more than the early pair's two-second window, then starts it and checks that every node reports a positive pong count, positive journal writes, zero unknown pongs, zero garbage and zero journal corruption. The barrier lives in the real command's runner. Running echo without `--startup-dir` uses its existing duration semantics.
+
+With the startup directory configured, the process prints `startup pongs=N` when the barrier releases. The fixture checks that this count is positive and that the final count is greater. It also checks that every child stays alive until at least two seconds after the late peer’s launch. That lower bound uses the parent’s clock. Each child times its own observation from release. A separate self-peering process test exercises ordinary startup, serves for its configured second, reports a clean journal and exits. The invalid-directory test checks that a stale marker or a missing startup directory exits with status 1 and that the report names the path that failed.
+
+---
+
 _Next entry: D-157. Add one before implementing anything not covered above._

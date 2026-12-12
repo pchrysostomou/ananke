@@ -4,13 +4,14 @@
 //! code exercised under simulation in `sim/echo.rs` also runs as real processes
 //! (SPEC.md §1.6).
 
+use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ananke_env::{Clock, Environment, RealEnv};
-use ananke_server::echo::{self, Echo, Journal, SharedStats};
+use ananke_env::{Clock, Environment, FileSystem, OpenOptions, RealEnv};
+use ananke_server::echo::{self, Echo, Journal, SharedStats, Stats};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -43,11 +44,83 @@ struct EchoArgs {
     /// Directory to journal the pings sent in; created if missing.
     #[arg(long)]
     journal: Option<PathBuf>,
+    /// Wait for all test peers before timing the run. Use a fresh shared directory for each run:
+    /// leftover markers count as ready peers.
+    #[arg(long)]
+    startup_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Echo(args) => run_echo(args),
+    }
+}
+
+fn ready_to_publish(stats: &Stats, journal_required: bool) -> bool {
+    stats.pongs_received > 0
+        && (!journal_required
+            || stats
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.written > 0))
+}
+
+/// In the real-process fixture each node keeps serving while late peers open their
+/// journals. A marker certifies a matched pong and, if configured, a journal write.
+async fn wait_for_cluster(
+    env: &RealEnv,
+    directory: &Path,
+    config: &Echo,
+    stats: &SharedStats,
+) -> io::Result<()> {
+    let own = PathBuf::from(format!("ready-{}", config.listen));
+    let mut expected: Vec<_> = config
+        .peers
+        .iter()
+        .map(|peer| PathBuf::from(format!("ready-{peer}")))
+        .collect();
+    expected.push(own.clone());
+    let deadline = env.clock().now() + Duration::from_secs(30);
+    let marker = directory.join(&own);
+    let mut published = false;
+    loop {
+        if !published && ready_to_publish(&echo::lock(stats), config.journal.is_some()) {
+            env.fs()
+                .open(&marker, OpenOptions::new().write(true).create_new(true))
+                .await
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("create {}: {error}", marker.display()),
+                    )
+                })?;
+            published = true;
+        }
+        let names = env.fs().read_dir(directory).await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("read {}: {error}", directory.display()),
+            )
+        })?;
+        let missing: Vec<_> = expected
+            .iter()
+            .filter(|name| !names.contains(name))
+            .collect();
+        if published && missing.is_empty() {
+            let pongs = echo::lock(stats).pongs_received;
+            println!("startup pongs={pongs}");
+            return Ok(());
+        }
+        if env.clock().now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "startup timed out in {}: published own marker={published}, missing {missing:?}",
+                    directory.display()
+                ),
+            ));
+        }
+        env.clock().sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -68,13 +141,20 @@ fn run_echo(args: EchoArgs) -> ExitCode {
                 sync_dir_on_rotate: true,
             }),
         };
+        let barrier = args.startup_dir.map(|dir| (dir, config.clone()));
         let task = env.spawn("echo", echo::node(env.clone(), config, stats.clone()));
-        if args.duration_secs == 0 {
-            std::future::pending::<()>().await;
+        let startup = match barrier {
+            Some((dir, members)) => wait_for_cluster(&env, &dir, &members, &stats).await,
+            None => Ok(()),
+        };
+        if startup.is_ok() {
+            if args.duration_secs == 0 {
+                std::future::pending::<()>().await;
+            }
+            env.clock()
+                .sleep(Duration::from_secs(args.duration_secs))
+                .await;
         }
-        env.clock()
-            .sleep(Duration::from_secs(args.duration_secs))
-            .await;
         task.abort();
 
         let stats = echo::lock(&stats).clone();
@@ -99,7 +179,10 @@ fn run_echo(args: EchoArgs) -> ExitCode {
                 journal.rotations
             );
         }
-        match stats.check() {
+        match startup
+            .map_err(|error| error.to_string())
+            .and_then(|()| stats.check())
+        {
             Ok(()) => {
                 println!("ok");
                 ExitCode::SUCCESS
@@ -110,4 +193,32 @@ fn run_echo(args: EchoArgs) -> ExitCode {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_server::echo::JournalStats;
+
+    #[test]
+    fn a_startup_marker_requires_a_matched_pong_and_any_configured_journal_write() {
+        let mut stats = Stats::default();
+        stats.pings_sent = 1;
+        stats.unknown_pongs = 1;
+        assert!(!ready_to_publish(&stats, false));
+
+        stats.journal = Some(JournalStats {
+            written: 1,
+            ..JournalStats::default()
+        });
+        assert!(!ready_to_publish(&stats, true));
+
+        stats.pongs_received = 1;
+        assert!(ready_to_publish(&stats, true));
+        stats.journal = Some(JournalStats::default());
+        assert!(!ready_to_publish(&stats, true));
+        stats.journal = None;
+        assert!(!ready_to_publish(&stats, true));
+        assert!(ready_to_publish(&stats, false));
+    }
 }
