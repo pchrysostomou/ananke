@@ -29778,4 +29778,223 @@ Since then only `membership.rs`, the `mod tests` of `server.rs` and this entry h
 
 ---
 
+## PROPOSED D-150 — The meta convergence bound reads lateness from the last fault's heal, `Report::last_fault_healed`, not from the liveness window's start after the driver's drain, so its lateness arm trips on any naming over the bound; a directed case trips it (#231; S13)
+
+**The number.** Cut from main `7e24f5b` (after #270), whose footer reads D-153. D-144 to D-151 are S13's (#266, comment 7525902656). D-150 was named for PR-I when PR-I was announced (comment 7526173150). D-144 to D-147 and D-152 are in this tree: D-147 came with main `aa4b7de` (after #280 and #271), merged in since. Every other number from D-148 to D-156 is reserved on the board and is not in this tree:
+- D-148, D-149 and D-151, for S13's other PRs;
+- D-153, Astra's (#284);
+- D-154, Claude's, the premerge tier;
+- D-155, PR-J's (#286);
+- D-156, Astra's (#283).
+
+D-156 is the highest, so the footer names D-157 (AGENTS.md §4). A merge that brings in another entry recomputes the footer. Line numbers are this tree's. Main `aa4b7de` changed none of the files this entry cites by line except DECISIONS.md, where it appended D-147 after every line cited here, so no cited line moved. The files it changed that this entry names without a line are `scripts/nightly.sh`, `scripts/nightly-shards.txt`, `sim/split.rs`, `sim/tests/split.rs` and `sim/tests/parallel.rs`.
+
+**The markers.** Every code site that assumes this entry's reading is marked, so that a grep for `D-150` under `sim/` finds each one: ten comment lines in two files.
+- `// PROPOSED(D-150)` stands above `Report::meta_lags` (`sim/shard.rs:3568`), above this entry's test (4275) and above the re-measured `MetaOverwritesByArrival` test (`sim/tests/shard.rs:1536`).
+- "PROPOSED D-150" stands in the docs that state the reading: `meta_convergence_bound` (`sim/shard.rs:198`), `Report::last_fault_healed` (1674), `MetaLag::due` (2757), `meta_lags_of` (2905), `meta_converges` (3647), this entry's test (4266) and the re-measured test (`sim/tests/shard.rs:1531`).
+
+**The decision, and the delegation, verbatim.** O8 asked the owner whether #231 joins S13 as PR-I. On 2026-12-10, in chat, the owner left the open decisions to Claude: "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". That is: I leave it to you; I want the best database; I want many people to use it; do the best. Claude decided O8 under that delegation and posted it on the board (#266, comment 7602855745): "#231 joins S13 as PR-I." The owner's own words are the delegation alone.
+
+This entry is the fix #231 asks for. It stays PROPOSED because it changes the clock of D-113 §6's bound, which D-139 approved as built.
+
+**What #231 found.** #231 came from a read-only audit of main at `c5cd18d`. The bound measured from `checked.last_heal`, which `run_watched` sets after the driver's drain, so "lateness after the last fault's heal therefore reads 0". The issue asks: "measure from `last_fault_healed`, and give the lateness arm a case that trips it."
+
+**The origin.**
+- SHARD.md §8 reads: "After the last fault heals, a client write to every key completes within ten maximum election timeouts", and then "After the last heal, meta names every key's current descriptor within a bound" (SHARD.md:1456-1460).
+- D-113 §6 wrote the reading: each descriptor "is owed from the last heal, or from its first statement if that is later" (DECISIONS.md:23661-23662).
+- The code read "the last heal" as `checked.last_heal`, the start of the raft report's liveness window (main, `sim/shard.rs:3561`).
+- `run_watched` sets that start after the schedule's last step and the driver's drain.
+  - Steps can follow the last heal. The driver's actions are drawn up to 300 ms short of the end of the faults' span, and the last fault's gap is 450 to 700 ms (`sim/shard.rs:550`, `534`). A restart arm's transfer and split fire after its fault's end, and a stale-cache split's transfer and ask after its action (1827-1832, 1853-1859).
+  - The drain then runs while an admin is still asking, in 50 ms slices, for at most `DRIVER_DRAIN`, 5 s (152, 2106-2109).
+  - Then `last_heal = last_heal.max(sim.now())` (2116). The comment above the drain gives the reason: "the window is about a cluster the adversary has stopped touching" (2104-2105).
+- D-113 §8 found the same shape in `retries_take_effect` at #216's review (B6). That check "read `checked.last_heal`, the liveness window's start, which is past the driver's drain"; "it now reads the last fault's heal (`Report::last_fault_healed`)" (DECISIONS.md:23804-23806).
+- `last_fault_healed` is the last fault's heal itself: `last_heal` as the last fault's end set it, read before the line that raises it (`sim/shard.rs:1991`, `2110`). D-143's assertion holds it to the schedule's last heal (2111-2115). #220's exception reads it too (D-113 §6, condition 2).
+- The bound kept the window's start.
+
+**What it let through.**
+- A descriptor owed at the heal and named before the window opened read as owed then and named at once: a lag of zero (`MetaLag::lag`).
+- After the window opens, the settle runs 2.2 s: ten maximum election timeouts and 200 ms (`sim/shard.rs:569`). The bound is 2 s, so the lateness arm could trip only on a naming in the run's last 200 ms.
+- On the correct sweep, the steps after the heal and the drain together move the window past the heal on 33 of 100 seeds of `Schedule::draw` and on 46 of 100 of `Schedule::plain`. The longest moves are 4.243 s and 3.1 s (§5). The probe reads each move whole and does not split it between the two. A move the drain made alone would be a whole number of its 50 ms slices. 4.243 s is not, so on that seed the steps after the heal made part of it.
+- A meta range that named a descriptor at any time before the window opened passed, however long after the heal that was.
+- The never-named arm was not affected: a descriptor that meta does not name where the run stops fails under either reading.
+
+### 1. What is built
+
+- **`Report::meta_lags`** (`sim/shard.rs:3559-3572`) passes `self.last_fault_healed` to `meta_lags_of` instead of `self.checked.last_heal`, under `// PROPOSED(D-150)`. Its doc says what it reads, what it read until #231, and why that hid lateness.
+- **`meta_lags_of`** (2903-2945). Its parameter `last_heal` is renamed `heal`, read as `due: heal.max(span.since)` (2941), and its doc names the heal it is given, marked "PROPOSED D-150". Nothing else in it changes.
+- **Docs** that said "the last heal" now say the last fault's, each marked "PROPOSED D-150": `meta_convergence_bound` (198-199), `MetaLag::due` (2757-2758) and `meta_converges` (3647-3649). The doc of `Report::last_fault_healed` (1671-1674) adds that the bound owes each descriptor from it.
+- **SHARD.md §8 is not edited.** Its "After the last heal" follows "After the last fault heals" and reads as the last fault's heal, which is what the code now reads.
+- **The directed case** (§3), and the doc of the `MetaOverwritesByArrival` test with its figures re-measured (§5).
+
+The bound no longer reads `checked.last_heal`. The heal is at or before the window's start, so no descriptor is owed later than before. Every lag reads at least what it read, and the never-named arm reads as it did.
+
+### 2. The readers
+
+After the change, each reader reads the following.
+- **`Report::meta_lags`** (`sim/shard.rs:3570`) gives the lags from `last_fault_healed`. It is read by `meta_lags_of_live_ranges` (3591) and by this entry's test. `meta_lags_of_live_ranges` keeps the lags only on a uniformly scheduled seed whose meta range has a majority up, and only for the ranges with a majority up.
+- **What is built on it:**
+  - `meta_lags_asked` (3610): the live ranges less #220's exception, `right_halves` (3579), which already read `last_fault_healed`;
+  - `meta_lags_excused` (3621);
+  - `meta_lags_excused_by_the_quarantine` (3635);
+  - `meta_converges_without_the_exception` (3665).
+
+  Which ranges each one asks of does not depend on the heal the lags are read from. Only the lags change.
+- **`meta_converges`** (3654), over `meta_lags_asked`, is the bound. `Report::check` calls it (3984) on a run that was not stopped. It comes after `check_by_final_range` and `shape`, and before `retries_take_effect` and `losses_are_named`, an order this entry keeps.
+- **`sim/tests/shard.rs`:**
+  - `seen_of` (296-306) gathers `meta_lags_asked` and the excused sets for the correct sweep's printed figures, which are now read from the heal;
+  - `every_seed_passes_on_the_correct_sharded_sweep` (411) asserts `check()`;
+  - the `MetaOverwritesByArrival` test (1555) counts `meta_converges().is_err()`;
+  - seed 6773's pin (2631) asserts that `meta_converges()` passes;
+  - seed 2272's two pins (3279, 3370) and seed 1137's (3491) assert that the bound passes with #220's exception. Without the exception, or with an edit that breaks it, they assert the never-named arm. That arm's message ends in the due ("owed since"), and the pins match it only as far as the range, or as far as "where the run stopped";
+  - seed 7949, pinned inside seed 2272's first test (3352-3360), asserts that the bound passes without the exception.
+- **`checked.last_heal`**, the window's start. The bound no longer reads it. It is read by:
+  - `sim/raft.rs`'s liveness checks: the write bound, the recoveries, the timer gaps and `leader_at_last_heal`;
+  - `sim/tests/shard.rs`, for the recoveries' printed figures (236-237) and seed 6773's writes after the heal (2559);
+  - this entry's test, which reads it to show the old reading (4303, 4324); `report_over` sets it (5185);
+  - #223's test `right_halves_read_the_last_faults_heal_and_not_the_liveness_windows_start` (5194), which reads it (5204) to show what `right_halves` would excuse if it read the window's start;
+  - `sim/tests/ranges.rs:326` and `427`, which read a `ranges::Report`'s, another sweep's.
+- **Nothing else reads the bound.**
+  - `sim/tests/node.rs` runs `shard::run_of` for its trace alone (3129, 3155).
+  - `sim/tests/parallel.rs` compares the sweep's traces.
+  - `sim/tests/split.rs`, `install.rs`, `reseed.rs` and `ranges.rs` check reports of their own sweeps.
+  - No crate under `crates/` reads it.
+
+### 3. The directed case
+
+**`meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound`** (`sim/shard.rs:4266-4390`) sits beside the bound's other unit cases in `mod tests`.
+
+**The setup.** It takes one run of seed 0, uniformly scheduled, through `report_over` (5180-5188). The last fault heals at `HEAL`, 1 000 ms, and the window opens 3 s after it, as a 3 s drain would leave it. The trace is replaced by hand:
+- a leader of ranges 1 (meta's), 2 and 19, so that each has a majority up: the bound asks of 2 and 19, and of nothing unless meta has one;
+- range 2's split into 2 `[a, m)` and 19 `[m, z)` at generation 2, before the heal (`split()`);
+- meta naming the left half 100 ms after the heal.
+
+**The cases.**
+1. **Late.** Meta names 19 2.5 s after the heal.
+   - The test checks that `meta_lags_asked` is [2, 19].
+   - `meta_converges` fails by its lateness arm: "meta came to name range 19 at generation 2 2.5s after it was owed". The lags are 100 ms and 2.5 s.
+   - Read from the window's start, as before #231, `meta_lags_of(records, checked.last_heal)` gives 19 a lag of zero, and `meta_converges_over` passes the same trace.
+2. **At the bound.** Meta names 19 2 s after the heal, the bound itself. The lag is exactly `meta_convergence_bound()`, and the bound passes, since it is inclusive.
+3. **A millisecond past the bound.** Meta names 19 2.001 s after the heal. `meta_converges` fails by its lateness arm: "meta came to name range 19 at generation 2 2.001s after it was owed".
+   - With case 2, this holds the threshold to the millisecond from both sides. A tolerance of 1 ms or more added to the comparison fails here, and a bound made exclusive fails case 2.
+   - A tolerance under 1 ms would pass. The hand-built traces are in whole milliseconds, as in the module's other cases past a bound, three retries that each end 1 ms past the write bound (`sim/shard.rs:4090`, `4094` and `4176`).
+   - Before this case was added, the verifiers' plant of a 400 ms tolerance passed every test of `shard::tests`, and of `sim/tests/shard.rs` at 20 seeds: case 1 held the threshold only to its 500 ms margin (P4, §4).
+4. **Stated in the drain.** 19 splits again 1.5 s after the heal, inside the drain, into 19 `[m, t)` and 20 `[t, z)` at generation 3. 20 is led from 1 ms after that statement. Meta names 19 at 1.6 s after the heal. It names 20 at one of two times, one trace each:
+   - **At 3.2 s.** 20 is owed from its first statement, so its lag is 1.7 s and the bound passes. Read from the heal alone, the lag would be 3.2 s.
+   - **At 3.501 s, 2.001 s past its statement.** `meta_converges` fails by its lateness arm: "meta came to name range 20 at generation 3 2.001s after it was owed". So the bound must ask a descriptor first stated after the heal.
+   - **Why the second time.** Astra proposed this half at review of `db6729a` (#288, comment 7609458022), with meta naming 20 2 s and 1 ns past its first statement. Claude added it a millisecond past the bound, since the hand-built traces are in whole milliseconds (case 3). The half above passes whether or not the bound asks 20. So before this half was added, an asked set that left out every descriptor first stated after the heal passed every test of `shard::tests` (P6, §4).
+   - **20's leader record.** Before that review it carried 1 ms, the time the test's `led` closure gave every leader record, out of the trace's order. Claude moved it to 1 ms after the statement. Astra checked that a time just after the statement gives the same result.
+5. **Stated in the window.** The same split 3.1 s after the heal, 100 ms after the window opens, with each later record as far from the statement as in case 4: 20 is led 1 ms after it, and meta names 19 100 ms after it and 20 2.001 s after it. `meta_converges` fails by its lateness arm with case 4's message.
+   - **Why.** Every due in cases 1 to 4 is at most 1.5 s past the heal, and no other test of `shard::tests` reaches the asked set. So those cases hold a cut-off of the asked set only if it leaves out a descriptor owed 1.5 s past the heal. An asked set that keeps only the descriptors owed by the heal plus the bound (P7, §4), or only those owed before the window opens (P8), keeps 20 in case 4, and before case 5 was added each passed every test of `shard::tests`.
+   - Case 5 holds any cut-off of the asked set that leaves out a descriptor owed 3.1 s past the heal, those two among them. The verifiers found the gap at review of case 4's second half.
+
+**Why it is built by hand.**
+- No variant or instrument delays meta's applies. A real run that names a descriptor late after the heal would need one, and building one is a change of its own.
+- A trace edit of a real run would depend on that seed's schedule, which a redraw moves.
+- The test runs the real `meta_converges` on a real report whose trace is replaced, as #220's cases do.
+
+**Its cost.** It takes 1.03 s alone in debug, run from the built binary, most of it seed 0's run. `shard::tests`' 38 tests take 1.22 s together in debug and 0.25 s in release. Case 4's second half and case 5 replace the trace again and run nothing new: the module took 0.24 s in release with them.
+
+### 4. Plants
+
+**How they were run.** Each plant was applied alone to `sim/shard.rs`. Then `cargo test -p ananke-sim --all-features --release --lib shard::tests` was run with `RUSTFLAGS="-D warnings"`, through `heavy.sh`. Afterwards the file was restored from a copy, and `cmp` found it identical. The line numbers below are this tree's, from the last such run, where all eight were run with case 5 in place. After its last plant, `git status` showed only `docs/DECISIONS.md` and `sim/shard.rs` modified.
+
+| Plant | What fails, and its message |
+|---|---|
+| P1. `Report::meta_lags` reads `self.checked.last_heal` again (3571), as main does | This entry's test, alone of the module's 38, at `sim/shard.rs:4313:14`: "meta named range 19 2.5 s after the last fault's heal: ()". That is case 1's `expect_err`: under P1, case 1's trace passes the bound. |
+| P2. The bound made exclusive: `took < bound` for `took <= bound` (3674) | This entry's test, alone, at 4334:9, case 2: `left: Err("seed 0: meta convergence: meta came to name range 19 at generation 2 2s after it was owed at Instant(1s), over 2s")`, `right: Ok(())`. |
+| P3. `due: heal`, the statement's clause dropped (2941) | This entry's test, at 4360:9, case 4: "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal", `left: Some(3.2s)`, `right: Some(1.7s)`. Also `meta_names_a_descriptor_from_the_apply_that_covers_its_whole_span`, at 4213:9: `left: Some(100ms)`, `right: Some(50ms)`. |
+| P4. A tolerance of 400 ms: `took <= bound + Duration::from_millis(400)` (3674), the verifiers' plant | This entry's test, alone, at 4341:14: "meta named range 19 a millisecond past the bound: ()". That is case 3's `expect_err`. Before case 3 was added, the same plant passed the module's 38 tests, and `sim/tests/shard.rs`'s 46 at 20 seeds. |
+| P5. A tolerance of 1 ms: `took <= bound + Duration::from_millis(1)` (3674) | This entry's test, alone, at 4341:14, case 3, with the same message as P4. |
+| P6. The asked set leaves out every descriptor first stated after the heal: `meta_lags_of_live_ranges`'s filter (3601) also asks `lag.due <= self.last_fault_healed`. Astra's plant at review | This entry's test, alone, at 4373:14: "meta named range 20 a millisecond past the bound from its statement: ()". That is the `expect_err` of case 4's second half. Before that half was added, the same plant passed the module's 38 tests (#288, comment 7609458022). |
+| P7. The asked set keeps only the descriptors owed by the heal plus the bound: the filter (3601) also asks `lag.due <= self.last_fault_healed + meta_convergence_bound()`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14: "meta named range 20 a millisecond past the bound, stated in the window: ()". That is case 5's `expect_err`. Before case 5 was added, the same plant passed the module's 38 tests. |
+| P8. The asked set keeps only the descriptors owed before the window opens, the clock the bound read until #231: the filter (3601) also asks `lag.due < self.checked.last_heal`. The verifiers' plant at review of case 4's second half | This entry's test, alone, at 4385:14, case 5, with the same message as P7. Before case 5 was added, the same plant passed the module's 38 tests. |
+
+P1 is the plant S13's plan names. It failed the same way on this tree and twice before case 3 was added, each time at case 1's `expect_err` with the same message.
+
+Before this entry, nothing in `shard::tests` held P1, P2, P4, P5, P6, P7 or P8. The module's other 37 tests are main's unchanged, and they pass under each of the eight plants but P3. Under P3 one of main's tests fails as well.
+
+### 5. Measured
+
+**The gate's tier.** In release at `ANANKE_SEEDS` unset (20), through `heavy.sh`, `sim/tests/shard.rs`'s 46 tests pass, in 13.51 s by the harness's clock and 34 s of wall time with the build. Among them are:
+- every pin;
+- the correct sweep;
+- the `MetaOverwritesByArrival` test.
+
+The correct sweep prints: "asked of 57 descriptors: 0 never named, median Some(0ns), p99 Some(47.417744ms), worst Some(47.417744ms), against the bound of 2s", with 0 excused.
+
+**Seed 1137's pin (D-142) passes.** On that seed the last fault heals at 8.157 s and the window opens there too, so the two readings agree on it. Its failure without the exception reads as D-135 §5 quotes it (DECISIONS.md:28121-28122): "meta does not name range 51 at generation 3 where the run stopped, owed since Instant(8.157s)". D-142 quotes the same message without the `Instant(...)` (28829), as the pin's doc does (`sim/tests/shard.rs:3474-3475`).
+
+**The correct sweep's two schedules, from the probe.** The probe is a test file that is not merged, `sim/tests/zz_probe_d150.rs`, at git blob `0aa97ba251473962f10cfc3bc60dfc5f870a1225` (`git hash-object`). It reads the lags from the heal and, on the same runs, from the window's start. On each schedule it runs every seed of the tier, of which half are uniformly scheduled. It was run in release.
+- It asks the bound as `Report::check` does: only of a run that was not stopped, whose descriptors would otherwise read as never named. A stopped run fails its verdict line and is printed on a line of its own. Neither reading of the bound counts it.
+- It never joins this PR: its tests are in no row of `scripts/nightly-shards.txt`, and while it sits in `sim/tests`, `scripts/check-nightly-shards.sh` fails. The 20 and the 100 were run on the laptop by the command below. The ten thousand were run by the nightly's `rest` job, which runs every test that has no row.
+- Every figure here from the probe was run at that blob: the table's rows and the `MetaOverwritesByArrival` count below.
+
+| Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
+|---|---|---|---|---|---|
+| draw, 20 | 57 (9) | 47.4 ms, 47.4 ms (9, 5, 5) | 1.953 s | 27.6 ms | 7, 1.5 s |
+| plain, 20 | 48 (10) | 65.6 ms, 65.6 ms (12, 35, 3) | 1.934 s | 0 | 12, 1.9 s |
+| draw, 100 | 260 (44) | 73.1 ms, 157.5 ms (77, 12, 4) | 1.843 s | 157.5 ms | 33, 4.243 s |
+| plain, 100 | 216 (48) | 324.2 ms, 526.8 ms (77, 11, 4) | 1.473 s | 488.5 ms | 46, 3.1 s |
+
+On every row:
+- the corrected arm failed no seed, and neither did the old one;
+- no run was stopped, and no descriptor was left unnamed or excused;
+- no lag from the heal was over 1.5 s;
+- every verdict (`check()` and `right_half_held`) passed.
+
+Over 500 ms from the heal there was one lag, plain's seed 77.
+
+Two seeds show what the window's late start hid:
+- **Plain's seed 92, range 27 at generation 3.** It was owed 19.7 ms after the heal and named 324.2 ms later, 3 ms before the window opened, 347 ms past the heal. That reads as zero from the window's start.
+- **Draw's seed 33, range 35 at generation 3.** It was owed 493 ms after the heal and named 73.1 ms later. That reads as zero from the window's start, which opened 569 ms past the heal.
+
+For comparison, D-113 §6 measured the bound as it then read: at 1 000 seeds, p99 269 ms and worst 587 ms, and at 10 000 on `21b2c78`, worst 1.099 s.
+
+**`MetaOverwritesByArrival`, re-measured.** `sim/tests/shard.rs`'s test ran at `ANANKE_SEEDS=1000`, in release, in 100.3 s. The variant's stored-over shape held on 995 of 1 000 seeds. Check 16 caught it on 357, the arm's reorder happened on 298, and the bound caught it on 27, 19 of them reordered. The probe read the bound both ways on the same thousand runs:
+- it caught the same 27 seeds each way, 19 of them reordered, so the fix gains and loses no seed;
+- on each, the first failure is the never-named arm, and none is the lateness arm;
+- 27 of 1 000 is under D-061's 5 %, so the bound stays asserted from the thousand, as the test asserts it.
+
+The test's doc said 29 of 1 000, 24 of them reordered. Those figures are D-135's tree's, and the doc now gives both. At the gate's 20, the bound catches the variant on 0, as before.
+
+**The ten thousand, on both schedules.** These were run on GitHub, in the nightly's `rest` job (D-064), as `scripts/nightly.sh rest`. That job runs every test that has no row in the table, at `ANANKE_SEEDS=10000`, in release, with `--nocapture` and libtest's default threads. Each probe line starts with its test's short name (`probe draw:`, `probe plain:`, `probe MOB:`, `probe 1137:`), so the four tests' lines stay apart when libtest runs them at once.
+- **The branch.** The measurement branch `s13/pri-probe`, which is never merged, is this PR's `c4ffb4b` with the probe (blob `0aa97ba`) added: commit `e7fa93fc5fa3f7950f45427c4e634d05b225f635`.
+- **The run.** Its workflow and scripts are main's at `7e24f5b`, unchanged, dispatched as "Nightly sweep": run 48706728981, `rest` job 149719678074, 03:33:58 to 04:00:13 UTC on 2026-12-11.
+- **This head.** Main `aa4b7de`, merged into this PR afterwards, changes nothing the sharded sweep runs. Under `sim/` it changes only `sim/split.rs` and `sim/tests/{split,parallel}.rs`, and `sim/shard.rs` uses neither.
+
+The 20 and the 100 above were run by:
+`ANANKE_SEEDS=<n> RUSTFLAGS="-D warnings" cargo test -p ananke-sim --all-features --release --test zz_probe_d150 -- --nocapture --exact --test-threads=1 probe_correct_draw probe_correct_plain`
+
+| Schedule, seeds | Asked of (on seeds) | From the heal: p99, worst (seed, range, generation) | Least margin to 2 s | From the window's start: worst | Window past the heal: seeds, longest |
+|---|---|---|---|---|---|
+| draw, 10 000 | 27 663 (4 650) | 81.0 ms, 1.198 s (4361, 2, 4) | 801.6 ms | 834.0 ms | 3 195, 5.573 s |
+| plain, 10 000 | 23 040 (4 838) | 257.2 ms, 1.209 s (8861, 19, 3) | 791.4 ms | 1.209 s | 4 293, 5.148 s |
+
+On both schedules:
+- the corrected arm failed no seed, and neither did the old one, so this entry does not stop;
+- no run was stopped and no descriptor was left unnamed; #220's exception (D-113 §6, as D-142 reads it) excused 64 descriptors on draw and 38 on plain, where the 20 and the 100 had none;
+- no lag from the heal was over 1.5 s; over 500 ms there were 9 lags on draw and 35 on plain, and over 1 s, 1 and 5;
+- p99.9 from the heal was 385.8 ms on draw and 657.6 ms on plain.
+
+Every verdict passed but one: plain's seed 6773, whose `check()` fails at liveness with "no client write to k08 completed after the last heal at Instant(4.152s)". That is the failure `seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge` pins (`sim/tests/shard.rs:2550`) for the owner's open question on it (D-127, #250). It is not the bound: the run was not stopped, so the probe asked the bound of it too, and it held.
+
+In the same job, the probe's thousand under `MetaOverwritesByArrival` printed the figures above again: check 16 on 357, reordered on 298, the bound on 27 by either reading, 19 of them reordered, none by the lateness arm, no seed gained or lost. Seed 1137's lines are as above.
+
+If a correct seed trips the corrected arm at any tier, this entry stops there, and the seed and its mechanism are recorded here. The bound is not widened, and no exception is added.
+
+### 6. What moves, and what it leaves
+
+**What moves.**
+- No trace, schedule, pinned hash, pinned seed, tier or nightly row moves. The change is in what a check reads after the run.
+- The bound stays 2 s, inclusive. No exception is added or widened.
+- The asked set and the never-named arm are unchanged, and no lag is shorter, so the change can only add failures. On the seeds run here it adds none: 20, 100 and 10 000 of each schedule, and the thousand under `MetaOverwritesByArrival`.
+- The new test is a unit test of `ananke-sim`'s lib, so it runs in the nightly's `rest` job and needs no row (D-064).
+- This PR's gate is CI on its exact head (D-152).
+
+**What it leaves.**
+- `sim/raft.rs`'s liveness checks, the write bound among them, still read the window's start. `run_watched` places that start after the schedule's last step and the drain, so that "the window is about a cluster the adversary has stopped touching" (`sim/shard.rs:2104-2105`).
+- SHARD.md §8 states the write bound "After the last fault heals". Whether that bound should also read from the heal is not asked here.
+
+---
+
 _Next entry: D-157. Add one before implementing anything not covered above._
