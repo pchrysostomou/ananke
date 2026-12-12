@@ -524,8 +524,8 @@ const PROPOSED_REMEMBERED: usize = 4096;
 /// stands here at any moment is the reads the clients of this range have in flight
 /// with this replica — and, since a client's retry is registered again beside its
 /// first registration (issue #125), as many of them as its clients retried while the
-/// core held the read. It does not grow with the run's length. Measured before it was
-/// asserted, and the bound is twice the measured worst (D-061, D-076 point 12):
+/// core held the read. It does not grow with the run's length. D-076 point 12 set
+/// the bound at twice the largest count measured at the time (D-061).
 ///
 /// - as first written, over `sim/ranges.rs`'s 1000 seeds and 180 222 registrations
 ///   the most any replica held at once was **4**, on a node that never ran
@@ -533,7 +533,11 @@ const PROPOSED_REMEMBERED: usize = 4096;
 /// - re-measured on PR #109's merge with `main` (2026-09-24), which brought that arm
 ///   onto the node, over 1000 seeds of every sweep that runs the node, in release:
 ///   `sim/ranges.rs` 4, `sim/membership.rs` 4, `sim/raft.rs`'s arms on the node
-///   **16** (seed 644), the sharded `sim/quorum.rs` **19** — so the bound is **38**.
+///   **16** (seed 644), the sharded `sim/quorum.rs` **19**, giving the bound of **38**.
+///
+/// D-129 later measured **20** over 1000 seeds of `raft::run_on_the_node`.
+/// On `4df3698` the same sweep peaked at **21** over 1000 seeds (seed 673)
+/// and **22** over 10 000 seeds (seed 4272).
 ///
 /// The bound was never wrong for the tree it was measured on, at the tier it was
 /// measured at: `main`'s own nightly on c178682 (run 36008940158, seed 297) reached
