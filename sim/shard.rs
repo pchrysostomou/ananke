@@ -4170,6 +4170,189 @@ mod tests {
         assert!(why.contains("over 2s"), "{why}");
     }
 
+    fn split_at_k04(ms: u64, index: u64) -> TraceRecord {
+        record(
+            ms,
+            2,
+            TraceEvent::RangeSplit {
+                range: PARENT,
+                right: RIGHT,
+                key: user_key(b"k04"),
+                index,
+            },
+        )
+    }
+
+    // PROPOSED(D-151): hold D-137's reading of a retry left outside its range.
+    // PROPOSED(D-137)
+    #[test]
+    fn a_split_at_another_key_leaves_the_asker_outside_before_its_answer() {
+        let left = |ms, end: &[u8], generation, index| {
+            record(
+                ms,
+                2,
+                TraceEvent::RangeDescriptor {
+                    range: PARENT,
+                    index,
+                    applied: index,
+                    start: user_key(b"k00"),
+                    end: user_key(end),
+                    generation,
+                    voters: vec![1, 2, 3],
+                    state: RangeState::Live,
+                },
+            )
+        };
+        let report = report_over(
+            vec![
+                left(1000, b"k09", 1, SPLIT_AT - 1),
+                split_at_k04(1100, SPLIT_AT),
+                left(1100, b"k04", 2, SPLIT_AT),
+                left(1200, b"k03", 3, SPLIT_AT + 1),
+            ],
+            0,
+        );
+        let on_admin = |ms| report.checked.run.node_time(report.admin, at(ms)).unwrap();
+        let asker = Retried {
+            range: PARENT,
+            key: Bytes::from_static(b"k05"),
+            refused: on_admin(1050),
+            ended: on_admin(1150),
+            answered: true,
+            refusal: Some(SplitRefusal::KeyOutsideSpan),
+        };
+        let fate = report.split_fate(&asker);
+        assert_eq!(fate.applied, None, "the split at k05 never applied");
+        assert_eq!(fate.outside, Some(on_admin(1100)));
+        assert_eq!(
+            asker.took_no_effect(
+                report.last_fault_healed,
+                election_max() * LIVENESS_TIMEOUTS,
+                fate
+            ),
+            None
+        );
+    }
+
+    // PROPOSED(D-151): a grant on range 0 can precede the refusal at its holder (D-113 §8).
+    // PROPOSED(D-137): the retry applies before its answer.
+    #[test]
+    fn a_grant_can_precede_the_empty_block_refusal_and_the_retry_can_take_effect() {
+        use ananke_shard::system::LeaseRecord;
+
+        let lease = LeaseRecord {
+            run: 7,
+            first: RIGHT,
+            last: RIGHT + ID_BLOCK - 1,
+        };
+        let answer = RangedResponse {
+            range: RangeId(ROOT_RANGE),
+            response: ananke_raft::client::Response {
+                client: ananke_shard::server::meta_client(ServerId(2)),
+                seq: lease.run + 1,
+                reply: Reply::Outcome(Outcome::Value(Some(lease.encode()))),
+            },
+        }
+        .encode();
+        let len = answer.len();
+        let id = ananke_env::MessageId::new(7);
+        let mut report = report_over(
+            vec![
+                recovered(900, 1, ROOT_RANGE, RecoveredAs::Neither),
+                record(
+                    950,
+                    2,
+                    TraceEvent::NodeRestarted {
+                        node: NodeId::new(2),
+                    },
+                ),
+                recovered(970, 2, PARENT, RecoveredAs::Neither),
+                record(
+                    1050,
+                    1,
+                    TraceEvent::RangeIdsLeased {
+                        node: 2,
+                        run: lease.run,
+                        first: lease.first,
+                        last: lease.last,
+                        index: SPLIT_AT + 1,
+                    },
+                ),
+                record(
+                    1070,
+                    1,
+                    TraceEvent::MessageSent {
+                        id,
+                        from: server_addr(1),
+                        to: server_addr(2),
+                        payload: answer,
+                    },
+                ),
+                record(
+                    1250,
+                    2,
+                    TraceEvent::MessageDelivered {
+                        id,
+                        from: server_addr(1),
+                        to: server_addr(2),
+                        len,
+                        dup: false,
+                    },
+                ),
+                split_at_k04(1300, SPLIT_AT + 1),
+            ],
+            0,
+        );
+        let on_admin = |instant| report.checked.run.node_time(report.admin, instant).unwrap();
+        let refused = on_admin(at(1150));
+        let retry = Retried {
+            range: PARENT,
+            key: Bytes::from_static(b"k04"),
+            refused,
+            ended: on_admin(at(1350)),
+            answered: true,
+            refusal: None,
+        };
+        let delivery = report
+            .records()
+            .iter()
+            .find(|record| {
+                matches!(record.event, TraceEvent::MessageDelivered { id: got, to, .. }
+                if got == id && to == server_addr(2))
+            })
+            .expect("node 2 receives the grant");
+        let landed = on_admin(delivery.at);
+        let applied = report
+            .split_fate(&retry)
+            .applied
+            .expect("the retry splits at k04");
+        assert!(
+            refused < landed && landed < applied,
+            "the grant must land after the refusal and before the retry splits"
+        );
+        report.driver.no_range_id = vec![(2, refused)];
+        report.driver.retried = vec![retry.clone()];
+        assert_eq!(
+            report.no_range_ids(),
+            vec![NoRangeId {
+                node: 2,
+                at: refused,
+                restarted: Some(at(950)),
+                leased_since_restart: true,
+                leased_within: false,
+                taken: 0,
+            }]
+        );
+        assert_eq!(
+            report.retries_asked(),
+            vec![retry],
+            "D-092 checks this asker"
+        );
+        report
+            .retries_take_effect()
+            .expect("the retry applied before its answer");
+    }
+
     /// Range 2 over `[a, z)` split at `m`: 19 is `[m, z)`, both at generation 2.
     fn split() -> Vec<TraceRecord> {
         vec![

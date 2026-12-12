@@ -5285,6 +5285,76 @@ mod tests {
         assert!(!kept_past_the_switch(380, 383, buggy));
     }
 
+    /// A live replica with its task and store applied through `held`.
+    async fn install_host(
+        env: &ananke_env::sim::SimEnv,
+        held: Index,
+        variants: NodeVariants,
+    ) -> ServerHost<ananke_env::sim::SimEnv> {
+        const R2: RangeId = RangeId(2);
+        let (store, _) = RaftStore::open_dir(
+            env.clone(),
+            EngineConfig::new(PathBuf::from("/n1")),
+            KeyPrefix::group(R2.get()),
+        )
+        .await
+        .expect("the store opens");
+        let store = Arc::new(store);
+        store.installed_at(held);
+        let voters = vec![ServerId(1), ServerId(2), ServerId(3)];
+        let config = Configuration::of(&voters);
+        let descriptor = RangeDescriptor {
+            range: R2,
+            start: Bytes::from_static(b"k0"),
+            end: Bytes::from_static(b"k9"),
+            generation: FIRST_GENERATION,
+            voters: voters.clone(),
+            state: RangeState::Live,
+        };
+        let sock = env
+            .net()
+            .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
+            .await
+            .expect("a bind");
+        ServerHost {
+            env: env.clone(),
+            id: ServerId(1),
+            sock: Arc::new(sock),
+            addrs: BTreeMap::new(),
+            stores: Arc::new(Mutex::new([(R2, store)].into())),
+            replicas: Arc::default(),
+            jobs: Queue::new(),
+            answers: Queue::new(),
+            snaps: Queue::new(),
+            ranges: Vec::new(),
+            initial: voters,
+            raft: RaftConfig::default(),
+            variants: Variants::default(),
+            node: variants,
+            range_variants: RangeVariants::correct(),
+            gaps: Mutex::new(Gaps::default()),
+            descriptors: Arc::new(Mutex::new([(R2, descriptor)].into())),
+            led: Mutex::new(BTreeMap::new()),
+            meta: Queue::new(),
+            ids: Arc::new(Mutex::new(IdBlocks::new(1))),
+            refill_at: 0,
+            applied: Arc::new(Mutex::new(
+                [(
+                    R2,
+                    Applied {
+                        index: held,
+                        term: 2,
+                        config,
+                    },
+                )]
+                .into(),
+            )),
+            placeholders: Arc::default(),
+            on_a_reseed: false,
+            switching: Arc::default(),
+        }
+    }
+
     /// The restatement at `Switched` through `ServerHost::installed` itself, at both of its
     /// call sites, the `apply` task's applied state and the store's applied index (#113's
     /// review, F2): the test above holds the rule, and either call site made to skip it
@@ -5315,71 +5385,15 @@ mod tests {
             env.clone().spawn("test", {
                 let (env, restated) = (env.clone(), restated.clone());
                 async move {
-                    let (store, _) = RaftStore::open_dir(
-                        env.clone(),
-                        EngineConfig::new(PathBuf::from("/n1")),
-                        KeyPrefix::group(R2.get()),
-                    )
-                    .await
-                    .expect("the store opens");
-                    let store = Arc::new(store);
-                    store.installed_at(held);
-                    let voters = vec![ServerId(1), ServerId(2), ServerId(3)];
-                    let config = Configuration::of(&voters);
-                    let descriptor = RangeDescriptor {
-                        range: R2,
-                        start: Bytes::from_static(b"k0"),
-                        end: Bytes::from_static(b"k9"),
-                        generation: FIRST_GENERATION,
-                        voters: voters.clone(),
-                        state: RangeState::Live,
+                    let variants = if buggy {
+                        NodeVariants::of(&[NodeVariant::SwitchForgetsLateApplies])
+                    } else {
+                        NodeVariants::correct()
                     };
-                    let sock = env
-                        .net()
-                        .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
-                        .await
-                        .expect("a bind");
-                    let host = ServerHost {
-                        env: env.clone(),
-                        id: ServerId(1),
-                        sock: Arc::new(sock),
-                        addrs: BTreeMap::new(),
-                        stores: Arc::new(Mutex::new([(R2, store.clone())].into())),
-                        replicas: Arc::default(),
-                        jobs: Queue::new(),
-                        answers: Queue::new(),
-                        snaps: Queue::new(),
-                        ranges: Vec::new(),
-                        initial: voters.clone(),
-                        raft: RaftConfig::default(),
-                        variants: Variants::default(),
-                        node: if buggy {
-                            NodeVariants::of(&[NodeVariant::SwitchForgetsLateApplies])
-                        } else {
-                            NodeVariants::correct()
-                        },
-                        range_variants: RangeVariants::correct(),
-                        gaps: Mutex::new(Gaps::default()),
-                        descriptors: Arc::new(Mutex::new([(R2, descriptor.clone())].into())),
-                        led: Mutex::new(BTreeMap::new()),
-                        meta: Queue::new(),
-                        ids: Arc::new(Mutex::new(IdBlocks::new(1))),
-                        refill_at: 0,
-                        applied: Arc::new(Mutex::new(
-                            [(
-                                R2,
-                                Applied {
-                                    index: held,
-                                    term: 2,
-                                    config: config.clone(),
-                                },
-                            )]
-                            .into(),
-                        )),
-                        placeholders: Arc::default(),
-                        on_a_reseed: false,
-                        switching: Arc::default(),
-                    };
+                    let host = install_host(&env, held, variants).await;
+                    let store = lock(&host.stores)[&R2].clone();
+                    let descriptor = lock(&host.descriptors)[&R2].clone();
+                    let config = Configuration::of(&host.initial);
                     let core = Raft::new(
                         ServerId(1),
                         config.clone(),
@@ -5414,6 +5428,219 @@ mod tests {
                 "held {held}, buggy: {buggy}: the replica built, the task's applied index and \
                  the store's"
             );
+        }
+    }
+
+    /// D-133 hands a durable switch's hold to the host until restatement. D-134
+    /// releases the old core on abandonment or when the switch builds no replica.
+    // PROPOSED(D-133), PROPOSED(D-134), PROPOSED(D-151)
+    #[test]
+    fn each_install_answer_releases_the_held_work_on_the_right_replica() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R2: RangeId = RangeId(2);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Finish {
+            Restored,
+            NoSpan,
+            Abandoned,
+        }
+
+        let snapshot = Identity {
+            term: 2,
+            last_index: 30,
+            last_term: 2,
+        };
+        for finish in [Finish::Restored, Finish::NoSpan, Finish::Abandoned] {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node_id = sim.add_node();
+            let env = sim.env(node_id);
+            let local = Queue::new();
+            let finished = Arc::new(Mutex::new(false));
+            env.clone().spawn("test", {
+                let (env, local, finished) = (env.clone(), local.clone(), finished.clone());
+                async move {
+                    let host = install_host(&env, 28, NodeVariants::correct()).await;
+                    if finish == Finish::NoSpan {
+                        lock(&host.descriptors).remove(&R2);
+                    }
+                    lock(&host.replicas).insert(R2, Arc::new(Mutex::new(Replica::new())));
+                    let config = Configuration::of(&host.initial);
+                    let core = Raft::restore_compacted(
+                        host.id,
+                        config.clone(),
+                        RaftConfig {
+                            range: R2.get(),
+                            ..host.raft.clone()
+                        },
+                        7,
+                        2,
+                        None,
+                        28,
+                        2,
+                        Some(config.clone()),
+                        Vec::new(),
+                        false,
+                    );
+                    let mut cores = Cores::new(host.node);
+                    cores.insert(R2, core);
+                    let answers = host.answers.clone();
+                    let switching = host.switching.clone();
+                    let snaps = host.snaps.clone();
+                    let store = lock(&host.stores)[&R2].clone();
+                    let applied = host.applied.clone();
+                    let stores = Arc::as_ptr(&host.stores) as usize;
+                    let task = TaskConfig {
+                        id: host.id,
+                        tick: Duration::from_secs(2),
+                        variants: host.node,
+                    };
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    local.push(Local::Snapshot(SnapAnswer::Ready {
+                        range: R2,
+                        from: ServerId(2),
+                        at: snapshot,
+                    }));
+                    // This request must stay queued until the install releases the core.
+                    local.push(Local::Request {
+                        range: R2,
+                        from: client_addr(),
+                        request: Request {
+                            client: 1,
+                            seq: 7,
+                            command: Command::Transfer { to: 2 },
+                        },
+                    });
+                    let restated_while_held = Arc::new(Mutex::new(false));
+                    env.clone().spawn("finish", {
+                        let (env, local, answers, switching) = (
+                            env.clone(),
+                            local.clone(),
+                            answers.clone(),
+                            switching.clone(),
+                        );
+                        let restated_while_held = restated_while_held.clone();
+                        async move {
+                            let Some(SnapJob::Finish { held, .. }) = snaps.pop().await else {
+                                panic!("Ready must take the install hold")
+                            };
+                            assert_eq!(held, env.decision(), "the hold was taken on this step");
+                            env.clock().sleep(Duration::from_millis(5)).await;
+                            assert!(answers.is_empty(), "the transfer stayed behind the hold");
+                            let answer = if finish == Finish::Abandoned {
+                                SnapAnswer::Abandoned {
+                                    range: R2,
+                                    decided: held,
+                                }
+                            } else {
+                                switching.enter(&env, R2).await.until_switched();
+                                if finish == Finish::Restored {
+                                    // Observe both indices at the store lookup that traces the
+                                    // restored replica. A split must still be excluded here.
+                                    LOCK_HOOK.with(|hook| {
+                                        *hook.borrow_mut() = Some(Box::new(move |address| {
+                                            if address == stores
+                                                && store.applied() == 30
+                                                && applied
+                                                    .try_lock()
+                                                    .is_ok_and(|task| task[&R2].index == 30)
+                                                && switching.holds(R2)
+                                            {
+                                                *lock(&restated_while_held) = true;
+                                            }
+                                        }));
+                                    });
+                                }
+                                SnapAnswer::Switched {
+                                    range: R2,
+                                    at: snapshot,
+                                    config: Box::new(config),
+                                    descriptor: None,
+                                    decided: held,
+                                }
+                            };
+                            local.push(Local::Snapshot(answer));
+                            local.close();
+                        }
+                    });
+                    node.raft(&Inbox::new(1024), &local)
+                        .await
+                        .expect("the raft task finished");
+                    LOCK_HOOK.with(|hook| *hook.borrow_mut() = None);
+                    assert!(
+                        !switching.holds(R2),
+                        "{finish:?} left the switch holding the range"
+                    );
+                    assert!(
+                        !node.cores().installing(R2),
+                        "{finish:?} left the core held"
+                    );
+                    assert_eq!(node.meters().locals_held, 1);
+                    let (to, bytes) = answers
+                        .remove_first(|_| true)
+                        .expect("the held transfer was stepped");
+                    assert_eq!(to, client_addr());
+                    assert_eq!(
+                        RangedResponse::decode(bytes).expect("the transfer's answer decodes"),
+                        RangedResponse {
+                            range: R2,
+                            response: Response {
+                                client: 1,
+                                seq: 7,
+                                reply: Reply::Outcome(Outcome::Done),
+                            },
+                        }
+                    );
+                    assert!(answers.is_empty(), "the transfer was answered once");
+                    let restored = finish == Finish::Restored;
+                    let expected = if restored { 30 } else { 28 };
+                    assert_eq!(node.cores().core(R2).unwrap().snapshot(), (expected, 2));
+                    assert_eq!(*lock(&restated_while_held), restored);
+                    *lock(&finished) = true;
+                }
+            });
+            sim.run_for(Duration::from_secs(1));
+            assert!(*lock(&finished), "{finish:?} did not finish");
+            let trace = sim.trace();
+            let restored = trace.iter().any(|r| {
+                matches!(
+                    r.event,
+                    TraceEvent::RaftRecovered {
+                        server: 1,
+                        range: 2,
+                        applied: 30,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(restored, finish == Finish::Restored);
+            let released: Vec<_> = trace
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.event,
+                        TraceEvent::RaftSnapshotReleased {
+                            server: 1,
+                            range: 2
+                        }
+                    )
+                })
+                .collect();
+            if finish == Finish::Restored {
+                assert!(
+                    released.is_empty(),
+                    "RaftRecovered records the restored replica"
+                );
+            } else {
+                let [release] = released.as_slice() else {
+                    panic!("{finish:?} must trace one release")
+                };
+                assert_eq!(
+                    release.at.duration_since(release.decided),
+                    Duration::from_millis(5),
+                    "release carries the decision that took the hold"
+                );
+            }
         }
     }
 
