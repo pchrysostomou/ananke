@@ -3,7 +3,8 @@
 //! in the order each scenario needs. The joint entry commits only with majorities
 //! of both voter sets and an election while joint needs both; a leader outside
 //! `C_new` drives the change but does not count itself and steps down once `C_new`
-//! commits; one change is in flight at a time; a truncation reverts the
+//! commits; one change is in flight at a time; a change is under way, for a split's
+//! refusal, from its acceptance until `C_new` commits; a truncation reverts the
 //! configuration to the latest surviving entry; and the buggy variant that counts
 //! one merged majority is shown breaking its rule at the core level, before the
 //! simulator sees it (CLAUDE.md, the pair rule).
@@ -183,11 +184,9 @@ fn rejected(outputs: &[Output]) -> bool {
 }
 
 /// A group of {1, 2, 3} with servers 4 and 5 waiting outside, its leader elected
-/// and one command committed, the change to {1, 2, 3, 4, 5} accepted, and the
-/// learners caught up over the leader-and-learners links alone — with the joint
-/// entry itself held back in flight, so each test decides who receives it. On
-/// return the joint entry is in force on the leader only, uncommitted.
-fn grown_to_joint(variant: Variant) -> (Group, Index) {
+/// and one command committed: the configuration in force plain and committed, with
+/// no change asked yet.
+fn before_the_change(variant: Variant) -> Group {
     let mut group = Group::new(
         &[
             (1, &[1, 2, 3]),
@@ -202,6 +201,15 @@ fn grown_to_joint(variant: Variant) -> (Group, Index) {
     group.propose(s(1), "a");
     group.settle();
     assert_eq!(group.commit(s(1)), 2, "the no-op and the command committed");
+    group
+}
+
+/// [`before_the_change`]'s group with the change to {1, 2, 3, 4, 5} accepted, and
+/// the learners caught up over the leader-and-learners links alone — with the joint
+/// entry itself held back in flight, so each test decides who receives it. On
+/// return the joint entry is in force on the leader only, uncommitted.
+fn grown_to_joint(variant: Variant) -> (Group, Index) {
+    let mut group = before_the_change(variant);
     let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4, 5])));
     assert!(!rejected(&outputs), "the change was accepted");
     // Catch-up: only the leader and the learners talk, and the joint entry the
@@ -499,6 +507,116 @@ fn one_change_is_in_flight_at_a_time() {
         before,
         "nothing was proposed for a change to the voters in force"
     );
+    invariants::all(&group.events).unwrap();
+    invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// A change is under way, as `Raft::changing` reads it, from the moment the leader
+/// accepts it until its `C_new` commits: while the learners catch up, before any
+/// joint entry; while the joint configuration is in force; and while `C_new`,
+/// appended once the joint entry committed, is uncommitted. Before the change, once
+/// `C_new` commits, and while an ordinary command after that commit is in flight, the
+/// configuration in force is plain and committed and no change is under way: what
+/// counts is the latest configuration entry against the commit index, not the last
+/// entry. It is what a leader refuses a split under (SHARD.md §5, Q23), where §5 asks
+/// the configuration in force plain and committed. The group is built as
+/// [`grown_to_joint`] builds it, from [`before_the_change`] through the change and the
+/// learners' catch-up, read at each state on the way, and then carried on to `C_new`'s
+/// commit and a command after it.
+// D-155
+#[test]
+fn a_change_is_under_way_from_its_acceptance_until_its_c_new_commits() {
+    let mut group = before_the_change(Variant::Correct);
+    let changing = |group: &Group| group.cores[&s(1)].changing();
+    // The leader's configuration in force, that configuration's index, the commit index
+    // and the last index.
+    let state = |group: &Group| {
+        let leader = &group.cores[&s(1)];
+        (
+            leader.membership().clone(),
+            leader.membership_index(),
+            leader.commit(),
+            leader.last_index(),
+        )
+    };
+    let before = state(&group);
+    assert_eq!(
+        before,
+        (Configuration::of(&ids(&[1, 2, 3])), 0, 2, 2),
+        "the initial configuration, plain and committed"
+    );
+    assert!(!changing(&group), "no change asked, none under way");
+
+    // Accepted: the learners catch up first, and nothing is appended for them, so the
+    // initial configuration, with no new voters, is still in force.
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4, 5])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    assert_eq!(
+        state(&group),
+        before,
+        "the learners catch up before any joint entry: no new voters in force"
+    );
+    assert!(changing(&group), "a change catching its learners up");
+
+    // The learners caught up over their links alone, as `grown_to_joint` catches them
+    // up: the joint entry is appended and in force on the leader, and held back in
+    // flight.
+    group.settle_where(|from, to, m| learner_link(from, to) && !carries_config(m));
+    let (joint_config, joint, commit, last) = state(&group);
+    assert!(
+        joint_config.new_voters.is_some(),
+        "the joint entry in force"
+    );
+    assert_eq!(
+        (joint, commit, last),
+        (3, 2, 3),
+        "the joint entry at 3, the last, uncommitted"
+    );
+    assert!(changing(&group), "the joint configuration in force");
+
+    // What is in flight goes once, the joint entry to every server; then everything
+    // but a configuration entry. The acknowledgements commit the joint entry, and
+    // `C_new`, which the leader appends on that commit, stays in flight.
+    group.deliver_where(&|_, _, _| true);
+    group.settle_where(|_, _, m| !carries_config(m));
+    let plain = Configuration::of(&ids(&[1, 2, 3, 4, 5]));
+    let c_new = joint + 1;
+    assert_eq!(
+        state(&group),
+        (plain.clone(), c_new, joint, c_new),
+        "the joint entry committed, and C_new appended after it, uncommitted"
+    );
+    assert!(
+        changing(&group),
+        "C_new appended and uncommitted: the change is still under way"
+    );
+
+    // `C_new` delivered: it commits, and the change is over.
+    group.settle();
+    assert_eq!(
+        state(&group),
+        (plain.clone(), c_new, c_new, c_new),
+        "C_new committed"
+    );
+    assert!(
+        !changing(&group),
+        "plain and committed again: no change under way"
+    );
+
+    // An ordinary command after it, its acknowledgements held back in flight: the last
+    // entry is uncommitted, and the configuration in force is still plain and committed.
+    group.propose(s(1), "b");
+    assert_eq!(
+        state(&group),
+        (plain, c_new, c_new, c_new + 1),
+        "a command appended after C_new, uncommitted"
+    );
+    assert!(
+        !changing(&group),
+        "a command in flight after C_new committed: no change under way"
+    );
+    group.settle();
+    assert_eq!(group.commit(s(1)), c_new + 1, "the command commits");
     invariants::all(&group.events).unwrap();
     invariants::commit_majority(&group.events, 3).unwrap();
 }

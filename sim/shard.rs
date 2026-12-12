@@ -195,8 +195,8 @@ pub const META_REORDER_HOLD: Duration = Duration::from_millis(700);
 /// D-135). Past the restart arm's and short of the stale-cache shape's.
 const META_ADMIN: u64 = 150;
 
-/// The meta convergence bound: how long past the last heal, or past a descriptor's first
-/// statement if that is later, meta may take to name a live range's descriptor.
+/// The meta convergence bound: how long past the last fault's heal (PROPOSED D-150), or past a
+/// descriptor's first statement if that is later, meta may take to name a live range's descriptor.
 #[must_use]
 pub fn meta_convergence_bound() -> Duration {
     election_max() * META_CONVERGENCE_TIMEOUTS
@@ -1670,7 +1670,8 @@ pub struct Report {
     pub checked: raft::Report,
     /// When the last fault healed: the heal D-092 reads its asker's retry from, where
     /// `checked.last_heal`, the liveness window's start, is past the driver's drain and so
-    /// past every asker the drain saw finish (D-113 §8).
+    /// past every asker the drain saw finish (D-113 §8); and the heal the meta convergence
+    /// bound owes each descriptor from (PROPOSED D-150, #231).
     pub last_fault_healed: Instant,
     /// Each [`Fault::SplitFromRestarted`] that found a node to crash.
     pub restart_arms: Vec<RestartArm>,
@@ -2753,7 +2754,8 @@ pub struct MetaLag {
     pub range: u64,
     /// Its generation where the run stopped.
     pub generation: u64,
-    /// When meta was owed it: the last heal, or the descriptor's first statement if later.
+    /// When meta was owed it: the last fault's heal (PROPOSED D-150), or the descriptor's first
+    /// statement if later.
     pub due: Instant,
     /// When meta came to name it over its whole span and went on naming it; `None` if it
     /// did not name it at the run's end.
@@ -2899,12 +2901,12 @@ pub fn dropped_tables_of(records: &[TraceRecord]) -> Vec<DroppedTable> {
 }
 
 /// When the meta range came to name each user range's descriptor at the end of `records`
-/// (SHARD.md §8), by the first apply of each meta index, each owed from `last_heal` or from
-/// its descriptor's first statement if that is later. Meta names a descriptor from the apply
-/// after which it names it wholly and goes on naming it, so an update that overwrites it
-/// later ends what came before.
+/// (SHARD.md §8), by the first apply of each meta index, each owed from `heal`, the last
+/// fault's ([`Report::meta_lags`]; PROPOSED D-150), or from its descriptor's first statement if
+/// that is later. Meta names a descriptor from the apply after which it names it wholly and goes
+/// on naming it, so an update that overwrites it later ends what came before.
 #[must_use]
-pub fn meta_lags_of(records: &[TraceRecord], last_heal: Instant) -> Vec<MetaLag> {
+pub fn meta_lags_of(records: &[TraceRecord], heal: Instant) -> Vec<MetaLag> {
     let mut spans = Spans::default();
     spans.extend(records);
     let finals: Vec<(u64, Span)> = spans
@@ -2936,7 +2938,7 @@ pub fn meta_lags_of(records: &[TraceRecord], last_heal: Instant) -> Vec<MetaLag>
         .map(|(range, span)| MetaLag {
             range,
             generation: span.generation,
-            due: last_heal.max(span.since),
+            due: heal.max(span.since),
             named: since.get(&range).copied().flatten(),
         })
         .collect()
@@ -3555,10 +3557,18 @@ impl Report {
     }
 
     /// When the meta range came to name each user range's descriptor at the run's end
-    /// ([`meta_lags_of`]).
+    /// ([`meta_lags_of`]), each owed from [`Report::last_fault_healed`], the heal SHARD.md §8
+    /// reads the bound from, or from its first statement if that is later.
+    ///
+    /// Until #231 it read `checked.last_heal`, the liveness window's start, which the schedule's
+    /// steps after the heal and the driver's drain move past it. A descriptor meta named after
+    /// the heal but before the window opened read as owed then and named at once, so the bound's
+    /// lateness arm could trip only on a naming in the run's last 200 ms, past the bound and
+    /// short of the settle's end: the shape `retries_take_effect` had before #216's review (B6).
+    // PROPOSED(D-150): the lateness read from the last fault's heal, not the drain's end (#231).
     #[must_use]
     pub fn meta_lags(&self) -> Vec<MetaLag> {
-        meta_lags_of(self.records(), self.checked.last_heal)
+        meta_lags_of(self.records(), self.last_fault_healed)
     }
 
     /// Every right half at the run's end, read for #220's exception ([`right_halves_of`]). "The
@@ -3634,9 +3644,9 @@ impl Report {
             .collect()
     }
 
-    /// The meta convergence bound (SHARD.md §8): after the last heal, meta names every
-    /// key's current descriptor within [`meta_convergence_bound`], for every range of
-    /// [`Report::meta_lags_asked`].
+    /// The meta convergence bound (SHARD.md §8): after the last fault's heal (PROPOSED D-150),
+    /// meta names every key's current descriptor within [`meta_convergence_bound`], for every
+    /// range of [`Report::meta_lags_asked`].
     ///
     /// # Errors
     ///
@@ -4434,6 +4444,132 @@ mod tests {
         let lags = meta_lags_of(&records, at(100));
         assert_eq!(lag_of(&lags, 2), Some(Duration::from_millis(10)));
         assert_eq!(lag_of(&lags, 19), Some(Duration::from_millis(20)));
+    }
+
+    /// The bound's lateness arm, read from the last fault's heal (PROPOSED D-150, #231). Range 2
+    /// splits into 2 and 19 before the heal at [`HEAL`]; meta names the left half 100 ms after
+    /// the heal and the right half 2.5 s after it, over the 2 s bound. The driver's drain opens
+    /// the liveness window 3 s past the heal, and read from there, as the bound read it until
+    /// #231, meta named 19 before it was owed: a lag of zero, and the bound passes. One named at
+    /// the bound itself is in time and one named a millisecond past it is late, so the threshold
+    /// is held from both sides. A descriptor first stated after the heal, in the drain or once the
+    /// window is open, is owed from its statement; named a millisecond past the bound, it is late.
+    /// One run of seed 0 carries every case, its trace replaced each time.
+    // PROPOSED(D-150): the lateness read from the last fault's heal, not the drain's end (#231).
+    #[test]
+    fn meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound() {
+        const DRAIN: u64 = 3000;
+        // Ranges 1, 2 and 19, each with a majority up: the bound asks of 2 and 19, if meta has one.
+        let led = |ms, range| {
+            record(
+                ms,
+                1,
+                TraceEvent::RaftLeader {
+                    server: 1,
+                    range,
+                    term: 1,
+                    last_index: 0,
+                },
+            )
+        };
+        let mut before = vec![led(1, META_RANGE), led(1, 2), led(1, 19)];
+        before.extend(split());
+        before.push(meta(HEAL + 100, 1, 2, ("a", "m"), 2));
+        let right_named_at = |named: u64| {
+            let mut records = before.clone();
+            records.push(meta(named, 2, 19, ("m", "z"), 2));
+            records
+        };
+        let mut report = report_over(right_named_at(HEAL + 2500), DRAIN);
+        assert!(report.checked.uniform(), "seed 0 is uniformly scheduled");
+        assert_eq!(
+            report.checked.last_heal,
+            at(HEAL + DRAIN),
+            "the window opens past the drain"
+        );
+        let asked: Vec<u64> = report.meta_lags_asked().iter().map(|l| l.range).collect();
+        assert_eq!(asked, vec![2, 19], "both halves asked of");
+
+        // From the last fault's heal: 19 named 2.5 s after it was owed, and the bound trips.
+        let tripped = report
+            .meta_converges()
+            .expect_err("meta named range 19 2.5 s after the last fault's heal");
+        assert!(
+            tripped.contains("meta came to name range 19 at generation 2 2.5s after it was owed"),
+            "the lateness arm: {tripped}"
+        );
+        let lags = report.meta_lags();
+        assert_eq!(lag_of(&lags, 2), Some(Duration::from_millis(100)));
+        assert_eq!(lag_of(&lags, 19), Some(Duration::from_millis(2500)));
+
+        // From the drain's end, as before #231: named before it was owed, so no lag, and the
+        // bound passes the same trace.
+        let from_the_window = meta_lags_of(report.records(), report.checked.last_heal);
+        assert_eq!(lag_of(&from_the_window, 19), Some(Duration::ZERO));
+        assert_eq!(report.meta_converges_over(from_the_window), Ok(()));
+
+        // Named at the bound itself, measured from the heal: in time.
+        report.checked.records = right_named_at(HEAL + 2000);
+        assert_eq!(
+            lag_of(&report.meta_lags(), 19),
+            Some(meta_convergence_bound())
+        );
+        assert_eq!(report.meta_converges(), Ok(()));
+
+        // A millisecond past the bound: late. With the case above, this holds the threshold to
+        // the millisecond: a tolerance of 1 ms or more added to the comparison fails here.
+        report.checked.records = right_named_at(HEAL + 2001);
+        let over = report
+            .meta_converges()
+            .expect_err("meta named range 19 a millisecond past the bound");
+        assert!(
+            over.contains("meta came to name range 19 at generation 2 2.001s after it was owed"),
+            "the lateness arm: {over}"
+        );
+
+        // A right half first stated after the heal is owed from its statement, not the heal.
+        let stated_at = |stated: u64, named: u64| {
+            let mut records = before.clone();
+            records.extend([
+                descriptor(stated, 19, ("m", "t"), 3),
+                descriptor(stated, 20, ("t", "z"), 3),
+                led(stated + 1, 20),
+                meta(stated + 100, 2, 19, ("m", "t"), 3),
+                meta(named, 3, 20, ("t", "z"), 3),
+            ]);
+            records
+        };
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3200);
+        assert_eq!(
+            lag_of(&report.meta_lags(), 20),
+            Some(Duration::from_millis(1700)),
+            "named 3.2 s past the heal, 1.7 s past its first statement 1.5 s past the heal"
+        );
+        assert_eq!(report.meta_converges(), Ok(()));
+
+        // Named a millisecond past the bound from its statement: late. The bound asks 20 though
+        // it was first stated after the heal, so an asked set that left such a descriptor out
+        // fails here, where the case above passes either way.
+        report.checked.records = stated_at(HEAL + 1500, HEAL + 3501);
+        let late = report
+            .meta_converges()
+            .expect_err("meta named range 20 a millisecond past the bound from its statement");
+        assert!(
+            late.contains("meta came to name range 20 at generation 3 2.001s after it was owed"),
+            "the lateness arm: {late}"
+        );
+
+        // Stated 3.1 s past the heal, after the window opens, and named a millisecond past the
+        // bound from there: late too. An asked set cut off between the two statements, as at the
+        // heal plus the bound or at the window's start, keeps 20 above and fails here.
+        report.checked.records = stated_at(HEAL + DRAIN + 100, HEAL + DRAIN + 2101);
+        let late = report
+            .meta_converges()
+            .expect_err("meta named range 20 a millisecond past the bound, stated in the window");
+        assert!(
+            late.contains("meta came to name range 20 at generation 3 2.001s after it was owed"),
+            "the lateness arm: {late}"
+        );
     }
 
     // --- #220's exception to the meta convergence bound, one condition each. Range 2 splits at
