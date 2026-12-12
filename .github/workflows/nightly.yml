@@ -7,12 +7,8 @@ name: Nightly sweep
 # leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
 # studio (sim/lib.rs).
 #
-# The sweep runs as seven jobs at once (D-064): six shards of ananke-sim's integration
-# tests, balanced by their measured cost in scripts/nightly-shards.txt, and one job for
-# the rest of the workspace. Each test runs whole in one job, so every assertion keeps
-# the meaning it has at every tier: a sweep still sees all ten thousand of its seeds.
-# As one job the sweep took 164 to 218 minutes of a 300-minute limit on Stage A's tree
-# (issue #57), and Phase 3's later stages add to it.
+# PROPOSED(D-156): sixteen simulation groups and the workspace group share sixteen
+# runner slots. Every simulation test runs whole at the full seed count (D-064).
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -39,15 +35,16 @@ jobs:
       # A failing shard does not cancel the others: the night's result is every
       # sweep's verdict, not the first one.
       fail-fast: false
+      max-parallel: 16
       matrix:
-        shard: ["1", "2", "3", "4", "5", "6", "rest"]
+        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           # One cache for every shard, since they build the same release target; one
-          # job saves it, so seven do not race to write the same key.
+          # job saves it, so the jobs do not race to write the same key.
           shared-key: nightly
           save-if: ${{ matrix.shard == 'rest' }}
       - run: scripts/nightly.sh ${{ matrix.shard }}

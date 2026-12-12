@@ -9,8 +9,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Later pushes to a PR supersede its old head. Each main push gets its own group,
+  # including while earlier runs are still pending.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,7 +25,13 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - &identify
+        name: Record commit and tree
+        run: git rev-parse HEAD 'HEAD^{tree}'
       # No argument: rustup installs the toolchain and components pinned in
       # rust-toolchain.toml, so CI and local runs use the same compiler.
       - run: rustup toolchain install
@@ -33,7 +41,8 @@ jobs:
     name: clippy + direct I/O check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - *checkout
+      - *identify
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # disallowed-methods / disallowed-types are configured in clippy.toml.
@@ -44,22 +53,78 @@ jobs:
     name: cargo doc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - *checkout
+      - *identify
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --all-features
 
+  gate:
+    name: 20-seed gate
+    runs-on: ubuntu-latest
+    env:
+      ANANKE_SEEDS: 20
+    steps:
+      - *checkout
+      - *identify
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/gate.sh
+
+  shards:
+    # PROPOSED(D-156): keep room for the nightly. Run the simulation checks even
+    # if a short check fails, then let the required aggregate report that failure.
+    needs: [fmt, clippy, doc]
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.shard == 'rest' && 'Workspace tests and doctests' || format('Simulation tests {0}/6', matrix.shard) }} (100 seeds)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: ['1', '4', '5', '6', '3', '2', 'rest']
+    env:
+      ANANKE_SEEDS: 100
+      SHARD: ${{ matrix.shard }}
+    # Each successful job sets one distinct output. The required check can then
+    # distinguish a complete matrix from one in which a whole shard was skipped.
+    outputs:
+      shard_1: ${{ steps.passed.outputs.shard_1 }}
+      shard_2: ${{ steps.passed.outputs.shard_2 }}
+      shard_3: ${{ steps.passed.outputs.shard_3 }}
+      shard_4: ${{ steps.passed.outputs.shard_4 }}
+      shard_5: ${{ steps.passed.outputs.shard_5 }}
+      shard_6: ${{ steps.passed.outputs.shard_6 }}
+      shard_rest: ${{ steps.passed.outputs.shard_rest }}
+    steps:
+      - *checkout
+      - *identify
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-shards
+          save-if: ${{ matrix.shard == 'rest' }}
+      - id: passed
+        name: Run shard
+        run: |
+          scripts/nightly.sh --ci "$SHARD"
+          if [[ "$SHARD" == rest ]]; then
+            scripts/check-nightly-shards.sh
+            cargo test --workspace --all-features --doc
+          fi
+          echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"
+
   test:
     name: cargo test
     runs-on: ubuntu-latest
-    env:
-      # Sweeps run 100 seeds here; the gate runs 20, the nightly 10 000 (sim/lib.rs).
-      ANANKE_SEEDS: 100
+    needs: [fmt, clippy, doc, gate, shards]
+    if: always()
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features --all-targets
-      # The nightly's shard table names every sweep once (D-064).
-      - run: scripts/check-nightly-shards.sh
-      - run: cargo test --workspace --all-features --doc
+      - *checkout
+      - *identify
+      - name: Require every job and all seven shards
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'all(.[]; .result == "success") and
+            ([.shards.outputs[] | select(. == "passed")] | length == 7)' <<< "$RESULTS"
