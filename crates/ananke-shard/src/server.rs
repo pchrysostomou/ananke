@@ -6122,4 +6122,518 @@ mod tests {
         assert!(table.is_empty());
         assert_eq!(applied, 9);
     }
+
+    /// What [`split_on`] found once the split's apply was done.
+    // PROPOSED(D-146)
+    struct SplitOn {
+        /// The apply's effect and outcome.
+        answered: Option<(ApplyEffect, Outcome)>,
+        /// P's descriptor, as the store holds it.
+        left: Option<RangeDescriptor>,
+        /// R's descriptor, as the store holds it.
+        right: Option<RangeDescriptor>,
+        /// Every key under R's prefix, `KeyPrefix::group(9)`, with its value, in key order:
+        /// R's descriptor and its Raft state, which only a voter's batch writes.
+        right_state: Vec<(Bytes, Bytes)>,
+        /// The value of each of [`split_on_keys`], in order, or `None` where the key is gone.
+        values: Vec<Option<Bytes>>,
+        /// The value of each of [`beside_keys`], in order, or `None` where the key is gone.
+        beside: Vec<Option<Bytes>>,
+        /// The host's table.
+        table: BTreeMap<RangeId, RangeDescriptor>,
+        /// The store's applied index.
+        applied: Index,
+        /// Every event traced.
+        traced: Vec<TraceEvent>,
+        /// How many `Local::RangeAdded` the apply queued for the `raft` task.
+        added: usize,
+        /// R's store, where the apply opened one beside P's: its applied index and its
+        /// current term.
+        right_store: Option<(Index, Term)>,
+    }
+
+    /// The user keys [`split_on`]'s index 1 writes into P, `k0` to `k8`, each with a value
+    /// of its own: P's span `[k0, k9)` holds every one, `k0` to `k4` left of the cut at
+    /// `k5` and `k5` to `k8` right of it.
+    // PROPOSED(D-146)
+    fn split_on_keys() -> Vec<(Bytes, Bytes)> {
+        (0..9)
+            .map(|i| {
+                (
+                    user_key(format!("k{i}").as_bytes()),
+                    Bytes::from(format!("v{i}")),
+                )
+            })
+            .collect()
+    }
+
+    /// Two user keys of range 5, the range beside P over `[k9, kz)`, each with a value of
+    /// its own: `k9`, range 5's first key and P's end, and `ka` inside range 5. A removal
+    /// of the right span that runs past P's end takes one or both.
+    // PROPOSED(D-146)
+    fn beside_keys() -> Vec<(Bytes, Bytes)> {
+        [("k9", "v9"), ("ka", "va")]
+            .into_iter()
+            .map(|(key, value)| (user_key(key.as_bytes()), Bytes::from(value)))
+            .collect()
+    }
+
+    /// [`split_case`]'s split at index 9 on node `id`, whose replica of P has applied 1 to
+    /// 8 with `config` the configuration in force at 8, the latest at or below the split:
+    /// index 1 wrote P's descriptor and [`split_on_keys`], and 2 to 8 nothing. Index 1 also
+    /// wrote [`beside_keys`], on the node's one engine, where range 5's own applies would
+    /// write them. The host's table starts as `case.before`. What the apply answered, and
+    /// what the store, the engine, the host and the trace held after it.
+    // PROPOSED(D-146)
+    fn split_on(id: ServerId, config: Configuration) -> SplitOn {
+        use ananke_env::sim::{Sim, SimConfig, SimEnv};
+
+        let case = split_case();
+        let (p, r) = (case.parent.range, case.r);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let table = Arc::new(Mutex::new(case.before.clone()));
+        let found: Arc<Mutex<Option<SplitOn>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, table, found, parent) = (
+                env.clone(),
+                table.clone(),
+                found.clone(),
+                case.parent.clone(),
+            );
+            async move {
+                let prefix = KeyPrefix::group(p.get());
+                let (store, _) = RaftStore::open_dir(
+                    env.clone(),
+                    EngineConfig::new(PathBuf::from("/n1")),
+                    prefix.clone(),
+                )
+                .await
+                .expect("the store opens");
+                let store = Arc::new(store);
+                for index in 1..=8 {
+                    let mut batch = WriteBatch::new();
+                    if index == 1 {
+                        batch.put(prefix.descriptor_key(), parent.encode());
+                        for (key, value) in split_on_keys().into_iter().chain(beside_keys()) {
+                            batch.put(key, value);
+                        }
+                    }
+                    store.apply(index, batch).await.expect("an apply");
+                }
+                let sock = env
+                    .net()
+                    .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
+                    .await
+                    .expect("a bind");
+                let stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<SimEnv>>>>> = Arc::default();
+                let applier = ServerApplier {
+                    env: env.clone(),
+                    id,
+                    sock: Arc::new(sock),
+                    stores: stores.clone(),
+                    replicas: Arc::default(),
+                    local: Queue::new(),
+                    snaps: Queue::new(),
+                    engine_dir: PathBuf::from("/n1"),
+                    node_variants: NodeVariants::correct(),
+                    range_variants: RangeVariants::correct(),
+                    cores: Variants::default(),
+                    descriptors: table.clone(),
+                    applied: Arc::new(Mutex::new(
+                        [(
+                            p,
+                            Applied {
+                                index: 8,
+                                term: 1,
+                                config,
+                            },
+                        )]
+                        .into(),
+                    )),
+                    id_block: 8,
+                    raft: RaftConfig::default(),
+                    switching: Arc::default(),
+                    configured: Arc::default(),
+                };
+                let answered = applier
+                    .split(p, 9, &Bytes::from_static(b"k5"), r.get(), &store)
+                    .await
+                    .expect("the split's apply");
+                let engine = store.engine();
+                let mut held = Vec::new();
+                for range in [p, r] {
+                    held.push(
+                        engine
+                            .get(&KeyPrefix::group(range.get()).descriptor_key())
+                            .await
+                            .expect("a read")
+                            .map(|bytes| RangeDescriptor::decode(bytes).expect("a descriptor")),
+                    );
+                }
+                let right = held.pop().flatten();
+                let left = held.pop().flatten();
+                let span = KeyPrefix::group(r.get()).span();
+                let right_state = engine
+                    .seek(
+                        span.start.as_ref()..span.end.as_ref(),
+                        64,
+                        &engine.snapshot(),
+                    )
+                    .await
+                    .expect("a seek");
+                let mut values = Vec::new();
+                for (key, _) in split_on_keys() {
+                    values.push(engine.get(&key).await.expect("a read"));
+                }
+                let mut beside = Vec::new();
+                for (key, _) in beside_keys() {
+                    beside.push(engine.get(&key).await.expect("a read"));
+                }
+                let right_store = lock(&stores)
+                    .get(&r)
+                    .map(|store| (store.applied(), store.term()));
+                *lock(&found) = Some(SplitOn {
+                    answered,
+                    left,
+                    right,
+                    right_state,
+                    values,
+                    beside,
+                    table: lock(&table).clone(),
+                    applied: store.applied(),
+                    traced: Vec::new(),
+                    added: applier
+                        .local
+                        .count(|local| matches!(local, Local::RangeAdded { .. })),
+                    right_store,
+                });
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let mut found = lock(&found).take().expect("the split's apply finished");
+        found.traced = sim.trace().into_iter().map(|record| record.event).collect();
+        found
+    }
+
+    /// Each of `keys`' values, as [`SplitOn`]'s `values` and `beside` read them where no
+    /// key is gone.
+    // PROPOSED(D-146)
+    fn kept(keys: Vec<(Bytes, Bytes)>) -> Vec<Option<Bytes>> {
+        keys.into_iter().map(|(_, value)| Some(value)).collect()
+    }
+
+    /// Whether `traced` holds `RangeSplit` of P (range 4) and `RangeCreated` of R (range 9).
+    // PROPOSED(D-146)
+    fn split_traced(traced: &[TraceEvent]) -> (bool, bool) {
+        let split = traced.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::RangeSplit {
+                    range: 4,
+                    right: 9,
+                    ..
+                }
+            )
+        });
+        let created = traced
+            .iter()
+            .any(|event| matches!(event, TraceEvent::RangeCreated { range: 9, .. }));
+        (split, created)
+    }
+
+    /// Q23 at the apply (SHARD.md §5: "the latest configuration entry at or below `s`
+    /// plain"). A split whose index lies under a joint configuration, {1, 2, 3} joint with
+    /// {1, 2, 4}, applies as nothing, refused `ConfigurationChanging`, on node 1, a voter
+    /// of both its halves, and on node 4, a voter of its new half only. Node 4 is not in the
+    /// `voters` the apply's choice between a voter and a non-voter reads, so without the
+    /// refusal it would take the non-voter's branch and range-delete the right span; node
+    /// 1 would take the voter's and write R. On each, the store keeps P's descriptor and
+    /// every key, P's and range 5's, R gets no descriptor and no Raft state, the host's
+    /// table is unchanged, nothing of the split is traced, and the entry is applied.
+    ///
+    /// The pair is the same store under the plain configuration the joint one leads to,
+    /// {1, 2, 4}, on node 1, and the split takes. As check 18 states (SHARD.md §8; D-100
+    /// item 8), R's voters are those of P's plain configuration at `s`, {1, 2, 4}, and P's
+    /// descriptor is `[k0, k5)` at the next generation with P's voters, {1, 2, 3}. The
+    /// store's descriptor and configuration name different voters, which no correct run
+    /// reaches: voters change only by joint consensus, and check 18 gives a descriptor the
+    /// voters of the plain configuration that follows a joint one. Only there do the
+    /// halves' two sources of voters differ, so the pair is what holds each half to its own.
+    ///
+    /// No correct run reaches this refusal. The leader refuses the split at proposal on
+    /// the same configuration (`Raft::changing` in `local_input`), and the node steps the
+    /// proposal in the step that checked it (`node.rs`), so by Log Matching every replica
+    /// that applies `s` has a plain configuration at or below it. This test is what holds
+    /// the refusal (PROPOSED D-146).
+    // PROPOSED(D-146)
+    #[test]
+    fn a_split_applied_under_a_joint_configuration_is_refused_and_writes_nothing() {
+        let case = split_case();
+        let joint = Configuration {
+            voters: vec![ServerId(1), ServerId(2), ServerId(3)],
+            new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(4)]),
+            learners: Vec::new(),
+        };
+        for id in [ServerId(1), ServerId(4)] {
+            let found = split_on(id, joint.clone());
+            assert_eq!(
+                found.answered,
+                Some((
+                    ApplyEffect::Refused,
+                    Outcome::Refused(SplitRefusal::ConfigurationChanging)
+                )),
+                "node {}: a split under a joint configuration is refused",
+                id.0
+            );
+            assert_eq!(
+                found.left.as_ref(),
+                Some(&case.parent),
+                "node {}: P's descriptor is unchanged",
+                id.0
+            );
+            assert_eq!(found.right, None, "node {}: no descriptor of R", id.0);
+            assert!(
+                found.right_state.is_empty(),
+                "node {}: nothing of R's Raft state: {:?}",
+                id.0,
+                found.right_state
+            );
+            assert_eq!(
+                found.table, case.before,
+                "node {}: the host's table is unchanged",
+                id.0
+            );
+            assert_eq!(
+                found.applied, 9,
+                "node {}: the entry applies as nothing",
+                id.0
+            );
+            assert_eq!(
+                found.values,
+                kept(split_on_keys()),
+                "node {}: every key of P keeps its value",
+                id.0
+            );
+            assert_eq!(
+                found.beside,
+                kept(beside_keys()),
+                "node {}: range 5's k9 and ka keep their values",
+                id.0
+            );
+            assert_eq!(
+                split_traced(&found.traced),
+                (false, false),
+                "node {}: no RangeSplit and no RangeCreated",
+                id.0
+            );
+            assert_eq!(
+                (found.added, found.right_store),
+                (0, None),
+                "node {}: no core and no store of R",
+                id.0
+            );
+        }
+
+        let found = split_on(
+            ServerId(1),
+            Configuration::of(&[ServerId(1), ServerId(2), ServerId(4)]),
+        );
+        assert_eq!(
+            found.answered,
+            Some((ApplyEffect::Took, Outcome::Done)),
+            "the same split under the plain configuration the joint one leads to takes"
+        );
+        assert_eq!(
+            found.right.map(|right| right.voters),
+            Some(vec![ServerId(1), ServerId(2), ServerId(4)]),
+            "R's voters are P's configuration at the split"
+        );
+        assert_eq!(
+            found.left.as_ref(),
+            case.after.get(&case.parent.range),
+            "P's descriptor is shrunk to [k0, k5) at the next generation and keeps P's voters, \
+             not the configuration's (check 18)"
+        );
+    }
+
+    /// The non-voter's path (SHARD.md §5, Q23; D-107). Node 4, which is not a voter of P's
+    /// configuration {1, 2, 3} at `s`, applies the split as P's shrunk descriptor and a
+    /// range delete of the right span's keys, and writes nothing of R. `k0` to `k4` keep
+    /// their values and `k5` to `k8` are gone, and range 5's `k9`, at P's end, and `ka`
+    /// keep theirs: the removal takes the right span's keys and no others. R has no
+    /// descriptor and no Raft state on the node, no store, and no core queued. `RangeSplit`
+    /// and P's shrunk descriptor are traced, with no `RangeCreated` and no statement of R's
+    /// quarantine. The voter's twin follows. Beside these, D-114's
+    /// `a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition` holds
+    /// the host's table, on a store with no user key, and D-107's
+    /// `a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step`, in
+    /// `ananke-raft`'s `tests/store.rs`, the store's one step across a crash.
+    // PROPOSED(D-146)
+    #[test]
+    fn a_non_voters_split_writes_no_right_half_and_removes_only_the_right_spans_keys() {
+        let case = split_case();
+        let found = split_on(
+            ServerId(4),
+            Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+        );
+        assert_eq!(
+            found.answered,
+            Some((ApplyEffect::Took, Outcome::Done)),
+            "a non-voter's split"
+        );
+        assert_eq!(found.applied, 9);
+        assert_eq!(
+            found.left.as_ref(),
+            case.after.get(&case.parent.range),
+            "P's descriptor is shrunk to [k0, k5)"
+        );
+        let expected: Vec<Option<Bytes>> = split_on_keys()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, value))| (i < 5).then_some(value))
+            .collect();
+        assert_eq!(
+            found.values, expected,
+            "k0 to k4 keep their values and k5 to k8 are removed"
+        );
+        assert_eq!(
+            found.beside,
+            kept(beside_keys()),
+            "range 5's k9 and ka keep their values"
+        );
+        assert_eq!(found.right, None, "no descriptor of R");
+        assert!(
+            found.right_state.is_empty(),
+            "nothing of R's Raft state: {:?}",
+            found.right_state
+        );
+        assert_eq!(
+            split_traced(&found.traced),
+            (true, false),
+            "RangeSplit, and no RangeCreated"
+        );
+        assert!(
+            found.traced.iter().any(|event| matches!(
+                event,
+                TraceEvent::RangeDescriptor { range: 4, index: 9, end, generation, .. }
+                    if *end == user_key(b"k5") && *generation == FIRST_GENERATION + 1
+            )),
+            "P's shrunk descriptor is traced"
+        );
+        assert!(
+            !found.traced.iter().any(|event| matches!(
+                event,
+                TraceEvent::RaftReseeded { range: 9, .. }
+                    | TraceEvent::RaftRecovered { range: 9, .. }
+            )),
+            "no statement of R's quarantine"
+        );
+        assert_eq!(
+            (found.added, found.right_store),
+            (0, None),
+            "no core and no store of R"
+        );
+        assert_eq!(found.table, case.between, "P shrunk and no R in the table");
+    }
+
+    /// The voter's twin of the non-voter's test above. Node 1, a voter of {1, 2, 3} at `s`,
+    /// keeps every key, the right span's and range 5's included, since a split moves no key
+    /// (Q2). Beside P's shrunk descriptor it writes R's descriptor and R's Raft state, and
+    /// nothing else under R's prefix. R's Raft state is SHARD.md §5's list, as RAFT.md §3
+    /// lays out its keys: the hard state, the applied index, the incarnation, the
+    /// configuration and the snapshot record, with no quarantine flag, since P's replica has
+    /// none. Each key holds what `split_state_into` writes from P's configuration at `s`,
+    /// the split's index and the incarnation `RangeCreated` states. The apply opens R's
+    /// store at applied index 9 and current term 1, from its floor (9, 1), traces
+    /// `RangeCreated` and queues R's core.
+    // PROPOSED(D-146)
+    #[test]
+    fn a_voters_split_keeps_the_right_spans_keys_and_writes_the_right_half() {
+        use ananke_raft::store::PURPOSE_SNAPSHOT;
+
+        let case = split_case();
+        let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let found = split_on(ServerId(1), config.clone());
+        assert_eq!(
+            found.answered,
+            Some((ApplyEffect::Took, Outcome::Done)),
+            "a voter's split"
+        );
+        assert_eq!(found.applied, 9);
+        assert_eq!(found.left.as_ref(), case.after.get(&case.parent.range));
+        assert_eq!(
+            found.values,
+            kept(split_on_keys()),
+            "no key moves or goes (Q2)"
+        );
+        assert_eq!(
+            found.beside,
+            kept(beside_keys()),
+            "range 5's k9 and ka keep their values"
+        );
+        assert_eq!(found.right.as_ref(), Some(&case.right), "R's descriptor");
+        // RAFT.md §3's keys, named here, since `KeyPrefix`'s methods for them are
+        // `pub(crate)` in `ananke-raft`. The values below are checked against
+        // `split_state_into`'s own output, which would pass with a key it fails to write.
+        let prefix = KeyPrefix::group(case.r.get());
+        let mut named = vec![
+            prefix.descriptor_key(),
+            prefix.key(PURPOSE_META, b"hard"),
+            prefix.key(PURPOSE_META, b"applied"),
+            prefix.key(PURPOSE_META, b"incarnation"),
+            prefix.key(PURPOSE_CONFIG, b"config"),
+            prefix.key(PURPOSE_SNAPSHOT, b"snapshot"),
+        ];
+        named.sort();
+        assert_eq!(
+            found
+                .right_state
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>(),
+            named,
+            "R's descriptor and its Raft state are RAFT.md §3's keys, and nothing else is under \
+             R's prefix"
+        );
+        let incarnation = found
+            .traced
+            .iter()
+            .find_map(|event| match event {
+                TraceEvent::RangeCreated {
+                    range: 9,
+                    incarnation,
+                    ..
+                } => Some(*incarnation),
+                _ => None,
+            })
+            .expect("R's creation is traced");
+        let mut written = WriteBatch::new();
+        written.put(prefix.descriptor_key(), case.right.encode());
+        split_state_into(&prefix, &config, 9, incarnation, false, &mut written);
+        let mut expected: Vec<(Bytes, Bytes)> = written
+            .ops()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone().live().expect("a put")))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            found.right_state, expected,
+            "each of R's keys holds R's state at the split, from P's configuration at s, the \
+             split's index and the incarnation RangeCreated states"
+        );
+        assert_eq!(
+            found.right_store,
+            Some((9, 1)),
+            "R's store at applied index 9 and current term 1, from its floor (9, 1)"
+        );
+        assert_eq!(
+            split_traced(&found.traced),
+            (true, true),
+            "RangeSplit and RangeCreated"
+        );
+        assert_eq!(found.added, 1, "R's core is queued");
+        assert_eq!(found.table, case.after);
+    }
 }

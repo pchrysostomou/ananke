@@ -22,11 +22,23 @@
 //! `UninitialisedReplicaVotes` the shape is built too, and `x`'s placeholder grants the
 //! right half's remaining replica its vote on every seed, and check 20 catches it on every
 //! seed.
+//!
+//! Q10's late copy as far as a split reaches it, at every tier (PROPOSED D-147): a write
+//! refused at apply in P, resent under a fresh `seq` and applied in R, and copies of its
+//! bytes delivered to P's leader inside and past its record's window, to P's next leader
+//! and to a node without P. On the correct node each copy that reaches a replica of P is
+//! refused at receipt, none is proposed, and the write takes effect once. Under
+//! `TrustStaleDescriptor`, which skips the receipt check, the leader's record holds the copy
+//! inside the window and the apply check refuses the copies past it; with `ApplyIgnoresSpan`
+//! beside it the write takes effect on every seed at its own entry and again at each copy
+//! past the window. The copy after R merges back into P, which only the record stops, is
+//! Stage E's.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
+// PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
-use ananke_env::{Environment, TraceEvent};
+use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -770,4 +782,463 @@ fn a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice() {
          {} seeds",
         outcomes.len()
     );
+}
+
+/// What one late-copy run measured: the hold on `L`'s links to P's followers, the client's
+/// writes to P's left half before `L` compacted past W's entry, the proposals of W's
+/// `(client, seq)`, the entries W's operation took effect at, and the messages node 4 sent
+/// copy (iv)'s copier.
+#[derive(Default)]
+struct LateMeasured {
+    hold_ms: usize,
+    left_writes: usize,
+    proposals: usize,
+    took_effect: usize,
+    no_replica_answered: usize,
+}
+
+fn late_measured(report: &split::LateCopy) -> LateMeasured {
+    LateMeasured {
+        hold_ms: report.held.map_or(0, |(held, healed)| {
+            usize::try_from(healed.duration_since(held).as_millis()).unwrap_or(usize::MAX)
+        }),
+        left_writes: usize::try_from(report.left_writes).unwrap_or(usize::MAX),
+        proposals: report.proposals_of_the_original().len(),
+        took_effect: report.took_effect().len(),
+        no_replica_answered: report
+            .copy(split::CopyTo::NoReplica)
+            .map_or(0, |copy| report.answered(copy).replies.len()),
+    }
+}
+
+/// The late copy's measures over a sweep, as one line.
+fn late_line(measured: &[&LateMeasured]) -> String {
+    let pick = |what: fn(&LateMeasured) -> usize| -> Vec<usize> {
+        measured.iter().map(|m| what(m)).collect()
+    };
+    format!(
+        "the hold {} ms; writes to the left half before L compacted past W {}; proposals of \
+         W's (client, seq) {}; entries W's operation took effect at {}; node 4 answered copy \
+         (iv) on {} seeds",
+        span_of(&pick(|m| m.hold_ms)),
+        span_of(&pick(|m| m.left_writes)),
+        span_of(&pick(|m| m.proposals)),
+        span_of(&pick(|m| m.took_effect)),
+        measured
+            .iter()
+            .filter(|m| m.no_replica_answered > 0)
+            .count(),
+    )
+}
+
+/// Copies (i) to (iii) were refused at receipt by their targets, and each copier got that
+/// refusal and nothing else: one message, from its target, a `RangeMismatch` for P and W's
+/// `(client, seq)`, delivered. Copy (iv) was not proposed, and nothing proposed W's
+/// `(client, seq)` but `L`, once, for W itself.
+///
+/// Copy (iv) is not held to a refusal. Node 4 holds no core of P, and the node drops a
+/// client's request for a range it holds no core of before the receipt check is reached,
+/// counting it as an input for a range not held (`ananke_shard::node`, D-076), so it answers
+/// nothing: PROPOSED D-147 records this against SHARD.md §3's "A node with no replica of
+/// `range` answers `RangeMismatch`" (#276).
+fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String> {
+    let seed = report.seed;
+    for copy in &report.copies {
+        let answered = report.answered(copy);
+        let refused = answered.at_receipt > 0 || copy.to == split::CopyTo::NoReplica;
+        if !refused || !answered.proposed.is_empty() {
+            return Err(format!(
+                "seed {seed}: copy {} to server {} was refused at receipt {} times and proposed \
+                 at {:?}, where the correct node refuses it at receipt and proposes nothing \
+                 (SHARD.md §3)",
+                copy.to.name(),
+                copy.target,
+                answered.at_receipt,
+                answered.proposed
+            ));
+        }
+        if copy.to == split::CopyTo::NoReplica {
+            continue;
+        }
+        match answered.replies.as_slice() {
+            [refusal] if refusal.is_mismatch_of_the_original_from(copy.target) => {}
+            replies => {
+                return Err(format!(
+                    "seed {seed}: copy {}'s copier got {replies:?}, where its one answer is its \
+                     target's refusal at receipt: from server {}, RangeMismatch for range {} and \
+                     W's (client, seq) ({}, {}), delivered (SHARD.md §3)",
+                    copy.to.name(),
+                    copy.target,
+                    split::PARENT,
+                    split::LATE_COPY_CLIENT,
+                    split::ORIGINAL_SEQ
+                ));
+            }
+        }
+    }
+    let proposals = report.proposals_of_the_original();
+    if proposals.len() != 1 {
+        return Err(format!(
+            "seed {seed}: W's (client, seq) was proposed at {proposals:?}, where only W's own \
+             send is"
+        ));
+    }
+    Ok(())
+}
+
+/// **Q10's late copy, as far as a split reaches it, on the correct node** (SHARD.md §3,
+/// "Why a resend takes a fresh `seq`"; Q10; PROPOSED D-147), every seed, at every tier.
+/// `split::run_late_copy` builds a write W proposed by P's leader `L` above P's split, so
+/// refused at apply, resent under a fresh `seq` and applied in R, then overwritten through
+/// R; and delivers W's bytes again to `L` with W's entry still in its log, to `L` past its
+/// compaction, to P's next leader after a transfer, and to node 4, which holds no P. On every
+/// seed: the shape is built; W applied `out_of_span` on `L` and was answered `RangeMismatch`
+/// at apply, once in the run; copies (i) to (iii) were refused at receipt by their targets,
+/// and each copier got that refusal and no other message, matched by the copier's address
+/// and decoded for P and W's `(client, seq)`; copy (iv) was not proposed, and nothing
+/// proposed W's `(client, seq)` again; W's operation took effect at exactly one entry, its
+/// resend's in R, counted from every `RaftProposed` and every `RaftApply`, since the history
+/// closes an operation at its first apply and would not see a second (D-131); the read after
+/// the copies found the overwrite; and the run's checks and the history pass.
+///
+/// What this does **not** show. On the correct node the receipt check, which runs before
+/// the leader's record of W is read (`ServerHost::local_input`), refuses every copy that
+/// reaches a replica of P: the leader's own copy of P is narrowed by the split's apply,
+/// which comes before W's. So the
+/// leader's record, which Q10 says it keeps, is never consulted here, and a leader that
+/// forgot it would pass this test. The record shows only with the receipt check off, in
+/// `TrustStaleDescriptor`'s test below. And the hole Q10 names, a copy after R merges back
+/// into P, where P's span covers the key again and only the record stops the copy, needs
+/// Stage E's merge: it is Stage E's to build.
+// PROPOSED(D-147)
+#[test]
+fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once() {
+    let seeds = seeds();
+    let outcomes = sweep(seeds, |seed| {
+        let report = split::run_late_copy(seed, RangeVariants::correct());
+        let outcome = report
+            .built()
+            .and_then(|()| report.refused_at_apply())
+            .and_then(|()| every_copy_refused_at_receipt(&report))
+            .and_then(|()| match report.mismatches_at_apply() {
+                1 => Ok(()),
+                n => Err(format!(
+                    "seed {seed}: W's (client, seq) was answered RangeMismatch at apply {n} times, \
+                     where W's own apply alone answers it"
+                )),
+            })
+            .and_then(|()| report.took_effect_once())
+            .and_then(|()| report.read_the_overwrite())
+            .and_then(|()| report.check())
+            .and_then(|()| report.linearizable());
+        if outcome.is_err() {
+            write_trace(&format!("split-late-copy-{seed}"), &report.jsonl());
+        }
+        (outcome, late_measured(&report))
+    });
+    let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m)| m).collect();
+    println!("split's late copy: {seeds} seeds; {}", late_line(&measured));
+    let verdicts: Vec<Result<(), String>> =
+        outcomes.into_iter().map(|(outcome, _)| outcome).collect();
+    verdict(&verdicts).expect("every late copy is refused at receipt and W takes effect once");
+}
+
+/// The entry `proposal`, (server, index, term) in P, applied on at least one replica and
+/// on every one `out_of_span`.
+fn applied_out_of_span(
+    report: &split::LateCopy,
+    copy: &split::CopySent,
+    proposal: (u64, u64, u64),
+) -> Result<(), String> {
+    let (server, index, term) = proposal;
+    let effects: Vec<ApplyEffect> = report
+        .effects()
+        .into_iter()
+        .find(|entry| (entry.range, entry.index, entry.term) == (split::PARENT, index, term))
+        .map(|entry| entry.effects)
+        .unwrap_or_default();
+    if effects.is_empty() || effects.iter().any(|e| *e != ApplyEffect::OutOfSpan) {
+        return Err(format!(
+            "seed {}: copy {}'s proposal by server {server} at ({index}, {term}) applied as \
+             {effects:?}, where the apply check refuses it on every replica (SHARD.md §3)",
+            report.seed,
+            copy.to.name()
+        ));
+    }
+    Ok(())
+}
+
+/// The copy delivered to `to`, or why the run has none.
+fn copy_to(report: &split::LateCopy, to: split::CopyTo) -> Result<split::CopySent, String> {
+    report
+        .copy(to)
+        .copied()
+        .ok_or_else(|| format!("seed {}: no copy {}", report.seed, to.name()))
+}
+
+/// A copy of W and its one proposal inside the copy's records, as (server, index, term).
+type ProposedCopy = (split::CopySent, (u64, u64, u64));
+
+/// The copies past the record's window, (ii) to `L` past its compaction and (iii) to P's
+/// next leader, each with its one proposal of W's `(client, seq)` inside the copy's
+/// records, by its target.
+fn copies_past_the_window(report: &split::LateCopy) -> Result<Vec<ProposedCopy>, String> {
+    let mut past = Vec::new();
+    for to in [
+        split::CopyTo::LeaderPastCompaction,
+        split::CopyTo::NextLeader,
+    ] {
+        let copy = copy_to(report, to)?;
+        let answered = report.answered(&copy);
+        match answered.proposed.as_slice() {
+            [proposal] if proposal.0 == copy.target => past.push((copy, *proposal)),
+            _ => {
+                return Err(format!(
+                    "seed {}: copy {} to server {} was proposed at {:?}, where past the \
+                     record's window its target proposes it once (D-104's note on D-097)",
+                    report.seed,
+                    to.name(),
+                    copy.target,
+                    answered.proposed
+                ));
+            }
+        }
+    }
+    Ok(past)
+}
+
+/// The entries of W's `(client, seq)` the run should hold past the record's window, as
+/// (server, range, index, term) in trace order: W's own, by `L` in P at `i_w`, then copy
+/// (ii)'s proposal by `L` and copy (iii)'s by P's next leader, each inside its copy's
+/// records.
+fn w_and_the_copies_past_the_window(
+    report: &split::LateCopy,
+) -> Result<Vec<(u64, u64, u64, u64)>, String> {
+    let (Some((leader, _)), Some((index, term))) = (report.leader, report.original) else {
+        return Err(format!(
+            "seed {}: the run kept no record of W's proposal",
+            report.seed
+        ));
+    };
+    let mut entries = vec![(leader, split::PARENT, index, term)];
+    for (_, (server, index, term)) in copies_past_the_window(report)? {
+        entries.push((server, split::PARENT, index, term));
+    }
+    Ok(entries)
+}
+
+/// The leader's record under `TrustStaleDescriptor`: copy (i) is neither proposed nor
+/// refused, and its copier gets no message of any kind to the end of the run; copies (ii)
+/// and (iii) are each proposed once, by their target, apply `out_of_span` on every replica,
+/// and their copiers each get one message, from the target, a `RangeMismatch` for P and
+/// W's `(client, seq)`, delivered; copy (iv) is not proposed by a node with no P.
+fn the_record_holds_inside_its_window(report: &split::LateCopy) -> Result<(), String> {
+    let seed = report.seed;
+    let within = copy_to(report, split::CopyTo::LeaderInWindow)?;
+    let answered = report.answered(&within);
+    if answered != split::CopyAnswered::default() {
+        return Err(format!(
+            "seed {seed}: copy (i), delivered to L with W's entry still in its log, was \
+             answered {answered:?}, where L keeps its record of W, neither proposes nor \
+             refuses a copy of it, and sends its copier nothing (SHARD.md §3, Q10)"
+        ));
+    }
+    for (past, proposal) in copies_past_the_window(report)? {
+        applied_out_of_span(report, &past, proposal)?;
+        let replies = report.answered(&past).replies;
+        match replies.as_slice() {
+            [refusal] if refusal.is_mismatch_of_the_original_from(past.target) => {}
+            _ => {
+                return Err(format!(
+                    "seed {seed}: copy {}'s copier got {replies:?}, where its one answer is its \
+                     target's refusal at apply: from server {}, RangeMismatch for range {} and \
+                     W's (client, seq) ({}, {}), delivered (SHARD.md §3)",
+                    past.to.name(),
+                    past.target,
+                    split::PARENT,
+                    split::LATE_COPY_CLIENT,
+                    split::ORIGINAL_SEQ
+                ));
+            }
+        }
+    }
+    let none = copy_to(report, split::CopyTo::NoReplica)?;
+    let answered = report.answered(&none);
+    if !answered.proposed.is_empty() {
+        return Err(format!(
+            "seed {seed}: copy (iv) to node {} was proposed at {:?}, where a node with no \
+             replica of P proposes nothing",
+            none.target, answered.proposed
+        ));
+    }
+    Ok(())
+}
+
+/// Over the whole run, not only inside the copies' records, W's `(client, seq)` was
+/// proposed at W's own entry and once by each of copies (ii)'s and (iii)'s targets, and
+/// nowhere else, and answered `RangeMismatch` at apply once for each of the three.
+fn proposed_only_at_w_and_past_the_window(report: &split::LateCopy) -> Result<(), String> {
+    let seed = report.seed;
+    let expected = w_and_the_copies_past_the_window(report)?;
+    let proposals = report.proposals_of_the_original();
+    if proposals != expected {
+        return Err(format!(
+            "seed {seed}: W's (client, seq) was proposed at {proposals:?} in the run, where \
+             it is proposed at W's own entry and once by each of copies (ii)'s and (iii)'s \
+             targets, {expected:?}, and nowhere else (D-104's note on D-097)"
+        ));
+    }
+    match report.mismatches_at_apply() {
+        3 => Ok(()),
+        n => Err(format!(
+            "seed {seed}: W's (client, seq) was answered RangeMismatch at apply {n} times, \
+             where W's apply and copies (ii)'s and (iii)'s each answer it once (SHARD.md §3)"
+        )),
+    }
+}
+
+/// **Under `TrustStaleDescriptor` the leader keeps its record past an out-of-span apply,
+/// while W's entry is in its log** (SHARD.md §3, Q10; PROPOSED D-147), every seed, at
+/// every tier. The variant skips the receipt check (SHARD.md §10, Q38), which on the
+/// correct node refuses every copy before the record is read; here the record is what
+/// stands. The same run as the correct node's test beside it. On every seed: the shape is
+/// built and W was refused at apply on `L`. Copy (i), delivered to `L` while `L` led P,
+/// after W applied `out_of_span` there with W's entry still in `L`'s log, is neither
+/// proposed nor refused, and no message of any kind is sent to its copier to the end of the
+/// run, read from the network's trace to the copier's address: `L` kept its record of W,
+/// Q10's "keeps (does not forget) its record of the original". Copy (ii), past `L`'s
+/// compaction, and copy (iii), at P's next leader, which holds no record of W, are each
+/// proposed again and apply `out_of_span` on every replica, never `applied`, and each
+/// copier gets its target's `RangeMismatch` for P and W's `(client, seq)` and nothing else:
+/// the window D-104's note on D-097 names, made concrete, with the apply check behind
+/// receipt. Over the whole run W's `(client, seq)` was proposed at those three
+/// entries and no other, each answered `RangeMismatch` at apply once. W's operation still
+/// took effect at exactly one entry, its resend's in R, the read found the overwrite, and
+/// the run's checks and the history pass.
+///
+/// What this does not show: a copy past the window that the apply check does not refuse.
+/// Before a merge none exists, since P's span no longer covers the key; after a merge it
+/// would apply, and that is #21's residual, which D-104's note carries.
+// PROPOSED(D-147)
+#[test]
+fn under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log()
+ {
+    let seeds = seeds();
+    let outcomes = sweep(seeds, |seed| {
+        let report = split::run_late_copy(
+            seed,
+            RangeVariants::of(&[RangeVariant::TrustStaleDescriptor]),
+        );
+        let outcome = report
+            .built()
+            .and_then(|()| report.refused_at_apply())
+            .and_then(|()| the_record_holds_inside_its_window(&report))
+            .and_then(|()| proposed_only_at_w_and_past_the_window(&report))
+            .and_then(|()| report.took_effect_once())
+            .and_then(|()| report.read_the_overwrite())
+            .and_then(|()| report.check())
+            .and_then(|()| report.linearizable());
+        if outcome.is_err() {
+            write_trace(
+                &format!("split-late-copy-trust-stale-{seed}"),
+                &report.jsonl(),
+            );
+        }
+        (outcome, late_measured(&report))
+    });
+    let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m)| m).collect();
+    println!(
+        "split's late copy under TrustStaleDescriptor: {seeds} seeds; {}",
+        late_line(&measured)
+    );
+    let verdicts: Vec<Result<(), String>> =
+        outcomes.into_iter().map(|(outcome, _)| outcome).collect();
+    verdict(&verdicts).expect("L keeps its record of W while W's entry is in its log");
+}
+
+/// W's operation took effect at exactly W's own entry and copies (ii)'s and (iii)'s,
+/// each applied `applied` on some replica, and at no other entry.
+fn took_effect_at_w_and_past_the_window(report: &split::LateCopy) -> Result<(), String> {
+    let expected = w_and_the_copies_past_the_window(report)?;
+    let took: Vec<(u64, u64, u64, u64)> = report
+        .took_effect()
+        .iter()
+        .map(|entry| (entry.server, entry.range, entry.index, entry.term))
+        .collect();
+    if took != expected {
+        return Err(format!(
+            "seed {}: under TrustStaleDescriptor and ApplyIgnoresSpan W's operation took \
+             effect at {took:?}, where it takes effect at W's own entry and at copies (ii)'s \
+             and (iii)'s, each proposed once by its target past the record's window, \
+             {expected:?}, and nowhere else",
+            report.seed
+        ));
+    }
+    Ok(())
+}
+
+/// **The pair of the effect count: with the apply check off as well, a late copy takes
+/// effect again** (SHARD.md §3, §10; PROPOSED D-147), every seed, at every tier. Under
+/// `TrustStaleDescriptor` and `ApplyIgnoresSpan` together, W applies `applied` in P past
+/// the split, so the client is answered `Done` and does not resend it, and copies (ii) and
+/// (iii), proposed again past the record's window, apply `applied` too. On every seed the
+/// shape is built, the correct node's effect count fails, and W's operation took effect at
+/// exactly three entries, in trace order: W's own, by `L` in P at `i_w`, then the one
+/// proposal each of copies (ii) and (iii), by its target inside its copy's records. So a
+/// record that outlived its window, or a copy proposed where none should be, fails here
+/// too. The count sees each effect directly. The history fails this run as well, but only
+/// through the later read, which finds W's value after the overwrite returned: it closes
+/// W at its first apply and does not see the second effect as such. The run's checks'
+/// verdict and the history's are printed, not asserted.
+// PROPOSED(D-147)
+#[test]
+fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
+    let seeds = seeds();
+    let outcomes = sweep(seeds, |seed| {
+        let report = split::run_late_copy(
+            seed,
+            RangeVariants::of(&[
+                RangeVariant::TrustStaleDescriptor,
+                RangeVariant::ApplyIgnoresSpan,
+            ]),
+        );
+        let outcome = report
+            .built()
+            .and_then(|()| match report.took_effect_once() {
+                Ok(()) => Err(format!(
+                    "seed {seed}: under TrustStaleDescriptor and ApplyIgnoresSpan W took effect \
+                     once, so the count saw no second effect"
+                )),
+                Err(_) => took_effect_at_w_and_past_the_window(&report),
+            });
+        if outcome.is_err() {
+            write_trace(&format!("split-late-copy-pair-{seed}"), &report.jsonl());
+        }
+        let checks = report.check().err();
+        let history = report.linearizable().err();
+        (outcome, late_measured(&report), checks, history)
+    });
+    let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m, _, _)| m).collect();
+    let checks: Vec<&String> = outcomes
+        .iter()
+        .filter_map(|(_, _, c, _)| c.as_ref())
+        .collect();
+    let history: Vec<&String> = outcomes
+        .iter()
+        .filter_map(|(_, _, _, h)| h.as_ref())
+        .collect();
+    println!(
+        "split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan: {seeds} seeds; {}; the \
+         run's checks tripped on {} seeds, first {:?}; the history on {}, first {:?}",
+        late_line(&measured),
+        checks.len(),
+        checks.first(),
+        history.len(),
+        history.first(),
+    );
+    let verdicts: Vec<Result<(), String>> = outcomes
+        .into_iter()
+        .map(|(outcome, _, _, _)| outcome)
+        .collect();
+    verdict(&verdicts).expect("with the apply check off a late copy takes effect again");
 }
