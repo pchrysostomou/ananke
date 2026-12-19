@@ -608,6 +608,23 @@ pub enum TraceEvent {
         // PROPOSED(D-069)
         applied: u64,
     },
+    /// The range leader served its applied descriptor through a confirmed Raft read (Q31).
+    RangeDescriptorRead {
+        /// The serving leader.
+        server: u64,
+        /// The addressed range.
+        range: u64,
+        /// The index confirmed by the lease or heartbeat round.
+        index: u64,
+        /// Whether the lease confirmed the read.
+        lease: bool,
+        /// The applied index of the engine version that supplied the descriptor.
+        applied: u64,
+        /// The returned generation, or none when this version carries no descriptor.
+        generation: Option<u64>,
+        /// The voters in the returned descriptor.
+        voters: Vec<u64>,
+    },
     /// A Raft leader's drift guard stopped trusting a follower's promise (RAFT.md
     /// §1): the follower's clock moved against the leader's by more than the bound.
     RaftLeaseRevoked {

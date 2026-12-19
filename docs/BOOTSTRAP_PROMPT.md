@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, Q31 (D-161).** The operator can read a moved range's
+applied descriptor from its leader after the bootstrap nodes go down. The
+five-node registration scenario checks the final voters, generation and
+serving index. This read supplies evidence for the move and collection.
+
 **2026-12-19, Stage D, Q6 (D-160).** A user range's final configuration
 advances its stored descriptor and sends its new voters and generation to
 meta. The five-node test checks the record after two moves. Check 18

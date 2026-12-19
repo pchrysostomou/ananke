@@ -294,6 +294,7 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::AddNode { .. } => "add-node",
             Command::RemoveNode { .. } => "remove-node",
             Command::LookupNode { .. } => "lookup-node",
+            Command::DescribeRange => "describe-range",
         };
         let mut fields = vec![
             ("type", Json::str("client.request")),

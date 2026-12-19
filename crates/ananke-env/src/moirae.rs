@@ -942,6 +942,26 @@ fn convert(
                 ("applied", int(*applied)),
             ])),
         ),
+        TraceEvent::RangeDescriptorRead {
+            server,
+            range,
+            index,
+            lease,
+            applied,
+            generation,
+            voters,
+        } => log(
+            "ananke.range.descriptor-read",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("index", int(*index)),
+                ("lease", Json::Bool(*lease)),
+                ("applied", int(*applied)),
+                ("generation", generation.map_or(Json::Null, int)),
+                ("voters", ids(voters)),
+            ])),
+        ),
         TraceEvent::RaftLeaseRevoked {
             server,
             range,

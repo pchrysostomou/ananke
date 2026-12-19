@@ -144,6 +144,8 @@ pub enum Command {
         /// Cluster-wide server id.
         node: u64,
     },
+    /// Read the addressed range's own applied descriptor through its leader (Q31).
+    DescribeRange,
     /// A split of the range at `key` (SHARD.md §5, Q18, Q19): asked by an operator
     /// with `right` zero, and proposed by the leader with `right` the id it took from
     /// its node's block for the right half. An entry the range layer applies —
@@ -178,7 +180,8 @@ impl Command {
             | Command::Split { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
-            | Command::LookupNode { .. } => None,
+            | Command::LookupNode { .. }
+            | Command::DescribeRange => None,
         }
     }
 
@@ -188,7 +191,10 @@ impl Command {
     pub fn is_read(&self) -> bool {
         matches!(
             self,
-            Command::Get { .. } | Command::Lookup { .. } | Command::LookupNode { .. }
+            Command::Get { .. }
+                | Command::Lookup { .. }
+                | Command::LookupNode { .. }
+                | Command::DescribeRange
         )
     }
 }
@@ -357,6 +363,7 @@ impl Command {
                 out.put_u8(12);
                 out.put_u64_le(*node);
             }
+            Command::DescribeRange => out.put_u8(13),
             Command::Split { key, right } => {
                 out.put_u8(9);
                 put_bytes(&mut out, key);
@@ -475,6 +482,7 @@ impl Command {
                     node: bytes.get_u64_le(),
                 }
             }
+            13 => Command::DescribeRange,
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -528,7 +536,8 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::Split { .. })
         | Some(Command::AddNode { .. })
         | Some(Command::RemoveNode { .. })
-        | Some(Command::LookupNode { .. }) => Outcome::Done,
+        | Some(Command::LookupNode { .. })
+        | Some(Command::DescribeRange) => Outcome::Done,
     };
     store.apply(index, batch).await?;
     Ok(outcome)
@@ -591,6 +600,7 @@ mod tests {
                 address: Bytes::from_static(b"[::1]:7014"),
             },
             Command::LookupNode { node: 4 },
+            Command::DescribeRange,
             Command::Split {
                 key: Bytes::new(),
                 right: 0,

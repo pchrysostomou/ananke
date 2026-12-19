@@ -1215,6 +1215,17 @@ async fn incarnation<E: Environment>(
                     // is a change already in flight (D-029).
                     let voters = voters.iter().copied().map(ServerId).collect();
                     (Input::Change(voters), None, None, Some((from, request)))
+                } else if request.command == Command::DescribeRange {
+                    // The single-group server hosts no range descriptor.
+                    let response = Response {
+                        client: request.client,
+                        seq: request.seq,
+                        reply: Reply::RangeMismatch {
+                            descriptors: Vec::new(),
+                        },
+                    };
+                    let _ = node.sock.send(from, response.encode()).await;
+                    continue;
                 } else if matches!(request.command, Command::Get { .. }) {
                     // A read: served by the lease or after a heartbeat round, never
                     // through the log.
