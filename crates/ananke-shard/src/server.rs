@@ -5887,8 +5887,16 @@ mod tests {
             config.clone(),
             7,
         );
-        core.step(Input::Campaign);
+        let election = core.step(Input::Campaign);
         assert_eq!(core.role(), Role::Leader, "a voter of one elects itself");
+        assert_eq!(core.commit(), 1, "the sole voter committed its no-op");
+        assert!(
+            election
+                .iter()
+                .any(|out| matches!(out, Output::Apply { through: 1 })),
+            "the election asks the apply task to advance before the operator's first request"
+        );
+        core.step(Input::Applied(1));
         assert!(!core.changing());
         let proposed = Command::Split {
             key: Bytes::from_static(b"k5"),
@@ -5945,15 +5953,6 @@ mod tests {
             );
             core
         };
-        // A fresh leader of `voters`, two or three, elected in term 1.
-        let elected = |voters: &[ServerId]| {
-            elect(Raft::new(
-                ServerId(1),
-                Configuration::of(voters),
-                config.clone(),
-                7,
-            ))
-        };
         // Server 2's acknowledgement, in `term`, of an AppendEntries after `prev_index` whose
         // entries end at `match_index`: what server 2's core answers once it holds them
         // (`Raft::on_append_entries`).
@@ -5973,6 +5972,20 @@ mod tests {
                 },
                 now: 0,
             });
+        };
+
+        // A term-1 leader ready to accept a change. Server 2 replicated the no-op.
+        let elected = |voters: &[ServerId]| {
+            let mut core = elect(Raft::new(
+                ServerId(1),
+                Configuration::of(voters),
+                config.clone(),
+                7,
+            ));
+            ack(&mut core, 1, 0, 1);
+            assert_eq!(core.commit(), 1);
+            core.step(Input::Applied(1));
+            core
         };
 
         // (c) A leader of two removes server 2. A change that only removes appends the joint
@@ -6010,7 +6023,7 @@ mod tests {
         assert!(!rejected(&outputs), "the change is accepted");
         assert_eq!(
             (core.membership_index(), core.commit()),
-            (2, 0),
+            (2, 1),
             "the joint entry is appended at 2, uncommitted"
         );
         ack(&mut core, 1, 1, 2);
@@ -6168,7 +6181,7 @@ mod tests {
         assert!(!rejected(&outputs), "the change is accepted");
         assert_eq!(
             (core.membership_index(), core.commit()),
-            (2, 0),
+            (2, 1),
             "the joint entry is appended at 2, uncommitted"
         );
         ack(&mut core, 1, 1, 2);

@@ -1978,6 +1978,11 @@ impl Raft {
         for peer in self.replication_peers() {
             self.replicate(peer, true);
         }
+        // When this voter is a quorum, its no-op can commit on this step.
+        // A first client request to change membership can then await its apply.
+        if self.membership.has_majority(&[self.id]) {
+            self.maybe_commit();
+        }
     }
 
     /// Appends entries to the local log and to the step's persist. A configuration
@@ -2313,7 +2318,8 @@ impl Raft {
     /// the voters already in force, asks for what is already true and changes
     /// nothing (D-029).
     fn on_change(&mut self, voters: Vec<ServerId>) {
-        if self.role != Role::Leader {
+        // Q23 also covers retries and requests for the voters already in force.
+        if self.role != Role::Leader || self.applied < self.first_of_term {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
             });

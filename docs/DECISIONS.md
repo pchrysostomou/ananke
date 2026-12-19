@@ -30431,4 +30431,29 @@ The directed core test covers disagreement both with and without a suffix.
 
 ---
 
-_Next entry: D-160. Add one before implementing anything not covered above._
+## D-158 — A membership change waits for the leader's first apply
+
+SHARD.md §12 assigns Stage D the first-entry rule of Q23. A leader accepts a
+membership request only after its applied index reaches the no-op it appended
+on election. This includes a request for the voters already in force and a
+retry of a change in flight. Its existing rejection lets the caller retry.
+
+For a leader that forms a quorum by itself, the election no-op can commit
+as soon as the leader persists it. The apply task can then report progress
+even where a change is the first client request. Multi-voter configurations
+wait for replication.
+
+The first-entry clause of check 22 uses the election and apply records of the
+same replica in the same term and the applied index in the acceptance. The
+range's state during a merge belongs to Stage E.
+
+The Stage C membership scenario on seeds 0–19 had 64 one-group and 258 node
+acceptances, all after the first apply. A directed case steps a request after
+the no-op commits but before its apply. The previous core accepted it.
+On the changed core all forty exported membership trace bodies had their
+Stage C hashes. The unit test covers refusal and retry across that interval.
+The checker test varies the replica, range, term and applied index.
+
+---
+
+_Next entry: D-167. Add one before implementing anything not covered above._
