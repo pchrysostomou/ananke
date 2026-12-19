@@ -101,6 +101,16 @@ ananke/
 
 _Update this section at the end of every session._
 
+- **Phase 3, Stage C, S13 PR-H (#301, 2026-12-19).** The exit review is PROPOSED D-149.
+  Its last code-bearing main is `cb35ff5` (#293). #294 brought in J (#286, D-155)
+  and I (#288, D-150). #290 covers replay of the held network inbox after K.
+  On that main, CI, premerge and nightly #235 passed the same 910 cases. The
+  premerge took 1 894 s (#302). Group 4 of nightly #234 lost its runner on
+  December 17 and passed on December 19 when retried alone. D-149 §3
+  distinguishes CI on the PR heads from the subsequent checks of the merges.
+  The installed-voter deadline remains a measurement (#220). The outstanding
+  Stage D coverage question is #297. See #162, #219 and D-149 §§9–10 before
+  tagging. The tag waits for PR-H to merge and the nightly to pass on that tree.
 - S13 PR-K (#269, PROPOSED D-151) covers the host's install hold on restoration, a
   switch that finds no span, and abandonment. Two directed sharded traces cover a
   superseded retry and an id grant still in flight at refusal. A simulated server
@@ -119,8 +129,8 @@ _Update this section at the end of every session._
   correct sharded sweep 0 of 10 000 on both schedules; `ReadCheckAtReceiptOnly` 599 of 1 000, every one
   at serving, and seed 781 passes; `RefillNotResent` 451 of 1 000 (173 before); `RefusedAfterRefill` 7
   (8). `RefillNotResent`'s row re-weighed into shard 5, 2461.0. #260 (`meta_sender`) is not part of it.
-  Not pushed; the merge waited on this fix.
-- Stage C integration, the rulings commit (2026-11-15): **D-139** records the owner's rulings of 2026-11-14 (D-093 and D-092 answered A, D-107 read as R, D-092 to D-132 approved as built but for the open questions), and approved headings and 1 241 comment lines in 49 files drop PROPOSED, the entries then in flight and the open questions keeping it; D-108, which the ruling names bare among the open questions, keeps PROPOSED whole until the owner says whether only Stage D's question 1 is meant; **D-142** (the ruling of 2026-11-15, seed 1137) follows D-141, its row in shard 3. Not pushed.
+  Pushed as d3d6bab, #259's head, and merged with #259 at 7d18b03 (2026-11-16).
+- Stage C integration, the rulings commit (2026-11-15): **D-139** records the owner's rulings of 2026-11-14 (D-093 and D-092 answered A, D-107 read as R, D-092 to D-132 approved as built but for the open questions), and approved headings and 1 241 comment lines in 49 files drop PROPOSED, the entries then in flight and the open questions keeping it; D-108, which the ruling names bare among the open questions, keeps PROPOSED whole until the owner says whether only Stage D's question 1 is meant; **D-142** (the ruling of 2026-11-15, seed 1137) follows D-141, its row in shard 3. Pushed as b635f4e on #259's branch, and merged with #259 at 7d18b03 (2026-11-16).
 - Stage C integration (2026-11-15), branch `integ-stage-c-2026-11-15` off `main` at 3030e34: one tree
   holding #242, #253, #246, #247, #237, #238, #240, #254, #244, #239, #249, #251, #243 and #252,
   and in a second round the updated tips of #240, #249 and #243 and #255 (D-118, D-121, D-124 to
@@ -158,7 +168,7 @@ _Update this section at the end of every session._
   replica (node 3, re-seeded, its quarantine taken from range 2 by D-130), and #220's exception does
   not excuse that. D-127's own sweep runs the shaped schedule, where 1137 passes, and D-135's ten
   thousand ran without D-127's answers, so it takes both. Widening the exception is the owner's
-  ruling (D-135 §5's note). Not pushed. **Ruled 2026-11-15 (D-142, the owner's):** in #220's
+  ruling (D-135 §5's note). **Ruled 2026-11-15 (D-142, the owner's):** in #220's
   exception alone, and until #220 is fixed, a replica quarantined under D-130 counts as a voter that
   cannot vote. Read narrowly: only a replica D-130's rule quarantined (made by a split's apply on a
   quarantined replica of its parent), and only where the voters able to vote and the placeholders
@@ -168,7 +178,8 @@ _Update this section at the end of every session._
   excusing 20 descriptors on 16 seeds, of which only 1137's range 51 was never named. D-141's
   question (S8 (c)) stays open. Built off c3723c9 (branch `r220-scratch`) and carried here after
   round 2: D-142 after D-141, its nightly row into the integrated table's lightest shard, shard 3
-  (2428.6 -> 2428.8). Not pushed.
+  (2428.6 -> 2428.8). Pushed on #259's branch, the integration as 8f9b146 and D-142 in the rulings
+  commit b635f4e, and merged with #259 at 7d18b03 (2026-11-16), which marked the fifteen PRs merged.
 - Branch `phase-3-stage-c-right-half-clause` (2026-11-15), off 8760c49 (#236), **PROPOSED D-141,
   #162's S8 (c), the clause half.** Check 8's right half's clause under the owner's reading R of
   D-107 (2026-11-14): R owed from a voter's apply of the split and kept across its restarts, from a
@@ -325,7 +336,8 @@ _Update this section at the end of every session._
   by the old reading, asserted at the thousand (D-061), seed 992's pin under it at every tier.
   `RefillNotResent` is unchanged, 32 of 100 and 8 of 20, all with no answer. The correct sharded
   sweep passes 10 000 seeds, 0 fail, its shapes' figures D-131's to the seed, so no schedule moved;
-  the correct node sweep passes its 1 000. Not merged.
+  the correct node sweep passes its 1 000. #254, merged through the integration's 8f9b146, reached `main`
+  with #259 at 7d18b03 (2026-11-16).
 - Branch `phase-3-stage-c-meta-reorder` (2026-11-14), off 0d67f99 (S11's tip, #228, carrying #226),
   **PROPOSED D-135, #162's S12.** `Fault::MetaReorder` on `sim/shard.rs`, stream `meta-reorder`, one
   on every seed that draws a shape, in the first half of the faults: a range that can split twice, led
@@ -405,7 +417,7 @@ _Update this section at the end of every session._
   first `NoRangeId` now starts the count again, the bound unchanged; pinned). With the writer fixed,
   seed 16725 fails `timers` instead: a core held for an install that ended with no switch, which the
   replay's exemption does not cover, left named in D-131 and not changed here. Owner questions in
-  D-131. Not pushed.
+  D-131. Merged as #228 at c5cd18d (2026-11-14).
 - Branch `phase-3-stage-c-install-span-at-switch` (2026-11-09), off aa5e46c, PROPOSED **D-132**
   (footer D-133), merged locally into S11's branch above, Closes #215: **a correct-server data loss, an install
   replacing a span overlapping a right half the node already holds**, by two routes D-128 left

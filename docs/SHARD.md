@@ -2075,7 +2075,7 @@ the stage that first pins Phase 3 seeds (Q13).
 
 **What every stage's exit asks.** These hold for every stage and are not repeated below.
 
-- `scripts/gate.sh` exits 0 on the tree of every commit (CLAUDE.md).
+- CI is green on every merged head (CLAUDE.md and D-152, as recorded in D-149).
 - The correct system passes every seed of every sweep and directed scenario the stage
   runs, at the gate's 20, CI's 100 and the premerge's 1 000 before the stage's merge is
   asked, and at the nightly's 10 000 (D-040, DECISIONS.md:1735-1739) before a later stage
