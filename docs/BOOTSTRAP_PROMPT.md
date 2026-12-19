@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, retry after learner install (D-172).** An abandoned move can reuse its original destination admission after its donor crashes. The paired split test keeps the learner at its original descriptor and verifies that the leader’s new generation fences the retry.
+
 **2026-12-19, Stage D, uncommitted exclusion (D-171).** In all 1,000 moves, a new leader replaced the outgoing leader’s uncommitted final entry. Check 14 caught collection on append on every seed.
 
 **2026-12-19, Stage D, placeholder acknowledgements (D-170).** Check 3 caught 1,000 false matches in 1,000 seeded moves. Each was traced to an acknowledgement covering the rejected index while node 4 still had no X replica.

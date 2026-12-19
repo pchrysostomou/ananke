@@ -622,3 +622,176 @@ pub fn superseded_configuration(records: &[TraceRecord]) -> Result<(u64, u64), S
         "leader {server} did not replace and commit index {index} in term {next_term}"
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::admin_addr;
+    use ananke_env::{Clock, Environment, RangeCause};
+    use ananke_raft::ServerId;
+    use ananke_raft::queue::Queue;
+    use ananke_shard::movement::{MoveDriver, MoveStart};
+
+    // The operator stays up when the donor crashes. Its original admission is
+    // the only evidence distinguishing this installed learner from old state
+    // that a newly started operator might find at the same address.
+    fn retry_after_install(split_before_retry: bool) {
+        let seed = 159;
+        let mut cluster = ready_cluster(seed, RangeVariants::correct());
+        let initial = compact_first_range(&mut cluster, seed);
+        let original_inventory = initial.encode();
+        let leader = leader_of_range(&cluster.sim, FIRST_RANGE);
+        let before = cluster.sim.trace_len();
+        let operator = cluster.sim.add_node();
+        let env = cluster.sim.env(operator);
+        let resume = Queue::new();
+        let observed = Queue::new();
+        let (go, result) = (resume.clone(), observed.clone());
+        env.clone().spawn("retry installed learner", async move {
+            let roots: std::collections::BTreeMap<_, _> =
+                (1..=3).map(|id| (ServerId(id), server_addr(id))).collect();
+            let timeout = Duration::from_millis(100);
+            let mut driver =
+                MoveDriver::bind(env.clone(), admin_addr(77), 877, roots.clone(), timeout)
+                    .await
+                    .unwrap();
+            let (from, to) = (ServerId(SOURCE), ServerId(DESTINATION));
+            let bound = Duration::from_secs(2);
+            let MoveStart::Started(mut attempt) =
+                driver.begin(&initial, from, to, bound).await.unwrap()
+            else {
+                panic!("first move was not admitted")
+            };
+            assert!(!driver.retry(&mut attempt, bound).await.unwrap());
+            while driver.poll(&mut attempt).await.unwrap() == RebalancePhase::Began {
+                env.clock().sleep(Duration::from_millis(40)).await;
+            }
+            assert_eq!(
+                driver.poll(&mut attempt).await.unwrap(),
+                RebalancePhase::Abandoned
+            );
+            result.push(RebalancePhase::Abandoned);
+            go.pop().await.expect("retry signal");
+            let mut fresh = MoveDriver::bind(env.clone(), admin_addr(78), 878, roots, timeout)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fresh.begin(&initial, from, to, bound).await.unwrap(),
+                MoveStart::Ineligible
+            ));
+            let restarted = driver.retry(&mut attempt, bound).await.unwrap();
+            assert_eq!(restarted, !split_before_retry);
+            while restarted && driver.poll(&mut attempt).await.unwrap() == RebalancePhase::Began {
+                env.clock().sleep(Duration::from_millis(40)).await;
+            }
+            result.push(driver.poll(&mut attempt).await.unwrap());
+        });
+        let mut cursor = before;
+        let end = cluster.sim.now() + Duration::from_secs(1);
+        loop {
+            assert!(
+                cluster.sim.now() < end,
+                "incoming learner never installed X"
+            );
+            cluster.sim.run_steps(1);
+            let fresh = cluster.sim.trace_from(cursor);
+            if fresh.iter().any(|r| r.node.is_some_and(|id| id.get()==4) && matches!(&r.event,
+                TraceEvent::RangeCreated {range:FIRST_RANGE,cause:RangeCause::Snapshot,generation:1,voters,..} if voters==&[1,2,3])) {break}
+            cursor += fresh.len();
+        }
+        let (victim, cfg) = cluster.nodes[leader as usize - 1].clone();
+        cluster.sim.crash(victim);
+        assert!(!cluster.sim.trace_from(before).iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RaftConfig {
+                range: FIRST_RANGE,
+                joint: true,
+                ..
+            }
+        )));
+        cluster.sim.run_for(Duration::from_secs(3));
+        assert_eq!(
+            observed.remove_first(|_| true),
+            Some(RebalancePhase::Abandoned)
+        );
+        cluster.sim.restart(victim);
+        start(&cluster.sim, victim, cfg);
+        cluster.sim.run_for(Duration::from_secs(1));
+        if split_before_retry {
+            // Keep the installed learner at its original descriptor while the
+            // voters split. Otherwise Q27 can collect it on the new generation.
+            let learner = cluster.nodes[DESTINATION as usize - 1].0;
+            cluster.isolate(learner);
+            let reply = cluster.call(
+                FIRST_RANGE,
+                Command::Split {
+                    key: Bytes::from_static(b"k1"),
+                    right: 0,
+                },
+            );
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Outcome(Outcome::Done | Outcome::Value(Some(_)))
+                ),
+                "{reply:?}"
+            );
+            assert!(
+                cluster
+                    .sim
+                    .trace_from(before)
+                    .iter()
+                    .any(|r| matches!(r.event, TraceEvent::RangeSplit { .. }))
+            );
+        }
+        assert_eq!(
+            cluster.call_at(FIRST_RANGE, Command::ProbeReplica, server_addr(DESTINATION)),
+            Reply::Outcome(Outcome::Value(Some(original_inventory))),
+        );
+        let retry_from = cluster.sim.trace_len();
+        resume.push(());
+        cluster.sim.run_for(Duration::from_secs(3));
+        let expected = if split_before_retry {
+            RebalancePhase::Abandoned
+        } else {
+            RebalancePhase::Done
+        };
+        assert_eq!(observed.remove_first(|_| true), Some(expected));
+        let wanted = if split_before_retry { 2 } else { 1 };
+        assert!(cluster.sim.trace_from(retry_from).iter().any(|r| matches!(
+            &r.event,
+            TraceEvent::RangeDescriptorRead { range: FIRST_RANGE, generation: Some(g), voters, .. }
+            if *g == wanted && voters == &[1, 2, 3]
+        )), "the retry did not read the current placement from the range leader");
+        let phases: Vec<_> = cluster
+            .sim
+            .trace_from(before)
+            .iter()
+            .filter_map(|r| match r.event {
+                TraceEvent::RebalanceMove {
+                    range: FIRST_RANGE,
+                    from: SOURCE,
+                    to: DESTINATION,
+                    phase,
+                } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        use RebalancePhase::{Abandoned, Began, Done};
+        if split_before_retry {
+            assert_eq!(phases, [Began, Abandoned]);
+        } else {
+            assert_eq!(phases, [Began, Abandoned, Began, Done]);
+        }
+    }
+
+    #[test]
+    fn an_abandoned_move_can_reuse_its_installed_learner_at_the_same_generation() {
+        retry_after_install(false);
+    }
+
+    #[test]
+    fn a_split_expires_an_abandoned_moves_admission_of_an_installed_learner() {
+        retry_after_install(true);
+    }
+}
