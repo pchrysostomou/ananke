@@ -66,6 +66,9 @@ use ananke_storage::{EngineConfig, WriteBatch};
 use bytes::Bytes;
 
 use crate::client::{RangedRequest, RangedResponse, is_ranged};
+use crate::collection::{
+    Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof,
+};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
 use crate::ids::{self, IdBlocks};
@@ -581,6 +584,15 @@ const READS_OUTSTANDING: usize = 38;
 /// (SHARD.md §1, Q3).
 // D-098
 pub enum MetaJob {
+    /// Ask meta for the current placement of a silent local replica.
+    CheckRemoval(RemovalCandidate),
+    /// A response to one of this node's collection reads.
+    RemovalReply {
+        /// The sending endpoint.
+        from: SocketAddr,
+        /// The addressed range and sequenced reply.
+        answer: RangedResponse,
+    },
     /// Resolve a peer that has no configured address through range 0 (Q8).
     LookupNode(ServerId),
     /// A core of `range` took office: its descriptor goes to the meta range.
@@ -656,8 +668,29 @@ fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
 }
 
+fn collection_client(id: ServerId) -> u64 {
+    meta_client(id) ^ (1 << 61)
+}
+
 /// What the node's tasks hand the `raft` task besides its peers' messages.
 pub enum Local {
+    /// A range leader confirmed an exclusion after the local replica went quiet.
+    RemovalVerified(RemovalProof),
+    /// The snapshot task finished the collection attempt.
+    CollectionFinished {
+        /// The range whose core was held.
+        range: RangeId,
+        /// Whether deletion completed, or the shared engine needs recovery.
+        result: io::Result<bool>,
+    },
+    /// One collector poll. A repeated poll for the same key can wait for
+    /// the next interval while the core still owes this sender an answer.
+    CollectionRead {
+        /// The collector's socket.
+        from: SocketAddr,
+        /// The location or descriptor read.
+        ranged: RangedRequest,
+    },
     /// A client's request, with the range it named.
     Request {
         /// The range.
@@ -706,6 +739,7 @@ pub struct ServerHost<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
+    quiet: Option<Arc<Mutex<QuietRanges>>>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -1346,13 +1380,37 @@ impl<E: Environment> ServerHost<E> {
 impl<E: Environment> Host for ServerHost<E> {
     type Local = Local;
 
+    fn ticked(&self, cores: &Cores) {
+        let Some(quiet) = &self.quiet else { return };
+        let due = lock(quiet).due(cores, self.env.clock().now());
+        for (range, last_contact) in due {
+            let Some(descriptor) = lock(&self.descriptors).get(&range).cloned() else {
+                continue;
+            };
+            let incarnation = lock(&self.stores)
+                .get(&range)
+                .map(|store| store.incarnation());
+            if let Some(incarnation) = incarnation {
+                self.meta.push(MetaJob::CheckRemoval(RemovalCandidate {
+                    descriptor,
+                    node: self.id,
+                    incarnation,
+                    last_contact,
+                }));
+            }
+        }
+    }
+
     fn local_range(&self, local: &Self::Local) -> RangeId {
         match local {
             Local::Request { range, .. }
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
             | Local::RangeAdded { range, .. } => *range,
+            Local::CollectionRead { ranged, .. } => ranged.range,
             Local::Snapshot(answer) => answer.range(),
+            Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
+            Local::CollectionFinished { range, .. } => *range,
         }
     }
 
@@ -1548,6 +1606,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
+            Local::RemovalVerified(_) | Local::CollectionFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -1581,6 +1640,19 @@ impl<E: Environment> Host for ServerHost<E> {
                 from,
                 request,
             } => (range, from, request),
+            Local::CollectionRead { from, ranged } => {
+                let request = ranged.request;
+                if self.replica(ranged.range).is_some_and(|replica| {
+                    lock(&replica).reads.values().any(|(sender, pending)| {
+                        *sender == from
+                            && pending.client == request.client
+                            && pending.command == request.command
+                    })
+                }) {
+                    return None;
+                }
+                (ranged.range, from, request)
+            }
         };
         // §3, at receipt, against this node's own descriptors and never the
         // client's: a node with no replica of the range answers `RangeMismatch` with
@@ -1852,10 +1924,49 @@ impl<E: Environment> Host for ServerHost<E> {
         matches!(
             local,
             Local::Snapshot(SnapAnswer::Switched { .. } | SnapAnswer::Abandoned { .. })
+                | Local::CollectionFinished { .. }
         )
     }
 
     fn local_core(&self, local: &Self::Local, core: &Raft) -> CoreWork {
+        if let Local::CollectionFinished { range, result } = local {
+            let removed = match result {
+                Ok(removed) => *removed,
+                Err(error) => {
+                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
+                }
+            };
+            if removed {
+                lock(&self.replicas).remove(range);
+                if let Some(quiet) = &self.quiet {
+                    lock(quiet).forget(*range);
+                }
+                return CoreWork::Remove;
+            }
+            return CoreWork::Release;
+        }
+        if let Local::RemovalVerified(proof) = local {
+            let candidate = &proof.candidate;
+            let range = candidate.descriptor.range;
+            if core.role() != Role::Leader
+                && core.commit() == core.applied()
+                && self
+                    .quiet
+                    .as_ref()
+                    .is_some_and(|quiet| lock(quiet).still_quiet(candidate))
+                && lock(&self.descriptors).get(&range) == Some(&candidate.descriptor)
+                && lock(&self.stores)
+                    .get(&range)
+                    .is_some_and(|s| s.incarnation() == candidate.incarnation)
+            {
+                self.jobs.push(ApplyJob {
+                    range,
+                    work: ApplyWork::Collect(proof.clone()),
+                });
+                return CoreWork::Hold;
+            }
+            return CoreWork::Step;
+        }
         let Local::Snapshot(answer) = local else {
             return CoreWork::Step;
         };
@@ -2990,19 +3101,22 @@ impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
             let ApplyJob { range, work } = job;
-            let Some(store) = lock(&self.stores).get(&range).cloned() else {
-                return;
-            };
-            let entries = match work {
-                ApplyWork::Entries(entries) => entries,
+            let store = lock(&self.stores).get(&range).cloned();
+            let (store, entries) = match (store, work) {
+                (_, ApplyWork::Collect(proof)) => {
+                    self.snaps.push(SnapJob::Collect(proof));
+                    return;
+                }
+                (None, _) => return,
+                (Some(store), ApplyWork::Entries(entries)) => (store, entries),
                 // A take and a follower's compaction record run **here**, between two
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
                 // the node, because there is one `apply` task and it takes one job at
                 // a time (Q14).
                 // PROPOSED(D-083): the take and the record are the `apply` task's.
-                ApplyWork::Take => return self.take(range, &store, true).await,
-                ApplyWork::Record => return self.take(range, &store, false).await,
+                (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
+                (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
             };
             for entry in entries {
                 // The store's own applied index wins when it is ahead: a live install
@@ -3531,8 +3645,14 @@ async fn meta_sender<E: Environment>(
     root_generation: u64,
     resends_refill: bool,
     peer_lookup: PeerLookup,
+    local: Queue<Local>,
 ) {
     let client = meta_client(id);
+    let mut queries = Queries::new(collection_client(id), lock(&ids).run());
+    let meta_targets: BTreeSet<_> = voters
+        .iter()
+        .filter_map(|id| addrs.get(id).copied())
+        .collect();
     let mut pending: BTreeMap<RangeId, (RangeDescriptor, u64)> = BTreeMap::new();
     // The task's sequence numbers start at the run's nonce, so that no run's request
     // carries a (client, seq) an earlier run's did: a leader answers a copy of a
@@ -3569,6 +3689,24 @@ async fn meta_sender<E: Environment>(
         let mut send_refill = false;
         match event {
             Either::Left(Either::Left(None) | Either::Right(None)) => return,
+            Either::Left(Either::Left(Some(MetaJob::CheckRemoval(candidate)))) => {
+                if let Some(read) = queries.begin(candidate, meta_targets.clone()) {
+                    read.send(sock.as_ref()).await;
+                }
+            }
+            Either::Left(Either::Left(Some(MetaJob::RemovalReply { from, answer }))) => {
+                let observed = queries.observe(from, answer, |peer| {
+                    addrs
+                        .get(&peer)
+                        .copied()
+                        .or_else(|| peer_lookup.address(peer, env.clock().now()))
+                });
+                match observed {
+                    Some(Observed::Read(read)) => read.send(sock.as_ref()).await,
+                    Some(Observed::Proof(proof)) => local.push(Local::RemovalVerified(proof)),
+                    None => {}
+                }
+            }
             Either::Left(Either::Left(Some(MetaJob::LookupNode(peer)))) => {
                 let request = RangedRequest {
                     range: ROOT_RANGE,
@@ -3840,6 +3978,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // The answers to the node's own `MetaUpdate`s, for its `meta` task
     // (D-098).
     let meta_answers: Queue<Response> = Queue::new();
+    let meta_jobs = Queue::new();
+    let silence = Duration::from_nanos(
+        raft.tick_nanos
+            .saturating_mul(raft.election_ticks.1)
+            .saturating_mul(10),
+    );
+    let quiet = Arc::new(Mutex::new(QuietRanges::new(silence)));
     // Set while the `snapshot` task makes an install, which it answers nothing during.
     // PROPOSED(D-127)
     let installing = install::Installing::default();
@@ -3850,6 +3995,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         let snaps = snaps.clone();
         let meta_answers = meta_answers.clone();
+        let collection_jobs = meta_jobs.clone();
+        let quiet = quiet.clone();
         let root_peers: BTreeSet<_> = bootstrap
             .iter()
             .filter_map(|peer| addrs.get(peer).copied())
@@ -3862,20 +4009,28 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
-                        local.push(Local::Request {
-                            range: ranged.range,
-                            from,
-                            request: ranged.request,
-                        });
-                    } else if let Ok(answered) = RangedResponse::decode(bytes)
-                        && (answered.response.client == meta_client(id)
+                        if bytes.first() == Some(&crate::client::COLLECTION_READ_TAG) {
+                            local.push(Local::CollectionRead { from, ranged });
+                        } else {
+                            local.push(Local::Request {
+                                range: ranged.range,
+                                from,
+                                request: ranged.request,
+                            });
+                        }
+                    } else if let Ok(answered) = RangedResponse::decode(bytes) {
+                        if answered.response.client == collection_client(id) {
+                            collection_jobs.push(MetaJob::RemovalReply {
+                                from,
+                                answer: answered,
+                            });
+                        } else if answered.response.client == meta_client(id)
                             || (answered.range == ROOT_RANGE
                                 && answered.response.client == lookup_client(id)
-                                && root_peers.contains(&from)))
-                    {
-                        // An answer to the node's own `MetaUpdate`, for the `meta`
-                        // task (D-098).
-                        meta_answers.push(answered.response);
+                                && root_peers.contains(&from))
+                        {
+                            meta_answers.push(answered.response);
+                        }
                     }
                     continue;
                 }
@@ -3892,6 +4047,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
                 let received = env.decision();
                 for tagged in decoded.messages {
+                    if tagged.range.get() >= FIRST_USER_RANGE
+                        && matches!(
+                            tagged.frame.message,
+                            Message::AppendEntries { .. }
+                                | Message::InstallSnapshot { .. }
+                                | Message::TimeoutNow { .. }
+                        )
+                    {
+                        lock(&quiet).heard(tagged.range, env.clock().now());
+                    }
                     // Issue #96. `Raft::on_message`'s arm for `InstallSnapshot` and
                     // its response is empty, because "the server routes these to it
                     // before the core sees them" — which the one-group server's `net`
@@ -3963,7 +4128,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // refusal that is the directory configuration named; after one it is the directory
     // the re-seed built, and the refused one is stepped over for the rest of the run.
     let base_dir = engine.dir.clone();
-    let present = generations(&env, &base_dir).await?;
+    let (present, dynamic) = generations(&env, &base_dir).await?;
+    let bootstrap_ranges = hosted.clone();
+    hosted.retain(|range| !dynamic.contains(&range.id));
     let mut engine = EngineConfig {
         dir: newest_not_lost(&present, node_variants)
             .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
@@ -4011,6 +4178,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 &engine,
                 &present,
                 &hosted,
+                &bootstrap_ranges,
                 &bootstrap,
                 &servers,
                 variants,
@@ -4071,6 +4239,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         }
     }
 
+    for range in dynamic {
+        if !hosted.iter().any(|r| r.id == range) {
+            snaps.push(SnapJob::SweepRetired(range));
+        }
+    }
+
     // §2: a fresh bootstrap node writes the initial state, computed from configuration
     // alone, in one synced batch before its tasks run, and its meta replica traces
     // range 1's first record at index 0 (§8). The digest of the bootstrap
@@ -4095,7 +4269,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // (SHARD.md §8; D-098).
     let mut bootstrap_meta: Option<Vec<MetaDescriptor>> = None;
     if bootstrapped_now {
-        let (batch, descriptors) = initial_state(&bootstrap, &servers, &hosted);
+        let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges);
         engine_of_node.write(batch, true).await?;
         bootstrap_meta = Some(descriptors);
     }
@@ -4262,7 +4436,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // A range's switch and its split's apply, held against each other across the `apply`
     // task, the `snapshot` task and the host (PROPOSED D-133).
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
-    let meta_jobs = Queue::new();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let peer_lookup = PeerLookup::new(meta_jobs.clone(), resend);
     let host = ServerHost {
@@ -4271,6 +4444,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         sock: sock.clone(),
         addrs: addrs.clone(),
         peer_lookup: Some(peer_lookup.clone()),
+        quiet: Some(quiet.clone()),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -4343,6 +4517,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let ids = ids.clone();
         let root = lock(&stores).get(&ROOT_RANGE).cloned();
         let resends_refill = !range_variants.contains(RangeVariant::RefillNotResent);
+        let local = local.clone();
         async move {
             meta_sender(
                 env,
@@ -4359,6 +4534,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 root_generation,
                 resends_refill,
                 peer_lookup,
+                local,
             )
             .await;
         }
@@ -4445,6 +4621,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             installing,
         );
         task.peer_lookup = Some(peer_lookup);
+        task.quiet = Some(quiet);
+        task.base_dir = base_dir;
         async move {
             task.run().await;
         }
@@ -4478,29 +4656,32 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 /// A parent with no listing at all is a node starting on an empty disk: no candidates,
 /// and the caller opens the directory configuration named.
 // PROPOSED(D-077): Q15's whole-node refusal, and the re-seed per replica.
-async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Candidate>> {
-    let Some(parent) = base.parent() else {
-        return Ok(Vec::new());
-    };
-    let listed = match env.fs().read_dir(parent).await {
+async fn generations<E: Environment>(
+    env: &E,
+    base: &Path,
+) -> io::Result<(Vec<Candidate>, BTreeSet<RangeId>)> {
+    let directory = crate::collection::inventory_dir(base);
+    let listed = match env.fs().read_dir(directory).await {
         Ok(listed) => listed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
+    let mut dynamic = BTreeSet::new();
     let mut candidates = Vec::new();
     for entry in listed {
         // A listing hands back names, not paths: the parent is put back on, or the
         // marker below would be read from wherever a relative name happened to land.
-        let Some(name) = entry
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
+        let Some(name) = entry.file_name() else {
             continue;
         };
-        let Some(generation) = generation_of(base, &name) else {
+        if let Some(range) = crate::collection::dynamic_range(base, name) {
+            dynamic.insert(range);
+            continue;
+        }
+        let Some(generation) = generation_of(base, &name.to_string_lossy()) else {
             continue;
         };
-        let path = parent.join(&name);
+        let path = base.with_file_name(name);
         candidates.push(Candidate {
             lost: is_marked_lost(env, &path).await?,
             generation,
@@ -4508,7 +4689,7 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
         });
     }
     candidates.sort_by_key(|candidate| candidate.generation);
-    Ok(candidates)
+    Ok((candidates, dynamic))
 }
 
 /// Q15's whole-node re-seed: the refusal of every replica the node holds, and the fresh
@@ -4566,6 +4747,7 @@ async fn reseed<E: Environment>(
     refused: &EngineConfig,
     present: &[Candidate],
     ranges: &[Range],
+    bootstrap_ranges: &[Range],
     bootstrap: &[ServerId],
     servers: &[(ServerId, SocketAddr)],
     variants: Variants,
@@ -4679,9 +4861,9 @@ async fn reseed<E: Environment>(
                     bootstrap_descriptor(range, bootstrap).encode(),
                 );
                 if range.id == ROOT_RANGE {
-                    root_state_into(bootstrap, servers, ranges, &mut initial);
+                    root_state_into(bootstrap, servers, bootstrap_ranges, &mut initial);
                 } else {
-                    let descriptors = meta_state_into(bootstrap, ranges, &mut initial);
+                    let descriptors = meta_state_into(bootstrap, bootstrap_ranges, &mut initial);
                     reseeded_meta = Some(descriptors);
                 }
                 store.engine().write(initial, true).await?;
@@ -5644,6 +5826,7 @@ mod tests {
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
             peer_lookup: None,
+            quiet: None,
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -6132,6 +6315,7 @@ mod tests {
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
             peer_lookup: None,
+            quiet: None,
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),

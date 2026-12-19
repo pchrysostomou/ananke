@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
+leader located through meta for a strictly newer exclusion. Its synced delete
+survives a restart and a later refusal of the shared store. The four-node
+test then moves the range back and checks the incarnation and the data.
+
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
