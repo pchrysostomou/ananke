@@ -1215,7 +1215,10 @@ async fn incarnation<E: Environment>(
                     // is a change already in flight (D-029).
                     let voters = voters.iter().copied().map(ServerId).collect();
                     (Input::Change(voters), None, None, Some((from, request)))
-                } else if request.command == Command::DescribeRange {
+                } else if matches!(
+                    request.command,
+                    Command::DescribeRange | Command::ProbeReplica | Command::MoveReplica { .. }
+                ) {
                     // The single-group server hosts no range descriptor.
                     let response = Response {
                         client: request.client,

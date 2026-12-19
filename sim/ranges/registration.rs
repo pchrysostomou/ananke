@@ -271,3 +271,215 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
         }
     )));
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveResult {
+    Finished(ananke_env::RebalancePhase),
+    Ineligible,
+}
+
+/// Run the operator on a normal socket. A completed poll is idempotent.
+fn start_move(
+    cluster: &mut Cluster,
+    initial: ananke_shard::descriptor::RangeDescriptor,
+    from: u64,
+    to: u64,
+) -> Arc<Mutex<Option<MoveResult>>> {
+    use ananke_env::RebalancePhase;
+    use ananke_shard::movement::{MoveDriver, MoveStart};
+    cluster.seq += 1;
+    let seq = cluster.seq;
+    let env = cluster.sim.env(cluster.operator);
+    let observed = Arc::new(Mutex::new(None));
+    let finished = observed.clone();
+    env.clone().spawn("operator move", async move {
+        let roots = (1..=NODES)
+            .map(|id| (ServerId(id), server_addr(id)))
+            .collect();
+        let mut driver = MoveDriver::bind(
+            env.clone(),
+            raft::admin_addr(seq),
+            800 + seq,
+            roots,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let mut attempt = match driver
+            .begin(
+                &initial,
+                ServerId(from),
+                ServerId(to),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+        {
+            MoveStart::Started(attempt) => attempt,
+            MoveStart::Ineligible => {
+                *finished.lock().unwrap() = Some(MoveResult::Ineligible);
+                return;
+            }
+            MoveStart::Unavailable => {
+                panic!("the operator could not reach the range or destination")
+            }
+        };
+        for _ in 0..100 {
+            let phase = driver.poll(&mut attempt).await.unwrap();
+            if phase != RebalancePhase::Began {
+                assert_eq!(driver.poll(&mut attempt).await.unwrap(), phase);
+                *finished.lock().unwrap() = Some(MoveResult::Finished(phase));
+                return;
+            }
+            env.clock().sleep(Duration::from_millis(40)).await;
+        }
+        panic!("no terminal observation for the move");
+    });
+    observed
+}
+
+#[test]
+fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() {
+    use ananke_env::RebalancePhase::{Abandoned, Began, Done};
+    use ananke_shard::descriptor::RangeDescriptor;
+    let mut cluster = Cluster::new((1..=4).map(|id| {
+        let mut cfg = config(id);
+        cfg.raft.snapshot_threshold = 4;
+        cfg
+    }));
+    assert_eq!(
+        cluster.call(ROOT_RANGE, add(4, server_addr(4))),
+        value(server_addr(4))
+    );
+    for i in 0..8 {
+        assert_eq!(
+            cluster.call(
+                FIRST_RANGE,
+                Command::Put {
+                    key: Bytes::from_static(b"k0"),
+                    value: Bytes::from(vec![i])
+                }
+            ),
+            Reply::Outcome(Outcome::Done)
+        );
+    }
+    let locate = Command::Lookup {
+        key: Bytes::from_static(b"k0"),
+    };
+    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate.clone())
+    else {
+        panic!("missing initial descriptor");
+    };
+    let initial = RangeDescriptor::decode(bytes).unwrap();
+    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    let learner = cluster.nodes[3].0;
+    let bootstrap: Vec<_> = cluster.nodes[..3].iter().map(|(node, _)| *node).collect();
+    cluster.sim.partition(&[learner], &bootstrap);
+    let start_record = cluster.sim.trace_len();
+    let lost = start_move(&mut cluster, initial.clone(), leader, 4);
+    cluster.sim.run_for(Duration::from_millis(250));
+    let before = cluster.sim.trace_from(start_record);
+    assert!(before.iter().any(|r| matches!(
+        &r.event,
+        TraceEvent::RaftChangeAccepted { range: FIRST_RANGE, voters, .. } if voters.contains(&4)
+    )));
+    assert!(!before.iter().any(|r| matches!(
+        &r.event,
+        TraceEvent::RaftConfig {
+            range: FIRST_RANGE,
+            joint: true,
+            ..
+        }
+    )));
+    let (crashed, cfg) = cluster.nodes[leader as usize - 1].clone();
+    cluster.sim.crash(crashed);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(*lost.lock().unwrap(), Some(MoveResult::Finished(Abandoned)));
+
+    cluster.sim.heal();
+    cluster.sim.restart(crashed);
+    start(&cluster.sim, crashed, cfg);
+    cluster.sim.run_for(Duration::from_secs(2));
+    let retried = start_move(&mut cluster, initial.clone(), leader, 4);
+    for _ in 0..100 {
+        cluster.sim.run_for(Duration::from_millis(20));
+        if retried.lock().unwrap().is_some() {
+            break;
+        }
+    }
+    assert_eq!(*retried.lock().unwrap(), Some(MoveResult::Finished(Done)));
+    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate) else {
+        panic!("missing final descriptor");
+    };
+    let final_descriptor = RangeDescriptor::decode(bytes).unwrap();
+    assert_eq!(final_descriptor.generation, initial.generation + 1);
+    assert_eq!(
+        Some(final_descriptor.voters.clone()),
+        initial.moved_voters(ServerId(leader), ServerId(4))
+    );
+    // Both endpoints validate an operator that acts on an old placement.
+    let stale = Command::MoveReplica {
+        generation: initial.generation,
+        from: 4,
+        to: leader,
+    };
+    assert!(matches!(
+        cluster.call(FIRST_RANGE, stale.clone()),
+        Reply::RangeMismatch { descriptors } if descriptors == [final_descriptor.encode()]
+    ));
+    assert!(matches!(
+        cluster.call(ROOT_RANGE, stale),
+        Reply::RangeMismatch { .. }
+    ));
+    let expected: Vec<_> = final_descriptor.voters.iter().map(|v| v.0).collect();
+    let original: Vec<_> = initial.voters.iter().map(|v| v.0).collect();
+    // The old voter, still holding its replica, cannot be chosen for a return move.
+    let readd = start_move(&mut cluster, final_descriptor, 4, leader);
+    cluster.sim.run_for(Duration::from_millis(250));
+    assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
+    let records = cluster.sim.trace_from(start_record);
+    let phases: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RebalanceMove {
+                range: FIRST_RANGE,
+                from,
+                to: 4,
+                phase,
+            } if from == leader => Some(phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(phases, [Began, Abandoned, Began, Done]);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r.event, TraceEvent::RebalanceMove { phase: Began, .. }))
+            .count(),
+        2
+    );
+    let caught_up = records
+        .iter()
+        .position(|r| {
+            matches!(
+                r.event,
+                TraceEvent::RaftLearnerRound {
+                    range: FIRST_RANGE,
+                    learner: 4,
+                    caught_up: true,
+                    ..
+                }
+            )
+        })
+        .expect("the incoming voter finished a round");
+    let joint = records
+        .iter()
+        .position(|r| {
+            matches!(&r.event,
+                TraceEvent::RaftConfig { range: FIRST_RANGE, old, new, joint: true, .. }
+                    if old == &original && new == &expected
+            )
+        })
+        .expect("one joint entry replaced the outgoing voter");
+    assert!(caught_up < joint);
+}

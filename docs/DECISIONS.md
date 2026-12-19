@@ -30566,4 +30566,33 @@ supply their end-to-end traces and the faulty implementations.
 
 ---
 
-_Next entry: D-164. Add one before implementing anything not covered above._
+## D-163 — An operator moves one replica (SHARD.md §7, Q26 and Q31)
+
+The operator takes a live user descriptor from meta and confirms it through
+the range leader. The root supplies registered addresses and the destination's
+draining state. The destination must answer a local inventory probe that it
+holds no replica of the range. A missing reply leaves eligibility unknown.
+The leader rechecks the generation and voters before it hands one replacement
+to Raft's change path. A stale request or one for a system range is refused.
+
+The operator traces each attempt when it sends the replacement. It records
+completion on a leader read of the requested voters at a higher generation.
+After the caller's bound, an authoritative read that still shows the old
+placement lets it abandon the attempt. Silence leaves the outcome open.
+Polling a finished attempt emits no second terminal event. The observation
+bound for the directed test is two virtual seconds. The sweep measures its
+own bound under Q39.
+
+The four-node test isolates an empty destination, crashes the leader after
+acceptance and before the joint entry, observes abandonment, heals and retries.
+It sees the incoming voter's completed catch-up round before the joint entry,
+then the exact replacement and one generation increase. A return move onto
+the former voter is refused while the old replica is there. Ignoring the
+positive inventory reply allowed that return move to complete in the test.
+The forty membership traces for seeds 0 through 19 on both cluster types
+remain identical to D-160's. The collection path and retry after a learner
+has already installed a snapshot remain to be exercised.
+
+---
+
+_Next entry: D-165. Add one before implementing anything not covered above._

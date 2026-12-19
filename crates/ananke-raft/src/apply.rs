@@ -146,6 +146,17 @@ pub enum Command {
     },
     /// Read the addressed range's own applied descriptor through its leader (Q31).
     DescribeRange,
+    /// Ask this node whether a replica of the addressed range is present (Q26).
+    ProbeReplica,
+    /// Ask the range leader for one replacement at the stated descriptor generation.
+    MoveReplica {
+        /// Generation observed by the operator.
+        generation: u64,
+        /// The voter to remove.
+        from: u64,
+        /// The node to admit.
+        to: u64,
+    },
     /// A split of the range at `key` (SHARD.md §5, Q18, Q19): asked by an operator
     /// with `right` zero, and proposed by the leader with `right` the id it took from
     /// its node's block for the right half. An entry the range layer applies —
@@ -181,7 +192,9 @@ impl Command {
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::LookupNode { .. }
-            | Command::DescribeRange => None,
+            | Command::DescribeRange
+            | Command::ProbeReplica
+            | Command::MoveReplica { .. } => None,
         }
     }
 
@@ -364,6 +377,17 @@ impl Command {
                 out.put_u64_le(*node);
             }
             Command::DescribeRange => out.put_u8(13),
+            Command::ProbeReplica => out.put_u8(14),
+            Command::MoveReplica {
+                generation,
+                from,
+                to,
+            } => {
+                out.put_u8(15);
+                for field in [generation, from, to] {
+                    out.put_u64_le(*field);
+                }
+            }
             Command::Split { key, right } => {
                 out.put_u8(9);
                 put_bytes(&mut out, key);
@@ -483,6 +507,17 @@ impl Command {
                 }
             }
             13 => Command::DescribeRange,
+            14 => Command::ProbeReplica,
+            15 => {
+                if bytes.len() < 24 {
+                    return Err(bad("command torn"));
+                }
+                Command::MoveReplica {
+                    generation: bytes.get_u64_le(),
+                    from: bytes.get_u64_le(),
+                    to: bytes.get_u64_le(),
+                }
+            }
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -537,7 +572,9 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::AddNode { .. })
         | Some(Command::RemoveNode { .. })
         | Some(Command::LookupNode { .. })
-        | Some(Command::DescribeRange) => Outcome::Done,
+        | Some(Command::DescribeRange)
+        | Some(Command::ProbeReplica)
+        | Some(Command::MoveReplica { .. }) => Outcome::Done,
     };
     store.apply(index, batch).await?;
     Ok(outcome)
@@ -601,6 +638,12 @@ mod tests {
             },
             Command::LookupNode { node: 4 },
             Command::DescribeRange,
+            Command::ProbeReplica,
+            Command::MoveReplica {
+                generation: 7,
+                from: 2,
+                to: 4,
+            },
             Command::Split {
                 key: Bytes::new(),
                 right: 0,
