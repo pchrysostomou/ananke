@@ -77,6 +77,7 @@ pub mod node;
 pub mod outbox;
 pub mod range;
 pub mod range_variant;
+pub mod registry;
 pub mod reseed;
 pub mod round;
 pub mod server;

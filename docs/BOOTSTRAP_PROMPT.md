@@ -101,6 +101,12 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, Q8 (D-159).** Range 0 accepts node registrations and
+drain requests. The Raft and snapshot senders resolve a newly added peer
+through its root record. The registration tests cover a full bootstrap
+restart and a learner reached from a leader that joined after bootstrap.
+Move completion, collection and the policy that drains replicas follow.
+
 - **Phase 3, Stage D, Q23 (D-158).** The leader waits for its first apply before
   accepting a membership change. Check 22 verifies the leader's own-term
   apply at acceptance. The 20-seed comparison covered all 322 acceptances in

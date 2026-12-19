@@ -125,6 +125,25 @@ pub enum Command {
         /// The nonce of the node's current run.
         run: u64,
     },
+    /// Register a node with the root range (SHARD.md §2, Q8).
+    AddNode {
+        /// Cluster-wide server id.
+        node: u64,
+        /// Socket address in the root record's text format.
+        address: Bytes,
+    },
+    /// Mark a node for draining at its registered address (SHARD.md §7, Q8).
+    RemoveNode {
+        /// Cluster-wide server id.
+        node: u64,
+        /// Socket address the operator expects to remove.
+        address: Bytes,
+    },
+    /// Read a node's registration from the leader of the root range.
+    LookupNode {
+        /// Cluster-wide server id.
+        node: u64,
+    },
     /// A split of the range at `key` (SHARD.md §5, Q18, Q19): asked by an operator
     /// with `right` zero, and proposed by the leader with `right` the id it took from
     /// its node's block for the right half. An entry the range layer applies —
@@ -156,7 +175,10 @@ impl Command {
             | Command::MetaUpdate { .. }
             | Command::Lookup { .. }
             | Command::Refill { .. }
-            | Command::Split { .. } => None,
+            | Command::Split { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::LookupNode { .. } => None,
         }
     }
 
@@ -164,7 +186,10 @@ impl Command {
     // D-098
     #[must_use]
     pub fn is_read(&self) -> bool {
-        matches!(self, Command::Get { .. } | Command::Lookup { .. })
+        matches!(
+            self,
+            Command::Get { .. } | Command::Lookup { .. } | Command::LookupNode { .. }
+        )
     }
 }
 
@@ -318,6 +343,20 @@ impl Command {
                 out.put_u64_le(*node);
                 out.put_u64_le(*run);
             }
+            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
+                let tag = if matches!(self, Command::AddNode { .. }) {
+                    10
+                } else {
+                    11
+                };
+                out.put_u8(tag);
+                out.put_u64_le(*node);
+                put_bytes(&mut out, address);
+            }
+            Command::LookupNode { node } => {
+                out.put_u8(12);
+                out.put_u64_le(*node);
+            }
             Command::Split { key, right } => {
                 out.put_u8(9);
                 put_bytes(&mut out, key);
@@ -416,6 +455,26 @@ impl Command {
                     right: bytes.get_u64_le(),
                 }
             }
+            tag @ (10 | 11) => {
+                if bytes.len() < 8 {
+                    return Err(bad("command torn"));
+                }
+                let node = bytes.get_u64_le();
+                let address = get_bytes(&mut bytes)?;
+                if tag == 10 {
+                    Command::AddNode { node, address }
+                } else {
+                    Command::RemoveNode { node, address }
+                }
+            }
+            12 => {
+                if bytes.len() < 8 {
+                    return Err(bad("command torn"));
+                }
+                Command::LookupNode {
+                    node: bytes.get_u64_le(),
+                }
+            }
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -466,7 +525,10 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::MetaUpdate { .. })
         | Some(Command::Lookup { .. })
         | Some(Command::Refill { .. })
-        | Some(Command::Split { .. }) => Outcome::Done,
+        | Some(Command::Split { .. })
+        | Some(Command::AddNode { .. })
+        | Some(Command::RemoveNode { .. })
+        | Some(Command::LookupNode { .. }) => Outcome::Done,
     };
     store.apply(index, batch).await?;
     Ok(outcome)
@@ -520,6 +582,15 @@ mod tests {
                 key: Bytes::from_static(b"m"),
                 right: 7,
             },
+            Command::AddNode {
+                node: 4,
+                address: Bytes::from_static(b"127.0.0.1:7014"),
+            },
+            Command::RemoveNode {
+                node: 4,
+                address: Bytes::from_static(b"[::1]:7014"),
+            },
+            Command::LookupNode { node: 4 },
             Command::Split {
                 key: Bytes::new(),
                 right: 0,

@@ -79,6 +79,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
+use crate::registry::{NodeRecord, PeerLookup};
 use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -155,7 +156,8 @@ pub struct ServerConfig {
     pub id: ServerId,
     /// The address it binds.
     pub listen: SocketAddr,
-    /// Every node that may exist, and its address.
+    /// Fixed peer addresses, including the bootstrap voters. A peer first added
+    /// by an operator can be reached through its record in range 0.
     pub servers: Vec<(ServerId, SocketAddr)>,
     /// The user ranges fixed at bootstrap: the ranges a bootstrap node's initial state
     /// writes. Four in Stage B's scenarios, which is the plan's parameter and not a
@@ -562,6 +564,8 @@ const READS_OUTSTANDING: usize = 38;
 /// (SHARD.md §1, Q3).
 // D-098
 pub enum MetaJob {
+    /// Resolve a peer that has no configured address through range 0 (Q8).
+    LookupNode(ServerId),
     /// A core of `range` took office: its descriptor goes to the meta range.
     Send {
         /// The range.
@@ -629,6 +633,12 @@ pub fn meta_client(id: ServerId) -> u64 {
     (1 << 62) | id.0
 }
 
+// Lookups use the destination id as their sequence number. Their responses
+// cannot acknowledge a refill or a meta update sent by this socket.
+fn lookup_client(id: ServerId) -> u64 {
+    meta_client(id) ^ (1 << 63)
+}
+
 /// What the node's tasks hand the `raft` task besides its peers' messages.
 pub enum Local {
     /// A client's request, with the range it named.
@@ -671,6 +681,7 @@ pub struct ServerHost<E: Environment> {
     id: ServerId,
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
+    peer_lookup: Option<PeerLookup>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -1573,10 +1584,15 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
-            // A refill is range 0's alone (SHARD.md §5): asked of any other range it is
-            // a mismatch, carrying range 0's descriptor where this node holds it.
+            // Range 0 serves id grants and node records (Q8, Q17). A request to
+            // another range gets the root descriptor where this node holds it.
             // D-099
-            Command::Refill { .. } if range != ROOT_RANGE => {
+            Command::Refill { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::LookupNode { .. }
+                if range != ROOT_RANGE =>
+            {
                 drop(state);
                 let descriptors: Vec<RangeDescriptor> = lock(&self.descriptors)
                     .get(&ROOT_RANGE)
@@ -1595,7 +1611,7 @@ impl<E: Environment> Host for ServerHost<E> {
             }
             // A read: served by the lease or after a heartbeat round, never through
             // the log. A lookup is one (SHARD.md §1; D-098).
-            Command::Get { .. } | Command::Lookup { .. } => {
+            command if command.is_read() => {
                 // A core that does not lead refuses the read with `Rejected` and
                 // never names the id again (`core::on_read`), so the id is carried
                 // to the step as the work in flight — where the registration is
@@ -1927,8 +1943,13 @@ impl<E: Environment> Host for ServerHost<E> {
 
     fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
         Box::pin(async move {
-            if let Some(addr) = self.addrs.get(&to) {
-                let _ = self.sock.send(*addr, frame).await;
+            let addr = self.addrs.get(&to).copied().or_else(|| {
+                self.peer_lookup
+                    .as_ref()?
+                    .address(to, self.env.clock().now())
+            });
+            if let Some(addr) = addr {
+                let _ = self.sock.send(addr, frame).await;
             }
         })
     }
@@ -1959,14 +1980,28 @@ impl<E: Environment> Host for ServerHost<E> {
             // whose span holds the key, by the bounded seek; asked of any other range,
             // nothing. Served at one engine version as a read is, and traced as one on
             // the system range that served it — a lookup any key may ask (Q36).
-            if let Command::Lookup { key } = &command {
+            if matches!(command, Command::Lookup { .. } | Command::LookupNode { .. }) {
                 let version = store.engine().snapshot();
-                let found = if range == META_RANGE {
-                    meta::lookup(store.engine(), &version, &user_key(key)).await?
-                } else if range == ROOT_RANGE {
-                    meta::meta_descriptor(store.engine(), &version).await?
-                } else {
-                    None
+                let (key, value) = match &command {
+                    Command::LookupNode { node } => {
+                        let key = system::node_key(ServerId(*node));
+                        let value = store.engine().get_at(&key, &version).await?;
+                        (key, value)
+                    }
+                    Command::Lookup { key } => {
+                        let descriptor = if range == META_RANGE {
+                            meta::lookup(store.engine(), &version, &user_key(key)).await?
+                        } else if range == ROOT_RANGE {
+                            meta::meta_descriptor(store.engine(), &version).await?
+                        } else {
+                            None
+                        };
+                        (
+                            key.clone(),
+                            descriptor.map(|descriptor| descriptor.encode()),
+                        )
+                    }
+                    _ => unreachable!("lookup command checked above"),
                 };
                 let served_at = store.applied_at(&version).await?;
                 drop(version);
@@ -1975,15 +2010,11 @@ impl<E: Environment> Host for ServerHost<E> {
                     range: range.get(),
                     index,
                     lease,
-                    key: key.clone(),
+                    key,
                     applied: served_at,
                 });
-                self.answer_read(
-                    range,
-                    id,
-                    Reply::Outcome(Outcome::Value(found.map(|descriptor| descriptor.encode()))),
-                )
-                .await;
+                self.answer_read(range, id, Reply::Outcome(Outcome::Value(value)))
+                    .await;
                 return Ok(());
             }
             let Some(key) = command.key().cloned() else {
@@ -2921,7 +2952,52 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     Some(Command::Split { key, right }) => Some((key.clone(), *right)),
                     _ => None,
                 };
-                let outcome = if let Some((key, right)) = split {
+                let registration = match applied_command {
+                    Some(Command::AddNode { node, address }) => {
+                        Some((ServerId(*node), address, false))
+                    }
+                    Some(Command::RemoveNode { node, address }) => {
+                        Some((ServerId(*node), address, true))
+                    }
+                    _ => None,
+                };
+                let outcome = if let Some((node, address, draining)) = registration {
+                    // The record is read from the state before this entry. A root
+                    // snapshot switch and this read/write must see one another in order.
+                    let _hold = self.switching.enter(&self.env, range).await;
+                    if store.applied() >= entry.index {
+                        continue;
+                    }
+                    let result = if range == ROOT_RANGE {
+                        crate::registry::apply(&store, entry.index, node, address, draining).await
+                    } else {
+                        store
+                            .apply(entry.index, WriteBatch::new())
+                            .await
+                            .map(|()| (ApplyEffect::Refused, None))
+                    };
+                    match result {
+                        Ok((effect, value)) => {
+                            meta_effect = Some(effect);
+                            if effect == ApplyEffect::Took {
+                                let event = if draining {
+                                    TraceEvent::NodeRemoved { node: node.0 }
+                                } else {
+                                    TraceEvent::NodeAdded { node: node.0 }
+                                };
+                                self.env.trace(event);
+                            }
+                            Outcome::Value(value)
+                        }
+                        Err(error) => {
+                            self.env.trace(TraceEvent::RaftServerFailed {
+                                server: self.id.0,
+                                reason: error.to_string(),
+                            });
+                            return;
+                        }
+                    }
+                } else if let Some((key, right)) = split {
                     match self.split(range, entry.index, &key, right, &store).await {
                         Ok(Some((effect, outcome))) => {
                             meta_effect = Some(effect);
@@ -3251,6 +3327,7 @@ async fn meta_sender<E: Environment>(
     root: Option<Arc<RaftStore<E>>>,
     root_generation: u64,
     resends_refill: bool,
+    peer_lookup: PeerLookup,
 ) {
     let client = meta_client(id);
     let mut pending: BTreeMap<RangeId, (RangeDescriptor, u64)> = BTreeMap::new();
@@ -3289,6 +3366,30 @@ async fn meta_sender<E: Environment>(
         let mut send_refill = false;
         match event {
             Either::Left(Either::Left(None) | Either::Right(None)) => return,
+            Either::Left(Either::Left(Some(MetaJob::LookupNode(peer)))) => {
+                let request = RangedRequest {
+                    range: ROOT_RANGE,
+                    generation: root_generation,
+                    request: Request {
+                        client: lookup_client(id),
+                        seq: peer.0,
+                        command: Command::LookupNode { node: peer.0 },
+                    },
+                }
+                .encode();
+                // Only the root leader can serve the read. A lost lookup is retried
+                // on the next send after the minimum election timeout.
+                for addr in voters.iter().filter_map(|voter| addrs.get(voter)) {
+                    let _ = sock.send(*addr, request.clone()).await;
+                }
+            }
+            Either::Left(Either::Right(Some(response))) if response.client == lookup_client(id) => {
+                if let Reply::Outcome(Outcome::Value(Some(bytes))) = response.reply
+                    && let Ok(record) = NodeRecord::decode(&bytes)
+                {
+                    peer_lookup.learn(ServerId(response.seq), record.address);
+                }
+            }
             Either::Left(Either::Left(Some(MetaJob::Send { range, descriptor }))) => {
                 seq = seq.wrapping_add(1);
                 pending.insert(range, (descriptor, seq));
@@ -3546,6 +3647,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         let snaps = snaps.clone();
         let meta_answers = meta_answers.clone();
+        let root_peers: BTreeSet<_> = bootstrap
+            .iter()
+            .filter_map(|peer| addrs.get(peer).copied())
+            .collect();
         let installing = installing.clone();
         async move {
             loop {
@@ -3560,7 +3665,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                             request: ranged.request,
                         });
                     } else if let Ok(answered) = RangedResponse::decode(bytes)
-                        && answered.response.client == meta_client(id)
+                        && (answered.response.client == meta_client(id)
+                            || (answered.range == ROOT_RANGE
+                                && answered.response.client == lookup_client(id)
+                                && root_peers.contains(&from)))
                     {
                         // An answer to the node's own `MetaUpdate`, for the `meta`
                         // task (D-098).
@@ -3951,11 +4059,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // A range's switch and its split's apply, held against each other across the `apply`
     // task, the `snapshot` task and the host (PROPOSED D-133).
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
+    let meta_jobs = Queue::new();
+    let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
+    let peer_lookup = PeerLookup::new(meta_jobs.clone(), resend);
     let host = ServerHost {
         env: env.clone(),
         id,
         sock: sock.clone(),
         addrs: addrs.clone(),
+        peer_lookup: Some(peer_lookup.clone()),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -3974,7 +4086,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         gaps: Mutex::new(Gaps::default()),
         descriptors: descriptors.clone(),
         led: Mutex::new(BTreeMap::new()),
-        meta: Queue::new(),
+        meta: meta_jobs,
         ids: ids.clone(),
         refill_at,
         applied: applied_at.clone(),
@@ -4018,7 +4130,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let jobs = host.meta.clone();
         let answers = meta_answers.clone();
         let voters: Vec<ServerId> = bootstrap.clone();
-        let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
+        let peer_lookup = peer_lookup.clone();
         let generation = lock(&descriptors)
             .get(&META_RANGE)
             .map_or(FIRST_GENERATION, |descriptor| descriptor.generation);
@@ -4043,6 +4155,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 root,
                 root_generation,
                 resends_refill,
+                peer_lookup,
             )
             .await;
         }
@@ -4128,6 +4241,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             switching,
             installing,
         );
+        task.peer_lookup = Some(peer_lookup);
         async move {
             task.run().await;
         }
@@ -5327,6 +5441,7 @@ mod tests {
             id: ServerId(1),
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
+            peer_lookup: None,
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -5814,6 +5929,7 @@ mod tests {
             id: ServerId(1),
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
+            peer_lookup: None,
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
