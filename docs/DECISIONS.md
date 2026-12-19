@@ -30456,4 +30456,4 @@ The checker test varies the replica, range, term and applied index.
 
 ---
 
-_Next entry: D-161. Add one before implementing anything not covered above._
+_Next entry: D-167. Add one before implementing anything not covered above._
