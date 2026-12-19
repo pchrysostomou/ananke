@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+- **Phase 3, Raft snapshot boundary (#230, D-157).** AppendEntries checks the
+  sender's term at the last included index before acknowledging the request or
+  using its suffix. Sharded seed 13 reaches a live install with a snapshot term
+  above the receiver's current term. D-157 records what the sweeps exercised.
+
 - **Phase 3, Stage C, S13 PR-H (#301, 2026-12-19).** The exit review is PROPOSED D-149.
   Its last code-bearing main is `cb35ff5` (#293). #294 brought in J (#286, D-155)
   and I (#288, D-150). #290 covers replay of the held network inbox after K.

@@ -8,10 +8,13 @@
 //! that carries the leader's identity when the install never finished — the state
 //! the sweep's crash-mid-install seeds must catch.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent};
@@ -641,25 +644,58 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
     );
 }
 
-type Out<T> = Arc<Mutex<Option<T>>>;
-
-/// Runs `f` on `node` until it finishes and returns what it produced.
-fn on_node<T: Send + 'static>(
-    sim: &mut Sim,
-    node: ananke_env::NodeId,
-    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
-) -> T {
-    let out: Out<T> = Arc::default();
-    let o = out.clone();
-    let env = sim.env(node);
-    let fut = f(env.clone());
-    env.spawn("test", async move {
-        *o.lock().unwrap() = Some(fut.await);
-    });
-    while out.lock().unwrap().is_none() {
-        sim.run_for(Duration::from_millis(1));
+/// Log matching applies at the last included index, whose term survives compaction.
+#[test]
+fn an_append_must_agree_with_the_last_included_term() {
+    for with_suffix in [false, true] {
+        let config = members(&[1, 2, 3]);
+        let mut core = Raft::restore_compacted(
+            s(2),
+            config.clone(),
+            RaftConfig::default(),
+            37,
+            4,
+            None,
+            10,
+            3,
+            Some(config),
+            vec![entry(3, 11, "kept")],
+            false,
+        );
+        let mut entries = vec![entry(2, 10, "e10")];
+        if with_suffix {
+            entries.push(entry(4, 11, "incoming"));
+        }
+        let outputs = core.step(Input::Message {
+            from: s(1),
+            message: Message::AppendEntries {
+                term: 4,
+                prev_index: 9,
+                prev_term: 2,
+                entries,
+                commit: 10,
+                sent: 123,
+            },
+            now: 0,
+        });
+        assert!(
+            matches!(
+                sends(&outputs).as_slice(),
+                [(to, Message::AppendEntriesResponse {
+                    success: false,
+                    prev_index: 9,
+                    match_index: 0,
+                    hint: 10,
+                    echo: 123,
+                    ..
+                })] if *to == s(1)
+            ),
+            "reject the conflicting last included term, suffix present: {with_suffix}"
+        );
+        assert_eq!(core.entry(11), Some(&entry(3, 11, "kept")));
+        assert_eq!(core.snapshot(), (10, 3));
+        assert_eq!(core.commit(), 10);
     }
-    out.lock().unwrap().take().expect("the task finished")
 }
 
 fn engine_config(dir: &str) -> EngineConfig {
