@@ -30524,4 +30524,4 @@ server accepted a change before its leader's first apply in that term.
 
 ---
 
-_Next entry: D-162. Add one before implementing anything not covered above._
+_Next entry: D-174. Add one before implementing anything not covered above._

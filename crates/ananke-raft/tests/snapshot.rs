@@ -8,10 +8,13 @@
 //! that carries the leader's identity when the install never finished — the state
 //! the sweep's crash-mid-install seeds must catch.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent};
@@ -693,27 +696,6 @@ fn an_append_must_agree_with_the_last_included_term() {
         assert_eq!(core.snapshot(), (10, 3));
         assert_eq!(core.commit(), 10);
     }
-}
-
-type Out<T> = Arc<Mutex<Option<T>>>;
-
-/// Runs `f` on `node` until it finishes and returns what it produced.
-fn on_node<T: Send + 'static>(
-    sim: &mut Sim,
-    node: ananke_env::NodeId,
-    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
-) -> T {
-    let out: Out<T> = Arc::default();
-    let o = out.clone();
-    let env = sim.env(node);
-    let fut = f(env.clone());
-    env.spawn("test", async move {
-        *o.lock().unwrap() = Some(fut.await);
-    });
-    while out.lock().unwrap().is_none() {
-        sim.run_for(Duration::from_millis(1));
-    }
-    out.lock().unwrap().take().expect("the task finished")
 }
 
 fn engine_config(dir: &str) -> EngineConfig {
