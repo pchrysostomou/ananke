@@ -1102,7 +1102,28 @@ impl<E: Environment> Task<E> {
             store.prefix().span(),
             descriptor.start.clone()..descriptor.end.clone(),
         ];
-        if let Err(error) = store.engine().delete_ranges(spans).await {
+        let engine = store.engine();
+        let deleted = if self
+            .range_variants
+            .contains(RangeVariant::RemovalNotDurable)
+        {
+            // The bug acknowledges one atomic batch of tombstones after the WAL write.
+            // A later sync can save it. A crash first can bring back the old replica.
+            let snapshot = engine.snapshot();
+            let mut deletes = ananke_storage::WriteBatch::new();
+            for span in spans {
+                for (key, _) in engine
+                    .scan(&span.start[..]..&span.end[..], &snapshot)
+                    .await?
+                {
+                    deletes.delete(key);
+                }
+            }
+            engine.write(deletes, false).await.map(|_| ())
+        } else {
+            engine.delete_ranges(spans).await.map(|_| ())
+        };
+        if let Err(error) = deleted {
             if store.engine().quiesced() {
                 return Err(error);
             }
