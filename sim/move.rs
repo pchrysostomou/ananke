@@ -135,15 +135,7 @@ impl CollectionCrash {
     }
 }
 
-/// Move X from 3 to 4, crash 3 at its collection, and restart it. Isolate
-/// 3 during the move so its descriptor stays a generation behind C_new.
-/// All user writes finish before the move and its collection.
-///
-/// # Panics
-///
-/// A live directed-cluster setup could not place the move or compact X.
-#[must_use]
-pub fn crash_collecting(seed: u64, variants: RangeVariants) -> CollectionCrash {
+fn ready_cluster(seed: u64, variants: RangeVariants) -> Cluster {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
@@ -172,6 +164,10 @@ pub fn crash_collecting(seed: u64, variants: RangeVariants) -> CollectionCrash {
             assert_ne!(leader_of_range(&cluster.sim, range), SOURCE);
         }
     }
+    cluster
+}
+
+fn compact_first_range(cluster: &mut Cluster, seed: u64) -> RangeDescriptor {
     let key = Bytes::from_static(b"k0");
     cluster.write_first_range(&key, 8);
     let lead = leader_of_range(&cluster.sim, FIRST_RANGE);
@@ -182,7 +178,20 @@ pub fn crash_collecting(seed: u64, variants: RangeVariants) -> CollectionCrash {
     else {
         panic!("seed {seed}: no initial descriptor for X");
     };
-    let initial = RangeDescriptor::decode(bytes).expect("a range descriptor");
+    RangeDescriptor::decode(bytes).expect("a range descriptor")
+}
+
+/// Move X from 3 to 4, crash 3 at its collection, and restart it. Isolate
+/// 3 during the move so its descriptor stays a generation behind C_new.
+/// All user writes finish before the move and its collection.
+///
+/// # Panics
+///
+/// A live directed-cluster setup could not place the move or compact X.
+#[must_use]
+pub fn crash_collecting(seed: u64, variants: RangeVariants) -> CollectionCrash {
+    let mut cluster = ready_cluster(seed, variants);
+    let initial = compact_first_range(&mut cluster, seed);
     let (victim, cfg) = cluster.nodes[SOURCE as usize - 1].clone();
     cluster.isolate(victim);
     let attempt = start_move(&mut cluster, initial, SOURCE, DESTINATION);
@@ -231,6 +240,225 @@ pub fn crash_collecting(seed: u64, variants: RangeVariants) -> CollectionCrash {
         seed,
         removed,
         crashed,
+        records: cluster.sim.trace(),
+    }
+}
+
+/// Records from shape (a), including the frame limit, stayer crash, client
+/// write and the eventual restart. The client and operator use independent sockets.
+pub struct HeldMove {
+    /// Simulation seed.
+    pub seed: u64,
+    /// The stayer that crashed.
+    pub stayer: u64,
+    /// The leader that appended the configuration excluding the outgoing voter.
+    pub leader: u64,
+    /// The event index of that configuration.
+    pub departure: usize,
+    /// The trace from bootstrap through the heal and the stayer's restart.
+    pub records: Vec<TraceRecord>,
+}
+
+const HOLD_CLIENT: u64 = 79;
+const FRAME_LIMIT: usize = 1024;
+// The twenty-seed measurement under a one-second hold peaked at 47.43 ms.
+const HOLD: Duration = Duration::from_millis(200);
+
+impl HeldMove {
+    /// Validate the directed fault. Report the completion latency from the
+    /// stayer's crash, or `None` if X accepted no write before the heal.
+    ///
+    /// # Errors
+    ///
+    /// The required departure, directed limits, crash or client invocation was missing.
+    pub fn hold_write(&self) -> Result<Option<Duration>, String> {
+        use ananke_env::{ClientOp, ClientResult};
+        let suffix = &self.records[self.departure..];
+        let failure = || format!("seed {}: incomplete hold on range {FIRST_RANGE}", self.seed);
+        if !matches!(&suffix[0].event, TraceEvent::RaftConfig {range: FIRST_RANGE, server, old, joint:false, ..}
+            if *server == self.leader && !old.contains(&SOURCE)
+                && old.contains(&self.leader) && old.contains(&self.stayer)
+                && [1,2].contains(&self.stayer) && self.stayer != self.leader)
+        {
+            return Err(failure());
+        }
+        let crash = suffix.iter().position(|r| matches!(r.event, TraceEvent::NodeCrashed {node} if u64::from(node.get()) == self.stayer)).ok_or_else(failure)?;
+        if suffix[crash].at.duration_since(suffix[0].at) > Duration::from_millis(1) {
+            return Err(failure());
+        }
+        let mut sources = std::collections::BTreeSet::new();
+        for r in &suffix[..crash] {
+            if let TraceEvent::LinkLimited {
+                from,
+                to,
+                max_len: FRAME_LIMIT,
+            } = r.event
+                && u64::from(to.get()) == DESTINATION
+            {
+                sources.insert(u64::from(from.get()));
+            }
+        }
+        if sources != std::collections::BTreeSet::from([1, 2, 3]) {
+            return Err(failure());
+        }
+        let live = &suffix[crash + 1..];
+        let end = live.iter().position(|r| matches!(r.event, TraceEvent::LinkUnlimited {to,..} if u64::from(to.get())==DESTINATION)).ok_or_else(failure)?;
+        let restart = live.iter().position(|r| matches!(r.event, TraceEvent::NodeRestarted {node} if u64::from(node.get()) == self.stayer)).ok_or_else(failure)?;
+        if restart <= end || live[end].at.duration_since(suffix[crash].at) != HOLD {
+            return Err(format!(
+                "seed {}: the stayer did not remain down throughout the hold",
+                self.seed
+            ));
+        }
+        let invoked = live[..end].iter().position(|r| matches!(&r.event,
+            TraceEvent::ClientInvoke {client:HOLD_CLIENT,seq:0,op:ClientOp::Put{key,..}} if key.as_ref()==b"k0")).ok_or_else(failure)?;
+        Ok(live[invoked + 1..end].iter().find_map(|r| {
+            matches!(
+                r.event,
+                TraceEvent::ClientReturn {
+                    client: HOLD_CLIENT,
+                    seq: 0,
+                    result: ClientResult::Done
+                }
+            )
+            .then(|| r.at.duration_since(suffix[crash].at))
+        }))
+    }
+
+    /// During the hold, count dropped X snapshot frames and delivered X
+    /// AppendEntries frames to the incoming node by their network message IDs.
+    #[must_use]
+    pub fn incoming_traffic(&self) -> (usize, usize) {
+        use ananke_env::DropReason;
+        use ananke_raft::message::Message;
+        use std::collections::BTreeSet;
+        let mut chunks = BTreeSet::new();
+        let mut appends = BTreeSet::new();
+        let mut dropped = 0;
+        let mut delivered = 0;
+        for r in &self.records[self.departure..] {
+            match &r.event {
+                TraceEvent::LinkUnlimited { to, .. } if u64::from(to.get()) == DESTINATION => break,
+                TraceEvent::MessageSent {
+                    id, to, payload, ..
+                } if *to == server_addr(DESTINATION) => {
+                    for (range, m) in crate::raft::messages_of(payload) {
+                        if range == FIRST_RANGE {
+                            match m {
+                                Message::InstallSnapshot { .. } => {
+                                    chunks.insert(*id);
+                                }
+                                Message::AppendEntries { .. } => {
+                                    appends.insert(*id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                TraceEvent::MessageDropped {
+                    id,
+                    reason: DropReason::Oversized,
+                    ..
+                } if chunks.remove(id) => dropped += 1,
+                TraceEvent::MessageDelivered { id, .. } if appends.remove(id) => delivered += 1,
+                _ => {}
+            }
+        }
+        (dropped, delivered)
+    }
+}
+
+/// Move X, wait for the outgoing node to leave the leader's active configuration,
+/// then crash the other stayer and hold large frames to node 4.
+///
+/// # Panics
+///
+/// A live directed fixture failed to establish or complete the move.
+#[must_use]
+pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
+    use ananke_env::{ClientOp, Environment, Network};
+    let mut cluster = ready_cluster(seed, variants);
+    assert_eq!(
+        cluster.call(
+            FIRST_RANGE,
+            Command::Put {
+                key: Bytes::from_static(b"k1"),
+                value: Bytes::from(vec![0x3e; 8192])
+            }
+        ),
+        Reply::Outcome(Outcome::Done)
+    );
+    let initial = compact_first_range(&mut cluster, seed);
+    let generation = initial.generation;
+    let leader = leader_of_range(&cluster.sim, FIRST_RANGE);
+    let stayer = match leader {
+        1 => 2,
+        2 => 1,
+        _ => panic!("seed {seed}: outgoing leader"),
+    };
+    let mut cursor = cluster.sim.trace_len();
+    let attempt = start_move(&mut cluster, initial, SOURCE, DESTINATION);
+    let deadline = cluster.sim.now() + Duration::from_secs(3);
+    let departure = loop {
+        assert!(
+            cluster.sim.now() < deadline,
+            "seed {seed}: source stayed in force"
+        );
+        cluster.sim.run_for(Duration::from_millis(1));
+        let fresh = cluster.sim.trace_from(cursor);
+        if let Some(position) = fresh.iter().position(|r| {
+            matches!(&r.event,
+            TraceEvent::RaftConfig {server, range:FIRST_RANGE, old, joint: false,..}
+            if *server==leader && !old.contains(&SOURCE))
+        }) {
+            break cursor + position;
+        }
+        cursor += fresh.len();
+    };
+    let (victim, cfg) = cluster.nodes[stayer as usize - 1].clone();
+    let incoming = cluster.nodes[DESTINATION as usize - 1].0;
+    for &(source, _) in &cluster.nodes[..3] {
+        cluster.sim.limit_frames(source, incoming, FRAME_LIMIT);
+    }
+    cluster.sim.crash(victim);
+    let client = cluster.sim.add_node();
+    let env = cluster.sim.env(client);
+    env.clone().spawn("hold write", async move {
+        let socket = env
+            .net()
+            .bind(crate::raft::admin_addr(HOLD_CLIENT))
+            .await
+            .unwrap();
+        crate::shard::ask_once(
+            &env,
+            &socket,
+            HOLD_CLIENT,
+            leader,
+            FIRST_RANGE,
+            generation,
+            ClientOp::Put {
+                key: Bytes::from_static(b"k0"),
+                value: Bytes::from_static(b"hold"),
+            },
+        )
+        .await;
+    });
+    cluster.sim.run_for(HOLD);
+    cluster.sim.heal();
+    cluster.sim.restart(victim);
+    start(&cluster.sim, victim, cfg);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *attempt.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done)),
+        "seed {seed}: move after heal"
+    );
+    HeldMove {
+        seed,
+        stayer,
+        leader,
+        departure,
         records: cluster.sim.trace(),
     }
 }

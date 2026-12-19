@@ -1412,7 +1412,7 @@ async fn load_burst<E: Environment>(
 /// record of (client, seq) is that leader's alone, so a second leader would propose it again
 /// and it would apply twice, while the history closes the call at its first apply. A write
 /// that hears nothing stays open in the history (Q10). Seed 16725 found it.
-async fn ask_once<E: Environment, S: Socket>(
+pub(crate) async fn ask_once<E: Environment, S: Socket>(
     env: &E,
     sock: &S,
     process: u64,
@@ -1538,7 +1538,7 @@ struct Watch {
 impl Watch {
     /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
     fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::of_descriptors();
+        let mut checks = raft::Watch::for_sharded_moves();
         checks.stops = stops;
         Self {
             checks,

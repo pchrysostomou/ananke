@@ -904,6 +904,8 @@
 # The release measurements keep their existing assignments.
 # D-167 measures the collection-crash pair on 1,000 seeds at 167.69 user
 # and 4.59 system seconds, on nightly shard 3 and CI shard 3.
+# D-168 measures the stayer-crash pair on 1,000 seeds at 165.47 user
+# and 5.11 system seconds, on nightly shard 13 and CI shard 4.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1101,9 +1103,10 @@
 12	shard	0.4	seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_the_log_view	4
 12	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 12	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 13: 930.0 cpu s
+# shard 13: 1100.6 cpu s
 13	raft	264.1	the_correct_server_passes_every_seed	6
 13	raft	229.9	a_leader_that_ignores_incarnations_never_forgets	4
+13	node	170.6	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	4
 13	split	153.2	a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape	4
 13	node	120.8	d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold	5
 13	ranges	56.0	a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught	6

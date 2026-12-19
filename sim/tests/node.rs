@@ -2724,7 +2724,16 @@ fn compare_range_folds(
     system: &str,
     records: &[TraceRecord],
 ) -> Result<FoldsFound, String> {
-    let mut incremental = invariants::Checker::new(true);
+    compare_with_checker(seed, system, records, invariants::folded)
+}
+
+fn compare_with_checker(
+    seed: u64,
+    system: &str,
+    records: &[TraceRecord],
+    fold: fn(&[TraceRecord]) -> invariants::Checker,
+) -> Result<FoldsFound, String> {
+    let mut incremental = fold(&[]);
     let mut fed = 0;
     let mut found = FoldsFound {
         split: raft::splits_of(records).applied > 0,
@@ -2737,7 +2746,7 @@ fn compare_range_folds(
             incremental.extend(&records[fed..next]);
             fed = next;
         }
-        let whole = invariants::folded(&records[..stop]);
+        let whole = fold(&records[..stop]);
         let at = |what: String| {
             format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, {what}",
@@ -9408,5 +9417,93 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
     assert!(
         !caught.is_empty(),
         "the crash recovered no unsynced deletion in {seeds} seeds"
+    );
+}
+
+/// SHARD.md §10, move (a). Each arm holds the same three links and crashes the
+/// stayer when node 3 leaves the leader's configuration in force.
+#[test]
+fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
+    use ananke_sim::r#move::crash_stayer;
+    let seeds = seeds();
+    let compared = range_folds_compared();
+    let runs = ananke_sim::sweep(seeds, |seed| -> Result<_, String> {
+        let good = crash_stayer(seed, RangeVariants::correct());
+        let latency = good
+            .hold_write()?
+            .ok_or_else(|| format!("seed {seed}: write pending on a correct move"))?;
+        let mut correct = invariants::Checker::for_moves();
+        correct.extend(&good.records);
+        correct
+            .verdict()
+            .map_err(|why| format!("seed {seed}: {why}"))?;
+        let bad = crash_stayer(
+            seed,
+            RangeVariants::of(&[RangeVariant::RemoveBeforeCaughtUp]),
+        );
+        let accepted = |records: &[TraceRecord]| {
+            records
+                .iter()
+                .filter_map(|r| match &r.event {
+                    TraceEvent::RaftChangeAccepted {
+                        range: ananke_sim::ranges::FIRST_RANGE,
+                        voters,
+                        ..
+                    } => Some(voters.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        if accepted(&good.records) != [vec![1, 2, 4]]
+            || accepted(&bad.records) != [vec![1, 2], vec![1, 2, 4]]
+        {
+            return Err(format!(
+                "seed {seed}: the move did not reach its expected changes"
+            ));
+        }
+        let stalled = bad.hold_write()?.is_none();
+        let mut broken = invariants::Checker::for_moves();
+        broken.extend(&bad.records);
+        let reason = broken
+            .verdict_of(Fold::ReplicationFactor)
+            .expect_err("removal first shrinks the voters");
+        if !reason.contains("range 2 holds 3 voters, new Some(2)") {
+            return Err(format!(
+                "seed {seed}: wrong first undersized configuration: {reason}"
+            ));
+        }
+        if seed < compared {
+            for (name, records, expected) in [
+                ("correct move", &good.records, None),
+                ("RemoveBeforeCaughtUp", &bad.records, Some(&reason)),
+            ] {
+                let findings =
+                    compare_with_checker(seed, name, records, invariants::folded_for_moves)?;
+                if findings.tripped.get(&Fold::ReplicationFactor) != expected
+                    || findings.tripped.contains_key(&Fold::ChangeAfterFirstApply)
+                {
+                    return Err(format!(
+                        "seed {seed}: {name} has unexpected folds {:?}",
+                        findings.tripped
+                    ));
+                }
+            }
+        }
+        Ok((latency, stalled, bad.incoming_traffic()))
+    });
+    let mut latencies = Vec::new();
+    let mut stalls = 0;
+    let mut both = 0;
+    for run in runs {
+        let (latency, stalled, (dropped, delivered)) = run.unwrap_or_else(|why| panic!("{why}"));
+        latencies.push(latency);
+        stalls += usize::from(stalled);
+        both += usize::from(dropped > 0 && delivered > 0);
+    }
+    latencies.sort_unstable();
+    println!(
+        "move (a): {seeds} limit/crash pairs, correct crash-to-write median {:?}, maximum {:?}; {seeds} removal-first factor violations, {stalls} stalled writes, {both} with a dropped X snapshot and delivered X append",
+        latencies[latencies.len() / 2],
+        latencies.last().unwrap()
     );
 }
