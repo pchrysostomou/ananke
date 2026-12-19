@@ -1144,6 +1144,10 @@ impl<E: Environment> ServerHost<E> {
             Some(config.clone()),
             tail,
             core.quarantined(),
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         // The `apply` task's applied state moves with the replica, as the core's
         // watermark does (`Cores::installed`). The switch replaced this range's state
@@ -1343,6 +1347,10 @@ impl<E: Environment> ServerHost<E> {
             Some(config.clone()),
             Vec::new(),
             self.on_a_reseed,
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         // The quarantine the install wrote on a node a re-seed rebuilt (D-035): this
         // replica may be one whose votes were in the engine the node lost.
@@ -2825,6 +2833,10 @@ impl<E: Environment> ServerApplier<E> {
             Some(config),
             recovered.log,
             recovered.quarantined,
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         core.step(Input::Applied(index));
         self.local.push(Local::RangeAdded {
@@ -4356,7 +4368,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             snapshot_record.as_ref().map(|record| record.config.clone()),
             recovered.log,
             recovered.quarantined,
-        );
+        )
+        .with_joint_before_caught_up(range_variants.contains(RangeVariant::JointBeforeCaughtUp));
         let applied = store.applied();
         core.step(Input::Applied(applied));
         lock(&applied_at).insert(

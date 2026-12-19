@@ -101,6 +101,10 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, early joint entry (D-169).** Check 13 caught every
+admission before the learner round in the 1,000-seed directed move. All
+correct writes completed during the hold and all early-joint writes stalled.
+
 **2026-12-19, Stage D, replication factor (D-168).** The sharded sweep
 checks both sides of a leader's joint configuration. In move (a) the
 correct replacement kept writing with one stayer down. Removal before
