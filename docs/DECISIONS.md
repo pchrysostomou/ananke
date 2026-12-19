@@ -30848,6 +30848,14 @@ The first admission probes the destination and requires an empty replica invento
 
 On seed 159 node 4 installs X at generation one. Its donor crashes before the joint entry. A fresh operator refuses the occupied destination. The operator holding the abandoned attempt sees the old placement from the new leader and completes the retry. In the paired case the voters split X while node 4 stays isolated from them. Node 4 still reports exactly the old descriptor. The leader reports generation two and no second move begins.
 
+## D-173 — Check the parent’s committed voters when a learner replays a split (SHARD.md §5, §8)
+
+Check 8 reads the parent’s configuration at the split index from its committed configuration history. A candidate configuration from a competing log cannot supply the voters. The right half’s own creation record supplies the node and split index. Its claimed voters cannot authorize its creation.
+
+The five-node sharded fixture draws a destination, source voter and split key from the named `move-after-split` stream. It puts a real key on the right, forces a checkpoint before the split, then splits and moves the parent. Both arms must install a snapshot below the split index on the incoming node and replay that index. The regular learner range-deletes the exact right span without creating the right-hand replica. The variant writes and creates the replica instead. Check 8 identifies that node, range, parent, index and committed voter set.
+
+The incoming learner replayed the split on all 1,000 seeds. On every seed the regular arm passed the range and Raft checks, including commit by majority. The variant violated check 8 on all 1,000. The first hundred seeds compare whole and incremental checks at eight prefixes. This measurement is for the directed split-then-move schedule.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._

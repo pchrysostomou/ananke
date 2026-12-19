@@ -912,6 +912,8 @@
 # and 5.60 system seconds, on nightly shard 11 and CI shard 5.
 # D-171 measures the uncommitted-exclusion pair on 1,000 seeds at 148.18 user
 # and 5.26 system seconds, on nightly shard 12 and CI shard 2.
+# D-173 measures the learner split-replay pair on 1,000 seeds at 92.72 user
+# and 2.62 system seconds, on nightly shard 14 and CI shard 3.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1129,11 +1131,12 @@
 13	node	0.3	seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation	5
 13	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 13	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
-# shard 14: 930.8 cpu s
+# shard 14: 1026.2 cpu s
 14	node	262.6	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
 14	split	230.0	a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed	6
 14	shard	165.0	a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replaced	6
 14	reseed	98.1	the_reseed_shape_holds_on_every_seed	3
+14	node	95.4	replaying_a_split_on_an_incoming_learner_deletes_the_right_span_without_creating_a_replica	3
 14	node	66.8	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 14	parallel	45.2	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	5
 14	shard	28.5	a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep	4

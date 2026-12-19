@@ -2733,7 +2733,10 @@ impl<E: Environment> ServerApplier<E> {
             voters: config.voters.clone(),
             state: RangeState::Live,
         };
-        let voter = config.voters.contains(&self.id);
+        let creates_right = config.voters.contains(&self.id)
+            || self
+                .range_variants
+                .contains(RangeVariant::SplitCreatesRightOnNonVoter);
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -2748,7 +2751,7 @@ impl<E: Environment> ServerApplier<E> {
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
-        if voter {
+        if creates_right {
             batch.put(right_prefix.descriptor_key(), created.encode());
             split_state_into(
                 &right_prefix,
@@ -2814,7 +2817,7 @@ impl<E: Environment> ServerApplier<E> {
                 left.start.clone()..left.end.clone(),
             ],
         });
-        if voter {
+        if creates_right {
             self.env.trace(TraceEvent::RangeCreated {
                 range: right,
                 cause: RangeCause::Split,
@@ -2839,11 +2842,11 @@ impl<E: Environment> ServerApplier<E> {
         // is traced before its descriptor is in place, as before, and nothing here
         // awaits, so a simulated schedule is the same.
         // D-114
-        put_split_descriptors(&self.descriptors, left, voter.then_some(created));
+        put_split_descriptors(&self.descriptors, left, creates_right.then_some(created));
         // The store and the table are the split's: a switch of P waiting on it reads them
         // now (PROPOSED D-133).
         drop(inside);
-        if !voter {
+        if !creates_right {
             return Ok(Some((ApplyEffect::Took, Outcome::Done)));
         }
         // The right half's store beside the parent's, its core from the floor, and

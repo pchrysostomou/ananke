@@ -565,9 +565,8 @@ pub struct Excused {
 /// plain configuration at `s`, whichever comes first (check 18 holds the two equal) — so the first voter to
 /// apply it is asked at its own apply, R created or not, and a node that restated P at
 /// or past `s` before any replica traced the split owes R from the moment one does:
-/// one whose restatement closed without R is a violation then. The clause for a node
-/// that is not a voter there, that it traces no creation of R, is Stage D's (SHARD.md
-/// §12).
+/// one whose restatement closed without R is a violation then. [`Fold::NonVoterSplit`]
+/// checks a creation of R against the parent's committed voters at that same index.
 ///
 /// **The install clause** (D-128): the spans an engine's install replaced,
 /// from its `SpanInstalled`, overlap no span the node holds of a replica other than the
@@ -1629,43 +1628,11 @@ struct Candidate {
     voters: Vec<u64>,
 }
 
-/// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
-/// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
-/// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
-/// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
-/// R is fresh — no `RangeCreated` of R and no `RangeSplit` naming R before that split's
-/// first `RangeSplit` — and R lies in a block a `RangeIdsLeased` traced before it
-/// granted to the node that led P in the split entry's term, under the run that node was
-/// in when it took office (Q17). Every replica's `RangeSplit` of (P, `s`) names the same
-/// right half and key.
-///
-/// **The run is compared, not only the node** (PROPOSED D-137, issue #222). §5's second
-/// rule has a node take ids only from a block granted to its current run, and a node's
-/// run is the nonce its start drew, which its `RangesRestated` states; a `NodeCrashed`
-/// ends it. The leader of a term is one run of one node, since a restarted node takes
-/// office again only in a later term, so the run is read where the leader traced
-/// `RaftLeader` and held with that term. A split proposed before its node's restart and
-/// first applied after it is read against the run that proposed it. Compared by the node
-/// alone, a split out of a block of that node's earlier run passed unless an id was then
-/// taken twice.
-///
-/// **The configuration in force at `s`** is the one the committed log puts there: the
-/// latest configuration at or below `s` that the range committed. The core traces a
-/// `RaftConfig` when it *appends* a configuration entry (`Raft::adopt`, RAFT.md §1), so
-/// an entry that is later truncated and replaced at the same index was traced too, and
-/// the first `RaftConfig` traced at an index is not the one in force (issue #138). So a
-/// configuration is held with the entry that carried it — the term and hash of the
-/// `RaftAppend` its own server traced just before it — and counts at an index only when
-/// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append before it is a restatement or a revert to an entry already traced at its
-/// own append, and adds nothing. The configurations no entry carries are a creation's: a
-/// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
-/// P's configuration and traces none (`restore_compacted`), so a split of a right half
-/// reads the configuration its creation names (issue #138).
-// D-100
-// D-106: check 18's configuration history keyed on the configuration in force.
+/// Configuration history shared by the split's lineage and non-voter checks.
+/// Retain the (term, hash) of the applied entry when two candidates at one
+/// index disagree. Bootstrap and split floors have no corresponding log entry.
 #[derive(Clone, Debug, Default)]
-pub struct SplitLineage {
+struct CommittedConfigurations {
     /// Each range's configurations by the index they are in force from, every one
     /// traced there, with the entry that carried it.
     configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
@@ -1675,33 +1642,9 @@ pub struct SplitLineage {
     /// The entry each (range, index) holding a configuration was first applied as:
     /// its term and hash, the committed entry there (check 4).
     committed: BTreeMap<(u64, u64), (u64, u64)>,
-    /// The leader of each (range, term), and the run it was in when it took office, as
-    /// its node's last `RangesRestated` stated it; `None` where no start of that node had
-    /// stated one.
-    // PROPOSED(D-137): the run that led the term.
-    leaders: BTreeMap<(u64, u64), (u64, Option<u64>)>,
-    /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
-    // PROPOSED(D-137): the run stated at the node's start.
-    runs: BTreeMap<u64, u64>,
-    /// Ranges a `RangeCreated` or a `RangeSplit` has named.
-    named: BTreeSet<u64>,
-    /// The first `RangeSplit` of each (parent, index): the right half and the key.
-    splits: BTreeMap<(u64, u64), (u64, Bytes)>,
-    /// Splits whose values await the first `RaftApply` of (parent, index), which
-    /// carries the split entry's term: (parent, index) to the right half.
-    pending: BTreeMap<(u64, u64), u64>,
-    /// The right halves' creations seen: right to (parent, floor index, floor term).
-    creations: BTreeMap<u64, (Option<u64>, u64, u64)>,
-    violation: Option<String>,
 }
 
-impl SplitLineage {
-    fn fail(&mut self, what: String) {
-        if self.violation.is_none() {
-            self.violation = Some(format!("descriptor lineage: {what}"));
-        }
-    }
-
+impl CommittedConfigurations {
     /// The voters of `range`'s configuration in force at `index`, and whether it is
     /// joint: the latest at or below it that the range committed — carried by the entry
     /// the range first applied at its index, or in force by a creation.
@@ -1722,52 +1665,6 @@ impl SplitLineage {
             })
     }
 
-    /// Q6: a final plain configuration changes only the generation and voters.
-    /// The entry's term and hash must be those of the apply: a candidate may
-    /// have been overwritten at the same index before it committed.
-    fn check_configuration(
-        &mut self,
-        range: u64,
-        index: u64,
-        configuration: &Candidate,
-        descriptors: &Descriptors,
-    ) {
-        if range < crate::system::FIRST_USER_RANGE {
-            return;
-        }
-        let previous = descriptors.before(range, index);
-        let at = descriptors.at(range, index);
-        let follows_joint = !configuration.joint
-            && index
-                .checked_sub(1)
-                .and_then(|prior| self.config_at(range, prior))
-                .is_some_and(|(joint, _)| joint);
-        if !follows_joint {
-            if at != previous {
-                self.fail(format!("range {range}'s configuration at index {index} changed its descriptor before the final plain configuration"));
-            }
-            return;
-        }
-        let Some(mut expected) = previous.cloned() else {
-            self.fail(format!(
-                "range {range}'s final configuration at index {index} has no previous descriptor"
-            ));
-            return;
-        };
-        let Some(generation) = expected.generation.checked_add(1) else {
-            self.fail(format!(
-                "range {range}'s generation exhausted at index {index}"
-            ));
-            return;
-        };
-        expected.generation = generation;
-        expected.voters.clone_from(&configuration.voters);
-        if at != Some(&expected) {
-            self.fail(format!("range {range}'s final configuration at index {index} left {at:?}, expected {expected:?}"));
-        }
-    }
-
-    /// Holds `candidate` as one of `range`'s configurations from `index`.
     fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
         let held = self
             .configs
@@ -1780,14 +1677,8 @@ impl SplitLineage {
         }
     }
 
-    /// Folds one record against check 7's map and check 18's range-id clause as they
-    /// stand.
-    pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
-        if self.violation.is_some() {
-            return;
-        }
-        let node = record.node.map(|node| u64::from(node.get()));
-        match &record.event {
+    fn push(&mut self, event: &TraceEvent) -> Option<(u64, u64, Candidate)> {
+        match event {
             // D-106: the configuration history keyed on the configuration in
             // force — each configuration held with the entry its own append traced.
             TraceEvent::RaftAppend {
@@ -1825,6 +1716,196 @@ impl SplitLineage {
                     );
                 }
             }
+            TraceEvent::RangeCreated {
+                range,
+                floor_index,
+                cause,
+                voters,
+                ..
+            } => {
+                // A bootstrap's configuration at index 0 and a right half's at its
+                // floor are in force by the creation, and no entry carries them; an
+                // install's is its snapshot's, whose entries their own appends traced,
+                // and a creation names no joint configuration's other half.
+                // D-106: a right half's history seeded from its creation.
+                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
+                    self.hold(
+                        *range,
+                        *floor_index,
+                        Candidate {
+                            entry: None,
+                            joint: false,
+                            voters: voters.clone(),
+                        },
+                    );
+                }
+            }
+            TraceEvent::RaftApply {
+                range,
+                index,
+                entry_term,
+                hash,
+                ..
+            } => {
+                let candidates = self.configs.get(range)?.get(index)?;
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.committed.entry((*range, *index))
+                {
+                    slot.insert((*entry_term, *hash));
+                    let found = candidates
+                        .iter()
+                        .find(|c| c.entry == Some((*entry_term, *hash)))?;
+                    return Some((*range, *index, found.clone()));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
+/// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
+/// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
+/// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
+/// R is fresh — no `RangeCreated` of R and no `RangeSplit` naming R before that split's
+/// first `RangeSplit` — and R lies in a block a `RangeIdsLeased` traced before it
+/// granted to the node that led P in the split entry's term, under the run that node was
+/// in when it took office (Q17). Every replica's `RangeSplit` of (P, `s`) names the same
+/// right half and key.
+///
+/// **The run is compared, not only the node** (PROPOSED D-137, issue #222). §5's second
+/// rule has a node take ids only from a block granted to its current run, and a node's
+/// run is the nonce its start drew, which its `RangesRestated` states; a `NodeCrashed`
+/// ends it. The leader of a term is one run of one node, since a restarted node takes
+/// office again only in a later term, so the run is read where the leader traced
+/// `RaftLeader` and held with that term. A split proposed before its node's restart and
+/// first applied after it is read against the run that proposed it. Compared by the node
+/// alone, a split out of a block of that node's earlier run passed unless an id was then
+/// taken twice.
+///
+/// **The configuration in force at `s`** is the one the committed log puts there: the
+/// latest configuration at or below `s` that the range committed. The core traces a
+/// `RaftConfig` when it *appends* a configuration entry (`Raft::adopt`, RAFT.md §1), so
+/// an entry that is later truncated and replaced at the same index was traced too, and
+/// the first `RaftConfig` traced at an index is not the one in force (issue #138). So a
+/// configuration is held with the entry that carried it — the term and hash of the
+/// `RaftAppend` its own server traced just before it — and counts at an index only when
+/// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
+/// such append before it is a restatement or a revert to an entry already traced at its
+/// own append, and adds nothing. The configurations no entry carries are a creation's: a
+/// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
+/// P's configuration and traces none (`restore_compacted`), so a split of a right half
+/// reads the configuration its creation names (issue #138).
+// D-100
+// D-106: check 18's configuration history keyed on the configuration in force.
+#[derive(Clone, Debug, Default)]
+pub struct SplitLineage {
+    history: CommittedConfigurations,
+    nonvoter_creation: Option<String>,
+    /// The leader of each (range, term), and the run it was in when it took office, as
+    /// its node's last `RangesRestated` stated it; `None` where no start of that node had
+    /// stated one.
+    // PROPOSED(D-137): the run that led the term.
+    leaders: BTreeMap<(u64, u64), (u64, Option<u64>)>,
+    /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
+    // PROPOSED(D-137): the run stated at the node's start.
+    runs: BTreeMap<u64, u64>,
+    /// Ranges a `RangeCreated` or a `RangeSplit` has named.
+    named: BTreeSet<u64>,
+    /// The first `RangeSplit` of each (parent, index): the right half and the key.
+    splits: BTreeMap<(u64, u64), (u64, Bytes)>,
+    /// Splits whose values await the first `RaftApply` of (parent, index), which
+    /// carries the split entry's term: (parent, index) to the right half.
+    pending: BTreeMap<(u64, u64), u64>,
+    /// The right halves' creations seen: right to (parent, floor index, floor term).
+    creations: BTreeMap<u64, (Option<u64>, u64, u64)>,
+    violation: Option<String>,
+}
+
+impl SplitLineage {
+    fn fail(&mut self, what: String) {
+        if self.violation.is_none() {
+            self.violation = Some(format!("descriptor lineage: {what}"));
+        }
+    }
+
+    /// Q6: a final plain configuration changes only the generation and voters.
+    /// The entry's term and hash must be those of the apply: a candidate may
+    /// have been overwritten at the same index before it committed.
+    fn check_configuration(
+        &mut self,
+        range: u64,
+        index: u64,
+        configuration: &Candidate,
+        descriptors: &Descriptors,
+    ) {
+        if range < crate::system::FIRST_USER_RANGE {
+            return;
+        }
+        let previous = descriptors.before(range, index);
+        let at = descriptors.at(range, index);
+        let follows_joint = !configuration.joint
+            && index
+                .checked_sub(1)
+                .and_then(|prior| self.history.config_at(range, prior))
+                .is_some_and(|(joint, _)| joint);
+        if !follows_joint {
+            if at != previous {
+                self.fail(format!("range {range}'s configuration at index {index} changed its descriptor before the final plain configuration"));
+            }
+            return;
+        }
+        let Some(mut expected) = previous.cloned() else {
+            self.fail(format!(
+                "range {range}'s final configuration at index {index} has no previous descriptor"
+            ));
+            return;
+        };
+        let Some(generation) = expected.generation.checked_add(1) else {
+            self.fail(format!(
+                "range {range}'s generation exhausted at index {index}"
+            ));
+            return;
+        };
+        expected.generation = generation;
+        expected.voters.clone_from(&configuration.voters);
+        if at != Some(&expected) {
+            self.fail(format!("range {range}'s final configuration at index {index} left {at:?}, expected {expected:?}"));
+        }
+    }
+
+    /// Holds `candidate` as one of `range`'s configurations from `index`.
+    /// Folds one record against check 7's map and check 18's range-id clause as they
+    /// stand.
+    pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
+        let applied = self.history.push(&record.event);
+        let node = record.node.map(|node| u64::from(node.get()));
+        if self.nonvoter_creation.is_none()
+            && let (
+                Some(node),
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Split,
+                    parent: Some(parent),
+                    floor_index,
+                    ..
+                },
+            ) = (node, &record.event)
+            && let Some((false, voters)) = self.history.config_at(*parent, *floor_index)
+            && !voters.contains(&node)
+        {
+            self.nonvoter_creation = Some(format!(
+                "one owner per key: node {node} created right half {range} at split {parent}/{floor_index} outside the parent's voters {voters:?}"
+            ));
+        }
+        if self.violation.is_some() {
+            return;
+        }
+        if let Some((range, index, configuration)) = applied {
+            self.check_configuration(range, index, &configuration, descriptors);
+        }
+        match &record.event {
             TraceEvent::RaftLeader {
                 server,
                 range,
@@ -1850,7 +1931,6 @@ impl SplitLineage {
                 range,
                 cause,
                 parent,
-                voters,
                 floor_index,
                 floor_term,
                 ..
@@ -1861,22 +1941,6 @@ impl SplitLineage {
                         .or_insert((*parent, *floor_index, *floor_term));
                 } else {
                     self.named.insert(*range);
-                }
-                // A bootstrap's configuration at index 0 and a right half's at its
-                // floor are in force by the creation, and no entry carries them; an
-                // install's is its snapshot's, whose entries their own appends traced,
-                // and a creation names no joint configuration's other half.
-                // D-106: a right half's history seeded from its creation.
-                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
-                    self.hold(
-                        *range,
-                        *floor_index,
-                        Candidate {
-                            entry: None,
-                            joint: false,
-                            voters: voters.clone(),
-                        },
-                    );
                 }
             }
             TraceEvent::RangeSplit {
@@ -1912,29 +1976,9 @@ impl SplitLineage {
                 range,
                 index,
                 entry_term,
-                hash,
                 effect,
                 ..
             } => {
-                // The entry a range first applied at an index holding a configuration
-                // is the committed one there (check 4 holds every later apply to it).
-                // D-106: the configuration history keyed on the one in force.
-                if let Some(candidates) = self
-                    .configs
-                    .get(range)
-                    .and_then(|history| history.get(index))
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        self.committed.entry((*range, *index))
-                {
-                    slot.insert((*entry_term, *hash));
-                    if let Some(configuration) = candidates
-                        .iter()
-                        .find(|candidate| candidate.entry == Some((*entry_term, *hash)))
-                        .cloned()
-                    {
-                        self.check_configuration(*range, *index, &configuration, descriptors);
-                    }
-                }
                 let Some(right) = self.pending.remove(&(*range, *index)) else {
                     return;
                 };
@@ -1995,6 +2039,7 @@ impl SplitLineage {
             return;
         }
         let Some((plain, voters)) = self
+            .history
             .config_at(parent, index)
             .filter(|(joint, _)| !joint)
             .map(|(joint, voters)| (!joint, voters))
@@ -2894,6 +2939,8 @@ pub enum Fold {
     /// by [`Checker::verdict`] after the overlap and install clauses, last.
     // D-116
     CreatedTwice,
+    /// Check 8: only a voter of the parent at the split may create the right half.
+    NonVoterSplit,
     /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
     // D-109
     PlaceholderGrants,
@@ -2917,7 +2964,7 @@ impl Fold {
     /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, then check 19 — and then check
     /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2929,6 +2976,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
@@ -2950,7 +2998,7 @@ impl Fold {
     // D-107
     // D-116: the created-twice clause, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 16] = [
+    pub const VERDICT: [Self; 17] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2962,6 +3010,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
@@ -2969,12 +3018,16 @@ impl Fold {
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is four folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
             Self::DescriptorAgreement => 7,
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => 8,
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => 8,
             Self::ServingWithinSpan => 9,
             Self::GenerationsRise => 10,
             Self::MetaNeverGoesBack => 16,
@@ -2989,7 +3042,7 @@ impl Fold {
         }
     }
 
-    /// The words every violation of the fold begins with: check 8's four clauses share
+    /// The words every violation of the fold begins with: check 8's five clauses share
     /// theirs, and [`Fold`]'s `Display` tells them apart.
     #[must_use]
     pub const fn words(self) -> &'static str {
@@ -3001,9 +3054,11 @@ impl Fold {
             Self::ClientRefreshes => "client refreshes:",
             Self::RangeIds => "range ids:",
             Self::SplitLineage => "descriptor lineage:",
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => {
-                "one owner per key:"
-            }
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => "one owner per key:",
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
@@ -3022,6 +3077,7 @@ impl std::fmt::Display for Fold {
             Self::RightHalf => ", the right half's clause",
             Self::InstallSpan => ", the install clause",
             Self::CreatedTwice => ", the created-twice clause",
+            Self::NonVoterSplit => ", the non-voter at split clause",
             _ => "",
         };
         write!(
@@ -3154,6 +3210,7 @@ impl Checker {
             Fold::ClientRefreshes => self.refreshes.verdict(),
             Fold::RangeIds => self.ids.verdict(),
             Fold::SplitLineage => self.lineage.verdict(),
+            Fold::NonVoterSplit => self.lineage.nonvoter_creation.clone().map_or(Ok(()), Err),
             Fold::Overlap => self.owners.overlap_verdict(),
             Fold::RightHalf => self.owners.right_half_verdict(),
             Fold::InstallSpan => self.owners.install_verdict(),
@@ -3174,7 +3231,7 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 17] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 18] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -5262,6 +5319,80 @@ mod tests {
     }
 
     #[test]
+    fn a_split_creation_reads_the_parents_committed_voters_at_the_split_index() {
+        let config = |term, hash, voters: &[u64]| {
+            [
+                record(
+                    1,
+                    TraceEvent::RaftAppend {
+                        server: 1,
+                        range: 2,
+                        index: 8,
+                        entry_term: term,
+                        hash,
+                    },
+                ),
+                record(
+                    1,
+                    TraceEvent::RaftConfig {
+                        server: 1,
+                        range: 2,
+                        index: 8,
+                        old: voters.to_vec(),
+                        new: vec![],
+                        joint: false,
+                        learners: vec![],
+                    },
+                ),
+            ]
+        };
+        let entry = |term, hash| {
+            record(
+                1,
+                TraceEvent::RaftApply {
+                    server: 1,
+                    range: 2,
+                    index: 8,
+                    entry_term: term,
+                    hash,
+                    key: None,
+                    effect: ApplyEffect::Took,
+                },
+            )
+        };
+        let birth = |node| {
+            let mut r = a_split_on(node, true).remove(2);
+            if let TraceEvent::RangeCreated { voters, .. } = &mut r.event {
+                *voters = vec![node]; // The new replica always claims that it belongs.
+            }
+            r
+        };
+        let mut history = three_voters();
+        history.extend(config(2, 17, &[1, 2, 4]));
+        let mut unapplied = folded(&history);
+        unapplied.push(&birth(4));
+        assert!(
+            unapplied
+                .verdict_of(Fold::NonVoterSplit)
+                .unwrap_err()
+                .ends_with("voters [1, 2, 3]")
+        );
+        history.extend(config(3, 18, &[1, 3, 4]));
+        history.push(entry(3, 18));
+        let mut allowed = folded(&history);
+        allowed.push(&birth(4));
+        assert_eq!(allowed.verdict_of(Fold::NonVoterSplit), Ok(()));
+        let mut forbidden = folded(&history);
+        forbidden.push(&birth(2));
+        assert!(
+            forbidden
+                .verdict_of(Fold::NonVoterSplit)
+                .unwrap_err()
+                .ends_with("voters [1, 3, 4]")
+        );
+    }
+
+    #[test]
     fn the_first_voter_to_apply_a_split_without_creating_its_right_half_is_caught_at_its_apply() {
         // #166's review, B2 (a): the first replica to apply the split traces it and
         // creates no right half; nodes 2 and 3 create it after. The split was known only
@@ -5821,12 +5952,14 @@ mod tests {
         }
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 19],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19, 8],
+            [
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 19, 8
+            ],
             "every fold, the verdict's first and check 8's right half's clause last"
         );
         assert_eq!(

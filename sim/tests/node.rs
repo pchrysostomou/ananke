@@ -9768,3 +9768,95 @@ fn an_uncommitted_final_configuration_cannot_collect_its_departing_leader() {
         "move (b): {seeds} uncommitted configurations replaced on both arms; {seeds} premature collections caught"
     );
 }
+
+/// Check 8 at the split index on the incoming learner. Its snapshot predates
+/// the split, so it has real right-span data to discard when it replays s.
+#[test]
+fn replaying_a_split_on_an_incoming_learner_deletes_the_right_span_without_creating_a_replica() {
+    use ananke_env::RangeCause;
+    use ananke_raft::apply::user_key;
+    use ananke_sim::ranges::FIRST_RANGE;
+    use ananke_sim::shard::{SPAN, move_after_split};
+    let seeds = seeds();
+    let compared = range_folds_compared();
+    let observations = sweep(seeds, |seed| -> Result<_, String> {
+        let mut caught = false;
+        for (name, variant) in [
+            ("correct", RangeVariants::correct()),
+            (
+                "SplitCreatesRightOnNonVoter",
+                RangeVariants::of(&[RangeVariant::SplitCreatesRightOnNonVoter]),
+            ),
+        ] {
+            let (node, cut, records) = move_after_split(seed, variant);
+            let on_node = |r: &TraceRecord| r.node.is_some_and(|id| u64::from(id.get()) == node);
+            let (split_at, right, index) = records
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| match &r.event {
+                    TraceEvent::RangeSplit {
+                        range: FIRST_RANGE,
+                        right,
+                        index,
+                        key,
+                        ..
+                    } if !on_node(r) && *key == user_key(&cut) => Some((i, *right, *index)),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("seed {seed}: missing original split at {cut:?}"))?;
+            let installed=records[split_at+1..].iter().position(|r| on_node(r) && matches!(r.event,
+                TraceEvent::RangeCreated {range:FIRST_RANGE,cause:RangeCause::Snapshot,floor_index,..} if floor_index<index))
+                .ok_or_else(|| format!("seed {seed}: learner {node} did not install below {index}"))? + split_at+1;
+            let replayed=records[installed+1..].iter().position(|r|on_node(r) && matches!(r.event,
+                TraceEvent::RangeSplit {range:FIRST_RANGE,right:id,index:s,..} if id==right && s==index))
+                .ok_or_else(|| format!("seed {seed}: learner {node} did not replay {index}"))? + installed+1;
+            let span = (user_key(&cut), user_key(SPAN.1.as_bytes()));
+            let removed = records[installed + 1..replayed].iter().any(|r| {
+                on_node(r)
+                    && matches!(&r.event,
+                TraceEvent::SpanInstalled { spans, .. } if spans.contains(&span))
+            });
+            let created=records[replayed..].iter().any(|r| on_node(r) && matches!(&r.event,
+                TraceEvent::RangeCreated {range,cause:RangeCause::Split,parent:Some(FIRST_RANGE),floor_index,..}
+                if *range==right && *floor_index==index));
+            let broken = variant.contains(RangeVariant::SplitCreatesRightOnNonVoter);
+            if created != broken || removed == broken {
+                return Err(format!(
+                    "seed {seed}: {name} removed {removed} created {created}"
+                ));
+            }
+            let checker = invariants::folded(&records);
+            if !broken {
+                checker
+                    .verdict()
+                    .map_err(|why| format!("seed {seed}: {why}"))?;
+                checker.verdict_of(Fold::RightHalf)?;
+                ananke_raft::invariants::all(ananke_sim::traced(&records))?;
+                ananke_raft::invariants::commit_majority(ananke_sim::traced(&records), 3)?;
+            }
+            let error = checker.verdict_of(Fold::NonVoterSplit).err();
+            let expected=broken.then(|| format!("one owner per key: node {node} created right half {right} at split {FIRST_RANGE}/{index} outside the parent's voters [1, 2, 3]"));
+            if error != expected {
+                return Err(format!(
+                    "seed {seed}: {name} expected {expected:?}, saw {error:?}"
+                ));
+            }
+            if seed < compared {
+                let findings = compare_range_folds(seed, name, &records)?;
+                if findings.tripped.get(&Fold::NonVoterSplit) != expected.as_ref() {
+                    return Err(format!("seed {seed}: non-voter verdict differs"));
+                }
+            }
+            caught |= broken && error.is_some();
+        }
+        Ok(caught)
+    });
+    let count = observations
+        .into_iter()
+        .map(|r| usize::from(r.unwrap_or_else(|why| panic!("{why}"))))
+        .sum::<usize>();
+    println!(
+        "moves after a split: {seeds} learner replays; check 8 caught {count} creations by non-voters"
+    );
+    assert!(count > 0);
+}

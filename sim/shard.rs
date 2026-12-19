@@ -730,6 +730,70 @@ pub fn config(seed: u64, schedule: &Schedule) -> SimConfig {
     config
 }
 
+/// A seeded move onto the split parent while its pre-split checkpoint is
+/// still available. The destination installs the checkpoint and replays the
+/// split as a learner. Both the target and the split key are drawn.
+///
+/// # Panics
+///
+/// Registration, compaction, the split, or the subsequent move did not finish.
+#[must_use]
+pub fn move_after_split(seed: u64, variants: RangeVariants) -> (u64, Bytes, Vec<TraceRecord>) {
+    use crate::ranges::fixture::{Cluster, MoveResult, add, start_move};
+    use ananke_env::RebalancePhase;
+    let mut draw = moirae_sched::stream(seed, "move-after-split");
+    let destination = 4 + draw.below(2);
+    let from = 1 + draw.below(BOOTSTRAP);
+    let cut = key(MIN_KEYS + draw.below(KEYS - 2 * MIN_KEYS + 1));
+    let mut cluster = Cluster::with_sim(
+        SimConfig::new(seed),
+        (1..=NODES).map(|id| {
+            let mut cfg = server_config(id, Variants::correct(), NodeVariants::correct(), variants);
+            cfg.raft.snapshot_threshold = 8;
+            cfg
+        }),
+    );
+    assert_eq!(
+        cluster.call(ROOT_RANGE, add(destination, server_addr(destination))),
+        Reply::Outcome(Outcome::Value(Some(Bytes::from(
+            server_addr(destination).to_string()
+        ))))
+    );
+    cluster.write_first_range(&key(KEYS - 1), 10);
+    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    assert!(cluster.sim.trace().iter().any(|r| matches!(r.event,
+        TraceEvent::RaftCompacted {server,range:FIRST_RANGE,through}
+        if server==leader && through>0)));
+    assert_eq!(
+        cluster.call(
+            FIRST_RANGE,
+            Command::Split {
+                key: cut.clone(),
+                right: 0
+            }
+        ),
+        Reply::Outcome(Outcome::Done)
+    );
+    let Reply::Outcome(Outcome::Value(Some(bytes))) =
+        cluster.call(META_RANGE, Command::Lookup { key: key(0) })
+    else {
+        panic!("seed {seed}: no parent descriptor after split")
+    };
+    let parent = RangeDescriptor::decode(bytes).expect("parent descriptor");
+    assert_eq!(
+        (parent.range.get(), parent.generation, parent.end.clone()),
+        (FIRST_RANGE, FIRST_GENERATION + 1, user_key(&cut))
+    );
+    let attempt = start_move(&mut cluster, parent, from, destination);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *attempt.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done)),
+        "seed {seed}"
+    );
+    (destination, cut, cluster.sim.trace())
+}
+
 /// A range's descriptor as the trace last stated it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
