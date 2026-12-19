@@ -2894,12 +2894,11 @@ impl Raft {
         // The response always carries the request's own previous index, so the
         // leader can tell an answer to its outstanding probe from a stale one.
         let request_prev = prev_index;
-        // Entries the compacted prefix covers are committed here, so they match by
-        // definition (RAFT.md §1): a request reaching below the prefix is answered
-        // for its suffix past it, or as already held when it has none.
-        let (prev_index, prev_term, entries) = if prev_index < self.snap_index {
-            let end = prev_index + entries.len() as Index;
-            if end <= self.snap_index {
+        // The last included entry still has a term. A batch that reaches it must
+        // agree there before the follower can acknowledge it or append its suffix.
+        let (prev_index, consistent, entries) = if prev_index < self.snap_index {
+            if (entries.len() as Index) < self.snap_index - prev_index {
+                let end = prev_index + entries.len() as Index;
                 self.send(
                     from,
                     Message::AppendEntriesResponse {
@@ -2916,17 +2915,17 @@ impl Raft {
                 );
                 return;
             }
-            let tail: Vec<Entry> = entries
-                .into_iter()
-                .filter(|e| e.index > self.snap_index)
-                .collect();
-            (self.snap_index, self.snap_term, tail)
+            let mut entries = entries.into_iter();
+            let consistent = entries
+                .find(|e| e.index >= self.snap_index)
+                .is_some_and(|e| e.index == self.snap_index && e.term == self.snap_term);
+            (self.snap_index, consistent, entries.collect())
         } else {
-            (prev_index, prev_term, entries)
-        };
-        let consistent = match self.term_at(prev_index) {
-            Some(t) => t == prev_term,
-            None => false,
+            (
+                prev_index,
+                self.term_at(prev_index) == Some(prev_term),
+                entries,
+            )
         };
         if !consistent {
             let hint = match self.term_at(prev_index) {

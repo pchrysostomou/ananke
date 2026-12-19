@@ -30391,4 +30391,44 @@ and the tag conditions in §1.
 
 ---
 
-_Next entry: D-157. Add one before implementing anything not covered above._
+## D-157 — Check the sender's log term at the snapshot boundary (#230)
+
+**2026-12-19.** The Stage C exit review carries [#230](https://github.com/pchrysostomou/ananke/issues/230)
+into the next PR. D-030's compacted log retains the last included index and term.
+The receiver uses both in the AppendEntries consistency check (RAFT.md §1).
+A live install writes the receiver's term and vote into the new store.
+
+**Decision.** When a request starts below the last included index and carries
+that entry, compare its term with the snapshot's last included term. On a
+match, process the suffix using the ordinary append rules. A disagreement gets
+the existing rejection response with the request's original previous index
+and the conflict hint. This also applies to a batch ending at the boundary.
+A batch entirely before it uses the existing covered-prefix response.
+
+**Evidence.** On the correct Stage C code, an observational run of seeds 0–19
+through the one-group, node and sharded scenarios reached a live install with
+a last included term above the receiver's term (sharded seed 13). A request
+ended at the snapshot boundary on sharded seed 11, and another crossed it on
+node seed 19. Both carried the matching term. The regression test exercises
+the retained term directly using the same AppendEntries handler as the node.
+On the preceding code the test failed both for a batch ending at the boundary
+and for one carrying a suffix. A clean build with the change passed all 139
+Raft crate tests, including the 22 snapshot tests.
+
+
+The same three correct scenarios then ran seeds 0–999 on the Stage C Rust
+sources with temporary counters in the core and node host. Each cell gives
+events / distinct seeds. All 3 000 scenario runs passed their own checks.
+
+| Scenario | Restored term below snapshot | Live switch below snapshot (node host) | Matching end at boundary | Matching batch across boundary |
+|---|---:|---:|---:|---:|
+| raft | 0 / 0 | Outside this probe | 45 / 43 | 29 / 25 |
+| node | 0 / 0 | 0 / 0 | 35 / 33 | 13 / 13 |
+| shard | 27 / 27 | 27 / 27 | 26 / 23 | 32 / 30 |
+
+Every batch observed at or across the boundary carried the matching term.
+The directed core test covers disagreement both with and without a suffix.
+
+---
+
+_Next entry: D-160. Add one before implementing anything not covered above._

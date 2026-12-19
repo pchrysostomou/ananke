@@ -641,6 +641,60 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
     );
 }
 
+/// Log matching applies at the last included index, whose term survives compaction.
+#[test]
+fn an_append_must_agree_with_the_last_included_term() {
+    for with_suffix in [false, true] {
+        let config = members(&[1, 2, 3]);
+        let mut core = Raft::restore_compacted(
+            s(2),
+            config.clone(),
+            RaftConfig::default(),
+            37,
+            4,
+            None,
+            10,
+            3,
+            Some(config),
+            vec![entry(3, 11, "kept")],
+            false,
+        );
+        let mut entries = vec![entry(2, 10, "e10")];
+        if with_suffix {
+            entries.push(entry(4, 11, "incoming"));
+        }
+        let outputs = core.step(Input::Message {
+            from: s(1),
+            message: Message::AppendEntries {
+                term: 4,
+                prev_index: 9,
+                prev_term: 2,
+                entries,
+                commit: 10,
+                sent: 123,
+            },
+            now: 0,
+        });
+        assert!(
+            matches!(
+                sends(&outputs).as_slice(),
+                [(to, Message::AppendEntriesResponse {
+                    success: false,
+                    prev_index: 9,
+                    match_index: 0,
+                    hint: 10,
+                    echo: 123,
+                    ..
+                })] if *to == s(1)
+            ),
+            "reject the conflicting last included term, suffix present: {with_suffix}"
+        );
+        assert_eq!(core.entry(11), Some(&entry(3, 11, "kept")));
+        assert_eq!(core.snapshot(), (10, 3));
+        assert_eq!(core.commit(), 10);
+    }
+}
+
 type Out<T> = Arc<Mutex<Option<T>>>;
 
 /// Runs `f` on `node` until it finishes and returns what it produced.
