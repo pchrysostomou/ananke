@@ -101,11 +101,12 @@ ananke/
 
 _Update this section at the end of every session._
 
-- **Phase 3, Stage C, S13 PR-H (2026-12-19).** The exit review is PROPOSED D-149.
+- **Phase 3, Stage C, S13 PR-H (#301, 2026-12-19).** The exit review is PROPOSED D-149.
   Its last code-bearing main is `cb35ff5` (#293). #294 brought in J (#286, D-155)
   and I (#288, D-150). #290 covers replay of the held network inbox after K.
-  On that main, CI and nightly #235 passed the same 910 cases. The 17 December
-  interruption in nightly #234 was a runner disconnect in group 4. D-149 §3
+  On that main, CI, premerge and nightly #235 passed the same 910 cases. The
+  premerge took 1 894 s (#302). Group 4 of nightly #234 lost its runner on
+  December 17 and passed on December 19 when retried alone. D-149 §3
   distinguishes CI on the PR heads from the subsequent checks of the merges.
   The installed-voter deadline remains a measurement (#220). The outstanding
   Stage D coverage question is #297. See #162, #219 and D-149 §§9–10 before

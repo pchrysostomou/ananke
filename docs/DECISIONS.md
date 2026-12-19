@@ -30109,9 +30109,8 @@ Earlier exceptions matter for a first-parent bisect.
 ### 4. Measurements on the last code-bearing main
 
 [Push CI](https://github.com/pchrysostomou/ananke/actions/runs/48944095209) checked out
-`cb35ff5` and tree `8569185` in all 12 jobs. The 20-seed gate and the seven jobs at
-100 seeds each accounted, in aggregate per tier, for the same 910 test cases and
-three doctests. [Nightly #235](https://github.com/pchrysostomou/ananke/actions/runs/50268206467)
+`cb35ff5` and tree `8569185` in all 12 jobs. The 20-seed gate ran 910 tests and
+three doctests. The seven 100-seed jobs together ran the same cases. [Nightly #235](https://github.com/pchrysostomou/ananke/actions/runs/50268206467)
 on December 18 ran the same 910 cases across 16 simulation groups (250 cases) and
 the workspace job (660). All 17 passed in 53m06s. D-156 assigns whole tests, with
 weights of 930.8–930.9 CPU seconds per group, 14 893.8 total. Those are placement
@@ -30123,7 +30122,10 @@ lost contact with GitHub during `scripts/nightly.sh 4`. The first attempt has no
 available job log or failing trace. The other 16 jobs passed. The independent
 [group 4 of #235](https://github.com/pchrysostomou/ananke/actions/runs/50268206467/job/155043542032)
 ran all 16 of its tests and printed its 10 000-seed success marker. There is no
-identified failing seed from the interruption.
+identified failing seed from the interruption. The December 19
+[retry of group 4](https://github.com/pchrysostomou/ananke/actions/runs/50025460383/job/155633846789)
+passed all 16 cases at 10 000 seeds. The test names and sweep diagnostics agree
+with #235 after removing timing and output order. Attempt 2 of #234 is green.
 
 **Premerge history.** D-094 gives the current phase 1 000 seeds and released phases
 100 in `scripts/premerge.sh`. The timings include build time. Hardware, load, power
@@ -30139,6 +30141,12 @@ and cache state differ across runs.
 | `c85fe3d` | 4 632 | #271, started on battery |
 | `3a0ef35` | 1 851 | #272, M2 on AC |
 | `dabaea7` | 1 730 | [#289](https://github.com/pchrysostomou/ananke/pull/289#issuecomment-7612253529), M2 |
+| `cb35ff5` | 1 894 | December 19, eight-core M2 on AC, clean build in 91 s |
+
+The local run passed the same 910 cases across 37 binaries as #235, compared
+by binary, source target and test name. Load averages moved from 3.20/3.83/4.05
+to 29.44/37.65/31.01. Neither reading reported a thermal warning. The duration
+exceeds the quarter hour in SHARD.md §12 (#302).
 
 **Reading the measurements.** The node sweep is
 [here](https://github.com/pchrysostomou/ananke/actions/runs/50268206467/job/155043541548).
@@ -30148,6 +30156,39 @@ D-150 starts the meta clock at the last fault's heal or the descriptor's first
 statement, whichever comes later. The write checks retain the start of the liveness
 window after the drain. A range's first completion measured from that window can
 exceed two seconds. Its asserted interval starts at that range's first recorded call.
+
+The following maxima compare the local premerge and #235. Each column includes
+only the seeds eligible for that check. The two samples overlap. For example, the
+premerge's 13 late seeds for D-141 occur in the nightly too.
+
+| Correct system, maximum | Premerge | Nightly | Interpretation |
+|---|---:|---:|---|
+| Node, median apply lag per range | 5.973982 ms | 5.937068 ms | Range 1 in both, threshold 20 ms |
+| Node, one range's applies holding another's | 524.482901 ms | 1.160882181 s | Medians 3.06177 and 3.054375 ms |
+| Node, registered reads on one replica | 21 | 22 | Seeds 673 and 4272, limit 38 |
+| Node, follower log entries | 338 | 346 | Observed, no follower compaction on this node |
+| Node, installed voter waiting for its half | 2.333200815 s | 2.651111083 s | All 13 and 164 waits completed |
+| Sharded, meta convergence | 340.227309 ms | 1.198378567 s | 2 701 and 27 663 descriptors, limit 2 s |
+| Sharded, post-heal write | 209.414412 ms | 556.982735 ms | Limit 2 s |
+| Sharded, first completion per range from its first call | 209.414412 ms | 673.065453 ms | Limit 2 s |
+| Sharded, same completion from the window's start | 1.799046579 s | 2.122371024 s | Descriptive |
+| Sharded, first completion across the keyspace | 499.081051 ms | 610.376746 ms | 460 and 4 650 eligible seeds, limit 2 s |
+| Sharded, D-092 split retry | 543.239354 ms | 636.666333 ms | 7 and 67 eligible askers |
+| Sharded, D-141 completed wait | 2.1551109 s | 3.088584149 s | Experimental |
+| Sharded, D-141 unfinished wait | 12.613031259 s | 14.405109208 s | 76 and 727 still waiting |
+
+On the correct node, 1 635 and 16 452 splits took effect. The right halves had
+4 892 and 49 192 replica creations, 4 267 and 42 714 leaders, 103 182 and 1 017 685
+writes, and 3 939 and 39 405 reopenings. The install counts of 5 447 and 55 006
+include restatements (#296). There were 96 and 960 refusals at apply. These are
+event counts. The fewest id grants on a seed was three at both tiers. The crash
+aimed at an install fired 177 times in 517 aims and 1 698 times in 5 038 aims.
+
+On the sharded sweep, `MetaReorder` fired on 478 of 861 draws and 4 749 of 8 747.
+Meta applied the second update before a first one on 299 of 380 and 2 915 of
+3 758 seeds with a second apply. The 700 ms hold is a fault duration. The second
+update landed within it 302 and 2 979 times, with the longest intervals from the
+block to the apply measuring 4.888991562 s and 6.649246269 s.
 
 **What the nightly exercised.** Of 10 000 correct sharded runs, 9 980 split at least
 once. There were 49 381 effective splits, 25 503 of them splitting a half again.
@@ -30186,8 +30227,49 @@ In split (i) the per-seed maxima of the right half's chunk frames were 731–732
 bytes against the 8 192-byte limit. The parent's were 16 469 bytes. Each seed
 delivered 24–29 of the former and dropped 17–21 of the latter. In split (ii) the
 early vote request is the required event. The right half was created later on
-9 768/10 000 seeds. The test for check 19's instrument `SplitLeavesGap` caught all
+9 768/10 000 seeds. The maxima from lifting the block to creating the
+right half in split (i) were 408 ms and 417 ms. Splitting it again took those
+maxima to 525 ms and 532 ms. In split (ii) the longest waits after the heal
+were 2 437 ms and 2 709 ms. The test for check 19's instrument `SplitLeavesGap` caught all
 996 runs with a split out of 1 000. Check 7's split-atomicity variant belongs to Stage D.
+
+**Which trials support a rate.** D-061 uses seeds seeing at least one event.
+Some tests draw only a share of the tier. Some stop at 1 000, so identical
+fractions in both columns can describe exactly the same runs.
+
+| Observation | Premerge | Nightly |
+|---|---:|---:|
+| Node, made a placeholder | 905/1 000 | 9 024/10 000 |
+| Node, installed into a placeholder | 13/1 000 | 163/10 000 |
+| Node, refused an install for overlap | 7/1 000 | 69/10 000 |
+| Node, restated a snapshot as its own take | 995/1 000 | 9 958/10 000 |
+| Node, `ApplyIgnoresSpan`, check 9 | 12/100 | 74/1 000 |
+| Node, same variant, check 10 alone | 5/100 | 22/1 000 |
+| Node, `MetaOverwritesByArrival` | 33/1 000 | 33/1 000 |
+| Node, `SharedSnapshotDir`, re-take arm reached the stream | 5/100 | 35/1 000 |
+| Node, same variant, liveness | 20/100 | 217/1 000 |
+| Node, same variant, liveness through a half alone | 1/100 | 24/1 000 |
+| Node, `SnapshotWithoutCurrentLast`, state machine safety | 26/1 000 | 185/10 000 |
+| Node, `LeaseTrustsTheClock`, linearizability | 7/1 000 | 62/10 000 |
+| Membership, `AnyFreshNodeBootstraps`, check 18's grant clause | 4/100 | 34/1 000 |
+| Sharded quorum, `RefuseOneRangeOnly`, fan-out first | 13/1 000 | 131/10 000 |
+| Sharded, `NoRangeId` (64 and 837 events) | 45/1 000 | 558/10 000 |
+| Sharded, check 8 excused a restatement | 181/1 000 | 1 811/10 000 |
+| Sharded, same exception without the right half | 24/1 000 | 297/10 000 |
+| Sharded, D-141 late | 13/1 000 | 137/10 000 |
+| Sharded, `RefusedAfterRefill`, refused again | 45/1 000 | 45/1 000 |
+| Sharded, same variant, retry took no effect | 7/1 000 | 7/1 000 |
+| Sharded, `UninitialisedReplicaVotes`, D-136 plant | 38/1 000 | 38/1 000 |
+| Sharded, `MetaOverwritesByArrival`, convergence | 27/1 000 | 27/1 000 |
+| Sharded, `ClientIgnoresMismatch`, write bound | 23/500 | 23/500 |
+| Sharded, `SnapshotOverlapsReplica`, created twice, fold alone | 4/100 | 47/1 000 |
+
+In the first 20 and 100 seeds the two restatement rows were 3 and 21, then
+1 and 2 without the half. On 3 and 26 seeds the node held work for a
+live install long enough to show in the timer gaps. Seed 89 exercises that path
+directly. `NoRangeId` crosses 5% between samples. Keep its
+conservative tier. The rarer component checks above do not set the tier of a
+different, more frequent catch. No assertion moves in this review.
 
 ### 5. Changes to pinned traces and schedules
 
@@ -30267,7 +30349,7 @@ These are recommendations for review. Section 1 lists the decisions already take
 | O5 | D-121 follows each half through a split. Confirm the handling of a parent's completion, then consider closing #148 while tracking a range with no proposal in #197 |
 | O6 | Decide #158 with #250. Excuse an old pending write only if its range completed a later client write within the bound. Check a recovery followed by a wedge and seeds 144, 3957 and 8592. Review admission after `TimeoutNow` separately (#299) |
 | O9 | Clarify the continuing per-range stream and a stream derived anew on creation, including the references from Stage D question 1 (#165) |
-| O10 | Decide how to meet the premerge budget. A hosted replacement must preserve coverage and diagnostics. D-154 remains separate |
+| O10 | Decide how to meet the premerge budget (#302). A hosted replacement must preserve coverage and diagnostics. D-154 remains separate |
 | O11 | Retire the unused D-122 and use a newly reserved number for a future fix |
 | O13 | Revisit the installed-voter deadline after #220. The proposed approach in D-141 is to measure again and set it from twice the worst completed wait once progress holds |
 
@@ -30280,6 +30362,7 @@ scope of the clock change in D-150. The proposal in D-156 remains subject to rev
 
 ### 10. Exceptions to carry into the Stage C tag
 
+- The local premerge took 31 min 34 s against a target of about 15 min (#302).
 - The gate history has gaps (§3). Later green runs establish their own trees' results.
   Two routing commits bundled schedule changes (§5). D-139 records approval of the
   answers to the two Stage C questions after their implementation.
