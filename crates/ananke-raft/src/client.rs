@@ -291,6 +291,9 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::Lookup { .. } => "lookup",
             Command::Refill { .. } => "refill",
             Command::Split { .. } => "split",
+            Command::AddNode { .. } => "add-node",
+            Command::RemoveNode { .. } => "remove-node",
+            Command::LookupNode { .. } => "lookup-node",
         };
         let mut fields = vec![
             ("type", Json::str("client.request")),
@@ -299,6 +302,11 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             ("op", Json::str(op)),
         ];
         match &request.command {
+            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
+                fields.push(("node", int(*node)));
+                fields.push(("address", text(address)));
+            }
+            Command::LookupNode { node } => fields.push(("node", int(*node))),
             Command::Transfer { to } => fields.push(("to", int(*to))),
             Command::MetaUpdate { descriptors } => {
                 fields.push(("descriptors", int(descriptors.len() as u64)));

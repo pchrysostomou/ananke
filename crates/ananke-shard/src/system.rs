@@ -136,6 +136,11 @@ pub fn node_key(id: ServerId) -> Bytes {
     key(SYSTEM_TENANT, ROOT_TABLE, &name)
 }
 
+/// The root keys occupied by node records, ordered by server id.
+pub(crate) fn node_span() -> Range<Bytes> {
+    key(SYSTEM_TENANT, ROOT_TABLE, b"node/")..key(SYSTEM_TENANT, ROOT_TABLE, b"node0")
+}
+
 /// Where range 0 keeps the digest of the bootstrap configuration (§2, Q7), which is
 /// also what says a store was bootstrapped: a fresh bootstrap node writes it once.
 #[must_use]

@@ -30456,4 +30456,45 @@ The checker test varies the replica, range, term and applied index.
 
 ---
 
+## D-159 — Range 0 records node registration and draining
+
+SHARD.md §§2 and 7 (Q8, Q9) assign node membership to range 0. An
+operator sends `AddNode` or `RemoveNode` with the node id and its socket
+address. The root replica writes the record and its applied index in one
+batch. It emits `NodeAdded` or `NodeRemoved` after that write succeeds.
+
+The existing bootstrap record is an address in text. Active records keep
+that encoding. A draining record prefixes the address with `draining `.
+The address remains available to a range that must send to a departing
+replica. The root's fixed meta descriptor names the bootstrap nodes on
+every replica, including after a snapshot install.
+
+Registering or draining a node already in the requested state returns
+the current record. A different address for an existing id, an address
+in use by another id, an invalid address, and removal of a bootstrap
+node are refused. An operator can register a drained node again at its
+recorded address. A root read of the record reports the address and
+drain state at its serving index. A successful write returns the stored
+record, and a refused write returns an empty value. A changed record
+emits the membership event once per applying replica.
+
+The node's Raft and snapshot senders share a cache of registered addresses.
+A missing peer prompts the existing meta task to read its record from range
+0 through the bootstrap voters. Only a response for that read, served on
+range 0 and sent by a configured root voter, populates the cache. An
+unanswered lookup can be sent again after a minimum election timeout.
+Legacy configurations that already name fixed peers continue to use their
+explicit addresses. New nodes need only their own and the bootstrap addresses.
+
+The directed three-node test reads the draining record after crashing and
+restarting all replicas. Duplicate requests leave each replica with one event
+per change of state. A five-node test configures only the three bootstrap
+addresses. Node 4 installs a snapshot and takes leadership, then node 5
+installs one over its registered IPv6 endpoint and receives the final plain
+configuration. On the fixed-address transport the first snapshot never
+arrived. These checks cover Q8. Stage D's move completion and Stage E's policy
+use the drain state to move replicas off the node.
+
+---
+
 _Next entry: D-161. Add one before implementing anything not covered above._

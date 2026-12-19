@@ -835,6 +835,7 @@ pub struct Task<E: Environment> {
     id: ServerId,
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
+    pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
@@ -940,6 +941,7 @@ impl<E: Environment> Task<E> {
             id,
             sock,
             addrs,
+            peer_lookup: None,
             stores,
             config,
             variants,
@@ -2620,8 +2622,13 @@ impl<E: Environment> Task<E> {
 
     /// Puts one frame on this task's handle of the node's socket.
     async fn ship(&self, to: ServerId, frame: Bytes) {
-        if let Some(addr) = self.addrs.get(&to) {
-            let _ = self.sock.send(*addr, frame).await;
+        let addr = self.addrs.get(&to).copied().or_else(|| {
+            self.peer_lookup
+                .as_ref()?
+                .address(to, self.env.clock().now())
+        });
+        if let Some(addr) = addr {
+            let _ = self.sock.send(addr, frame).await;
         }
     }
 
