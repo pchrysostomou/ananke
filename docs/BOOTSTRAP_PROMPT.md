@@ -101,6 +101,13 @@ ananke/
 
 _Update this section at the end of every session._
 
+- **Phase 3, Stage D, Q23 (D-158).** The leader waits for its first apply before
+  accepting a membership change. Check 22 verifies the leader's own-term
+  apply at acceptance. The 20-seed comparison covered all 322 acceptances in
+  the two membership scenarios. The committed no-op awaiting apply has a
+  directed test. The next Stage D work includes range 0's node records and
+  moves by joint consensus (SHARD.md §12).
+
 - **Phase 3, Raft snapshot boundary (#230, D-157).** AppendEntries checks the
   sender's term at the last included index before acknowledging the request or
   using its suffix. Sharded seed 13 reaches a live install with a snapshot term

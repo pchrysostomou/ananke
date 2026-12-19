@@ -173,6 +173,11 @@ impl Group {
         self.cores[&id].commit()
     }
 
+    /// Deliver the apply task's acknowledgement after the group has committed.
+    fn apply_committed(&mut self, id: ServerId) {
+        self.step(id, Input::Applied(self.commit(id)));
+    }
+
     fn membership(&self, id: ServerId) -> &Configuration {
         self.cores[&id].membership()
     }
@@ -181,6 +186,44 @@ impl Group {
 /// Whether the outputs refuse the request.
 fn rejected(outputs: &[Output]) -> bool {
     outputs.iter().any(|o| matches!(o, Output::Rejected { .. }))
+}
+
+/// Q23 gates even an idempotent change on applying the first entry of this term.
+#[test]
+fn membership_changes_wait_for_the_leaders_first_apply_in_its_term() {
+    let mut group = Group::new(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        Variant::Correct,
+    );
+    group.elect(s(1));
+    group.settle();
+    let first = group.commit(s(1));
+    assert_eq!(first, 1, "the current term's no-op has committed");
+    assert_eq!(group.cores[&s(1)].applied(), 0);
+
+    for requested in [ids(&[1, 2, 3]), ids(&[1, 2, 3, 4])] {
+        let outputs = group.step(s(1), Input::Change(requested));
+        assert!(
+            rejected(&outputs),
+            "membership request before the first apply"
+        );
+        assert!(!group.cores[&s(1)].changing());
+        assert!(
+            !group
+                .events
+                .iter()
+                .any(|e| matches!(e, TraceEvent::RaftChangeAccepted { .. }))
+        );
+    }
+
+    group.step(s(1), Input::Applied(first));
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
+    assert!(!rejected(&outputs));
+    assert!(group.cores[&s(1)].changing());
+    assert!(group.events.iter().any(|e| matches!(e,
+        TraceEvent::RaftChangeAccepted { applied, voters, .. }
+        if *applied == first && voters == &[1, 2, 3, 4]
+    )));
 }
 
 /// A group of {1, 2, 3} with servers 4 and 5 waiting outside, its leader elected
@@ -201,6 +244,7 @@ fn before_the_change(variant: Variant) -> Group {
     group.propose(s(1), "a");
     group.settle();
     assert_eq!(group.commit(s(1)), 2, "the no-op and the command committed");
+    group.apply_committed(s(1));
     group
 }
 
@@ -402,6 +446,7 @@ fn a_leader_outside_c_new_steps_down_once_c_new_commits_and_does_not_count_itsel
     );
     group.elect(s(1));
     group.settle();
+    group.apply_committed(s(1));
     let outputs = group.step(s(1), Input::Change(ids(&[2, 3])));
     assert!(
         !rejected(&outputs),
@@ -466,6 +511,7 @@ fn one_change_is_in_flight_at_a_time() {
     );
     group.elect(s(1));
     group.settle();
+    group.apply_committed(s(1));
     let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4, 5])));
     assert!(!rejected(&outputs), "the change was accepted");
     // Catch-up is under way: a different change is refused, the same one is not.
@@ -635,6 +681,7 @@ fn a_slow_catch_up_round_starts_another_and_a_fast_one_promotes() {
         group.propose(s(1), &format!("c{i}"));
     }
     group.settle();
+    group.apply_committed(s(1));
     let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
     assert!(!rejected(&outputs));
     // The first round takes longer than the minimum election timeout: the

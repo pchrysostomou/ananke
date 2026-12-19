@@ -68,10 +68,13 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
+//! **Check 22** requires a membership change to follow a recorded apply in the leader's
+//! term, on that replica, at or before the index recorded on the acceptance.
+//!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, and then check 19, which comes
+//! check 8's overlap, install and created-twice clauses, check 22, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -2617,8 +2620,87 @@ impl Tiling {
     }
 }
 
-/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 16, 17, 19 and
-/// 20, check 18's two clauses, and check 8's four, each of which keeps a verdict of its own
+/// The leader's term, its inherited log boundary and the first apply observed in that term.
+#[derive(Clone, Debug)]
+struct ElectedLeader {
+    term: u64,
+    last_before_election: u64,
+    first_apply: Option<u64>,
+}
+
+/// Check 22, first-entry clause (SHARD.md §8). The acceptance carries the core's
+/// applied index. The apply record supplies independent evidence from the apply task.
+#[derive(Clone, Debug, Default)]
+struct ChangeAfterFirstApply {
+    leaders: BTreeMap<(u64, u64), ElectedLeader>,
+    violation: Option<String>,
+}
+
+impl ChangeAfterFirstApply {
+    fn push(&mut self, record: &TraceRecord) {
+        if self.violation.is_some() {
+            return;
+        }
+        match &record.event {
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                last_index,
+            } => {
+                self.leaders.insert(
+                    (*server, *range),
+                    ElectedLeader {
+                        term: *term,
+                        last_before_election: *last_index,
+                        first_apply: None,
+                    },
+                );
+            }
+            TraceEvent::RaftTerm { server, range, .. }
+            | TraceEvent::RaftRecovered { server, range, .. } => {
+                self.leaders.remove(&(*server, *range));
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } => {
+                if let Some(leader) = self.leaders.get_mut(&(*server, *range))
+                    && leader.term == *entry_term
+                    && *index > leader.last_before_election
+                {
+                    leader.first_apply.get_or_insert(*index);
+                }
+            }
+            TraceEvent::RaftChangeAccepted {
+                range,
+                term,
+                applied,
+                ..
+            } => {
+                let server = record.node.map(|node| u64::from(node.get()));
+                let first = server
+                    .and_then(|id| self.leaders.get(&(id, *range)))
+                    .filter(|leader| leader.term == *term)
+                    .and_then(|leader| leader.first_apply);
+                if first.is_none_or(|index| index > *applied) {
+                    self.violation = Some(format!(
+                        "membership change before first apply: server {server:?} accepted a change \
+                         of range {range} in term {term} at applied index {applied}. Its first \
+                         observed apply in that term was {first:?}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 16, 17, 19,
+/// 20 and 22, check 18's two clauses and check 8's four, each with a verdict of its own
 /// in [`Checker`].
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2664,14 +2746,16 @@ pub enum Fold {
     /// records stays that fold's.
     // PROPOSED(D-140)
     Tiling,
+    /// Check 22, the leader applied an entry from its term before accepting a change.
+    ChangeAfterFirstApply,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses and check 19 — and then check
+    /// check 8's overlap, install and created-twice clauses, check 22 and check 19 — and then check
     /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2683,6 +2767,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::ChangeAfterFirstApply,
         Self::Tiling,
         Self::RightHalf,
     ];
@@ -2692,7 +2777,7 @@ impl Fold {
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
     /// (D-116) — and check 8's right half's clause not at all (D-107,
-    /// D-128). Check 19 comes after all of them: it is the cluster-wide property the
+    /// D-128). Check 22's first-entry clause follows check 8. Check 19 comes after all of them: it is the cluster-wide property the
     /// others leave implicit, so where it trips beside one of them — check 8's overlap
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where no other
@@ -2700,7 +2785,7 @@ impl Fold {
     // D-107
     // D-116: the created-twice clause, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 12] = [
+    pub const VERDICT: [Self; 13] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2712,6 +2797,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::ChangeAfterFirstApply,
         Self::Tiling,
     ];
 
@@ -2728,6 +2814,7 @@ impl Fold {
             Self::RangeIds | Self::SplitLineage => 18,
             Self::Tiling => 19,
             Self::PlaceholderGrants => 20,
+            Self::ChangeAfterFirstApply => 22,
         }
     }
 
@@ -2748,6 +2835,7 @@ impl Fold {
             }
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
+            Self::ChangeAfterFirstApply => "membership change before first apply:",
         }
     }
 }
@@ -2771,7 +2859,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7, 8, 9, 10, 16, 17, 19 and 20, and check 18's two
+/// The range layer's folds — checks 7, 8, 9, 10, 16, 17, 19, 20 and 22, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -2794,6 +2882,7 @@ pub struct Checker {
     placeholders: PlaceholderGrantsNothing,
     // PROPOSED(D-140)
     tiling: Tiling,
+    changes: ChangeAfterFirstApply,
 }
 
 impl Checker {
@@ -2821,6 +2910,7 @@ impl Checker {
         self.lineage.push(record, &self.descriptors, &self.ids);
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
+        self.changes.push(record);
     }
 
     /// Folds records in order.
@@ -2872,19 +2962,20 @@ impl Checker {
             Fold::CreatedTwice => self.owners.created_twice_verdict(),
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
+            Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 13] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 14] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install clause and its created-twice clause, so that
-    /// no violation a fold before them reports moves to them, and check 19 last, for the
+    /// earlier violations keep their order, followed by check 22 and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -2939,6 +3030,62 @@ mod tests {
             node: Some(NodeId::new(u32::try_from(node).expect("small"))),
             event,
         }
+    }
+
+    #[test]
+    fn membership_acceptance_requires_an_apply_on_this_leader_in_its_term() {
+        let leader = |server, range, term, last_index| {
+            record(
+                server,
+                TraceEvent::RaftLeader {
+                    server,
+                    range,
+                    term,
+                    last_index,
+                },
+            )
+        };
+        let accepts = |server, range, term, applied| {
+            record(
+                server,
+                TraceEvent::RaftChangeAccepted {
+                    range,
+                    term,
+                    applied,
+                    voters: vec![1, 2, 3],
+                },
+            )
+        };
+        let verdict =
+            |records: &[TraceRecord]| folded(records).verdict_of(Fold::ChangeAfterFirstApply);
+        let elected = leader(1, 2, 1, 4);
+        let applied_here = applied(1, 2, 5, b"k", ApplyEffect::Applied);
+        let accepted = accepts(1, 2, 1, 5);
+        assert!(verdict(&[elected.clone(), accepted.clone()]).is_err());
+        assert_eq!(
+            verdict(&[elected.clone(), applied_here.clone(), accepted.clone()]),
+            Ok(())
+        );
+        for misplaced in [
+            applied(2, 2, 5, b"k", ApplyEffect::Applied),
+            applied(1, 3, 5, b"k", ApplyEffect::Applied),
+            applied(1, 2, 4, b"k", ApplyEffect::Applied),
+        ] {
+            assert!(verdict(&[elected.clone(), misplaced, accepted.clone()]).is_err());
+        }
+        assert!(verdict(&[elected.clone(), applied_here.clone(), accepts(1, 2, 1, 4)]).is_err());
+        let next = leader(1, 2, 2, 5);
+        let earlier_term = applied(1, 2, 6, b"k", ApplyEffect::Applied);
+        assert!(
+            verdict(&[
+                elected,
+                applied_here,
+                next,
+                earlier_term,
+                accepts(1, 2, 2, 6)
+            ])
+            .is_err()
+        );
     }
 
     fn created(
@@ -5435,12 +5582,12 @@ mod tests {
         }
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 19],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 19],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 19, 8],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 19, 8],
             "every fold, the verdict's first and check 8's right half's clause last"
         );
         assert_eq!(
