@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, placeholder acknowledgements (D-170).** Check 3 caught 1,000 false matches in 1,000 seeded moves. Each was traced to an acknowledgement covering the rejected index while node 4 still had no X replica.
+
 **2026-12-19, Stage D, early joint entry (D-169).** Check 13 caught every
 admission before the learner round in the 1,000-seed directed move. All
 correct writes completed during the hold and all early-joint writes stalled.

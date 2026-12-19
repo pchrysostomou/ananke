@@ -30798,6 +30798,26 @@ joint writes stay pending throughout the measured 200 ms hold. All 1,000
 correct writes complete. No early-joint seed in this set both drops an X
 snapshot to node 4 and delivers an X append there during the hold.
 
+## D-170 — Check the log behind a placeholder’s acknowledgement (SHARD.md §5, Q22)
+
+In directed move (a), the placeholder variant answers an append as matched
+through its last entry, or through its previous index on an empty append.
+The reply carries no incarnation or lease promise. The regular placeholder
+refuses the append and asks the sender to start at index one.
+
+On 1,000 seeds all regular writes completed during the hold and check 3
+passed on their complete traces. The variant violated check 3 on 1,000
+seeds and completed the hold write on 1,000. For every violation the
+trace identifies a success delivered from node 4 to that leader in the
+commit term, covering the index check 3 rejected. At the commit, node 4
+had neither created X nor appended an entry of X. The first catch was
+seed 0: `commit majority: leader 1 committed index 11 of group 2 (term 1) in term 1 with it durable on [1, 3] of voters [1, 2, 3] joint with [1, 2, 4]`.
+
+On 0 seeds the network both dropped an X snapshot and delivered an
+X append to node 4 during the hold. A placeholder can acknowledge its
+first probe before a snapshot starts. The test reports the transport
+seeds and requires a catch at the measured rate tier.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._

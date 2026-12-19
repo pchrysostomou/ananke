@@ -908,6 +908,8 @@
 # and 5.11 system seconds, on nightly shard 13 and CI shard 4.
 # D-169 measures the early-joint arm on 1,000 seeds at 264.84 user
 # and 7.84 system seconds, on nightly shard 13 and CI shard 4.
+# D-170 measures the placeholder acknowledgement pair on 1,000 seeds at 156.35 user
+# and 5.60 system seconds, on nightly shard 11 and CI shard 5.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1072,9 +1074,10 @@
 10	raft	0.2	seed_102_no_longer_reaches_a_lost_state_refusal	6
 10	shard	0.2	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 10	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 11: 930.8 cpu s
+# shard 11: 1092.8 cpu s
 11	node	285.2	every_seed_passes_the_membership_scenario_on_the_correct_node	3
 11	shard	217.2	a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20	2
+11	node	162.0	a_placeholder_cannot_supply_the_missing_voters_log_for_a_commit	5
 11	raft	148.5	a_server_whose_refusal_is_not_durable_is_caught	3
 11	split	112.0	a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice	1
 11	reseed	59.5	a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back	5
