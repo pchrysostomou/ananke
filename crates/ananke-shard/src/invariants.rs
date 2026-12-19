@@ -1709,6 +1709,51 @@ impl SplitLineage {
             })
     }
 
+    /// Q6: a final plain configuration changes only the generation and voters.
+    /// The entry's term and hash must be those of the apply: a candidate may
+    /// have been overwritten at the same index before it committed.
+    fn check_configuration(
+        &mut self,
+        range: u64,
+        index: u64,
+        configuration: &Candidate,
+        descriptors: &Descriptors,
+    ) {
+        if range < crate::system::FIRST_USER_RANGE {
+            return;
+        }
+        let previous = descriptors.before(range, index);
+        let at = descriptors.at(range, index);
+        let follows_joint = !configuration.joint
+            && index
+                .checked_sub(1)
+                .and_then(|prior| self.config_at(range, prior))
+                .is_some_and(|(joint, _)| joint);
+        if !follows_joint {
+            if at != previous {
+                self.fail(format!("range {range}'s configuration at index {index} changed its descriptor before the final plain configuration"));
+            }
+            return;
+        }
+        let Some(mut expected) = previous.cloned() else {
+            self.fail(format!(
+                "range {range}'s final configuration at index {index} has no previous descriptor"
+            ));
+            return;
+        };
+        let Some(generation) = expected.generation.checked_add(1) else {
+            self.fail(format!(
+                "range {range}'s generation exhausted at index {index}"
+            ));
+            return;
+        };
+        expected.generation = generation;
+        expected.voters.clone_from(&configuration.voters);
+        if at != Some(&expected) {
+            self.fail(format!("range {range}'s final configuration at index {index} left {at:?}, expected {expected:?}"));
+        }
+    }
+
     /// Holds `candidate` as one of `range`'s configurations from `index`.
     fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
         let held = self
@@ -1861,14 +1906,21 @@ impl SplitLineage {
                 // The entry a range first applied at an index holding a configuration
                 // is the committed one there (check 4 holds every later apply to it).
                 // D-106: the configuration history keyed on the one in force.
-                if self
+                if let Some(candidates) = self
                     .configs
                     .get(range)
-                    .is_some_and(|held| held.contains_key(index))
+                    .and_then(|history| history.get(index))
+                    && let std::collections::btree_map::Entry::Vacant(slot) =
+                        self.committed.entry((*range, *index))
                 {
-                    self.committed
-                        .entry((*range, *index))
-                        .or_insert((*entry_term, *hash));
+                    slot.insert((*entry_term, *hash));
+                    if let Some(configuration) = candidates
+                        .iter()
+                        .find(|candidate| candidate.entry == Some((*entry_term, *hash)))
+                        .cloned()
+                    {
+                        self.check_configuration(*range, *index, &configuration, descriptors);
+                    }
                 }
                 let Some(right) = self.pending.remove(&(*range, *index)) else {
                     return;
@@ -2717,7 +2769,7 @@ pub enum Fold {
     ClientRefreshes,
     /// Check 18's range-id clause ([`IdsUnique`]).
     RangeIds,
-    /// Check 18's split clause ([`SplitLineage`]).
+    /// Check 18's split and configuration clauses ([`SplitLineage`]).
     SplitLineage,
     /// Check 8's overlap clause ([`OneOwnerPerKey::overlap_verdict`]): asked third from
     /// last by [`Checker::verdict`], before the install and created-twice clauses.
@@ -5384,30 +5436,55 @@ mod tests {
     /// R created with `C_new`'s voters is in shape, and R created with `C_old`'s is
     /// caught, naming `C_new`'s as what the split leaves (#163's review: no case read the
     /// voters of a plain configuration an append put in force, so emptying them passed
-    /// every case). The descriptor's own change at `C_new` is Stage D's clause and is not
-    /// traced here; P's value keeps its voters.
+    /// every case). At `C_new` P takes its new voters and advances one generation.
     // D-106
     #[test]
     fn a_plain_configuration_committed_after_a_joint_one_is_the_one_a_later_split_reads() {
-        let change = [
-            a_committed_configuration(5, 77, &[1, 2, 3], &[1, 2, 4], true),
-            a_committed_configuration(7, 88, &[1, 2, 4], &[], false),
-        ]
-        .concat();
+        let mut change = a_committed_configuration(5, 77, &[1, 2, 3], &[1, 2, 4], true);
+        let mut final_config = a_committed_configuration(7, 88, &[1, 2, 4], &[], false);
+        let final_apply = final_config.pop().unwrap();
+        change.extend(final_config);
+        let mut stale = Checker::new(true);
+        stale.extend(&before_a_split());
+        stale.extend(&change);
+        stale.push(&final_apply);
+        assert!(
+            stale
+                .verdict_of(Fold::SplitLineage)
+                .unwrap_err()
+                .contains("final configuration at index 7")
+        );
+
+        change.push(record(
+            1,
+            TraceEvent::RangeDescriptor {
+                range: 2,
+                index: 7,
+                applied: 7,
+                start: user_key(b"a"),
+                end: user_key(b"z"),
+                generation: 2,
+                voters: vec![1, 2, 4],
+                state: RangeState::Live,
+            },
+        ));
+        change.push(final_apply);
         let mut in_force = Checker::new(true);
         in_force.extend(&before_a_split());
         in_force.extend(&change);
-        let mut records = split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6);
+        let mut records = split_records(1, 2, 9, 2, b"m", b"a", b"z", 2, 6);
+        if let TraceEvent::RangeDescriptor { voters, .. } = &mut records[1].event {
+            *voters = vec![1, 2, 4];
+        }
+        let mut old = Checker::new(true);
+        old.extend(&before_a_split());
+        old.extend(&change);
+        old.extend(&records);
         if let TraceEvent::RangeCreated { voters, .. } = &mut records[2].event {
             *voters = vec![1, 2, 4];
         }
         in_force.extend(&records);
         assert_eq!(in_force.verdict(), Ok(()));
-
-        let mut old = Checker::new(true);
-        old.extend(&before_a_split());
-        old.extend(&change);
-        old.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
         let verdict = old.verdict_of(Fold::SplitLineage).unwrap_err();
         assert!(
             verdict.starts_with("descriptor lineage: right half 6's creation at index 9"),
