@@ -30618,4 +30618,37 @@ with evidence for only one. The directed move workload will exercise
 
 ---
 
-_Next entry: D-166. Add one before implementing anything not covered above._
+## D-165 — Observe the re-add window at the leader (SHARD.md §8, Q26)
+
+The sharded sweep's checker remembers all collected incarnations of each
+(range, node). The window opens at a leader's accepted change naming that
+node, or at its election with the peer in its configuration. Another
+collection invalidates the previous admission. A new leader term needs its
+own admission. A match from a retired incarnation in that window violates
+Q26, even before the destination sees a message. A progress reset carrying
+that incarnation identifies the delayed-answer shape to pin. Creating the
+replica with any previously collected incarnation also violates Q26.
+
+The vote and progress checks serve different purposes. Before an exclusion
+commits, truncation can restore the old voters. Deleting a vote at that point
+would let a later install clear a vote still needed by that configuration.
+Q27 therefore requires proof of the committed exclusion. On readmission
+the placeholder grants no vote, the new replica catches up as a learner and
+the joint configuration still needs both majorities. Its fresh incarnation
+lets the leader distinguish the new store's acknowledgements during catch-up.
+
+The D-149 instrument `IncarnationFromRangeStream` derives the named
+per-node, per-range stream from its seed at each creation. Its first draw
+repeats across a restart. The approved D-108 instrument still advances its
+shared stream. At seeds 0 through 19, a test collects a drawn predecessor,
+restarts the simulated node and draws again using the same routine as the
+split, re-seed and placeholder paths. The re-add assertion rejected all
+twenty reset-stream runs and passed all forty correct and continuing-stream
+runs. Bootstrap's incarnation of 1 was never drawn. The fold counts drawn
+predecessors separately so the move sweep can measure them. The sharded
+sweep's first delayed-answer seed remains to be pinned once it draws
+collection and re-adds.
+
+---
+
+_Next entry: D-167. Add one before implementing anything not covered above._

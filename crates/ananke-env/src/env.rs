@@ -42,6 +42,12 @@ pub trait Environment: Clone + Send + Sync + 'static {
     /// `RealEnv` it is OS entropy.
     // PROPOSED(D-057): a named stream per node and range through the environment.
     fn range_rng(&self, range: u64) -> Self::Rng;
+    /// A separately derived source for this range. The simulator starts it at
+    /// the first draw of the named stream without advancing any live handle.
+    /// An environment backed by OS entropy can use its ordinary range source.
+    fn fresh_range_rng(&self, range: u64) -> Self::Rng {
+        self.range_rng(range)
+    }
     /// Runs `f` as a task named `name`.
     ///
     /// The name appears in traces and need not be unique. Dropping the returned handle

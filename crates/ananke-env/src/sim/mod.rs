@@ -814,6 +814,10 @@ impl Environment for SimEnv {
         self.shared.lock().range_stream(self.node, range)
     }
 
+    fn fresh_range_rng(&self, range: u64) -> SimRng {
+        self.shared.lock().fresh_range_stream(self.node, range)
+    }
+
     fn spawn<F: Future<Output = ()> + Send + 'static>(
         &self,
         name: &'static str,

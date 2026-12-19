@@ -63,13 +63,13 @@ use std::time::Duration;
 
 use ananke_env::{
     Clock, Decision, Either, Environment, File, FileSystem, MAX_FRAME_LEN, Network, OpenOptions,
-    Rng, Socket, StartOver, TraceEvent, race,
+    Socket, StartOver, TraceEvent, race,
 };
 use ananke_raft::core::{RaftConfig, SnapshotAction};
 use ananke_raft::message::{Frame, Message, SnapshotStatus};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::{self, Repair, Sender};
-use ananke_raft::store::{FIRST_INCARNATION, KeyPrefix, PURPOSE_LOG, RaftStore};
+use ananke_raft::store::{KeyPrefix, PURPOSE_LOG, RaftStore};
 use ananke_raft::types::{Configuration, Index, ServerId, Term};
 use bytes::Bytes;
 
@@ -2110,20 +2110,8 @@ impl<E: Environment> Task<E> {
                 .placeholder_refused(range, from, &install, StartOver::Unusable)
                 .await;
         };
-        // A creation draws its incarnation as every creation does (Q26): from the node's
-        // generator, or, under `RangeVariant::IncarnationPerRangeStream`, from the range's own stream,
-        // which gives a replica created again for the same (range, node) the number its
-        // predecessor drew, as the split's creation and the re-seed's do.
-        // D-109
-        let incarnation = if self
-            .range_variants
-            .contains(RangeVariant::IncarnationPerRangeStream)
-        {
-            self.env.range_rng(range.get()).next_u64()
-        } else {
-            self.env.rng().next_u64()
-        }
-        .max(FIRST_INCARNATION + 1);
+        // The incarnation belongs to the new local replica (Q26).
+        let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
         let repair = Repair {
             term: at.term,
             vote: None,

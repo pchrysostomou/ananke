@@ -94,6 +94,9 @@
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
 
+mod readd;
+pub use readd::{DelayedAnswer, ReaddWindow};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
@@ -3048,6 +3051,7 @@ pub struct Checker {
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
     removals: Removals,
+    readd: ReaddWindow,
 }
 
 impl Checker {
@@ -3077,6 +3081,13 @@ impl Checker {
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
         self.removals.push(record, &self.descriptors);
+        self.readd.push(record);
+    }
+
+    /// The re-add window, including delayed progress resets that the sweep pins.
+    #[must_use]
+    pub fn readd_window(&self) -> &ReaddWindow {
+        &self.readd
     }
 
     /// Folds records in order.
@@ -3159,6 +3170,7 @@ impl Checker {
         Fold::VERDICT
             .into_iter()
             .try_for_each(|fold| self.verdict_of(fold))
+            .and_then(|()| self.readd.verdict())
     }
 }
 
@@ -6077,6 +6089,187 @@ mod tests {
                 cause: ananke_env::RangeRemovedCause::Collected,
             },
         )
+    }
+
+    fn readmission(server: u64, range: u64, term: u64) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftChangeAccepted {
+                range,
+                term,
+                applied: 7,
+                voters: vec![1, 2, 4],
+            },
+        )
+    }
+
+    fn readd_leader(server: u64, range: u64, term: u64) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                last_index: 7,
+            },
+        )
+    }
+
+    fn match_on(server: u64, range: u64, incarnation: u64) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftMatchStarted {
+                range,
+                follower: 4,
+                incarnation,
+                matched: 7,
+            },
+        )
+    }
+
+    #[test]
+    fn a_delayed_match_can_reach_the_readmitting_leader_before_the_new_replica_exists() {
+        let history = [
+            readd_leader(1, 2, 5),
+            removed(4, 2),
+            match_on(1, 2, 9),
+            readmission(1, 2, 5),
+        ];
+        let mut checker = folded(&history);
+        assert_eq!(checker.readd_window().first_delayed(), None);
+        checker.push(&match_on(1, 3, 9));
+        checker.push(&match_on(2, 2, 9));
+        checker.push(&match_on(1, 2, 10));
+        checker.readd_window().verdict().unwrap();
+        let reset = record(
+            1,
+            TraceEvent::RaftProgressReset {
+                range: 2,
+                server: 1,
+                follower: 4,
+                incarnation: 9,
+            },
+        );
+        checker.push(&reset);
+        let first = checker.readd_window().first_delayed().unwrap();
+        assert!(first.reset);
+        assert_eq!((first.term, first.follower, first.incarnation), (5, 4, 9));
+        checker.readd_window().verdict().unwrap();
+        let delayed = match_on(1, 2, 9);
+        checker.push(&delayed);
+        let violation = checker.readd_window().verdict().unwrap_err();
+        assert!(violation.contains("leader 1 in term 5 matched node 4 on collected incarnation 9"));
+        let whole = folded(&[history.as_slice(), &[reset, delayed]].concat());
+        assert_eq!(whole.readd_window().verdict(), Err(violation));
+        assert_eq!(whole.readd_window().first_delayed(), Some(first));
+    }
+
+    #[test]
+    fn election_uses_the_configuration_in_force_and_each_collection_closes_old_admissions() {
+        let config = record(
+            2,
+            TraceEvent::RaftConfig {
+                server: 2,
+                range: 2,
+                index: 8,
+                old: vec![1, 2, 3],
+                new: vec![1, 2, 4],
+                joint: true,
+                learners: vec![],
+            },
+        );
+        let mut checker = folded(&[removed(4, 2), config, readd_leader(2, 2, 6)]);
+        let mut collected_again = removed(4, 2);
+        let TraceEvent::RangeRemoved { incarnation, .. } = &mut collected_again.event else {
+            unreachable!()
+        };
+        *incarnation = 10;
+        checker.push(&collected_again);
+        checker.push(&readmission(2, 2, 5));
+        checker.push(&match_on(2, 2, 9));
+        checker.readd_window().verdict().unwrap();
+        checker.push(&readd_leader(2, 2, 7));
+        checker.push(&match_on(2, 2, 9));
+        assert!(
+            checker
+                .readd_window()
+                .verdict()
+                .unwrap_err()
+                .contains("term 7")
+        );
+        assert!(!checker.readd_window().first_delayed().unwrap().reset);
+    }
+
+    #[test]
+    fn a_recreated_replica_cannot_reuse_any_of_its_collected_incarnations() {
+        let retired = removed(4, 2);
+        let mut born = created(4, 2, b"a", b"z", 5, &[1, 2, 3]);
+        let fresh = folded(&[retired.clone(), born.clone()]);
+        fresh.readd_window().verdict().unwrap();
+        let TraceEvent::RangeCreated { incarnation, .. } = &mut born.event else {
+            unreachable!()
+        };
+        *incarnation = 9;
+        folded(&[removed(4, 3), removed(3, 2), born.clone()])
+            .readd_window()
+            .verdict()
+            .unwrap();
+        let reused = folded(&[retired, born]);
+        assert!(
+            reused
+                .readd_window()
+                .verdict()
+                .unwrap_err()
+                .contains("created with collected incarnation 9")
+        );
+    }
+
+    #[test]
+    fn deriving_the_stream_again_reuses_the_collected_incarnation_after_restart() {
+        use crate::range_variant::{RangeVariant, RangeVariants};
+        use ananke_env::sim::{Sim, SimConfig};
+        let reset = RangeVariants::of(&[RangeVariant::IncarnationFromRangeStream]);
+        let continuing = RangeVariants::of(&[RangeVariant::IncarnationPerRangeStream]);
+        for seed in 0..20 {
+            for variants in [RangeVariants::correct(), continuing, reset] {
+                let mut sim = Sim::new(SimConfig::new(seed));
+                let node = sim.add_node();
+                let first = variants.new_incarnation(&sim.env(node), 2);
+                sim.crash(node);
+                sim.restart(node);
+                let second = variants.new_incarnation(&sim.env(node), 2);
+                let mut retired = removed(1, 2);
+                let TraceEvent::RangeRemoved { incarnation, .. } = &mut retired.event else {
+                    unreachable!()
+                };
+                *incarnation = first;
+                let mut birth = created(1, 2, b"a", b"z", 5, &[1, 2, 3]);
+                let TraceEvent::RangeCreated { incarnation, .. } = &mut birth.event else {
+                    unreachable!()
+                };
+                *incarnation = second;
+                let history = [retired, birth];
+                let whole = folded(&history);
+                let mut incremental = Checker::new(true);
+                for event in &history {
+                    incremental.push(event);
+                }
+                assert_eq!(whole.readd_window().collections(), (1, 1));
+                let verdict = whole.readd_window().verdict();
+                assert_eq!(incremental.readd_window().verdict(), verdict);
+                if variants == reset {
+                    assert_eq!(first, second);
+                    assert!(
+                        verdict
+                            .unwrap_err()
+                            .contains("created with collected incarnation")
+                    );
+                } else {
+                    assert_ne!(first, second);
+                    verdict.unwrap();
+                }
+            }
+        }
     }
 
     #[test]

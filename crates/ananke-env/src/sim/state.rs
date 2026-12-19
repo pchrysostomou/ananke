@@ -183,13 +183,17 @@ impl State {
         if let Some(rng) = self.nodes.get(&node).and_then(|n| n.ranges.get(&range)) {
             return rng.clone();
         }
-        let rng = self.node_stream(node, &format!("r{range}/protocol"));
+        let rng = self.fresh_range_stream(node, range);
         self.nodes
             .get_mut(&node)
             .unwrap_or_else(|| panic!("unknown node {node}"))
             .ranges
             .insert(range, rng.clone());
         rng
+    }
+
+    pub(super) fn fresh_range_stream(&self, node: NodeId, range: u64) -> SimRng {
+        self.node_stream(node, &format!("r{range}/protocol"))
     }
 
     // --- node clocks -----------------------------------------------------------------
