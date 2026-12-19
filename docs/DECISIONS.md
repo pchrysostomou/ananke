@@ -30595,4 +30595,27 @@ has already installed a snapshot remain to be exercised.
 
 ---
 
-_Next entry: D-165. Add one before implementing anything not covered above._
+## D-164 — Check learner catch-up against the replayed log (SHARD.md §8, check 13)
+
+The membership checker reads the same per-replica log and snapshot floor
+as log matching. When a leader adds voters in a joint entry, each incoming
+voter must have completed a round on that range in that leader's term.
+The elapsed ticks must be below the configured election minimum, and the
+learner's log must still cover the round target when the joint entry arrives.
+A plain configuration ends use of the previous rounds. A follower can
+receive the joint entry with no learner rounds of its own. A crash ends
+the leader's term on that node for this observation, including the joint
+configuration restated at recovery.
+
+The check runs as the membership scenario advances and when the completed
+trace is read. Both cluster types completed all 20 grows and shrinks on
+seeds 0 through 19. Their forty trace hashes match D-163 byte for byte.
+The four-node move test also runs the checker over its snapshot-fed
+replacement. The synthetic cases cover a truncated log, a snapshot at
+the target, a round at the timeout, another term, and two incoming voters
+with evidence for only one. The directed move workload will exercise
+`JointBeforeCaughtUp` under a stayer crash.
+
+---
+
+_Next entry: D-166. Add one before implementing anything not covered above._

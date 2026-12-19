@@ -382,6 +382,82 @@ struct Verdicts {
     committed_never_truncated: Verdict,
     state_machine_safety: Verdict,
     commit_majority: Verdict,
+    incoming_voters: Verdict,
+}
+
+/// A successful round is evidence for one leader term until the next plain configuration.
+#[derive(Default)]
+struct IncomingVoters {
+    minimum_ticks: u64,
+    rounds: BTreeMap<(Group, u64), BTreeMap<u64, (Term, Index)>>,
+}
+
+impl IncomingVoters {
+    fn push(
+        &mut self,
+        traced: Traced<'_>,
+        leaders: &BTreeMap<(Group, u64), Term>,
+        logs: &Logs,
+    ) -> Result<(), String> {
+        match traced.event {
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner,
+                to_index,
+                ticks,
+                caught_up: true,
+                ..
+            } if *ticks < self.minimum_ticks => {
+                if let Some(server) = traced.node
+                    && let Some(term) = leaders.get(&(*range, server))
+                {
+                    self.rounds
+                        .entry((*range, server))
+                        .or_default()
+                        .insert(*learner, (*term, *to_index));
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                old,
+                new,
+                joint: true,
+                ..
+            } => {
+                let key = (*range, *server);
+                let Some(term) = leaders.get(&key) else {
+                    return Ok(());
+                };
+                let rounds = self.rounds.get(&key);
+                for learner in new.iter().filter(|v| !old.contains(v)) {
+                    let Some((_, target)) = rounds
+                        .and_then(|r| r.get(learner))
+                        .filter(|(round_term, _)| round_term == term)
+                    else {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} without a completed catch-up round"
+                        ));
+                    };
+                    if logs.at(*range, *learner, *target) == Cell::Absent {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
+                        ));
+                    }
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                joint: false,
+                ..
+            } => {
+                self.rounds.remove(&(*range, *server));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Every check of this module, folded over the events it is given, with the state
@@ -429,6 +505,7 @@ pub struct Checker {
     /// The logs as the trace shows them, replayed once for every check that reads
     /// them rather than once per check.
     logs: Logs,
+    incoming: Option<IncomingVoters>,
     /// Whether the replay has reported a violation, after which no check that
     /// survives it reads the logs again.
     logs_stopped: bool,
@@ -466,6 +543,20 @@ impl Checker {
         }
     }
 
+    /// Also check SHARD.md §8 rule 13, using the minimum election timeout in
+    /// ticks from the servers' configuration. Supply the recording node on
+    /// learner rounds so the checker can identify their leader.
+    #[must_use]
+    pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
+        Self {
+            incoming: Some(IncomingVoters {
+                minimum_ticks,
+                ..IncomingVoters::default()
+            }),
+            ..Self::new(servers)
+        }
+    }
+
     /// The checker [`all`] drives: every check but the commit-majority one, which
     /// needs a cluster size [`all`] is not given.
     fn without_majority() -> Self {
@@ -474,6 +565,7 @@ impl Checker {
             born_with: BTreeMap::new(),
             checks_majority: false,
             logs: Logs::default(),
+            incoming: None,
             logs_stopped: false,
             is_leader: BTreeMap::new(),
             leaders: BTreeMap::new(),
@@ -499,6 +591,12 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        if self.verdicts.incoming_voters.is_none()
+            && let Some(incoming) = &mut self.incoming
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+        {
+            self.verdicts.incoming_voters = Some(why);
+        }
         self.note_group(traced.event);
         if self.verdicts.election_safety.is_none()
             && let Err(why) = self.election_safety(traced.event)
@@ -566,6 +664,7 @@ impl Checker {
             &self.verdicts.committed_never_truncated,
             &self.verdicts.state_machine_safety,
             &self.verdicts.commit_majority,
+            &self.verdicts.incoming_voters,
         ]
         .into_iter()
         .flatten()
@@ -603,6 +702,12 @@ impl Checker {
     /// Follows who leads each group, which three of the checks ask of every commit.
     fn track_leader(&mut self, event: &TraceEvent) {
         match event {
+            // A restart restates its configuration before its recovery record.
+            // A joint entry there was already in force when the old leader crashed.
+            TraceEvent::NodeCrashed { node } => {
+                self.is_leader
+                    .retain(|&(_, server), _| server != u64::from(node.get()));
+            }
             TraceEvent::RaftTerm {
                 server,
                 range,
