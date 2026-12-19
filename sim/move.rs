@@ -462,3 +462,163 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         records: cluster.sim.trace(),
     }
 }
+
+/// Shape (b). The departing replica is the old leader, so it appends the
+/// final configuration locally even though it no longer sends entries to node 3.
+/// Keep it isolated through the next leader's election and first commit.
+///
+/// # Panics
+///
+/// The intended leader did not take office or never appended the final entry.
+#[must_use]
+pub fn isolate_departing_leader(seed: u64, variants: RangeVariants) -> Vec<TraceRecord> {
+    let mut cluster = ready_cluster(seed, variants);
+    assert_eq!(
+        cluster.call(FIRST_RANGE, Command::Transfer { to: SOURCE }),
+        Reply::Outcome(Outcome::Done)
+    );
+    cluster.sim.run_for(Duration::from_secs(1));
+    assert_eq!(leader_of_range(&cluster.sim, FIRST_RANGE), SOURCE);
+    let initial = compact_first_range(&mut cluster, seed);
+    let mut cursor = cluster.sim.trace_len();
+    let _attempt = start_move(&mut cluster, initial, SOURCE, DESTINATION);
+    let deadline = cluster.sim.now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            cluster.sim.now() < deadline,
+            "seed {seed}: no final configuration on node 3"
+        );
+        cluster.sim.run_steps(1);
+        let fresh = cluster.sim.trace_from(cursor);
+        if fresh.iter().any(|r| {
+            matches!(&r.event,
+            TraceEvent::RaftConfig { server: SOURCE, range: FIRST_RANGE, old, joint: false, .. }
+            if old == &[1, 2, 4])
+        }) {
+            break;
+        }
+        cursor += fresh.len();
+    }
+    let source = cluster.nodes[SOURCE as usize - 1].0;
+    cluster.isolate(source);
+    cluster.sim.run_for(Duration::from_secs(1));
+    cluster.sim.trace()
+}
+
+/// Identify the old leader's uncommitted final entry and the new leader's
+/// different entry at that index. The cut and both logs come from trace records.
+///
+/// # Errors
+///
+/// The cut, replacement election or conflicting entries were missing, or the
+/// old leader committed its entry before the other voters replaced it.
+pub fn superseded_configuration(records: &[TraceRecord]) -> Result<(u64, u64), String> {
+    use std::collections::BTreeSet;
+    // The operator stays connected. Sim records this partial partition as six
+    // directed cuts, all at the instant the outgoing leader was isolated.
+    let cut = records
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::LinkBlocked { .. }))
+        .ok_or("no partition of the departing leader")?;
+    let edges: BTreeSet<_> = records[cut..]
+        .iter()
+        .take_while(|r| r.at == records[cut].at)
+        .filter_map(|r| match r.event {
+            TraceEvent::LinkBlocked { from, to } => Some((from.get(), to.get())),
+            _ => None,
+        })
+        .collect();
+    if edges != BTreeSet::from([(1, 3), (3, 1), (2, 3), (3, 2), (4, 3), (3, 4)]) {
+        return Err(format!(
+            "incomplete partition of the departing leader: {edges:?}"
+        ));
+    }
+    let before = &records[..cut];
+    let index = before
+        .iter()
+        .rev()
+        .find_map(|r| match &r.event {
+            TraceEvent::RaftConfig {
+                server: SOURCE,
+                range: FIRST_RANGE,
+                index,
+                joint: false,
+                old,
+                ..
+            } if old == &[1, 2, 4] => Some(*index),
+            _ => None,
+        })
+        .ok_or("no final configuration appended on node 3 before its cut")?;
+    let term = before
+        .iter()
+        .rev()
+        .find_map(|r| match r.event {
+            TraceEvent::RaftAppend {
+                server: SOURCE,
+                range: FIRST_RANGE,
+                index: i,
+                entry_term,
+                ..
+            } if i == index => Some(entry_term),
+            _ => None,
+        })
+        .ok_or("no durable append of the old leader's final entry before its cut")?;
+    let office = before.iter().rev().find_map(|r| match r.event {
+        TraceEvent::RaftTerm {
+            server: SOURCE,
+            range: FIRST_RANGE,
+            term,
+            role,
+            ..
+        } => Some((term, role)),
+        _ => None,
+    });
+    if office != Some((term, "leader")) {
+        return Err(format!(
+            "node 3 appended the final entry while in office {office:?}"
+        ));
+    }
+    if records.iter().any(|r| matches!(r.event,
+        TraceEvent::RaftCommit {server:SOURCE,range:FIRST_RANGE,index:i,..} if i>=index)
+        || matches!(r.event,
+        TraceEvent::RaftAppend {server,range:FIRST_RANGE,index:i,entry_term,..} if server!=SOURCE && i==index && entry_term==term)) {
+        return Err("the old final entry reached another replica or the old leader committed it".into());
+    }
+    let after = &records[cut + 1..];
+    let (election, server, next_term) = after
+        .iter()
+        .enumerate()
+        .find_map(|(i, r)| match r.event {
+            TraceEvent::RaftTerm {
+                server,
+                range: FIRST_RANGE,
+                term: t,
+                role: "leader",
+                ..
+            } if server != SOURCE && t > term => Some((i, server, t)),
+            _ => None,
+        })
+        .ok_or("no replacement leader on the majority side")?;
+    let mut replaced = false;
+    for r in &after[election..] {
+        match r.event {
+            TraceEvent::RaftAppend {
+                server: s,
+                range: FIRST_RANGE,
+                index: i,
+                entry_term,
+                ..
+            } if s == server && i == index && entry_term == next_term => replaced = true,
+            TraceEvent::RaftCommit {
+                server: s,
+                range: FIRST_RANGE,
+                index: i,
+                ..
+            } if s == server && i >= index && replaced => return Ok((server, index)),
+            _ => {}
+        }
+    }
+    Err(format!(
+        "leader {server} did not replace and commit index {index} in term {next_term}"
+    ))
+}

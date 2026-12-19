@@ -676,6 +676,13 @@ fn collection_client(id: ServerId) -> u64 {
 pub enum Local {
     /// A range leader confirmed an exclusion after the local replica went quiet.
     RemovalVerified(RemovalProof),
+    /// A plain configuration excluding the local voter was just written (D-171).
+    UncommittedRemoval {
+        /// The user range the configuration belongs to.
+        range: RangeId,
+        /// Its position in the local log.
+        index: Index,
+    },
     /// The snapshot task finished the collection attempt.
     CollectionFinished {
         /// The range whose core was held.
@@ -740,6 +747,7 @@ pub struct ServerHost<E: Environment> {
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
     quiet: Option<Arc<Mutex<QuietRanges>>>,
+    local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -1418,7 +1426,9 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionRead { ranged, .. } => ranged.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
-            Local::CollectionFinished { range, .. } => *range,
+            Local::CollectionFinished { range, .. } | Local::UncommittedRemoval { range, .. } => {
+                *range
+            }
         }
     }
 
@@ -1623,7 +1633,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
-            Local::RemovalVerified(_) | Local::CollectionFinished { .. } => return None,
+            Local::RemovalVerified(_)
+            | Local::CollectionFinished { .. }
+            | Local::UncommittedRemoval { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -1962,6 +1974,35 @@ impl<E: Environment> Host for ServerHost<E> {
             }
             return CoreWork::Release;
         }
+        if let Local::UncommittedRemoval { range, index } = local {
+            if !self
+                .range_variants
+                .contains(RangeVariant::GcBeforeRemovalCommitted)
+                || core.membership_index() != *index
+                || core.commit() >= *index
+                || core.membership().new_voters.is_some()
+                || core.membership().voters.contains(&self.id)
+            {
+                return CoreWork::Step;
+            }
+            let descriptor = lock(&self.descriptors).get(range).cloned();
+            let incarnation = lock(&self.stores)
+                .get(range)
+                .map(|store| store.incarnation());
+            if let (Some(descriptor), Some(incarnation)) = (descriptor, incarnation)
+                && descriptor.voters.contains(&self.id)
+            {
+                self.jobs.push(ApplyJob {
+                    range: *range,
+                    work: ApplyWork::Collect(crate::collection::Collection::Uncommitted {
+                        descriptor,
+                        incarnation,
+                    }),
+                });
+                return CoreWork::Hold;
+            }
+            return CoreWork::Step;
+        }
         if let Local::RemovalVerified(proof) = local {
             let candidate = &proof.candidate;
             let range = candidate.descriptor.range;
@@ -1978,7 +2019,9 @@ impl<E: Environment> Host for ServerHost<E> {
             {
                 self.jobs.push(ApplyJob {
                     range,
-                    work: ApplyWork::Collect(proof.clone()),
+                    work: ApplyWork::Collect(crate::collection::Collection::Verified(
+                        proof.clone(),
+                    )),
                 });
                 return CoreWork::Hold;
             }
@@ -2131,8 +2174,25 @@ impl<E: Environment> Host for ServerHost<E> {
         let replica = self.replica(range);
         let jobs = self.jobs.clone();
         let apply_before_commit = self.variants.contains(Variant::ApplyBeforeCommit);
+        let removal = if self
+            .range_variants
+            .contains(RangeVariant::GcBeforeRemovalCommitted)
+            && range.get() >= FIRST_USER_RANGE
+        {
+            persist.config.as_ref().and_then(|(index, config)| {
+                (config.new_voters.is_none()
+                    && !config.voters.contains(&self.id)
+                    && persist.append.iter().any(|e| e.index == *index))
+                .then(|| (self.local.clone(), *index))
+            })
+        } else {
+            None
+        };
         Box::pin(async move {
             store.persist(&persist).await?;
+            if let Some((local, index)) = removal {
+                local.push(Local::UncommittedRemoval { range, index });
+            }
             if let Some(from) = persist.truncate_from
                 && let Some(replica) = replica
             {
@@ -4467,6 +4527,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         addrs: addrs.clone(),
         peer_lookup: Some(peer_lookup.clone()),
         quiet: Some(quiet.clone()),
+        local: local.clone(),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -5849,6 +5910,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -6338,6 +6400,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),

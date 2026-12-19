@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, uncommitted exclusion (D-171).** In all 1,000 moves, a new leader replaced the outgoing leader’s uncommitted final entry. Check 14 caught collection on append on every seed.
+
 **2026-12-19, Stage D, placeholder acknowledgements (D-170).** Check 3 caught 1,000 false matches in 1,000 seeded moves. Each was traced to an acknowledgement covering the rejected index while node 4 still had no X replica.
 
 **2026-12-19, Stage D, early joint entry (D-169).** Check 13 caught every

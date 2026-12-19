@@ -92,6 +92,30 @@ pub struct RemovalProof {
     pub(crate) excluded_at: u64,
 }
 
+/// The snapshot task deletes the same local replica in both arms. Only the
+/// fault-injection arm takes a local log entry as authority for the deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Collection {
+    /// Q27's higher-generation descriptor read from the range leader.
+    Verified(RemovalProof),
+    /// D-171's variant acts on an uncommitted configuration in the local log.
+    Uncommitted {
+        /// The replica's applied descriptor at the time its core was held.
+        descriptor: RangeDescriptor,
+        /// The store incarnation that observed the append.
+        incarnation: u64,
+    },
+}
+
+impl Collection {
+    pub(crate) fn descriptor(&self) -> &RangeDescriptor {
+        match self {
+            Self::Verified(proof) => &proof.candidate.descriptor,
+            Self::Uncommitted { descriptor, .. } => descriptor,
+        }
+    }
+}
+
 /// A configured placement describes bootstrap only. After the first removal attempt
 /// the local descriptor decides whether the replica exists, just as for a split's
 /// right half. The hint lives beside the engine generations so a whole-store refusal

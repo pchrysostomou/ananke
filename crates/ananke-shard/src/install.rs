@@ -85,7 +85,7 @@ pub enum SnapJob {
     /// Sweep checkpoint versions left behind by a crash after a durable retirement.
     SweepRetired(RangeId),
     /// Delete this incarnation after its Raft core is held and earlier applies finish.
-    Collect(crate::collection::RemovalProof),
+    Collect(crate::collection::Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -1029,9 +1029,9 @@ impl<E: Environment> Task<E> {
                     self.sweep_versions(range, &BTreeSet::new()).await;
                 }
             }
-            SnapJob::Collect(proof) => {
-                let range = proof.candidate.descriptor.range;
-                let result = self.collect(proof).await;
+            SnapJob::Collect(order) => {
+                let range = order.descriptor().range;
+                let result = self.collect(order).await;
                 self.local
                     .push(crate::server::Local::CollectionFinished { range, result });
             }
@@ -1064,37 +1064,43 @@ impl<E: Environment> Task<E> {
 
     /// The apply queue drained before this job and the Raft core remains held.
     /// Serialize the switch with split applies and with this task's installs.
-    async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
-        let candidate = &proof.candidate;
-        let descriptor = &candidate.descriptor;
+    async fn collect(&mut self, order: crate::collection::Collection) -> io::Result<bool> {
+        use crate::collection::Collection;
+        let descriptor = order.descriptor();
         let range = descriptor.range;
         let Some(_hold) = self.switching.try_enter(range) else {
             return Ok(false);
         };
-        if self.id != candidate.node
-            || proof.excluded_at <= descriptor.generation
-            || !self
-                .quiet
-                .as_ref()
-                .is_some_and(|q| lock(q).still_quiet(candidate))
-            || !self.can_delete_span(descriptor)
-        {
-            return Ok(false);
-        }
+        let incarnation = match &order {
+            Collection::Verified(proof) => proof.candidate.incarnation,
+            Collection::Uncommitted { incarnation, .. } => *incarnation,
+        };
+        let may_delete = || {
+            let authorized = match &order {
+                Collection::Verified(proof) => {
+                    self.id == proof.candidate.node
+                        && proof.excluded_at > descriptor.generation
+                        && self
+                            .quiet
+                            .as_ref()
+                            .is_some_and(|q| lock(q).still_quiet(&proof.candidate))
+                }
+                Collection::Uncommitted { .. } => self
+                    .range_variants
+                    .contains(RangeVariant::GcBeforeRemovalCommitted),
+            };
+            authorized && self.can_delete_span(descriptor)
+        };
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
             return Ok(false);
         };
-        if store.incarnation() != candidate.incarnation {
+        if store.incarnation() != incarnation || !may_delete() {
             return Ok(false);
         }
         if crate::collection::mark_dynamic(&self.env, &self.base_dir, range)
             .await
             .is_err()
-            || !self
-                .quiet
-                .as_ref()
-                .is_some_and(|q| lock(q).still_quiet(candidate))
-            || !self.can_delete_span(descriptor)
+            || !may_delete()
         {
             return Ok(false);
         }
@@ -1137,7 +1143,7 @@ impl<E: Environment> Task<E> {
         self.env.trace(TraceEvent::RangeRemoved {
             range: range.get(),
             generation: descriptor.generation,
-            incarnation: candidate.incarnation,
+            incarnation,
             cause: ananke_env::RangeRemovedCause::Collected,
         });
         let staged: Vec<_> = self

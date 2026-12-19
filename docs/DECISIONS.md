@@ -30818,6 +30818,30 @@ X append to node 4 during the hold. A placeholder can acknowledge its
 first probe before a snapshot starts. The test reports the transport
 seeds and requires a catch at the measured rate tier.
 
+## D-171 — Keep a departing replica across an uncommitted exclusion (SHARD.md §7, check 14)
+
+Move compacted X from node 3 to node 4 with node 3 as its leader.
+At the first durable plain configuration excluding itself, isolate node 3
+from the three other servers. The trace must show all six directed cuts,
+the old leader's append and its term. No other node may append that entry
+and node 3 may never commit it. The majority side must elect a leader
+that appends and commits a different entry at the same index in its new
+term. The operator stays connected.
+
+The variant sends the local collector the position of an exclusion when
+the corresponding append becomes durable. Before the delete, the core
+checks that the same configuration is still in force and uncommitted.
+The target descriptor, incarnation and span checks and the synced
+physical deletion are the same as for normal collection. Only the
+variant treats the local append as authority. Ordinary collection
+requires the range leader's higher-generation applied descriptor.
+
+Both arms replaced the uncommitted entry on all 1,000 seeds. The regular
+system retained node 3's replica throughout the partition. Every variant
+run deleted it without committed evidence, which check 14 identified at
+the deletion. Compare whole and incremental folds at eight prefixes on
+the first hundred seeds, including checks 21 and 22.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._
