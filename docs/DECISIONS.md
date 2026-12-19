@@ -30497,4 +30497,31 @@ use the drain state to move replicas off the node.
 
 ---
 
-_Next entry: D-161. Add one before implementing anything not covered above._
+## D-160 — A committed membership change advances the range descriptor
+
+Q6 and SHARD.md §7 step 4 place the descriptor change at the apply of
+the plain configuration following the joint entry. Each user-range replica
+writes its new voter set, the next generation and the applied index in one
+synced batch. The previous configuration is the one at the applied index,
+including its state after restart or snapshot install. The joint entry alone
+leaves the descriptor intact. A leader sends the resulting descriptor to
+the meta range using the same acknowledged resend path used by a split.
+
+The five-node scenario made two changes on the same range. The old meta
+record remained at generation 1 after the second change. The updated
+record has generation 3 and the final voters, including the node that
+received its snapshot at the registered IPv6 address. Check 18 compares
+the committed configuration's term and payload hash with its append and
+requires the expected descriptor on the first apply. The test removes
+the descriptor event at that apply to exercise the check.
+
+On membership seeds 0 to 19 the new descriptor and its meta update
+changed all 20 range-node trace-body hashes. The added records and Raft
+traffic change the subsequent schedule. Node acceptances rose from 258
+to 264. All 20 grows and shrinks still completed. The one-group server
+kept all 20 hashes and its 64 acceptances. With Q23 in place neither
+server accepted a change before its leader's first apply in that term.
+
+---
+
+_Next entry: D-162. Add one before implementing anything not covered above._

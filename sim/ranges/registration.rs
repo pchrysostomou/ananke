@@ -225,4 +225,21 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     assert!(cluster.sim.trace().iter().any(|r| matches!(&r.event,
         TraceEvent::RaftConfig { server: 5, range: FIRST_RANGE, old, joint: false, .. } if old.contains(&4) && old.contains(&5))),
         "the second learner received the final plain configuration");
+
+    let Reply::Outcome(Outcome::Value(Some(found))) = cluster.call(
+        META_RANGE,
+        Command::Lookup {
+            key: Bytes::from_static(b"k0"),
+        },
+    ) else {
+        panic!("meta did not return the moved descriptor")
+    };
+    let descriptor = ananke_shard::descriptor::RangeDescriptor::decode(found).unwrap();
+    assert_eq!(
+        descriptor.generation,
+        FIRST_GENERATION + 2,
+        "one generation for each completed change"
+    );
+    let voters: BTreeSet<_> = descriptor.voters.iter().map(|server| server.0).collect();
+    assert_eq!(voters, BTreeSet::from([leader, 4, 5]));
 }

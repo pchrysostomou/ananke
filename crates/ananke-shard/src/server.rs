@@ -657,6 +657,13 @@ pub enum Local {
         /// The index.
         index: Index,
     },
+    /// The final plain configuration is durable with the updated descriptor.
+    ConfigurationApplied {
+        /// The user range that changed voters.
+        range: RangeId,
+        /// The index of the final configuration.
+        index: Index,
+    },
     /// The `snapshot` task has something for a range's core, or for the `raft` task
     /// itself (the two halves of a live install).
     // PROPOSED(D-083): the `snapshot` task answers the cores the way the `apply` task
@@ -837,6 +844,10 @@ impl<E: Environment> ServerHost<E> {
             }
             led.insert(range, term);
         }
+        self.send_descriptor(range);
+    }
+
+    fn send_descriptor(&self, range: RangeId) {
         if let Some(descriptor) = lock(&self.descriptors).get(&range).cloned() {
             self.meta.push(MetaJob::Send { range, descriptor });
         }
@@ -1291,6 +1302,7 @@ impl<E: Environment> Host for ServerHost<E> {
         match local {
             Local::Request { range, .. }
             | Local::Applied { range, .. }
+            | Local::ConfigurationApplied { range, .. }
             | Local::RangeAdded { range, .. } => *range,
             Local::Snapshot(answer) => answer.range(),
         }
@@ -1454,6 +1466,12 @@ impl<E: Environment> Host for ServerHost<E> {
     fn local_input(&self, local: Self::Local, core: &Raft) -> Option<Input> {
         let (range, from, request) = match local {
             Local::Applied { index, .. } => return Some(Input::Applied(index)),
+            Local::ConfigurationApplied { range, index } => {
+                if core.role() == Role::Leader {
+                    self.send_descriptor(range);
+                }
+                return Some(Input::Applied(index));
+            }
             Local::RangeAdded { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -2231,6 +2249,46 @@ impl<E: Environment> ServerApplier<E> {
             .map(|descriptor| descriptor.start.clone()..descriptor.end.clone())
     }
 
+    /// Q6 changes the descriptor at the final plain configuration's apply.
+    /// The caller holds the range against a snapshot switch through the update
+    /// of the applied configuration.
+    async fn apply_configuration(
+        &self,
+        range: RangeId,
+        index: Index,
+        configuration: &Configuration,
+        store: &RaftStore<E>,
+    ) -> io::Result<bool> {
+        let was_joint = lock(&self.applied)
+            .get(&range)
+            .is_some_and(|applied| applied.config.new_voters.is_some());
+        if !was_joint || configuration.new_voters.is_some() {
+            store.apply(index, WriteBatch::new()).await?;
+            return Ok(false);
+        }
+        let key = store.prefix().descriptor_key();
+        let mut descriptor = match store.engine().get(&key).await? {
+            Some(bytes) => RangeDescriptor::decode(bytes)?,
+            // A re-seeded configured range can replay its log from index zero.
+            None => self.configured.get(&range).cloned().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "membership change without a range descriptor",
+                )
+            })?,
+        };
+        descriptor.generation = descriptor.generation.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "range generation exhausted")
+        })?;
+        descriptor.voters.clone_from(&configuration.voters);
+        let mut writes = WriteBatch::new();
+        writes.put(key, descriptor.encode());
+        store.apply(index, writes).await?;
+        state_descriptor(&self.env, &descriptor, index);
+        lock(&self.descriptors).insert(range, descriptor);
+        Ok(true)
+    }
+
     /// The split's apply on this replica of `range`, at `index`, cutting at `key` with
     /// `right` the right half's id (SHARD.md §5; D-100). Every replica
     /// re-checks here what the leader checked, against state every replica shares:
@@ -2961,7 +3019,38 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     }
                     _ => None,
                 };
-                let outcome = if let Some((node, address, draining)) = registration {
+                let config = match &entry.payload {
+                    Payload::Config(config) if range.get() >= FIRST_USER_RANGE => Some(config),
+                    _ => None,
+                };
+                let _configuration_hold = if config.is_some() {
+                    let hold = self.switching.enter(&self.env, range).await;
+                    if store.applied() >= entry.index {
+                        continue;
+                    }
+                    Some(hold)
+                } else {
+                    None
+                };
+                let mut descriptor_changed = false;
+                let outcome = if let Some(config) = config {
+                    match self
+                        .apply_configuration(range, entry.index, config, &store)
+                        .await
+                    {
+                        Ok(changed) => {
+                            descriptor_changed = changed;
+                            Outcome::Done
+                        }
+                        Err(error) => {
+                            self.env.trace(TraceEvent::RaftServerFailed {
+                                server: self.id.0,
+                                reason: error.to_string(),
+                            });
+                            return;
+                        }
+                    }
+                } else if let Some((node, address, draining)) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
                     let _hold = self.switching.enter(&self.env, range).await;
@@ -3189,9 +3278,16 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     };
                     let _ = self.sock.send(waiting.from, response.encode()).await;
                 }
-                self.local.push(Local::Applied {
-                    range,
-                    index: entry.index,
+                self.local.push(if descriptor_changed {
+                    Local::ConfigurationApplied {
+                        range,
+                        index: entry.index,
+                    }
+                } else {
+                    Local::Applied {
+                        range,
+                        index: entry.index,
+                    }
                 });
             }
         })

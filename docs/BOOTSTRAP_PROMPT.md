@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, Q6 (D-160).** A user range's final configuration
+advances its stored descriptor and sends its new voters and generation to
+meta. The five-node test checks the record after two moves. Check 18
+checks the transition against the committed configuration.
+
 **2026-12-19, Stage D, Q8 (D-159).** Range 0 accepts node registrations and
 drain requests. The Raft and snapshot senders resolve a newly added peer
 through its root record. The registration tests cover a full bootstrap
