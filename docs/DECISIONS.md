@@ -30548,4 +30548,22 @@ Returning the leader hint for this command lets the operator retry.
 
 ---
 
-_Next entry: D-162. Add one before implementing anything not covered above._
+## D-162 — Evidence for removal and durable deletion (SHARD.md §8, checks 14 and 21)
+
+Check 14 records the voters on each actual `RangeDescriptor`, including
+one first observed at restart. Collecting a replica at generation g
+requires an earlier descriptor for that range above g which excludes the
+node. A creation, a descriptor of another range, and evidence first
+traced after deletion all fail that test. A removal by merge must follow
+the merge of that right range in consecutive records from the same node.
+
+Check 21 remembers each removed (node, range) across a crash. A recovery
+or a restated descriptor there is a violation until another creation of
+that replica. A creation at a different node or range leaves the
+obligation in place. The hand-built traces exercise both outcomes of
+each fold and all 231 shard crate tests pass. The move scenarios will
+supply their end-to-end traces and the faulty implementations.
+
+---
+
+_Next entry: D-164. Add one before implementing anything not covered above._

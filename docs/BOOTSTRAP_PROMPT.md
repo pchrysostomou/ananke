@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, collection checks (D-162).** Check 14 requires a
+higher-generation descriptor excluding a collected node, or the preceding
+merge for a merged replica. Check 21 checks for a deleted replica returning
+after restart. Both are included in the incremental and whole-trace verdicts.
+
 **2026-12-19, Stage D, Q31 (D-161).** The operator can read a moved range's
 applied descriptor from its leader after the bootstrap nodes go down. The
 five-node registration scenario checks the final voters, generation and

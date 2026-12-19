@@ -1,4 +1,4 @@
-//! SHARD.md §8's checks 7, 8, 9, 10, 16, 17, 18, 19 and 20 as folds over the trace, in
+//! SHARD.md §8's checks 7 to 10, 14 and 16 to 22 as folds over the trace, in
 //! the range layer where Q40 puts checks 7 to 22: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
@@ -68,13 +68,16 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
+//! **Checks 14 and 21** require evidence for each collection or removal by merge.
+//! Recovery and restatement can only report a removed replica after a new creation.
+//!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
 //!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, check 22, and check 19, which comes
+//! check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -92,7 +95,7 @@
 // PROPOSED(D-140): check 19.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
@@ -140,6 +143,9 @@ pub struct Descriptors {
     /// generation takes (SHARD.md §8, check 7).
     // D-098
     by_generation: BTreeMap<(u64, u64), Held>,
+    /// Voters actually stated by a descriptor record, including one first seen on
+    /// recovery. A creation alone is not evidence that a later removal committed.
+    stated_voters: BTreeMap<(u64, u64), Vec<u64>>,
     /// Each replica's applied index as its node last traced it, by (node, range):
     /// a `RaftApply`'s index, a `RaftRecovered`'s `applied`, a creation's floor. A
     /// `RangeDescriptor` at or below it states a value the replica holds at an index
@@ -365,6 +371,9 @@ impl Descriptors {
                     voters: voters.clone(),
                     state: *state,
                 };
+                self.stated_voters
+                    .entry((*range, *generation))
+                    .or_insert_with(|| voters.clone());
                 // A statement — the restatement at a node's start, or an install onto
                 // an initialised replica — follows the `RaftRecovered` that states the
                 // applied index it is read at; an apply's change comes before the
@@ -2751,8 +2760,99 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 16, 17, 19,
-/// 20 and 22, check 18's two clauses and check 8's four, each with a verdict of its own
+/// SHARD.md §8, checks 14 and 21. A removal stays in force across crashes until
+/// the trace records a fresh creation of that range on that node.
+#[derive(Clone, Debug, Default)]
+struct Removals {
+    removed: BTreeSet<(u64, u64)>,
+    merged_right: BTreeMap<u64, u64>,
+    proof_error: Option<String>,
+    durable_error: Option<String>,
+}
+
+impl Removals {
+    fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
+        use ananke_env::RangeRemovedCause;
+        let node = record.node.map(|node| u64::from(node.get()));
+        // In the merge path the two records are consecutive on this node.
+        let preceding_merge = if self.merged_right.is_empty() {
+            None
+        } else {
+            node.and_then(|id| self.merged_right.remove(&id))
+        };
+        match &record.event {
+            TraceEvent::RangeMerged { right, .. } => {
+                if let Some(node) = node {
+                    self.merged_right.insert(node, *right);
+                }
+            }
+            TraceEvent::RangeRemoved {
+                range,
+                generation,
+                cause,
+                ..
+            } => {
+                let Some(node) = node else {
+                    self.proof_error.get_or_insert_with(|| {
+                        format!("removal proof: range {range} removed without a node")
+                    });
+                    return;
+                };
+                self.removed.insert((node, *range));
+                if self.proof_error.is_some() {
+                    return;
+                }
+                let proven = match cause {
+                    RangeRemovedCause::Collected => descriptors
+                        .stated_voters
+                        .range((
+                            Excluded((*range, *generation)),
+                            Included((*range, u64::MAX)),
+                        ))
+                        .any(|(_, voters)| !voters.contains(&node)),
+                    RangeRemovedCause::Merged => preceding_merge == Some(*range),
+                    _ => false,
+                };
+                if !proven {
+                    self.proof_error = Some(format!(
+                        "removal proof: node {node} removed range {range} at generation {generation} as {} without its preceding evidence",
+                        cause.as_str()
+                    ));
+                }
+            }
+            TraceEvent::RangeCreated { range, .. } => {
+                if let Some(node) = node {
+                    self.removed.remove(&(node, *range));
+                }
+            }
+            TraceEvent::RaftRecovered { server, range, .. } => self.check_absent(*server, *range),
+            TraceEvent::RangeDescriptor { range, applied, .. } => {
+                if let Some(node) = node
+                    && self.removed.contains(&(node, *range))
+                    && !descriptors.restated.contains(&node)
+                    && descriptors
+                        .applied
+                        .get(&(node, *range))
+                        .is_some_and(|known| applied <= known)
+                {
+                    self.check_absent(node, *range);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_absent(&mut self, node: u64, range: u64) {
+        if self.durable_error.is_none() && self.removed.contains(&(node, range)) {
+            self.durable_error = Some(format!(
+                "removal durability: node {node} recovered or restated range {range} after removal without a new creation"
+            ));
+        }
+    }
+}
+
+/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14, 16, 17,
+/// 19, 20, 21 and 22, check 18's two clauses and check 8's four, each with a verdict of its own
 /// in [`Checker`].
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2800,14 +2900,18 @@ pub enum Fold {
     Tiling,
     /// Check 22, the leader applied an entry from its term before accepting a change.
     ChangeAfterFirstApply,
+    /// Check 14, committed exclusion or the preceding merge.
+    RemovalProof,
+    /// Check 21, a removed replica stays absent until a new creation.
+    RemovalDurability,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses, check 22 and check 19 — and then check
+    /// check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, then check 19 — and then check
     /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2820,6 +2924,8 @@ impl Fold {
         Self::InstallSpan,
         Self::CreatedTwice,
         Self::ChangeAfterFirstApply,
+        Self::RemovalProof,
+        Self::RemovalDurability,
         Self::Tiling,
         Self::RightHalf,
     ];
@@ -2829,7 +2935,7 @@ impl Fold {
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
     /// (D-116) — and check 8's right half's clause not at all (D-107,
-    /// D-128). Check 22's first-entry clause follows check 8. Check 19 comes after all of them: it is the cluster-wide property the
+    /// D-128). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
     /// others leave implicit, so where it trips beside one of them — check 8's overlap
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where no other
@@ -2837,7 +2943,7 @@ impl Fold {
     // D-107
     // D-116: the created-twice clause, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 13] = [
+    pub const VERDICT: [Self; 15] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -2850,6 +2956,8 @@ impl Fold {
         Self::InstallSpan,
         Self::CreatedTwice,
         Self::ChangeAfterFirstApply,
+        Self::RemovalProof,
+        Self::RemovalDurability,
         Self::Tiling,
     ];
 
@@ -2867,6 +2975,8 @@ impl Fold {
             Self::Tiling => 19,
             Self::PlaceholderGrants => 20,
             Self::ChangeAfterFirstApply => 22,
+            Self::RemovalProof => 14,
+            Self::RemovalDurability => 21,
         }
     }
 
@@ -2888,6 +2998,8 @@ impl Fold {
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
+            Self::RemovalProof => "removal proof:",
+            Self::RemovalDurability => "removal durability:",
         }
     }
 }
@@ -2911,7 +3023,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7, 8, 9, 10, 16, 17, 19, 20 and 22, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14, 16, 17 and 19 to 22, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -2935,6 +3047,7 @@ pub struct Checker {
     // PROPOSED(D-140)
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
+    removals: Removals,
 }
 
 impl Checker {
@@ -2963,6 +3076,7 @@ impl Checker {
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
+        self.removals.push(record, &self.descriptors);
     }
 
     /// Folds records in order.
@@ -3015,19 +3129,21 @@ impl Checker {
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
+            Fold::RemovalProof => self.removals.proof_error.clone().map_or(Ok(()), Err),
+            Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 14] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 16] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install clause and its created-twice clause, so that
-    /// earlier violations keep their order, followed by check 22 and check 19 last, for the
+    /// earlier violations keep their order, followed by checks 22, 14 and 21, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -5659,12 +5775,12 @@ mod tests {
         }
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 19],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 19, 8],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19, 8],
             "every fold, the verdict's first and check 8's right half's clause last"
         );
         assert_eq!(
@@ -5961,6 +6077,97 @@ mod tests {
                 cause: ananke_env::RangeRemovedCause::Collected,
             },
         )
+    }
+
+    #[test]
+    fn collection_requires_a_prior_higher_generation_excluding_the_removed_node() {
+        let gone = removed(4, 6);
+        let excluded = stated(1, 6, 12, b"a", b"z", 5);
+        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
+        assert!(proof(&[excluded.clone(), gone.clone()]).is_ok());
+        assert!(proof(&[gone.clone(), excluded]).is_err());
+        for premature in [
+            stated(1, 6, 12, b"a", b"z", 4),
+            stated(1, 7, 12, b"a", b"z", 5),
+            created(1, 6, b"a", b"z", 5, &[1, 2, 3]),
+        ] {
+            assert!(proof(&[premature, gone.clone()]).is_err());
+        }
+        let included = stated(2, 6, 12, b"a", b"z", 5);
+        assert!(proof(&[included, removed(3, 6)]).is_err());
+    }
+
+    #[test]
+    fn removal_by_merge_follows_the_merge_of_that_right_range_on_that_node() {
+        let merged = record(
+            1,
+            TraceEvent::RangeMerged {
+                range: 2,
+                right: 6,
+                begun: 7,
+                index: 10,
+                right_index: 8,
+                right_generation: 4,
+                right_applied: 8,
+            },
+        );
+        let gone = record(
+            1,
+            TraceEvent::RangeRemoved {
+                range: 6,
+                generation: 4,
+                incarnation: 9,
+                cause: ananke_env::RangeRemovedCause::Merged,
+            },
+        );
+        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
+        assert!(proof(&[merged.clone(), restated(2, &[2]), gone.clone()]).is_ok());
+        assert!(proof(&[merged.clone(), restated(1, &[2]), gone.clone()]).is_err());
+        let mut wrong_range = merged;
+        if let TraceEvent::RangeMerged { right, .. } = &mut wrong_range.event {
+            *right = 7;
+        }
+        assert!(proof(&[wrong_range, gone]).is_err());
+    }
+
+    #[test]
+    fn a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation() {
+        let gone = removed(4, 6);
+        let restarted = recovered(4, 6, 12);
+        let durable = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalDurability);
+        let restart = [gone.clone(), crashed(4), restarted.clone()];
+        assert!(durable(&restart).is_err());
+        // A pre-crash applied index lets check 7 identify the first descriptor
+        // on restart as a restatement even when the recovery record is omitted.
+        assert!(
+            durable(&[
+                recovered(4, 6, 12),
+                gone.clone(),
+                crashed(4),
+                stated(4, 6, 12, b"a", b"z", 4),
+            ])
+            .is_err()
+        );
+        assert!(durable(&[gone.clone(), recovered(3, 6, 12), recovered(4, 7, 12)]).is_ok());
+        for (node, range) in [(3, 6), (4, 7)] {
+            assert!(
+                durable(&[
+                    gone.clone(),
+                    created(node, range, b"a", b"z", 5, &[1, 2, 3]),
+                    restarted.clone()
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            durable(&[
+                gone,
+                crashed(4),
+                created(4, 6, b"a", b"z", 5, &[1, 2, 4]),
+                restarted
+            ])
+            .is_ok()
+        );
     }
 
     /// Check 20 over `records`, the fold alone.
