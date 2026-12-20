@@ -220,6 +220,13 @@ fn seen_of(seed: u64) -> Seen {
     // system beside the sweep's own checks.
     let verdict = report
         .check()
+        .and_then(|()| {
+            report
+                .driver
+                .catchup_crashes
+                .iter()
+                .try_for_each(|crash| crash.verify(report.records()))
+        })
         .and_then(|()| report.checked.right_half_held());
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
@@ -425,6 +432,14 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let moved: u64 = seen.iter().map(|s| s.driver.moves_done).sum();
     let abandoned: u64 = seen.iter().map(|s| s.driver.moves_abandoned).sum();
     println!("shard: {begun} replica moves begun, {moved} confirmed, {abandoned} abandoned");
+    let crashes: usize = seen.iter().map(|s| s.driver.catchup_crashes.len()).sum();
+    println!("shard: {crashes} leaders crashed during an incoming learner's catch-up");
+    if count >= 100 {
+        assert!(
+            crashes > 0,
+            "no move lost its leader during catch-up on {count} seeds"
+        );
+    }
     if count >= 100 {
         assert!(
             moved > 0,
@@ -4557,4 +4572,160 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+/// Read the operator's delivered DescribeRange replies on both sides of the
+/// donor crash. The new leader must confirm the same old descriptor while the
+/// original attempt is still open.
+fn replacement_leader_confirmed_old_voters(
+    report: &shard::Report,
+    crash: &shard::CatchupCrash,
+    through: Instant,
+) -> bool {
+    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::client::Reply;
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::descriptor::RangeDescriptor;
+
+    let operator = raft::admin_addr(240);
+    let mut offices = BTreeMap::new();
+    let mut asks = BTreeSet::new();
+    let mut replies = BTreeMap::new();
+    let mut old = None;
+    for r in report.records().iter().take_while(|r| r.at <= through) {
+        match &r.event {
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } if *range == crash.range => {
+                offices.insert(*server, (*term, *role));
+            }
+            TraceEvent::MessageSent {
+                from, to, payload, ..
+            } if *from == operator => {
+                if let Ok(req) = RangedRequest::decode(payload.clone())
+                    && req.range.get() == crash.range
+                    && req.request.command == Command::DescribeRange
+                {
+                    asks.insert((*to, req.request.client, req.request.seq));
+                }
+            }
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            } if *to == operator => {
+                if let Some(server) = raft::server_of(*from)
+                    && let Some(&(term, "leader")) = offices.get(&server)
+                    && let Ok(ans) = RangedResponse::decode(payload.clone())
+                    && ans.range.get() == crash.range
+                    && asks.contains(&(*from, ans.response.client, ans.response.seq))
+                    && let Reply::Outcome(Outcome::Value(Some(bytes))) = ans.response.reply
+                    && let Ok(d) = RangeDescriptor::decode(bytes)
+                    && d.range.get() == crash.range
+                    && d.voters.iter().any(|id| id.0 == crash.from)
+                    && d.voters.iter().all(|id| id.0 != crash.to)
+                {
+                    replies.insert(*id, (server, term, d));
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some((server, term, d)) = replies.remove(id) {
+                    if r.at < crash.at && (server, term) == (crash.leader, crash.term) {
+                        old = Some(d);
+                    } else if r.at > crash.at
+                        && server != crash.leader
+                        && term > crash.term
+                        && old.as_ref() == Some(&d)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn a_move_left_waiting_after_its_learner_loses_the_leader_trips_the_move_bound() {
+    use ananke_env::RebalancePhase::{Abandoned, Done};
+    let variant = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let bound = shard::move_observation_bound();
+    // Both runs lose the same leader before joint consensus. The correct
+    // operator releases its attempt and retries the learner it already admitted.
+    for variants in [RangeVariants::correct(), variant] {
+        let report = shard::run_of(4, Variants::default(), NodeVariants::correct(), variants);
+        let [crash] = report.driver.catchup_crashes.as_slice() else {
+            panic!("seed 4 must crash the donor");
+        };
+        crash.verify(report.records()).unwrap();
+        let pair = (crash.range, crash.from, crash.to);
+        let windows: Vec<_> = report
+            .move_windows()
+            .unwrap()
+            .into_iter()
+            .filter(|w| (w.range, w.from, w.to) == pair)
+            .collect();
+        let first = windows.first().expect("a begun replacement");
+        let through = first.terminal.map_or(report.checked.ended, |(_, at)| at);
+        assert!(first.began < crash.at && crash.at < through);
+        assert!(replacement_leader_confirmed_old_voters(
+            &report, crash, through
+        ));
+        if variants == variant {
+            assert_eq!(report.overdue_moves(bound).unwrap(), vec![*first]);
+            assert_eq!(first.terminal, None);
+            assert!(report.check().unwrap_err().contains("move bound:"));
+        } else {
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|w| w.terminal.map(|(p, _)| p))
+                    .collect::<Vec<_>>(),
+                [Some(Abandoned), Some(Done)]
+            );
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
+    let count = (seeds() / 10).max(seeds().min(100));
+    let cases = sweep(count, |seed| {
+        let report = shard::run_of(seed, Variants::default(), NodeVariants::correct(), variant);
+        let overdue = report.overdue_moves(bound).unwrap();
+        for crash in &report.driver.catchup_crashes {
+            crash.verify(report.records()).unwrap();
+        }
+        let stranded = report.driver.catchup_crashes.iter().any(|crash| {
+            overdue.iter().any(|w| {
+                (w.range, w.from, w.to) == (crash.range, crash.from, crash.to)
+                    && w.began <= crash.at
+                    && w.terminal.is_none()
+            })
+        });
+        (
+            seed,
+            !overdue.is_empty(),
+            !report.driver.catchup_crashes.is_empty(),
+            stranded,
+        )
+    });
+    let caught = cases.iter().filter(|x| x.1).count();
+    let crashed = cases.iter().filter(|x| x.2).count();
+    let stranded: Vec<_> = cases.iter().filter(|x| x.3).map(|x| x.0).collect();
+    println!(
+        "shard: MoveNeverRetried over {count} seeds: {caught} missed the move bound, {crashed} donor crashes, {} unfinished crashed attempts, first {:?}",
+        stranded.len(),
+        stranded.first()
+    );
+    if seeds() >= 1000 {
+        assert!(
+            !stranded.is_empty(),
+            "the move bound missed every abandoned learner round"
+        );
+    }
 }

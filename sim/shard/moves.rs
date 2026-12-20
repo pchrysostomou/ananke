@@ -20,14 +20,260 @@ pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
     schedule.actions.sort_by_key(|action| action.at);
 }
 
+/// The leader actually crashed in an incoming learner's round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatchupCrash {
+    /// The crash time on the simulator clock.
+    pub at: Instant,
+    /// The group being replaced.
+    pub range: u64,
+    /// The outgoing voter.
+    pub from: u64,
+    /// The incoming learner.
+    pub to: u64,
+    /// The leader that accepted this change.
+    pub leader: u64,
+    /// The term in which the leader accepted it.
+    pub term: u64,
+}
+
+impl CatchupCrash {
+    /// Verify the actual crash, the leader's accepted change and the incoming
+    /// learner's creation before that leader completed its catch-up round.
+    ///
+    /// # Errors
+    ///
+    /// The trace lacks the move, accepted change or learner, or the leader
+    /// had already lost office or entered the joint configuration.
+    pub fn verify(&self, records: &[TraceRecord]) -> Result<(), String> {
+        let on_node = |r: &TraceRecord, node| r.node.is_some_and(|id| u64::from(id.get()) == node);
+        let crash = records
+            .iter()
+            .position(|r| match r.event {
+                TraceEvent::NodeCrashed { node } => {
+                    r.at == self.at && u64::from(node.get()) == self.leader
+                }
+                _ => false,
+            })
+            .ok_or_else(|| format!("no crash for {self:?}"))?;
+        let before = &records[..crash];
+        let began = before
+            .iter()
+            .rposition(|r| match r.event {
+                TraceEvent::RebalanceMove {
+                    range,
+                    from,
+                    to,
+                    phase: RebalancePhase::Began,
+                } => (range, from, to) == (self.range, self.from, self.to),
+                _ => false,
+            })
+            .ok_or_else(|| format!("no move for {self:?}"))?;
+        let attempt = &before[began..];
+        let accepted = attempt
+            .iter()
+            .rposition(|r| match &r.event {
+                TraceEvent::RaftChangeAccepted {
+                    range,
+                    term,
+                    voters,
+                    ..
+                } => {
+                    on_node(r, self.leader)
+                        && *range == self.range
+                        && *term == self.term
+                        && voters.contains(&self.to)
+                        && !voters.contains(&self.from)
+                }
+                _ => false,
+            })
+            .ok_or_else(|| format!("no accepted replacement for {self:?}"))?;
+        let round = &attempt[accepted + 1..];
+        let incoming = round.iter().any(|r| match r.event {
+            TraceEvent::RangeReplicaCreated { range }
+            | TraceEvent::RangeCreated {
+                range,
+                cause: RangeCause::Snapshot,
+                ..
+            } => on_node(r, self.to) && range == self.range,
+            _ => false,
+        });
+        if !incoming {
+            return Err(format!("no incoming learner before {self:?}"));
+        }
+        let office = before.iter().rev().find_map(|r| match r.event {
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } if server == self.leader && range == self.range => Some((term, role)),
+            _ => None,
+        });
+        let finished = round
+            .iter()
+            .filter(|r| on_node(r, self.leader))
+            .any(|r| match &r.event {
+                TraceEvent::RaftConfig {
+                    range, joint, old, ..
+                } => *range == self.range && (*joint || old.contains(&self.to)),
+                TraceEvent::RaftLearnerRound {
+                    range,
+                    learner,
+                    caught_up,
+                    ..
+                } => *range == self.range && *learner == self.to && *caught_up,
+                _ => false,
+            });
+        if office != Some((self.term, "leader")) || finished {
+            return Err(format!(
+                "the leader had left the learner round before {self:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Target {
+    range: u64,
+    from: u64,
+    to: u64,
+    voters: Vec<u64>,
+}
+
+type SharedTarget = Arc<Mutex<Option<Target>>>;
+
+pub(super) struct DonorCrash {
+    target: SharedTarget,
+    cursor: usize,
+    office: Option<(u64, u64)>,
+    learner_seen: bool,
+}
+
+impl DonorCrash {
+    pub(super) fn start(
+        sim: &Sim,
+        admin: NodeId,
+        key: u64,
+        pick: u64,
+        variants: RangeVariants,
+        stats: &Driver,
+    ) -> Self {
+        let target = SharedTarget::default();
+        let action = Action {
+            at: Duration::ZERO,
+            kind: ActionKind::Move,
+            range: key,
+            pick,
+            load: Load::Clients,
+        };
+        let env = sim.env(admin);
+        lock(stats).outstanding += 1;
+        env.spawn(
+            "catch-up move",
+            run(
+                env.clone(),
+                240,
+                action,
+                variants,
+                stats.clone(),
+                Some(target.clone()),
+            ),
+        );
+        Self {
+            target,
+            cursor: sim.trace_len(),
+            office: None,
+            learner_seen: false,
+        }
+    }
+
+    pub(super) fn poll(&mut self, sim: &Sim) -> Option<CatchupCrash> {
+        let target = lock(&self.target);
+        let target = target.as_ref()?;
+        let fresh = sim.trace_from(self.cursor);
+        self.cursor += fresh.len();
+        for r in &fresh {
+            let node = r.node.map_or(0, |id| u64::from(id.get()));
+            match &r.event {
+                TraceEvent::RaftChangeAccepted {
+                    range,
+                    voters,
+                    term,
+                    ..
+                } if *range == target.range && *voters == target.voters => {
+                    self.office = Some((node, *term));
+                    self.learner_seen = false;
+                }
+                TraceEvent::RangeReplicaCreated { range }
+                | TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Snapshot,
+                    ..
+                } if *range == target.range && node == target.to && self.office.is_some() => {
+                    self.learner_seen = true
+                }
+                TraceEvent::RaftLearnerRound {
+                    range,
+                    learner,
+                    caught_up: true,
+                    ..
+                } if *range == target.range
+                    && *learner == target.to
+                    && self.office.is_some_and(|(leader, _)| leader == node) =>
+                {
+                    self.office = None
+                }
+                TraceEvent::RaftConfig {
+                    range,
+                    server,
+                    joint,
+                    old,
+                    ..
+                } if *range == target.range
+                    && self.office.is_some_and(|(leader, _)| leader == *server)
+                    && (*joint || old.contains(&target.to)) =>
+                {
+                    self.office = None
+                }
+                TraceEvent::RaftTerm {
+                    server,
+                    range,
+                    term,
+                    role,
+                    ..
+                } if *range == target.range
+                    && self.office.is_some_and(|(leader, t)| {
+                        *server == leader && (*role != "leader" || *term != t)
+                    }) =>
+                {
+                    self.office = None
+                }
+                _ => {}
+            }
+        }
+        let (leader, term) = self.office?;
+        self.learner_seen.then_some(CatchupCrash {
+            at: sim.now(),
+            range: target.range,
+            from: target.from,
+            to: target.to,
+            leader,
+            term,
+        })
+    }
+}
+
 pub(super) async fn run<E: Environment>(
     env: E,
     n: u64,
     action: Action,
     variants: RangeVariants,
     stats: Driver,
+    directed: Option<SharedTarget>,
 ) {
-    let result = replace(&env, n, action, variants, &stats).await;
+    let result = replace(&env, n, action, variants, &stats, directed).await;
     lock(&stats).outstanding -= 1;
     result.expect("move operator transport or encoding error");
 }
@@ -38,6 +284,7 @@ async fn replace<E: Environment>(
     action: Action,
     variants: RangeVariants,
     stats: &Driver,
+    directed: Option<SharedTarget>,
 ) -> io::Result<()> {
     // Every action has its own socket and client id. The address block is the
     // regular admins' low block, indexed by the same unique action number.
@@ -56,6 +303,11 @@ async fn replace<E: Environment>(
     let Some(initial) = operator.range_for_key(key(action.range)).await? else {
         return Ok(());
     };
+    let range = initial.range.get();
+    if !lock(stats).moving.insert(range) {
+        return Ok(());
+    }
+    let _slot = MoveSlot { stats, range };
     let incoming: Vec<_> = (1..=NODES)
         .map(ServerId)
         .filter(|id| !initial.voters.contains(id))
@@ -74,6 +326,20 @@ async fn replace<E: Environment>(
     else {
         return Ok(());
     };
+    let mut retry = directed.is_some();
+    if let Some(target) = directed {
+        *lock(&target) = Some(Target {
+            range: initial.range.get(),
+            from: from.0,
+            to: to.0,
+            voters: initial
+                .moved_voters(from, to)
+                .expect("admitted replacement")
+                .into_iter()
+                .map(|v| v.0)
+                .collect(),
+        });
+    }
     lock(stats).moves_begun += 1;
     loop {
         match operator.poll(&mut attempt).await? {
@@ -84,10 +350,126 @@ async fn replace<E: Environment>(
             }
             RebalancePhase::Abandoned => {
                 lock(stats).moves_abandoned += 1;
+                if retry && operator.retry(&mut attempt, Duration::from_secs(2)).await? {
+                    retry = false;
+                    lock(stats).moves_begun += 1;
+                    continue;
+                }
                 return Ok(());
             }
             other => return Err(io::Error::other(format!("unknown move phase {other:?}"))),
         }
+    }
+}
+
+struct MoveSlot<'a> {
+    stats: &'a Driver,
+    range: u64,
+}
+
+impl Drop for MoveSlot<'_> {
+    fn drop(&mut self) {
+        lock(self.stats).moving.remove(&self.range);
+    }
+}
+
+/// A move as observed from its beginning to its first terminal phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveWindow {
+    /// Moved range.
+    pub range: u64,
+    /// Outgoing voter.
+    pub from: u64,
+    /// Incoming voter.
+    pub to: u64,
+    /// When the operator sent the change.
+    pub began: Instant,
+    /// Terminal phase and its time, when observed.
+    pub terminal: Option<(RebalancePhase, Instant)>,
+}
+
+impl Report {
+    /// Pair the move phases. Distinct attempts on one range must not overlap.
+    ///
+    /// # Errors
+    ///
+    /// Two outstanding attempts on the same range or an unmatched terminal phase.
+    pub fn move_windows(&self) -> Result<Vec<MoveWindow>, String> {
+        let mut windows: Vec<MoveWindow> = Vec::new();
+        let mut active = BTreeMap::new();
+        for r in self.records() {
+            let TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase,
+            } = r.event
+            else {
+                continue;
+            };
+            if phase == RebalancePhase::Began {
+                if active.insert(range, windows.len()).is_some() {
+                    return Err(format!("overlapping moves of range {range} at {:?}", r.at));
+                }
+                windows.push(MoveWindow {
+                    range,
+                    from,
+                    to,
+                    began: r.at,
+                    terminal: None,
+                });
+            } else {
+                let Some(slot) = active.remove(&range) else {
+                    return Err(format!("range {range} traced {phase:?} without a move"));
+                };
+                let w = &mut windows[slot];
+                if (w.from, w.to) != (from, to) {
+                    return Err(format!(
+                        "range {range} traced {phase:?} for {from}->{to} during {w:?}"
+                    ));
+                }
+                w.terminal = Some((phase, r.at));
+            }
+        }
+        Ok(windows)
+    }
+
+    /// Moves that missed their observation bound on a uniformly scheduled
+    /// run with a final healthy majority for the moved range.
+    ///
+    /// # Errors
+    ///
+    /// A pair of phases that cannot belong to a single move.
+    pub fn overdue_moves(&self, bound: Duration) -> Result<Vec<MoveWindow>, String> {
+        let windows = self.move_windows()?;
+        if !self.checked.uniform() {
+            return Ok(Vec::new());
+        }
+        let live = self.checked.ranges_with_a_majority_up();
+        Ok(windows
+            .into_iter()
+            .filter(|w| {
+                let until = w.terminal.map_or(self.checked.ended, |(_, at)| at);
+                live.contains(&w.range)
+                    && until.duration_since(w.began.max(self.last_fault_healed)) > bound
+            })
+            .collect())
+    }
+
+    /// Require every eligible move to finish or be abandoned within the bound.
+    ///
+    /// # Errors
+    ///
+    /// An unmatched phase or the first eligible move that exceeded the bound.
+    pub fn moves_finish_by(&self, bound: Duration) -> Result<(), String> {
+        if let Some(w) = self.overdue_moves(bound)?.first() {
+            let until = w.terminal.map_or(self.checked.ended, |(_, at)| at);
+            return Err(format!(
+                "seed {}: move bound: range {} {}->{} begun at {:?}, last heal {:?}, terminal {:?}, observed through {until:?}, bound {bound:?}",
+                self.seed, w.range, w.from, w.to, w.began, self.last_fault_healed, w.terminal
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -434,6 +434,8 @@ impl<E: Environment> MoveDriver<E> {
                 attempt.awaiting_add = false;
             } else if observed.generation >= attempt.initial.generation
                 && self.env.clock().now() >= attempt.deadline
+                && !(self.variants.contains(RangeVariant::MoveNeverRetried)
+                    && observed == *attempt.initial)
             {
                 attempt.record(&self.env, RebalancePhase::Abandoned);
             }

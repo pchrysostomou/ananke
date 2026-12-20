@@ -79,6 +79,7 @@
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 
 mod moves;
+pub use moves::{CatchupCrash, MoveWindow};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -202,6 +203,13 @@ pub fn meta_convergence_bound() -> Duration {
     election_max() * META_CONVERGENCE_TIMEOUTS
 }
 
+/// Time allowed to observe completion or abandonment after both the move
+/// and the last heal. Includes the operator's two-second attempt deadline.
+#[must_use]
+pub fn move_observation_bound() -> Duration {
+    election_max() * 15
+}
+
 /// One fault of the schedule. Every fault heals before the next starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -239,6 +247,16 @@ pub enum Fault {
     CrashLeader {
         /// How long it stays down.
         down: Duration,
+    },
+    /// Start a replacement and crash its leader after the incoming learner
+    /// makes a placeholder, before the catch-up round completes.
+    CrashCatchingUp {
+        /// Total window, including the operator checks and the crash.
+        window: Duration,
+        /// How often to inspect fresh trace records.
+        interval: Duration,
+        /// Raw client key number used for the move.
+        key: u64,
     },
     /// §10's shape for `IdBlockResumed` (SHARD.md §5, Q17; D-131): a node some split has
     /// taken an id from, picked among them when the arm fires, crashes and restarts after
@@ -288,6 +306,7 @@ impl Fault {
             | Self::CrashLeader { down }
             | Self::SplitFromRestarted { down, .. } => *down,
             Self::MetaReorder { .. } => META_REORDER_HOLD,
+            Self::CrashCatchingUp { window, .. } => *window,
         }
     }
 }
@@ -390,15 +409,30 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// The schedule the sweep runs for `seed`: [`Schedule::shaped`] and, on every seed that
-    /// draws its shapes, one [`Fault::MetaReorder`] from stream `meta-reorder` (D-031) in the
-    /// first half of the faults, where a range can still split twice. On the one seed in
-    /// [`PLAIN_ONE_IN`] that draws no shape it adds nothing, so that seed runs
-    /// [`Schedule::plain`] as before. The driver's actions keep the times the plain schedule
-    /// gave them, against faults the arms may have moved later.
-    // PROPOSED(D-135): §12, Stage C's `Fault::MetaReorder`.
+    /// The ordinary sharded workload. On a third of shaped seeds, a final
+    /// move offers a window to crash the leader while its learner catches up.
+    /// The independent draw leaves all earlier fault and action choices intact.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::with_replica_moves(seed);
+        let mut crash = moirae_sched::stream(seed, "move-catchup-crash");
+        if !Self::draws_no_shape(seed) && crash.below(3) == 0 {
+            schedule.faults.push(Fault::CrashCatchingUp {
+                window: Duration::from_millis(800 + crash.below(501)),
+                interval: Duration::from_millis(1 + crash.below(4)),
+                key: crash.below(KEYS),
+            });
+            schedule
+                .gaps
+                .push(Duration::from_millis(200 + crash.below(301)));
+            schedule.picks.push(crash.below(1 << 16));
+        }
+        schedule
+    }
+
+    /// The workload with one ordinary move before the learner-crash draw.
+    #[must_use]
+    pub fn with_replica_moves(seed: u64) -> Self {
         let mut schedule = Self::with_meta_reorder(seed);
         if !Self::draws_no_shape(seed) {
             moves::draw(seed, &mut schedule);
@@ -972,6 +1006,10 @@ pub struct DriverStats {
     pub moves_done: u64,
     /// Attempts the operator confirmed as abandoned after its deadline.
     pub moves_abandoned: u64,
+    /// Directed crashes of a range leader inside its learner round.
+    pub catchup_crashes: Vec<CatchupCrash>,
+    /// Ranges reserved by the ordinary and directed move operators.
+    pub moving: BTreeSet<u64>,
     /// Admins still asking.
     pub outstanding: u64,
 }
@@ -1664,6 +1702,8 @@ enum Step {
     End(usize),
     /// The driver's action `j` fires.
     Act(usize),
+    /// Poll the unfinished learner round of the directed crash.
+    PollLearner,
     /// Action `j`'s stale-cache shape moves the right half's lead off the parent's leader's
     /// node.
     StaleTransfer(usize),
@@ -1906,6 +1946,17 @@ fn run_watched(
         steps.push((at, 1, Step::Begin(i)));
         at += fault.length();
         steps.push((at, 0, Step::End(i)));
+        if let Fault::CrashCatchingUp {
+            window, interval, ..
+        } = fault
+        {
+            assert!(!interval.is_zero());
+            let mut probe = at - *window + *interval;
+            while probe < at {
+                steps.push((probe, 2, Step::PollLearner));
+                probe += *interval;
+            }
+        }
         if let Fault::SplitFromRestarted {
             transfer_after,
             split_after,
@@ -1987,6 +2038,7 @@ fn run_watched(
     let mut aimed: Vec<Option<Aimed>> = vec![None; actions.len()];
     let mut restart_arms: Vec<Option<RestartArm>> = vec![None; schedule.faults.len()];
     let mut meta_arms: Vec<Option<MetaArm>> = vec![None; schedule.faults.len()];
+    let mut catchup = None;
     let mut last_heal = sim.now();
     for (at, _, step) in steps {
         advance_to(&mut sim, at, &mut watch);
@@ -2055,6 +2107,17 @@ fn run_watched(
                     }
                     // PROPOSED(D-135): a range that can split twice, led off meta's leader's
                     // node, as the trace says when the arm fires.
+                    Fault::CrashCatchingUp { key, .. } => {
+                        open = None;
+                        catchup = Some(moves::DonorCrash::start(
+                            &sim,
+                            admin,
+                            key,
+                            pick,
+                            range_variants,
+                            &driver,
+                        ));
+                    }
                     Fault::MetaReorder { .. } => {
                         watch.look(&sim);
                         meta_arms[i] = block_meta_and_split(
@@ -2071,6 +2134,16 @@ fn run_watched(
                     }
                 }
             }
+            Step::PollLearner => {
+                if let Some(arm) = catchup.as_mut()
+                    && let Some(found) = arm.poll(&sim)
+                {
+                    sim.crash(nodes[found.leader as usize - 1]);
+                    lock(&driver).catchup_crashes.push(found);
+                    open = Some((found.leader, sim.now()));
+                    catchup = None;
+                }
+            }
             Step::End(i) => {
                 match schedule.faults[i] {
                     Fault::Isolate { .. } | Fault::IsolateLeader { .. } => {
@@ -2082,7 +2155,9 @@ fn run_watched(
                     Fault::OneWay { .. } | Fault::MetaReorder { .. } => sim.heal(),
                     Fault::Crash { .. }
                     | Fault::CrashLeader { .. }
-                    | Fault::SplitFromRestarted { .. } => {
+                    | Fault::SplitFromRestarted { .. }
+                    | Fault::CrashCatchingUp { .. } => {
+                        catchup = None;
                         if let Some((node, _)) = open.take() {
                             sim.restart(nodes[node as usize - 1]);
                             start_node(&sim, node);
@@ -2696,7 +2771,7 @@ fn act(
             lock(driver).outstanding += 1;
             env.spawn(
                 "move-admin",
-                moves::run(inner, n, *action, variants, driver.clone()),
+                moves::run(inner, n, *action, variants, driver.clone(), None),
             );
             None
         }
@@ -4119,7 +4194,7 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence and move bounds, D-092's retries and #45's kinds.
     ///
     /// # Errors
     ///
@@ -4130,6 +4205,7 @@ impl Report {
         if self.checked.stopped.is_none() {
             self.meta_converges()?;
             self.retries_take_effect()?;
+            self.moves_finish_by(move_observation_bound())?;
         }
         self.losses_are_named()
     }
@@ -5517,6 +5593,86 @@ mod tests {
         report
     }
 
+    #[test]
+    fn a_move_is_owed_from_the_later_of_its_beginning_and_the_last_heal() {
+        use ananke_env::RebalancePhase::{Abandoned, Began, Done};
+        let phase = |ms, range, to, phase| {
+            record(
+                ms,
+                1,
+                TraceEvent::RebalanceMove {
+                    range,
+                    from: 1,
+                    to,
+                    phase,
+                },
+            )
+        };
+        let bound = Duration::from_millis(100);
+        let mut report = report_over(
+            vec![
+                created(1, 1, PARENT),
+                created(1, 1, RIGHT),
+                phase(HEAL - 20, PARENT, 4, Began),
+                phase(HEAL + 100, PARENT, 4, Abandoned),
+                phase(HEAL + 110, PARENT, 4, Began),
+                phase(HEAL + 130, RIGHT, 5, Began),
+                phase(HEAL + 210, PARENT, 4, Done),
+            ],
+            500,
+        );
+        report.checked.ended = at(HEAL + 230);
+        assert_eq!(report.moves_finish_by(bound), Ok(()));
+        report.checked.records[6] = phase(HEAL + 211, PARENT, 4, Done);
+        assert_eq!(
+            report.overdue_moves(bound).unwrap()[0].terminal,
+            Some((Done, at(HEAL + 211)))
+        );
+        report.checked.records[6] = phase(HEAL + 210, PARENT, 4, Done);
+        report.checked.ended = at(HEAL + 231);
+        let late = report.overdue_moves(bound).unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!((late[0].range, late[0].terminal), (RIGHT, None));
+        for server in [1, 2] {
+            report.checked.records.push(record(
+                HEAL + 231,
+                server,
+                TraceEvent::RaftReplicaRefused {
+                    server: u64::from(server),
+                    range: RIGHT,
+                },
+            ));
+        }
+        assert_eq!(report.moves_finish_by(bound), Ok(()));
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, RIGHT, 4, Began));
+        assert!(
+            report
+                .move_windows()
+                .unwrap_err()
+                .contains("overlapping moves")
+        );
+        report.checked.records.pop();
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, RIGHT, 4, Done));
+        assert!(report.move_windows().unwrap_err().contains("during"));
+        report.checked.records.pop();
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, PARENT, 4, Done));
+        assert!(
+            report
+                .move_windows()
+                .unwrap_err()
+                .contains("without a move")
+        );
+    }
+
     /// `right_halves` reads the last fault's heal and not the liveness window's start, which
     /// the driver's drain leaves later: a leader traced in between counts against the
     /// exception, and reading the window's start instead would have excused it (#223).
@@ -5955,6 +6111,12 @@ mod tests {
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
             let mut drawn = Schedule::draw(seed);
+            if matches!(drawn.faults.last(), Some(Fault::CrashCatchingUp { .. })) {
+                drawn.faults.pop();
+                drawn.gaps.pop();
+                drawn.picks.pop();
+            }
+            assert_eq!(drawn, Schedule::with_replica_moves(seed));
             if drawn == plain {
                 none += 1;
                 continue;

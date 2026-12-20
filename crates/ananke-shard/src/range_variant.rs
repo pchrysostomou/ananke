@@ -244,6 +244,8 @@ pub enum RangeVariant {
     GcBeforeRemovalCommitted,
     /// Create a split right half while replaying the parent on a non-voter.
     SplitCreatesRightOnNonVoter,
+    /// Keep a move in flight after a new leader confirms its original placement past the deadline.
+    MoveNeverRetried,
 }
 
 impl RangeVariant {
@@ -270,6 +272,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderAcknowledges,
         RangeVariant::GcBeforeRemovalCommitted,
         RangeVariant::SplitCreatesRightOnNonVoter,
+        RangeVariant::MoveNeverRetried,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -314,6 +317,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => 1 << 18,
             RangeVariant::GcBeforeRemovalCommitted => 1 << 19,
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 20,
+            RangeVariant::MoveNeverRetried => 1 << 21,
         }
     }
 
@@ -336,7 +340,8 @@ impl RangeVariant {
             | RangeVariant::JointBeforeCaughtUp
             | RangeVariant::PlaceholderAcknowledges
             | RangeVariant::GcBeforeRemovalCommitted
-            | RangeVariant::SplitCreatesRightOnNonVoter => true,
+            | RangeVariant::SplitCreatesRightOnNonVoter
+            | RangeVariant::MoveNeverRetried => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -372,6 +377,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
             RangeVariant::GcBeforeRemovalCommitted => "GcBeforeRemovalCommitted",
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
+            RangeVariant::MoveNeverRetried => "MoveNeverRetried",
         }
     }
 }
@@ -506,7 +512,7 @@ mod tests {
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 21);
+        assert_eq!(RangeVariant::BUGS.len(), 22);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -519,7 +525,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 14, "§10's fourteen built so far");
+        assert_eq!(counted, 15, "§10's fifteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
