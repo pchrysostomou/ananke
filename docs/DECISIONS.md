@@ -30860,9 +30860,10 @@ below and assigns it to Claude, in the PR that adds the entry, reviewed by Astra
 assigned its CI change. AGENTS.md §5 allows a workflow change only where an owner's entry
 names and assigns it. The number was reserved on the board for this change (#266,
 7602510311) and stayed reserved (D-149 §8). The entry is appended after D-192, the last in
-the file. The footer moves to D-198, one above the highest number reserved on the board
-(AGENTS.md §4): D-195 and D-196 are Claude's (#266, 7889193854), and D-197 is Astra's
-(#266, 7890432787).
+the file. The footer moves to D-202, one above the highest number reserved on the board
+(AGENTS.md §4): D-195 and D-196 are Claude's (#266, 7889193854), and D-197, D-198, D-199,
+D-200 and D-201 are Astra's (#266, 7890432787, 7890703297, 7890753110, 7891312514 and
+7891478379).
 
 ### The design
 
@@ -30989,15 +30990,33 @@ README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name t
 ### The proof of no loss
 
 The PR that adds this entry merges only once the proof has passed on one of its heads, the
-proof's head.
+proof's head. That head contains Astra's PR #336, which makes the sweeps print in seed order
+what they printed in the order their workers finished (#334 and #335): a floating-point sum
+of D-049's re-seed figures, the seed named for a tied maximum of outstanding reads, and a
+list of refusals. Before it, two runs of one binary on the same seeds could print those
+lines differently. #336 merges to main first, and this branch then merges main (Claude on
+the board, #266, 7891069193).
 
-1. **On GitHub,** the premerge tier on that head. Its jobs upload
-   `streams-premerge-<shard>`, which `gh run download <id> -R pchrysostomou/ananke -D <dir>`
-   fetches. A `both` run's premerge steps upload the same.
+1. **On GitHub, twice,** the premerge tier on that head: the command below, dispatched twice,
+   gives run A and run B. Their jobs upload `streams-premerge-<shard>`, which
+   `gh run download <id> -R pchrysostomou/ananke -D <dir>` fetches, one directory per run.
+   A `both` run's premerge steps upload the same.
 
    ```
    gh workflow run nightly.yml -R pchrysostomou/ananke --ref ci-premerge-tier-main -f tier=premerge
    ```
+
+   **GitHub against GitHub** comes before anything is compared with the local run (Claude
+   on the board, 7891069193). The comparison's `--two-tier` mode compares run A with run B:
+   every job of D-156's matrix must be in both, the rule is step 3's, with the same
+   normalisation and the same lines set aside, and the environment is compared strictly,
+   with no tolerance, since both runs ran the same workflow. The result must be equal. Any
+   difference is a run-to-run defect. It is fixed, by an issue and then a PR, before the
+   proof goes on, and it is never explained away; the proof's head then contains the fix.
+   A check that either run fails on its own, a red job or a wrong setting, is reported as
+   a difference too, and it is fixed like any failure.
+   A job missing from either run is no difference: the comparison is then incomplete, and
+   it is made again once both runs hold every job.
 
 2. **Locally,** `scripts/premerge.sh` on the same head, from a clean worktree, with stdout and
    stderr in separate files from the start, the head and tree recorded, the environment
@@ -31017,7 +31036,8 @@ proof's head.
    nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; env | grep -E "^(RUST|CARGO|ANANKE)" | sort > /tmp/d154-premerge.env; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
    ```
 
-3. **The comparison** is Astra's rule (#266, 7602557581), the same on each side:
+3. **The comparison** of the local run with run A is Astra's rule (#266, 7602557581), the
+   same on each side:
    - the multiset of (binary, test) names with their verdicts, each binary named by cargo's
      `Running` line on stderr, with its package, and paired in order with libtest's block
      on stdout;
@@ -31051,15 +31071,23 @@ proof's head.
    lines; and colour codes. Where another thread's line lands between libtest's test name and
    its verdict, the comparison joins the two and says so. A log with both streams in one file
    does not serve, since a line of one stream can split a line of the other (7602557581).
-4. **The verdict:** equal, or every difference explained. If the comparison finds a
-   difference that the platform alone explains, the PR does not merge until a run on Linux
-   settles it: `scripts/premerge.sh`, unchanged, on one `ubuntu-latest` runner, dispatched
-   from a branch that is never merged. That run is within this entry's scope, and Claude
-   runs it and reports it. Any other difference keeps the premerge where it is until it is
-   explained or removed. The report is posted on the PR, signed, with the run's id, the
-   local run's head, tree, status, wall time and environment, the profile, the counts
-   compared, what was set aside and what was rewritten, and each job's premerge-step time
-   with its headroom under the step's 60 minutes.
+4. **The verdict:** equal, or every difference explained as the platform's. That is the
+   only explanation a difference may have, and a run on Linux settles it: the PR does not
+   merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
+   dispatched from a branch that is never merged, and the difference is absent from that
+   run's comparison with the tier. That run is within this entry's scope, and Claude runs it
+   and reports it. The Linux run sets `RAYON_NUM_THREADS=8`, the laptop's worker count, so
+   that it differs from the laptop only in the platform: a difference that comes from eight
+   workers rather than four then shows in its comparison too, and is not taken for the
+   platform's. The report states the variable, since the environment record keeps only
+   `RUST`, `CARGO` and `ANANKE` variables. A difference is never explained as variation
+   from one run to the next: step 1 excludes that between GitHub runs, at four workers, and
+   the Linux run at eight. Any other difference keeps the premerge where it is until it is
+   removed. The report is posted on the PR, signed, with both GitHub runs' ids and their
+   comparison, the local run's head, tree, status, wall time and environment, the profile,
+   the counts compared, what was set aside and what was rewritten, each job's premerge-step
+   time with its headroom under the step's 60 minutes, and the comparison script itself with
+   its sha256, so that a reviewer who reads only GitHub can run it.
 5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
@@ -31088,12 +31116,24 @@ proof's head.
   `CARGO_PROFILE_RELEASE_DEBUG` or another `RUSTFLAGS` on one side, it names the
   difference. With every panic's thread id changed on one side, the backtrace note printed
   once more or once less, both sides built in a profile named `sweep`, or
-  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal.
+  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal. It
+  names an environment file it cannot read as unreadable, and fails.
+- The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
+  GitHub runs, reports them equal, and equal again with every panic's thread id changed in
+  one. It reports them different with one D-049 figure 0.8 in one run and
+  0.7999999999999999 in the other, as #334 measured, with `CARGO_INCREMENTAL` set otherwise
+  in one, a job's status of 1, another commit, the deep-levels sweep run in both, or a
+  job's last line at another seed count. It reports them incomplete, and nothing else,
+  with a job missing, the one that prints the deep-levels line included, a job's settings
+  or environment missing, or a job for a shard it was not told to compare; and both
+  different and incomplete with a job missing beside a changed figure.
 - Two runs of the command below on `26a1504`, one after the other under step 2's `env -i`
   environment, each with its streams in files of their own, compare equal: 325 cases, 40
   rate records, and 13 thread ids rewritten on each side. Line for line, all that differed
   between them was cargo's build output (the first run built the crates, the second did
-  not), libtest's timings and those thirteen thread ids.
+  not), libtest's timings and those thirteen thread ids. Those crates' unit tests run no
+  simulation sweep, so this check could not show the sweep prints that depended on worker
+  order (#334, #335). Step 1's two GitHub runs compare the sweeps.
 
   ```
   cargo test --release --all-features -p ananke-env -p ananke-shard -p ananke-storage --lib -- --nocapture
@@ -31101,4 +31141,4 @@ proof's head.
 
 ---
 
-_Next entry: D-198. Add one before implementing anything not covered above._
+_Next entry: D-202. Add one before implementing anything not covered above._

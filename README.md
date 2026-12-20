@@ -346,9 +346,10 @@ scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, s
 
 CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
 local command. The premerge's 1 000 seeds run on GitHub too, in the nightly workflow's own
-seventeen jobs: dispatched with `tier=premerge`, or with `tier=both`, the premerge and then, if it
-passed, the 10 000 seeds on the same build, which a pull request's head gets before its merge
-(D-154). `scripts/premerge.sh` is that tier as one local command. Any tier can be run by hand:
+jobs (D-156's matrix): dispatched with `tier=premerge`, or with `tier=both`, the premerge and
+then, if it passed, the 10 000 seeds on the same build, which a pull request's head gets before
+its merge (D-154). `scripts/premerge.sh` is that tier as one local command. Any tier can be run
+by hand:
 
 ```sh
 ANANKE_SEEDS=500 cargo test --release -p ananke-sim --test engine
