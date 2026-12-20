@@ -1781,14 +1781,22 @@ impl Driver {
                 match reply {
                     Some(Reply::Outcome(_)) => return,
                     // PROPOSED(D-058): a request for one server alone ends where that
-                    // server is not the leader; the driver asks again.
-                    Some(Reply::NotLeader { .. }) if only.is_some() => return,
+                    // server is not the leader; the driver asks again. A server with
+                    // no replica of the range answers it `RangeMismatch`, and it ends
+                    // there too, rather than going on to another server (D-195).
+                    Some(Reply::NotLeader { .. } | Reply::RangeMismatch { .. })
+                        if only.is_some() =>
+                    {
+                        return;
+                    }
                     Some(Reply::NotLeader { leader: Some(l) }) => target = l.0,
                     None if only.is_some() => {
                         inner.clock().sleep(Duration::from_millis(25)).await;
                     }
-                    // An operator's command names no key, so no server answers it
-                    // with a mismatch; one that did is tried elsewhere all the same.
+                    // An operator's command names no key, so no replica answers it
+                    // with a mismatch; a server with no replica of the range does,
+                    // carrying nothing (D-195), and is passed over as one with no
+                    // leader is.
                     // D-097
                     Some(Reply::NotLeader { leader: None } | Reply::RangeMismatch { .. })
                     | None => {
