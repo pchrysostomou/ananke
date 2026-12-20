@@ -910,6 +910,8 @@
 # and 7.84 system seconds, on nightly shard 13 and CI shard 4.
 # D-170 measures the placeholder acknowledgement pair on 1,000 seeds at 156.35 user
 # and 5.60 system seconds, on nightly shard 11 and CI shard 5.
+# D-171 measures the uncommitted-exclusion pair on 1,000 seeds at 148.18 user
+# and 5.26 system seconds, on nightly shard 12 and CI shard 2.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1091,9 +1093,10 @@
 11	shard	0.4	seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too	6
 11	raft	0.2	seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing	4
 11	shard	0.2	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
-# shard 12: 930.8 cpu s
+# shard 12: 1084.3 cpu s
 12	node	272.6	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 12	raft	221.8	a_server_without_pre_vote_is_caught_on_the_term_raise_schedule	4
+12	node	153.5	an_uncommitted_final_configuration_cannot_collect_its_departing_leader	2
 12	ranges	152.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
 12	raft	122.3	a_server_without_pre_vote_is_caught	5
 12	node	53.8	a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split	4

@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Twelve are built:
+//!   rule with a reference, built by the stage §12 assigns it. Thirteen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -29,7 +29,8 @@
 //!   [`RangeVariant::RemovalNotDurable`] (collection, D-167) and
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168) and
 //!   [`RangeVariant::JointBeforeCaughtUp`] (learner rounds, D-169) and
-//!   [`RangeVariant::PlaceholderAcknowledges`] (placeholder appends, D-170). The
+//!   [`RangeVariant::PlaceholderAcknowledges`] (placeholder appends, D-170) and
+//!   [`RangeVariant::GcBeforeRemovalCommitted`] (collection on append, D-171). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
@@ -238,6 +239,8 @@ pub enum RangeVariant {
     JointBeforeCaughtUp,
     /// A placeholder acknowledges a log match without storing the entries (Q22).
     PlaceholderAcknowledges,
+    /// Collect on a locally appended final configuration excluding this node.
+    GcBeforeRemovalCommitted,
 }
 
 impl RangeVariant {
@@ -262,6 +265,7 @@ impl RangeVariant {
         RangeVariant::RemoveBeforeCaughtUp,
         RangeVariant::JointBeforeCaughtUp,
         RangeVariant::PlaceholderAcknowledges,
+        RangeVariant::GcBeforeRemovalCommitted,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -304,6 +308,7 @@ impl RangeVariant {
             RangeVariant::RemoveBeforeCaughtUp => 1 << 16,
             RangeVariant::JointBeforeCaughtUp => 1 << 17,
             RangeVariant::PlaceholderAcknowledges => 1 << 18,
+            RangeVariant::GcBeforeRemovalCommitted => 1 << 19,
         }
     }
 
@@ -324,7 +329,8 @@ impl RangeVariant {
             | RangeVariant::RemovalNotDurable
             | RangeVariant::RemoveBeforeCaughtUp
             | RangeVariant::JointBeforeCaughtUp
-            | RangeVariant::PlaceholderAcknowledges => true,
+            | RangeVariant::PlaceholderAcknowledges
+            | RangeVariant::GcBeforeRemovalCommitted => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -358,6 +364,7 @@ impl RangeVariant {
             RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
             RangeVariant::JointBeforeCaughtUp => "JointBeforeCaughtUp",
             RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
+            RangeVariant::GcBeforeRemovalCommitted => "GcBeforeRemovalCommitted",
         }
     }
 }
@@ -492,7 +499,7 @@ mod tests {
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 19);
+        assert_eq!(RangeVariant::BUGS.len(), 20);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -505,7 +512,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 12, "§10's twelve built so far");
+        assert_eq!(counted, 13, "§10's thirteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

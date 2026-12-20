@@ -9703,3 +9703,68 @@ fn a_placeholder_cannot_supply_the_missing_voters_log_for_a_commit() {
     );
     assert!(caught > 0, "no commit depended on an absent log");
 }
+
+/// Move (b) replaces an uncommitted exclusion on the isolated node.
+#[test]
+fn an_uncommitted_final_configuration_cannot_collect_its_departing_leader() {
+    use ananke_env::RangeRemovedCause;
+    use ananke_sim::r#move::{isolate_departing_leader, superseded_configuration};
+    let compared = range_folds_compared();
+    let seeds = seeds();
+    for outcome in sweep(seeds, |seed| -> Result<(), String> {
+        for (name, variant) in [
+            ("correct", RangeVariants::correct()),
+            (
+                "GcBeforeRemovalCommitted",
+                RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]),
+            ),
+        ] {
+            let records = isolate_departing_leader(seed, variant);
+            superseded_configuration(&records)
+                .map_err(|why| format!("seed {seed}, {name}: {why}"))?;
+            let removals = records
+                .iter()
+                .filter(|r| {
+                    r.node.is_some_and(|id| id.get() == 3)
+                        && matches!(
+                            r.event,
+                            TraceEvent::RangeRemoved {
+                                range: ananke_sim::ranges::FIRST_RANGE,
+                                generation: 1,
+                                cause: RangeRemovedCause::Collected,
+                                ..
+                            }
+                        )
+                })
+                .count();
+            let bad = variant.contains(RangeVariant::GcBeforeRemovalCommitted);
+            if removals != usize::from(bad) {
+                return Err(format!(
+                    "seed {seed}, {name}: node 3 collected X {removals} times"
+                ));
+            }
+            let folds = invariants::folded(&records);
+            let proof = folds.verdict_of(Fold::RemovalProof).err();
+            let required = bad.then_some("removal proof: node 3 removed range 2 at generation 1 as collected without its preceding evidence");
+            if proof.as_deref() != required {
+                return Err(format!("seed {seed}, {name}: {proof:?}"));
+            }
+            folds.verdict_of(Fold::RemovalDurability)?;
+            folds.verdict_of(Fold::ChangeAfterFirstApply)?;
+            if seed < compared {
+                let findings = compare_range_folds(seed, name, &records)?;
+                if findings.tripped.get(&Fold::RemovalProof) != proof.as_ref() {
+                    return Err(format!(
+                        "seed {seed}, {name}: incremental removal evidence differs"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }) {
+        outcome.unwrap_or_else(|why| panic!("{why}"));
+    }
+    println!(
+        "move (b): {seeds} uncommitted configurations replaced on both arms; {seeds} premature collections caught"
+    );
+}

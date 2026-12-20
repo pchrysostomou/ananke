@@ -256,7 +256,7 @@ pub trait Applier {
 #[non_exhaustive]
 pub enum ApplyWork {
     /// After earlier entries and takes finish, hand collection to the snapshot task.
-    Collect(crate::collection::RemovalProof),
+    Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
