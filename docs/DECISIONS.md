@@ -30858,6 +30858,12 @@ The five-node sharded fixture draws a destination, source voter and split key fr
 
 The incoming learner replayed the split on all 1,000 seeds. On every seed the regular arm passed the range and Raft checks, including commit by majority. The variant violated check 8 on all 1,000. The first hundred seeds compare whole and incremental checks at eight prefixes. This measurement is for the directed split-then-move schedule.
 
+## D-174 — Replay election timers under the local configuration in force (SHARD.md §8)
+
+The timer replay reads each replica’s own configuration. A voter on either side of a joint configuration owes an election. Excluding a voter ends its obligation. Re-admitting it starts a fresh window, and a repeated statement of the same configuration leaves that window running. A range creation supplies the initial voters until the core states its configuration. Collection retires the replica across restarts and stale term or configuration records until the next creation. A sibling range on the same server keeps its own deadline.
+
+Two regression histories exposed the previous replay. It reported a missed election on both ranges of a node when only one remained eligible, and it re-armed a deleted replica on a subsequent term record. The tests also exercise both sides of a joint configuration, repeated admission, a snapshot-created learner, and a fresh incarnation after deletion.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._
