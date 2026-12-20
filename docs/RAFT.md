@@ -957,11 +957,12 @@ independent registers, so the history partitions by key: a history is linearizab
 each key's sub-history is. Which range served an operation is not part of the
 operation, so a key's register is one register whichever range served it and no
 boundary moves the partition (SHARD.md §9). Each partition is checked on its own,
-so the search is small
-even over long runs, and each per-key search returns the linearization it found as a
-timeline of (time, value). There is no scan and no scan check: scans are multi-key
-reads, and the distributed scans that read across ranges are SPEC §6's, in Phase 5
-(D-053).
+so the search is small even over long runs. The checker verifies each successful
+order against the register model. Every completed operation occurs once, each pending
+operation at most once, and each placement fits the operation's invocation and return
+times. An invalid witness fails the checker and names the key and operation (D-199).
+Phase 3 callers receive the verdict. The witness API returns with its first caller,
+the distributed scan in SPEC §6, Phase 5 (SHARD.md Q35, D-053).
 
 **Search.** For one partition, sort operations by invocation time; state is (the set
 of linearized operations as a bitmask, the register's value); depth-first search
