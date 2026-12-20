@@ -868,6 +868,7 @@ pub struct Raft {
     ticks: u64,
     /// The change under way on a leader while its servers catch up as learners.
     change: Option<Change>,
+    joint_before_caught_up: bool,
     term: Term,
     vote: Option<ServerId>,
     role: Role,
@@ -1030,6 +1031,7 @@ impl Raft {
             membership_index,
             ticks: 0,
             change: None,
+            joint_before_caught_up: false,
             term,
             vote,
             role: Role::Follower,
@@ -1257,6 +1259,14 @@ impl Raft {
     #[must_use]
     pub fn config(&self) -> &RaftConfig {
         &self.config
+    }
+
+    /// Configure the range layer's early-joint fault for this core. Ordinary
+    /// starts require a completed round for each incoming voter (D-029).
+    #[must_use]
+    pub fn with_joint_before_caught_up(mut self, enabled: bool) -> Self {
+        self.joint_before_caught_up = enabled;
+        self
     }
 
     /// Steps the core with `input`; the outputs to execute, in order.
@@ -2352,7 +2362,7 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            if learners.is_empty() || self.joint_before_caught_up {
                 self.append_joint(target);
             } else {
                 let last = self.last_index();

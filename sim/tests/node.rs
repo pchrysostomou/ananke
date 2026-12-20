@@ -9420,6 +9420,37 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
     );
 }
 
+/// Check 13 reads the recorded node as well as the event, since learner
+/// rounds identify their leader through that node.
+fn move_rounds(seed: u64, records: &[TraceRecord], compare: bool) -> Result<(), String> {
+    let check = || {
+        ananke_raft::invariants::Checker::for_membership(
+            ananke_sim::ranges::NODES as usize,
+            ananke_raft::core::RaftConfig::default().election_ticks.0,
+        )
+    };
+    let mut incremental = check();
+    let mut fed = 0;
+    let prefixes = if compare { FOLD_PREFIXES } else { 1 };
+    for step in 1..=prefixes {
+        let end = records.len() * step / prefixes;
+        for chunk in records[fed..end].chunks(FOLD_CHUNK) {
+            incremental.extend(ananke_sim::traced(chunk));
+        }
+        if compare {
+            let mut whole = check();
+            whole.extend(ananke_sim::traced(&records[..end]));
+            assert_eq!(
+                incremental.incoming_voters(),
+                whole.incoming_voters(),
+                "seed {seed}: incoming voter verdicts at prefix {end}"
+            );
+        }
+        fed = end;
+    }
+    incremental.incoming_voters()
+}
+
 /// SHARD.md §10, move (a). Each arm holds the same three links and crashes the
 /// stayer when node 3 leaves the leader's configuration in force.
 #[test]
@@ -9489,17 +9520,59 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
                 }
             }
         }
-        Ok((latency, stalled, bad.incoming_traffic()))
+        move_rounds(seed, &good.records, seed < compared)?;
+        let early = crash_stayer(
+            seed,
+            RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
+        );
+        let early_stall = early.hold_write()?.is_none();
+        let round = move_rounds(seed, &early.records, seed < compared)
+            .expect_err("the incoming voter had no catch-up round at the joint entry");
+        if !round.starts_with(&format!(
+            "incoming voters: leader {} added 4 to group 2 in term ",
+            early.leader
+        )) || !round.ends_with("without a completed catch-up round")
+        {
+            return Err(format!("seed {seed}: {round}"));
+        }
+        if seed < compared {
+            let folds = compare_with_checker(
+                seed,
+                "JointBeforeCaughtUp",
+                &early.records,
+                invariants::folded_for_moves,
+            )?;
+            for fold in [Fold::ReplicationFactor, Fold::ChangeAfterFirstApply] {
+                if let Some(why) = folds.tripped.get(&fold) {
+                    return Err(format!("seed {seed}: {why}"));
+                }
+            }
+        }
+        Ok((
+            latency,
+            stalled,
+            bad.incoming_traffic(),
+            early_stall,
+            early.incoming_traffic(),
+        ))
     });
     let mut latencies = Vec::new();
     let mut stalls = 0;
     let mut both = 0;
+    let mut early_stalls = 0;
+    let mut early_both = 0;
     for run in runs {
-        let (latency, stalled, (dropped, delivered)) = run.unwrap_or_else(|why| panic!("{why}"));
+        let (latency, stalled, (dropped, delivered), early_stall, (early_dropped, early_delivered)) =
+            run.unwrap_or_else(|why| panic!("{why}"));
+        early_stalls += usize::from(early_stall);
+        early_both += usize::from(early_dropped > 0 && early_delivered > 0);
         latencies.push(latency);
         stalls += usize::from(stalled);
         both += usize::from(dropped > 0 && delivered > 0);
     }
+    println!(
+        "move (a): {seeds} early-joint violations, {early_stalls} stalled writes, {early_both} with a dropped X snapshot and delivered X append"
+    );
     latencies.sort_unstable();
     println!(
         "move (a): {seeds} limit/crash pairs, correct crash-to-write median {:?}, maximum {:?}; {seeds} removal-first factor violations, {stalls} stalled writes, {both} with a dropped X snapshot and delivered X append",

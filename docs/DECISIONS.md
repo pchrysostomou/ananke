@@ -30782,6 +30782,24 @@ write finished (median 12.662 ms, maximum 51.237 ms). Removal first tripped
 check 15 and stalled the write on all 1,000. The two other move variants
 are measured separately.
 
+## D-169 — Admit an incoming voter only after its catch-up round (SHARD.md §8 check 13)
+
+The `JointBeforeCaughtUp` variant appends the joint entry through the
+ordinary Raft path as soon as the leader accepts the replacement. It skips
+the learner round. The range layer configures this switch at startup, split,
+placeholder install and snapshot restore. The existing Raft variant bits
+and the ordinary operator request keep their meaning.
+
+In move (a), the correct leader completes the learner's round before its
+joint entry. The early-joint leader admits voter 4 with no completed round
+on every one of 1,000 seeds. Check 13 observes this at the joint entry.
+The test compares its independent verdict at eight replay prefixes on the
+first hundred seeds, in pieces of 37 records. Check 15 and the first-entry
+clause of check 22 remain green. After the stayer crashes, all 1,000 early-
+joint writes stay pending throughout the measured 200 ms hold. All 1,000
+correct writes complete. No early-joint seed in this set both drops an X
+snapshot to node 4 and delivers an X append there during the hold.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._
