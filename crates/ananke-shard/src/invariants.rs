@@ -43,11 +43,17 @@
 //! writing a key its right sibling had written would pass.
 //!
 //! **Check 16**: every descriptor a meta apply names — range, start, end, generation
-//! and voters — equals the value check 7 holds for its range at its generation, traced
-//! before the meta apply; and per key, over the sub-intervals each apply won, the
-//! generation meta names never falls from one meta index to the next. A read served by
-//! range 0 or range 1 is a lookup, which any key may ask (Q36), and check 9 holds it to
-//! nothing: check 16 and the convergence bound are what hold meta to account.
+//! and voters — equals the first value check 7 traces for its range at its generation.
+//! One whose value was traced before the meta apply is judged there. One whose value
+//! was not, but which a replica had stated exactly — a restatement or an install,
+//! traced before the meta apply — waits and is judged on the record that puts that
+//! value; one still waiting where a run ends is a violation there, asked of a whole run
+//! only ([`MetaNeverGoesBack::ended`]). Any other — one with no value traced, which no
+//! replica stated exactly — is a violation at the meta apply (D-192). And per key, over
+//! the sub-intervals each apply won, the generation meta names never falls from one meta
+//! index to the next. A read served by range 0 or range 1 is a lookup, which any key may
+//! ask (Q36), and check 9 holds it to nothing: check 16 and the convergence bound are
+//! what hold meta to account.
 //!
 //! **Check 17**: a `ClientSend` for an operation, after a `ClientMismatch` for it that
 //! named a descriptor of generation G whose span contains the operation's key, to a
@@ -225,6 +231,19 @@ impl Descriptors {
         self.by_generation.get(&(range, generation))
     }
 
+    /// The descriptors replicas have stated for `range` at `generation` so far —
+    /// restatements and installs, which are never values of the map: what check 16 lets
+    /// a meta record wait on when no value of its generation has been traced yet (D-192).
+    // D-192
+    fn stated_at_generation(&self, range: u64, generation: u64) -> impl Iterator<Item = &Held> {
+        self.statements
+            .get(&range)
+            .into_iter()
+            .flatten()
+            .map(|statement| &statement.held)
+            .filter(move |held| held.generation == generation)
+    }
+
     fn put(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &str) {
         let at = self.by_range.entry(range).or_default();
         match at.get(&index) {
@@ -262,7 +281,10 @@ impl Descriptors {
     /// generation past its index. Any other difference is a violation where it is
     /// seen. Until #166's review a statement with no value under it was put as the
     /// value there, judged against nothing, and made the first value of its
-    /// generation, which check 16 reads (D-107).
+    /// generation, which check 16 reads (D-107). Check 16 reads statements too: a
+    /// descriptor meta names at a (range, generation) of which no value has been traced
+    /// yet, in either case above, waits if a statement there equals it exactly, and is
+    /// held to that generation's first value when it lands (D-192).
     // D-107: check 7's restatement clause.
     fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
         self.stated += 1;
@@ -2112,7 +2134,33 @@ pub struct MetaNeverGoesBack {
     /// the later index as an earlier one, and does not replace what it named
     /// (D-109).
     named: BTreeMap<Bytes, (Bytes, u64, u64)>,
+    /// The descriptors meta named before check 7 traced any value of their (range,
+    /// generation), each equal to a statement a replica had traced before the meta apply:
+    /// waiting for that first value, and judged against it on the record that puts it
+    /// (D-192). A crash between a durable apply and its trace leaves the restatement as
+    /// the only record of a descriptor its holder may send (SHARD.md §1, §5).
+    // D-192
+    waiting: BTreeMap<(u64, u64), Vec<Waiting>>,
+    /// How many named descriptors have waited, and how many of those the first value of
+    /// their generation found equal.
+    // D-192
+    waited: usize,
+    // D-192
+    agreed: usize,
     violation: Option<String>,
+}
+
+/// A descriptor meta named that waits for check 7's first value of its generation.
+// D-192
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// Its place among the descriptors that waited, in trace order.
+    seq: usize,
+    node: Option<u64>,
+    index: u64,
+    start: Bytes,
+    end: Bytes,
+    voters: Vec<u64>,
 }
 
 impl MetaNeverGoesBack {
@@ -2121,22 +2169,58 @@ impl MetaNeverGoesBack {
         if self.violation.is_some() {
             return;
         }
-        let TraceEvent::MetaApplied {
-            index,
-            descriptors: named,
-        } = &record.event
-        else {
-            return;
+        let (index, named) = match &record.event {
+            TraceEvent::MetaApplied {
+                index,
+                descriptors: named,
+            } => (index, named),
+            // The records that can put a value at a (range, generation): the first one
+            // judges what waited for it (D-192).
+            TraceEvent::RangeCreated {
+                range, generation, ..
+            }
+            | TraceEvent::RangeDescriptor {
+                range, generation, ..
+            } => {
+                self.judge_waiting(*range, *generation, descriptors);
+                return;
+            }
+            _ => return,
         };
         let node = record.node.map(|node| u64::from(node.get()));
         for meta in named {
             match descriptors.first_at_generation(meta.range, meta.generation) {
+                // D-192: no value yet, but a replica stated exactly this descriptor
+                // before the meta apply. The record waits for the value and is held to
+                // it; the statement only lets it wait.
+                None if descriptors
+                    .stated_at_generation(meta.range, meta.generation)
+                    .any(|held| {
+                        held.start == meta.start
+                            && held.end == meta.end
+                            && held.voters == meta.voters
+                    }) =>
+                {
+                    self.waiting
+                        .entry((meta.range, meta.generation))
+                        .or_default()
+                        .push(Waiting {
+                            seq: self.waited,
+                            node,
+                            index: *index,
+                            start: meta.start.clone(),
+                            end: meta.end.clone(),
+                            voters: meta.voters.clone(),
+                        });
+                    self.waited += 1;
+                }
                 None => {
                     self.violation = Some(format!(
                         "meta never goes back: node {node:?}'s meta apply of {index} names \
-                         range {} at generation {}, which check 7 had not traced before it \
+                         range {} at generation {} as [{:?}, {:?}) with voters {:?}, which \
+                         check 7 had not traced before it and no replica had stated exactly \
                          (SHARD.md §8, check 16)",
-                        meta.range, meta.generation
+                        meta.range, meta.generation, meta.start, meta.end, meta.voters
                     ));
                     return;
                 }
@@ -2228,6 +2312,100 @@ impl MetaNeverGoesBack {
                 }
             }
         }
+    }
+
+    /// Judges what waited for check 7's first value of (`range`, `generation`), once a
+    /// record has put it: each named descriptor must equal it, as one named after the
+    /// value is judged at once (D-192).
+    // D-192
+    fn judge_waiting(&mut self, range: u64, generation: u64, descriptors: &Descriptors) {
+        if !self.waiting.contains_key(&(range, generation)) {
+            return;
+        }
+        let Some(held) = descriptors.first_at_generation(range, generation) else {
+            return;
+        };
+        let Some(waiting) = self.waiting.remove(&(range, generation)) else {
+            return;
+        };
+        for named in waiting {
+            if held.start != named.start || held.end != named.end || held.voters != named.voters {
+                self.violation = Some(format!(
+                    "meta never goes back: node {:?}'s meta apply of {} names range {range} \
+                     at generation {generation} as [{:?}, {:?}) with voters {:?}, where \
+                     check 7 holds [{:?}, {:?}) with voters {:?}, first traced after the meta \
+                     apply, which had named it on a replica's statement (SHARD.md §8, check 16)",
+                    named.node,
+                    named.index,
+                    named.start,
+                    named.end,
+                    named.voters,
+                    held.start,
+                    held.end,
+                    held.voters
+                ));
+                return;
+            }
+            self.agreed += 1;
+        }
+    }
+
+    /// How many named descriptors waited for the first value of their generation
+    /// (D-192).
+    // D-192
+    #[must_use]
+    pub const fn waited(&self) -> usize {
+        self.waited
+    }
+
+    /// How many of those the first value of their generation found equal (D-192).
+    // D-192
+    #[must_use]
+    pub const fn agreed(&self) -> usize {
+        self.agreed
+    }
+
+    /// How many named descriptors are still waiting (D-192).
+    // D-192
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.waiting.values().map(Vec::len).sum()
+    }
+
+    /// Check 16's verdict on a whole run: [`MetaNeverGoesBack::verdict`], then its clause
+    /// for a run's end — a named descriptor still waiting where the run ends, no value of
+    /// its (range, generation) traced by then, is a violation there (D-192). The clause
+    /// is asked of a whole run that was not stopped, never of a prefix: a prefix that ends
+    /// before the value lands is no evidence either way. So it is in [`all`] and in
+    /// [`Checker::ended`], and not in [`Checker::verdict`] or any fold's own verdict,
+    /// which D-106's prefix equivalence compares. Every run that passed check 16 before
+    /// D-192 has no waiting record: one waits only where that check failed at once.
+    ///
+    /// # Errors
+    ///
+    /// The fold's violation, or else the first meta apply still waiting, in trace
+    /// order, in words naming it.
+    // D-192
+    pub fn ended(&self) -> Result<(), String> {
+        self.verdict()?;
+        let Some((range, generation, named)) = self
+            .waiting
+            .iter()
+            .flat_map(|((range, generation), waiting)| {
+                waiting
+                    .iter()
+                    .map(move |named| (*range, *generation, named))
+            })
+            .min_by_key(|(_, _, named)| named.seq)
+        else {
+            return Ok(());
+        };
+        Err(format!(
+            "meta never goes back: node {:?}'s meta apply of {} names range {range} at \
+             generation {generation}, which no apply traced by the run's end; only a \
+             statement held it (SHARD.md §8, check 16)",
+            named.node, named.index
+        ))
     }
 
     /// The first violation, if one was folded.
@@ -3172,6 +3350,26 @@ impl Checker {
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
     }
+
+    /// Check 16's fold as it stands: how many named descriptors waited on a statement,
+    /// agreed, or still wait (D-192).
+    // D-192
+    #[must_use]
+    pub const fn meta(&self) -> &MetaNeverGoesBack {
+        &self.meta
+    }
+
+    /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
+    /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
+    /// prefix (D-192).
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    // D-192
+    pub fn ended(&self) -> Result<(), String> {
+        self.verdict().and_then(|()| self.meta.ended())
+    }
 }
 
 /// The checker folded over `records` from the first: the whole-trace form of
@@ -3185,14 +3383,16 @@ pub fn folded(records: &[TraceRecord]) -> Checker {
     checker
 }
 
-/// The checks folded over `records` from the first: the whole-trace form of
-/// [`Checker::verdict`].
+/// The checks folded over `records`, a whole run, from the first: the whole-trace form
+/// of [`Checker::verdict`], and then check 16's clause for a run's end, which only a
+/// whole run can answer ([`Checker::ended`], D-192). Compare a prefix with
+/// [`folded`]'s verdicts.
 ///
 /// # Errors
 ///
 /// The first violation, in check order.
 pub fn all(records: &[TraceRecord]) -> Result<(), String> {
-    folded(records).verdict()
+    folded(records).ended()
 }
 
 #[cfg(test)]
@@ -5915,6 +6115,440 @@ mod tests {
                 .unwrap_err()
                 .contains("where check 7 holds")
         );
+    }
+
+    /// Meta's apply of `index` on `node`, naming `range` as `[start, end)` at `generation`
+    /// with `voters`, over the whole span.
+    fn meta_naming(
+        node: u64,
+        index: u64,
+        range: u64,
+        (start, end): (&[u8], &[u8]),
+        generation: u64,
+        voters: &[u64],
+    ) -> TraceRecord {
+        let mut named = meta_applied(
+            node,
+            index,
+            vec![(range, start, end, generation, vec![(start, end)])],
+        );
+        if let TraceEvent::MetaApplied { descriptors, .. } = &mut named.event {
+            descriptors[0].voters = voters.to_vec();
+        }
+        named
+    }
+
+    /// [`stated`] with `voters`.
+    fn stated_with(
+        node: u64,
+        range: u64,
+        applied: u64,
+        (start, end): (&[u8], &[u8]),
+        generation: u64,
+        voters: &[u64],
+    ) -> TraceRecord {
+        let mut statement = stated(node, range, applied, start, end, generation);
+        if let TraceEvent::RangeDescriptor { voters: held, .. } = &mut statement.event {
+            *held = voters.to_vec();
+        }
+        statement
+    }
+
+    /// Check 16's counts: how many named descriptors waited, still wait, and agreed.
+    fn waits(meta: &MetaNeverGoesBack) -> (usize, usize, usize) {
+        (meta.waited(), meta.waiting(), meta.agreed())
+    }
+
+    /// Seed 1 of `restart_before_first_split_trace`, by hand (D-192): node 1, range 2's
+    /// leader, applies the split at 9 durably and crashes before tracing it, restates both
+    /// halves at 9, and resends range 2's descriptor, which meta applies before any
+    /// replica has traced the split.
+    fn a_split_restated_before_its_first_trace() -> Vec<TraceRecord> {
+        let mut starts = Vec::new();
+        for node in [1, 2] {
+            starts.push(recovered(node, 2, 0));
+            starts.push(stated(node, 2, 0, b"a", b"z", 1));
+            starts.push(restated(node, &[2]));
+        }
+        let mut records = before_a_split_after(starts);
+        records.extend([
+            crashed(1),
+            recovered(1, 2, 9),
+            stated(1, 2, 9, b"a", b"m", 2),
+            recovered(1, 6, 9),
+            stated(1, 6, 9, b"m", b"z", 2),
+            restated(1, &[2, 6]),
+            meta_naming(3, 4, 2, (b"a", b"m"), 2, &[1, 2, 3]),
+        ]);
+        records
+    }
+
+    /// The never-landing schedule (D-192): node 3, range 2's leader after a crash, restates
+    /// the parent at generation 2 as `[start, end)` with `voters`, and meta applies the
+    /// descriptor it sends; nodes 1 and 2 are fed its snapshot, so generation 2 is only
+    /// ever stated and no apply traces it.
+    fn a_generation_no_apply_traces(start: &[u8], end: &[u8], voters: &[u64]) -> Vec<TraceRecord> {
+        let mut records: Vec<TraceRecord> = [1, 2, 3]
+            .into_iter()
+            .map(|node| created(node, 2, b"a", b"z", 1, &[1, 2, 3]))
+            .collect();
+        records.extend([
+            crashed(3),
+            recovered(3, 2, 9),
+            stated_with(3, 2, 9, (start, end), 2, voters),
+            restated(3, &[2]),
+            meta_naming(1, 4, 2, (start, end), 2, voters),
+        ]);
+        for node in [1, 2] {
+            records.push(recovered(node, 2, 12));
+            records.push(stated_with(node, 2, 12, (start, end), 2, voters));
+        }
+        records
+    }
+
+    // D-192: test 1.
+    #[test]
+    fn a_descriptor_meta_names_on_a_restatement_waits_for_the_split_and_agrees_with_it() {
+        let mut checker = Checker::new(true);
+        checker.extend(&a_split_restated_before_its_first_trace());
+        assert_eq!(checker.verdict(), Ok(()));
+        assert_eq!(waits(checker.meta()), (1, 1, 0));
+        // Were the run to end here, no apply would have traced generation 2.
+        let why = checker.ended().unwrap_err();
+        assert!(
+            why.contains(
+                "node Some(3)'s meta apply of 4 names range 2 at generation 2, which no apply \
+                 traced by the run's end; only a statement held it"
+            ),
+            "{why}"
+        );
+        // Node 2 applies the split: its `RangeSplit` puts no value, and the parent's
+        // `RangeDescriptor` after it puts the first of generation 2, which the record
+        // agrees with.
+        let split = split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6);
+        checker.push(&split[0]);
+        assert_eq!(waits(checker.meta()), (1, 1, 0));
+        checker.push(&split[1]);
+        assert_eq!(waits(checker.meta()), (1, 0, 1));
+        checker.extend(&split[2..]);
+        assert_eq!(checker.verdict(), Ok(()));
+        assert_eq!(checker.ended(), Ok(()));
+    }
+
+    // D-192: test 2.
+    #[test]
+    fn a_descriptor_meta_names_on_a_wrong_restatement_fails_where_check_7_fails_it() {
+        let (statement_first, split_first) =
+            a_wrong_right_half_restated_before_its_split_is_traced();
+        let named = meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]);
+        // Named before node 2's split: it waits on node 1's wrong `[m, y)`, and fails on the
+        // record that puts `[m, z)`, the one on which check 7 fails the statement.
+        let mut records = statement_first;
+        records.insert(9, named.clone());
+        let mut checker = Checker::new(true);
+        let (mut sixteen, mut seven) = (None, None);
+        for (at, record) in records.iter().enumerate() {
+            checker.push(record);
+            if sixteen.is_none() && checker.verdict_of(Fold::MetaNeverGoesBack).is_err() {
+                sixteen = Some(at);
+            }
+            if seven.is_none() && checker.verdict_of(Fold::DescriptorAgreement).is_err() {
+                seven = Some(at);
+            }
+        }
+        // The right half's `RangeCreated`, third of node 2's split records.
+        assert_eq!(sixteen, Some(12));
+        assert_eq!(sixteen, seven);
+        let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+        assert!(why.contains("first traced after the meta apply"), "{why}");
+        assert_eq!(waits(checker.meta()), (1, 0, 0));
+        // Named after it, at once.
+        let mut after = Checker::new(true);
+        after.extend(&split_first);
+        after.push(&named);
+        let why = after.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+        assert!(why.contains("where check 7 holds"), "{why}");
+        assert_eq!(waits(after.meta()), (0, 0, 0));
+        // The same crash restating the true span, named: it waits and agrees.
+        let mut right = Checker::new(true);
+        for node in [1, 2, 3] {
+            right.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
+        }
+        right.extend(&[
+            crashed(1),
+            recovered(1, 2, 12),
+            stated(1, 2, 12, b"a", b"m", 2),
+            recovered(1, 6, 12),
+            stated(1, 6, 12, b"m", b"z", 2),
+            restated(1, &[2, 6]),
+            meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
+        ]);
+        right.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        assert_eq!(right.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
+        assert_eq!(right.verdict_of(Fold::DescriptorAgreement), Ok(()));
+        assert_eq!(waits(right.meta()), (1, 0, 1));
+        // The value holds the waiting descriptor to its start and its voters as well as
+        // its end: a restatement wrong in either waits, and fails when `[m, z)` lands.
+        for (what, (start, end), voters) in [
+            (
+                "another start",
+                (b"l".as_slice(), b"z".as_slice()),
+                [1, 2, 3],
+            ),
+            (
+                "other voters",
+                (b"m".as_slice(), b"z".as_slice()),
+                [1, 2, 4],
+            ),
+        ] {
+            let mut wrong = Checker::new(true);
+            for node in [1, 2, 3] {
+                wrong.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
+            }
+            wrong.extend(&[
+                crashed(1),
+                recovered(1, 6, 12),
+                stated_with(1, 6, 12, (start, end), 2, &voters),
+                restated(1, &[6]),
+                meta_naming(3, 4, 6, (start, end), 2, &voters),
+            ]);
+            assert_eq!(wrong.verdict_of(Fold::MetaNeverGoesBack), Ok(()), "{what}");
+            assert_eq!(waits(wrong.meta()), (1, 1, 0), "{what}");
+            wrong.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+            let why = wrong.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+            assert!(
+                why.contains("first traced after the meta apply"),
+                "{what}: {why}"
+            );
+        }
+    }
+
+    // D-192: test 3.
+    #[test]
+    fn a_descriptor_meta_names_that_no_statement_holds_fails_at_the_meta_apply() {
+        let (statement_first, _) = a_wrong_right_half_restated_before_its_split_is_traced();
+        // Node 1 has stated range 6 as `[m, y)` at generation 2, with voters 1, 2 and 3.
+        let restatement = &statement_first[..9];
+        for (what, named) in [
+            (
+                "the true span, where only [m, y) was stated",
+                meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
+            ),
+            (
+                "another start",
+                meta_naming(3, 4, 6, (b"l", b"y"), 2, &[1, 2, 3]),
+            ),
+            (
+                "other voters",
+                meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 4]),
+            ),
+            (
+                "another generation",
+                meta_naming(3, 4, 6, (b"m", b"y"), 3, &[1, 2, 3]),
+            ),
+            (
+                "a range nothing stated",
+                meta_naming(3, 4, 7, (b"m", b"y"), 2, &[1, 2, 3]),
+            ),
+        ] {
+            let mut checker = Checker::new(true);
+            checker.extend(restatement);
+            checker.push(&named);
+            let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+            assert!(
+                why.contains(
+                    "which check 7 had not traced before it and no replica had stated exactly"
+                ),
+                "{what}: {why}"
+            );
+            assert_eq!(waits(checker.meta()), (0, 0, 0), "{what}");
+        }
+    }
+
+    // D-192: test 4.
+    #[test]
+    fn a_statement_traced_after_the_meta_apply_does_not_let_it_wait() {
+        let mut checker = Checker::new(true);
+        for node in [1, 2, 3] {
+            checker.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
+        }
+        checker.push(&meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]));
+        checker.extend(&[
+            crashed(1),
+            recovered(1, 2, 12),
+            stated(1, 2, 12, b"a", b"m", 2),
+            recovered(1, 6, 12),
+            stated(1, 6, 12, b"m", b"z", 2),
+            restated(1, &[2, 6]),
+        ]);
+        checker.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+        assert!(
+            why.contains("meta apply of 4 names range 6 at generation 2 as"),
+            "{why}"
+        );
+        assert!(
+            why.contains(
+                "which check 7 had not traced before it and no replica had stated exactly"
+            ),
+            "{why}"
+        );
+        assert_eq!(waits(checker.meta()), (0, 0, 0));
+    }
+
+    // D-192: test 5.
+    #[test]
+    fn an_install_lets_several_descriptors_wait_and_a_waiting_one_counts_in_never_falls() {
+        let mut checker = Checker::new(true);
+        for node in [1, 2, 3] {
+            checker.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
+        }
+        // Node 4, a learner of the right half, is fed its snapshot at 12 before any replica
+        // has traced the split: an install, a statement at its floor.
+        let mut install = created(4, 6, b"m", b"z", 2, &[1, 2, 3]);
+        if let TraceEvent::RangeCreated {
+            cause, floor_index, ..
+        } = &mut install.event
+        {
+            (*cause, *floor_index) = (RangeCause::Snapshot, 12);
+        }
+        checker.push(&install);
+        // Meta's apply of 4 on two nodes, and of 5 on one, name the right half: each waits.
+        checker.extend(&[
+            meta_naming(1, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
+            meta_naming(2, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
+            meta_naming(1, 5, 6, (b"m", b"z"), 2, &[1, 2, 3]),
+        ]);
+        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
+        assert_eq!(waits(checker.meta()), (3, 3, 0));
+        // A later index naming the parent's first generation over the right half's keys: the
+        // waiting descriptors named generation 2 there from index 5, so meta's falls.
+        let mut fallen = checker.clone();
+        fallen.push(&meta_applied(
+            1,
+            6,
+            vec![(2, b"a", b"z", 1, vec![(b"m", b"z")])],
+        ));
+        let why = fallen.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+        assert!(
+            why.contains("at generation 2 before it: the generation meta names never falls"),
+            "{why}"
+        );
+        // The split lands, and every waiting descriptor agrees with it.
+        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
+        assert_eq!(checker.verdict_of(Fold::DescriptorAgreement), Ok(()));
+        assert_eq!(waits(checker.meta()), (3, 0, 3));
+    }
+
+    // D-192: test 6.
+    #[test]
+    fn a_statement_of_a_node_refused_later_only_delays_the_verdict() {
+        let (statement_first, _) = a_wrong_right_half_restated_before_its_split_is_traced();
+        // Node 1 states range 6 as `[m, y)` and is then refused; statements are never pruned
+        // (D-136), so a descriptor meta names on it still waits.
+        let mut checker = Checker::new(true);
+        checker.extend(&statement_first[..9]);
+        checker.push(&refused(1));
+        checker.push(&meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]));
+        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
+        assert_eq!(waits(checker.meta()), (1, 1, 0));
+        // It is held to the value when one lands,
+        let mut landed = checker.clone();
+        landed.extend(&statement_first[9..]);
+        let why = landed.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+        assert!(why.contains("first traced after the meta apply"), "{why}");
+        // and fails where the run ends without one.
+        let why = checker.meta().ended().unwrap_err();
+        assert!(
+            why.contains("which no apply traced by the run's end"),
+            "{why}"
+        );
+    }
+
+    // D-192: test 7.
+    #[test]
+    fn a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there() {
+        for (what, start, end, voters) in [
+            ("wrong voters", b"a", b"m", [1, 2, 4]),
+            ("a gappy span", b"a", b"k", [1, 2, 3]),
+            // The trace cannot tell the true descriptor apart from the two above: no apply
+            // traced it, and check 7 does not read the entries replicated (D-192's (a)).
+            ("the true descriptor", b"a", b"m", [1, 2, 3]),
+        ] {
+            let records = a_generation_no_apply_traces(start, end, &voters);
+            let mut checker = Checker::new(true);
+            for (at, record) in records.iter().enumerate() {
+                checker.push(record);
+                assert_eq!(checker.verdict(), Ok(()), "{what}: at record {at}");
+                assert_eq!(
+                    folded(&records[..=at]).verdict(),
+                    Ok(()),
+                    "{what}: over the records to {at}"
+                );
+            }
+            assert_eq!(waits(checker.meta()), (1, 1, 0), "{what}");
+            let why = checker.ended().unwrap_err();
+            assert_eq!(
+                why,
+                "meta never goes back: node Some(1)'s meta apply of 4 names range 2 at \
+                 generation 2, which no apply traced by the run's end; only a statement held it \
+                 (SHARD.md §8, check 16)",
+                "{what}"
+            );
+            assert_eq!(all(&records), Err(why), "{what}");
+        }
+    }
+
+    // D-192: test 8, beside `a_meta_apply_names_only_descriptors_check_7_traced_before_it`,
+    // whose assertions stand. A prefix's verdict never asks the clause for a run's end:
+    // over seed 1's shape the verdict is `Ok` at every prefix, and `ended` is `Err` on
+    // exactly the prefixes where the descriptor waits. A checker fed in pieces carries
+    // the waiting set across them, and says at each what the fold over the prefix says.
+    #[test]
+    fn check_16_and_its_waiting_set_hold_under_the_prefix_equivalence() {
+        let mut agreed = a_split_restated_before_its_first_trace();
+        // The meta apply is the last of those records. Node 2's split puts generation 2's
+        // first value on its second record, the parent's `RangeDescriptor`.
+        let (named, landed) = (agreed.len(), agreed.len() + 2);
+        agreed.extend(split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        for n in 1..=agreed.len() {
+            let whole = folded(&agreed[..n]);
+            let waiting = (named..landed).contains(&n);
+            assert_eq!(whole.verdict(), Ok(()), "over the first {n}");
+            assert_eq!(
+                whole.meta().waiting(),
+                usize::from(waiting),
+                "over the first {n}"
+            );
+            assert_eq!(whole.ended().is_err(), waiting, "over the first {n}");
+        }
+        let (mut wrong, _) = a_wrong_right_half_restated_before_its_split_is_traced();
+        wrong.insert(9, meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]));
+        for records in [
+            agreed,
+            wrong,
+            a_generation_no_apply_traces(b"a", b"m", &[1, 2, 3]),
+        ] {
+            for piece in 1..=3 {
+                let mut checker = Checker::new(true);
+                let mut fed = 0;
+                for chunk in records.chunks(piece) {
+                    checker.extend(chunk);
+                    fed += chunk.len();
+                    let whole = folded(&records[..fed]);
+                    let at = format!("in pieces of {piece}, at {fed}");
+                    assert_eq!(
+                        checker.verdict_of(Fold::MetaNeverGoesBack),
+                        whole.verdict_of(Fold::MetaNeverGoesBack),
+                        "{at}"
+                    );
+                    assert_eq!(checker.verdict(), whole.verdict(), "{at}");
+                    assert_eq!(checker.ended(), whole.ended(), "{at}");
+                    assert_eq!(waits(checker.meta()), waits(whole.meta()), "{at}");
+                }
+            }
+        }
     }
 
     #[test]
