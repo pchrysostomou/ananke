@@ -1,5 +1,9 @@
 //! [`RealEnv`]: the production environment on tokio.
 //!
+//! An uncaught panic in a task spawned through either constructor aborts the process.
+//! For example, the storage engine detaches its flusher. Continuing to accept writes
+//! after that task dies leaves the engine without a working flusher (D-200, #112).
+//!
 //! This module is the one place in the workspace allowed to touch the real clock, disk,
 //! sockets and OS entropy; the `allow` below is what grants it (see clippy.toml). Unix
 //! only: positional file I/O goes through `std::os::unix::fs::FileExt`.
@@ -11,8 +15,13 @@ mod net;
 mod rng;
 
 use std::future::Future;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use std::task::{Context, Poll};
 
 use tokio::runtime::Handle;
 
@@ -65,7 +74,8 @@ impl RealEnv {
     }
 
     /// Wraps an existing runtime handle. The runtime must have its time driver enabled.
-    /// The clock's epoch is the moment of this call.
+    /// The clock's epoch is the moment of this call. A panic escaping a task spawned
+    /// through this environment aborts the embedding process as well.
     #[must_use]
     pub fn from_handle(handle: Handle) -> RealEnv {
         RealEnv {
@@ -126,9 +136,14 @@ impl Environment for RealEnv {
         let id = TaskId::new(self.inner.next_task.fetch_add(1, Ordering::Relaxed));
         self.trace(TraceEvent::TaskSpawned { task: id, name });
         let env = self.clone();
-        let join = self.inner.handle.spawn(async move {
+        let body = async move {
             f.await;
             env.trace(TraceEvent::TaskCompleted { task: id });
+        };
+        let join = self.inner.handle.spawn(RealTaskBody {
+            id,
+            name,
+            future: Some(Box::pin(body)),
         });
         TaskHandle::new(id, name, Box::new(RealTask(join)))
     }
@@ -153,6 +168,42 @@ impl Environment for RealEnv {
 /// level. The moirae studio path is the simulator's; this is for logs.
 pub(super) fn emit(event: TraceEvent) {
     tracing::debug!(target: "ananke::trace", ?event);
+}
+
+/// Tokio catches an unwind and stores it in the join handle, which may be
+/// detached. Catch it first, including if dropping a cancelled future panics.
+struct RealTaskBody<F> {
+    id: TaskId,
+    name: &'static str,
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future<Output = ()>> Future for RealTaskBody<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        at_task_boundary(self.id, self.name, || {
+            self.future.as_mut().expect("a live task").as_mut().poll(cx)
+        })
+    }
+}
+
+impl<F> Drop for RealTaskBody<F> {
+    fn drop(&mut self) {
+        at_task_boundary(self.id, self.name, || drop(self.future.take()));
+    }
+}
+
+fn at_task_boundary<T>(id: TaskId, name: &'static str, action: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(value) => value,
+        Err(_) => {
+            // The panic hook has already reported the panic. A closed stderr
+            // must still allow the process to abort.
+            let _ = writeln!(std::io::stderr().lock(), "{id} ({name}) panicked, aborting");
+            std::process::abort();
+        }
+    }
 }
 
 struct RealTask(tokio::task::JoinHandle<()>);

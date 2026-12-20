@@ -30860,6 +30860,28 @@ scenario caller. Keep the scope at `Environment::spawn`. The filesystem's blocki
 operations return I/O errors, and transport-internal Tokio workers have their own
 lifecycles.
 
+**Decided 2026-12-20.** Claude chose the process boundary on both entry points
+under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891357167).
+
+A panic escaping the poll or destruction of a spawned real task writes its id
+and static name to stderr and calls `std::process::abort()`. This applies even
+to a detached task and when Tokio cancels a pending future. Rust's panic hook has
+already reported the original panic. A failed write of the naming line still
+leads to the abort. The policy belongs to each environment task, so an embedder's
+own tasks and the simulator retain their panic handling. SIGABRT lets the node
+recover as it does from a crash. It avoids allowing a second task to continue
+serving from an engine whose flusher died.
+
+For both constructors the child tests require SIGABRT and exactly one copy
+each of the panic message and the line naming the task. They cover first poll,
+a later poll and a destructor that panics on cancellation. In the first two
+cases a sibling waits for the failing task to drop and cannot report subsequent
+work. The simulator still delivers the original panic to its caller. The real
+controls cover ordinary return, cancellation and pending work at runtime shutdown.
+
 ---
 
 _Next entry: D-201. Add one before implementing anything not covered above._

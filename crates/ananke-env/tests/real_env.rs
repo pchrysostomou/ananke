@@ -171,6 +171,157 @@ async fn within<T>(clock: &impl Clock, limit: Duration, fut: impl Future<Output 
     }
 }
 
+/// A Tokio cancellation drops the future outside its poll. Its destructor can
+/// itself panic, even if the task had always returned Pending.
+async fn exercise_cancellation_panic(env: RealEnv) {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("intentional cancellation panic");
+        }
+    }
+
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (lifetime, task_ended) = tokio::sync::oneshot::channel::<()>();
+    let handle = env.spawn("cancel-probe", async move {
+        let _lifetime = lifetime;
+        let _guard = PanicOnDrop;
+        entered.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    wait.await.unwrap();
+    handle.abort();
+    within(env.clock(), Duration::from_secs(5), task_ended)
+        .await
+        .expect("cancelled task ended")
+        .unwrap_err();
+}
+
+/// The sibling can run past its receive only after the panicking task has been
+/// dropped. With one worker it cannot run during that task's unwind.
+async fn exercise_task_panic(env: RealEnv, case: &str) {
+    use tokio::sync::oneshot;
+
+    if case == "cancel-drop" {
+        exercise_cancellation_panic(env).await;
+        return;
+    }
+    let (release, released) = oneshot::channel();
+    let (entered, wait_for_entry) = oneshot::channel();
+    let (lifetime, task_ended) = oneshot::channel::<()>();
+    let (done, sibling_done) = oneshot::channel();
+    env.spawn("sibling", async move {
+        wait_for_entry.await.unwrap();
+        let _ = release.send(());
+        assert!(task_ended.await.is_err());
+        eprintln!("sibling ran after the panic");
+        let _ = done.send(());
+    });
+
+    let after_await = case == "after-await";
+    let handle = env.spawn("boundary-probe", async move {
+        let _lifetime = lifetime;
+        entered.send(()).unwrap();
+        if after_await {
+            released.await.unwrap();
+        }
+        panic!("intentional task boundary panic");
+    });
+    assert_eq!(handle.id().get(), 2);
+    drop(handle);
+    within(env.clock(), Duration::from_secs(5), sibling_done)
+        .await
+        .expect("sibling or abort")
+        .unwrap();
+}
+
+fn assert_task_panic_aborts(test: &str, run_child: impl FnOnce(String)) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    const CASE: &str = "ANANKE_REAL_TASK_PANIC_TEST_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        run_child(case);
+        return;
+    }
+    for (case, message, task) in [
+        (
+            "first-poll",
+            "intentional task boundary panic",
+            "task#2 (boundary-probe)",
+        ),
+        (
+            "after-await",
+            "intentional task boundary panic",
+            "task#2 (boundary-probe)",
+        ),
+        (
+            "cancel-drop",
+            "intentional cancellation panic",
+            "task#1 (cancel-probe)",
+        ),
+    ] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CASE, case)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .output()
+            .expect("run the isolated panic case");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGABRT),
+            "{case}: {stderr}"
+        );
+        assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        let diagnostic = format!("{task} panicked, aborting");
+        assert_eq!(
+            stderr.lines().filter(|line| *line == diagnostic).count(),
+            1,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sibling ran after the panic"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_detached_task_panic_aborts_real_env_run() {
+    assert_task_panic_aborts("a_detached_task_panic_aborts_real_env_run", |case| {
+        RealEnv::run(|env| async move { exercise_task_panic(env, &case).await });
+    });
+}
+
+#[test]
+fn a_detached_task_panic_aborts_the_embedding_process() {
+    assert_task_panic_aborts(
+        "a_detached_task_panic_aborts_the_embedding_process",
+        |case| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let env = RealEnv::from_handle(runtime.handle().clone());
+            runtime.block_on(exercise_task_panic(env, &case));
+        },
+    );
+}
+
+#[test]
+fn a_pending_detached_task_is_cancelled_at_runtime_shutdown() {
+    let (lifetime, task_ended) = tokio::sync::oneshot::channel::<()>();
+    RealEnv::run(|env| async move {
+        let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
+        env.spawn("pending", async move {
+            let _lifetime = lifetime;
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        wait_for_entry.await.unwrap();
+    });
+    assert!(task_ended.blocking_recv().is_err());
+}
+
 fn frame(n: u32) -> Bytes {
     Bytes::copy_from_slice(&n.to_be_bytes())
 }
