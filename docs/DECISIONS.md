@@ -30651,6 +30651,172 @@ collection and re-adds.
 
 ---
 
+## D-192 — Check 16 lets a descriptor named on a restatement wait for the first value of its generation, and fails one still waiting where a run ends (SHARD.md §8, check 16; decided under the owner's delegation)
+
+Seed 1 of Astra's directed `restart_before_first_split_trace` trips check 16 on the
+correct system (#266, 7883558759). Range 2's leader commits a split, makes the apply's
+batch durable, and crashes before tracing it. At its start it restates both halves. As
+range 2's leader again, it sends range 2's descriptor at generation 2: §1's repair of "an
+update lost with a leader that crashed between its apply and its send". Meta applies that
+descriptor before any replica traces the split, and check 16 failed there with "which
+check 7 had not traced before it".
+
+The system is right. §1 lets any holder of a real descriptor send it, and §5 restarts from
+the committed batch. A split queues its meta update only after its trace, and a start
+fills the descriptor table and traces the restatement before the host that sends exists,
+so what the node sent is what it restated. "Traced before the meta apply" came from
+D-098, so that check 7's map "holds what it names when it is folded". That was a
+convenience of the fold, not a property of §1, and a crash between a durable apply and
+its trace breaks it. D-113 found two other readers of this window to be check defects
+(seed 88's payload oracle, and check 20 at seed 3291), and D-162 has check 14 accept a
+descriptor first seen at a restart.
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Claude decided this one on the board in 7886723075, after one researcher and two
+independent skeptics read `2b8cda1`. Astra reserved this number in 7886738066.
+
+### The rule
+
+For each descriptor a meta apply names:
+
+1. If check 7 has traced a value for its (range, generation), it is judged against the
+   first such value at once, as before.
+2. Otherwise, if a restatement or an install traced before the meta apply stated that
+   (range, generation) with the same start, end and voters, the descriptor waits. It is
+   judged against check 7's first value of that generation, on the record that puts the
+   value. The `Checker` folds check 7 first, so the value is in the map when check 16
+   reads it. While it waits, the descriptor takes part in the never-falls clause from its
+   own index.
+3. Otherwise it is a violation at the meta apply, as before. That includes a
+   descriptor some replica stated at its (range, generation) with another span or other
+   voters. The words now name the span and voters, and end "which check 7 had not traced
+   before it and no replica had stated exactly".
+4. A descriptor still waiting where a run ends is a violation there: "names range R at
+   generation G, which no apply traced by the run's end; only a statement held it". It is
+   asked of a whole run that was not stopped, and never of a prefix.
+   `MetaNeverGoesBack::ended` and `Checker::ended` ask it, and so does `invariants::all`,
+   which every whole-run check calls: the node and sharded sweeps' `check`, after their
+   `stopped` test, and the scenarios'. `Checker::verdict`, which stops a run, and every
+   fold's own verdict do not, so D-106's prefix equivalence is unchanged. This amends
+   D-106 where it says `Checker::verdict` is "what `invariants::all` returns": `all` now
+   returns `Checker::ended`, which is `Checker::verdict` and then this clause. What stops a
+   run is unchanged.
+
+A statement is never the value a descriptor is held to. It only defers the verdict.
+
+### Why
+
+- **Clause 4.** Without it, a wrong statement at a generation that no apply ever traces
+  would pass. A skeptic built such a schedule. Node 3 restates range 2 at generation 2
+  with wrong voters, compacts, takes office, and sends the descriptor, which meta
+  applies. Nodes 1 and 2 are then fed its snapshot, so every install is a statement and
+  no replica traces the split. The old check caught this at the meta apply; clause 2
+  alone would lose it.
+- **What clause 4 costs.** Nothing on a run that passed before. A descriptor waits only
+  where the old check failed at once, so a run that was green has nothing waiting, and
+  the new rule fails a subset of what the old one failed. If a correct run ever ends with
+  a descriptor waiting, check 7 is missing a value. Check 18 would trip on the same gap
+  at the range's next change, and the fix would be committed-entry evidence in check 7,
+  not an exemption.
+- **Clause 3 stays exact.** On the correct system every write to a node's descriptor
+  table is traced first, or in the same step: a split, a `C_new`, an install, a
+  placeholder install, and a start. Merges are not built. A merge apply will have to
+  keep the same order: trace, then table, then send.
+- **D-136's limit.** D-136 found D-113's check 20 relaxation too strong, because it hid
+  placeholder grants on refused nodes. Statements are never pruned here either:
+  `Descriptors::push` handles neither `RaftRefused` nor `RangeRemoved`. A refused node's
+  statement can still let a descriptor wait, but it only defers the verdict, and clause 4
+  bounds the deferral by the run.
+
+### Not chosen
+
+- **(a) The replicated entries' payloads as evidence.** This would put a second model of
+  the apply inside one fold. It would decode `MessageSent`, recompute entry hashes, take
+  commit evidence from `ananke-raft`'s checker, and re-derive the split from a base the
+  same window can leave missing. If that evidence is ever wanted, it belongs in check 7
+  as a source of values.
+- **(b) A trace event for a restated split.** It changes the trace and its export, and
+  without (a) it is one more statement.
+- **A wait with no statement required.** It gives up the immediate catch of a descriptor
+  no replica held.
+- **Accepting a matching statement outright.** The `Checker`'s verdict would be the
+  same, but check 16's own fold would pass D-107's counterexample. D-106 keeps each
+  fold's own power.
+
+### Tests
+
+Unit tests in `crates/ananke-shard/src/invariants.rs`, one for each point of the ruling:
+
+1. Seed 1's shape, by hand. The descriptor waits, agrees with the value that node 2's
+   apply of the split puts (the parent's `RangeDescriptor` after its `RangeSplit`), and
+   leaves nothing waiting.
+2. D-107's counterexample, with meta naming range 6 as `[m, y)`. Named before node 2's
+   split, it waits on node 1's wrong restatement and fails on the right half's
+   `RangeCreated`, the record on which check 7 fails the statement. Named after the
+   split, it fails at once. The same crash restating the true span waits and agrees. A
+   restatement wrong only in its start, or only in its voters, waits and fails when the
+   value lands.
+3. A descriptor whose start, end, voters, generation or range matches no statement fails
+   at the meta apply, `[m, z)` included when only `[m, y)` was stated.
+4. A statement traced after the meta apply does not let it wait.
+5. An install as the statement, three descriptors waiting on one key, and a waiting
+   descriptor in the never-falls clause.
+6. D-136's shape: a statement from a node refused later only delays the verdict.
+7. Clause 4 on the never-landing schedule, with wrong voters, with a gappy span, and with
+   the true descriptor. Each is `Ok` at every prefix and `Err` at the run's end. The
+   true descriptor is the case the trace cannot tell apart without (a).
+8. `a_meta_apply_names_only_descriptors_check_7_traced_before_it` keeps its assertions.
+   Over seed 1's shape, the verdict is `Ok` at every prefix, and `ended` is `Err` on
+   exactly the prefixes where the descriptor waits. Fed in pieces of one, two and three
+   records, the checker's verdicts, `ended` and waiting counts equal the fold's over each
+   prefix.
+
+Seed 1's pin lands with `restart_before_first_split_trace`, which is only on Astra's
+branches from `d326665` on. It asserts that every fold is green with nothing waiting; the
+order: node 3's commit of the split, its crash, its restatement of range 2 at generation
+2, the meta apply naming it, then the first `RangeSplit`; and the old reading, pinned as
+D-113 pinned seed 3291: with node 3's restated `RangeDescriptor`s removed, check 16's own
+verdict fails at the meta apply with "had not traced before it".
+
+### Measured
+
+Over seeds 0 to 999 in release, on this entry's checker, counting the descriptors that
+waited (`MetaNeverGoesBack::waited`) beside each run's own verdict:
+
+| Run | Runs that fail | Their verdict names check 16 | Seeds where a descriptor waited |
+|---|---|---|---|
+| node, correct | 0 | 0 | 0 |
+| node, `MetaOverwritesByArrival` | 33 | 33 | 0 |
+| node, `IdBlockResumed` | 794 | 1 (seed 984) | 0 |
+| sharded, correct | 0 | 0 | 0 |
+| sharded to the end, `MetaOverwritesByArrival` | 357 | 357 | 0 |
+
+A run in which nothing waited folds check 16 exactly as before this entry. So on these
+5,000 runs every verdict is the old one, words included, and so are the pins and
+comparisons drawn from them: `META_REORDER_PINNED`'s seeds 12 and 20, and the sharded
+thousand's 357 catches, which are PROPOSED D-150's figure. `IdBlockResumed`'s one check 16
+verdict, seed 984, names a descriptor that check 7 holds with another span, which is
+judged at once. Check 8's created-twice clause trips on 382 of these seeds, against the
+630 that D-116 measured; the schedules have moved since, and the verdicts there are check
+18 on 321, check 7 on 20, state machine safety on 20, log matching on 9, commit on 7,
+check 9 on 4 and check 16 on 1.
+
+On Astra's branch `astra/retry-applied-refill` at `31265e2`, with this entry's checker
+applied, `restart_before_first_split_trace` ran on seeds 0 to 99. Every seed ran and
+passed the shard checks, `invariants::all` included. A descriptor waited on 9 seeds: 1,
+9, 26, 28, 35, 45, 73, 78 and 98, three on seeds 35 and 98. Every one agreed with the
+first value of its generation, and none was left waiting at the end. The old check failed
+each of those 9 seeds at the meta apply where its first descriptor now waits.
+
+The correct runs cannot move: a descriptor waits only where the old check failed at once,
+and they passed it. No trace record or draw is added, so no schedule moves.
+
+---
+
 ## D-194 — Exercise the confirmed index on descriptor reads (D-161, #315)
 
 D-161 recorded the serving-index rule, but none of the traces fed to the payload
