@@ -2011,8 +2011,10 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Local::RemovalVerified(proof) = local {
             let candidate = &proof.candidate;
             let range = candidate.descriptor.range;
+            // After recovery the durable applied index can be ahead of the
+            // volatile commit index, which restarts at the snapshot floor.
             if core.role() != Role::Leader
-                && core.commit() == core.applied()
+                && core.commit() <= core.applied()
                 && self
                     .quiet
                     .as_ref()
@@ -5892,6 +5894,95 @@ mod tests {
             "the variant takes the late job's applies back to the snapshot"
         );
         assert!(!kept_past_the_switch(380, 383, buggy));
+    }
+
+    #[test]
+    fn collection_waits_for_a_committed_entry_that_has_not_applied() {
+        use crate::collection::QuietRanges;
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let checked = Arc::new(Mutex::new(false));
+        let finished = checked.clone();
+        env.clone().spawn("collection", async move {
+            let range = RangeId(2);
+            let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+            let mut core = Raft::new(
+                host.id,
+                Configuration::of(&host.initial),
+                host.raft.clone(),
+                7,
+            );
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntries {
+                    term: 1,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries: vec![Entry {
+                        index: 1,
+                        term: 1,
+                        payload: Payload::Noop,
+                    }],
+                    commit: 1,
+                    sent: 0,
+                },
+                now: 0,
+            });
+            assert_eq!((core.commit(), core.applied()), (1, 0));
+            let mut cores = Cores::new(NodeVariants::correct());
+            cores.insert(range, core.clone());
+            let interval = Duration::from_secs(1);
+            let mut quiet = QuietRanges::new(interval);
+            let last_contact = env.clock().now();
+            assert!(quiet.due(&cores, last_contact).is_empty());
+            assert_eq!(
+                quiet.due(&cores, last_contact.checked_add(interval).unwrap()),
+                [(range, last_contact)]
+            );
+            host.quiet = Some(Arc::new(Mutex::new(quiet)));
+            let descriptor = lock(&host.descriptors)[&range].clone();
+            let proof = Local::RemovalVerified(RemovalProof {
+                excluded_at: descriptor.generation + 1,
+                candidate: RemovalCandidate {
+                    node: host.id,
+                    incarnation: lock(&host.stores)[&range].incarnation(),
+                    descriptor,
+                    last_contact,
+                },
+            });
+            assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
+            assert!(host.jobs.is_empty());
+            let store = lock(&host.stores)[&range].clone();
+            store.installed_at(1);
+            let (floor, floor_term) = core.snapshot();
+            let mut restored = Raft::restore_compacted(
+                host.id,
+                Configuration::of(&host.initial),
+                host.raft.clone(),
+                7,
+                core.term(),
+                None,
+                floor,
+                floor_term,
+                None,
+                core.log().to_vec(),
+                false,
+            );
+            restored.step(Input::Applied(store.applied()));
+            assert_eq!((restored.commit(), restored.applied()), (0, 1));
+            assert!(matches!(host.local_core(&proof, &restored), CoreWork::Hold));
+            assert_eq!(
+                host.jobs
+                    .count(|job| matches!(job.work, ApplyWork::Collect(_))),
+                1
+            );
+            *lock(&finished) = true;
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert!(*lock(&checked));
     }
 
     /// A live replica with its task and store applied through `held`.
