@@ -30844,6 +30844,12 @@ run deleted it without committed evidence, which check 14 identified at
 the deletion. Compare whole and incremental folds at eight prefixes on
 the first hundred seeds, including checks 21 and 22.
 
+## D-172 — Reissue an abandoned replacement after the learner installed (SHARD.md §7, step 6)
+
+The first admission probes the destination and requires an empty replica inventory. The attempt keeps its original descriptor and the registered address that answered the probe. After abandonment, a retry checks the current root record, probes that address again and reads the descriptor from the range leader. The destination must be empty or hold the original descriptor. A drained or changed address, a different local descriptor, or a changed authoritative descriptor prevents the retry. A successful retry starts a new observation bound and traces a new beginning. An unavailable observation leaves the abandoned handle available to its caller.
+
+On seed 159 node 4 installs X at generation one. Its donor crashes before the joint entry. A fresh operator refuses the occupied destination. The operator holding the abandoned attempt sees the old placement from the new leader and completes the retry. In the paired case the voters split X while node 4 stays isolated from them. Node 4 still reports exactly the old descriptor. The leader reports generation two and no second move begins.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._

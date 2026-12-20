@@ -35,8 +35,8 @@ pub enum MoveStart {
 /// The operator's record of a single attempted move.
 #[derive(Debug)]
 pub struct MoveAttempt {
-    range: RangeId,
-    generation: u64,
+    initial: Box<RangeDescriptor>,
+    admitted_address: SocketAddr,
     from: ServerId,
     to: ServerId,
     voters: Vec<ServerId>,
@@ -50,7 +50,7 @@ impl MoveAttempt {
     fn record<E: Environment>(&mut self, env: &E, phase: RebalancePhase) {
         self.phase = phase;
         env.trace(TraceEvent::RebalanceMove {
-            range: self.range.get(),
+            range: self.initial.range.get(),
             from: self.from.0,
             to: self.to.0,
             phase,
@@ -221,6 +221,48 @@ impl<E: Environment> MoveDriver<E> {
         to: ServerId,
         bound: Duration,
     ) -> io::Result<MoveStart> {
+        self.start(initial, from, to, bound, None).await
+    }
+
+    /// Reissue an abandoned replacement using its original observation of an
+    /// empty destination. An already installed learner must hold the original
+    /// descriptor at the same address, and the range leader must still confirm
+    /// that descriptor. A fresh move checks for an empty destination.
+    ///
+    /// Returns true if the replacement was sent again and `attempt` is active.
+    /// A failed eligibility check or an unavailable peer leaves the handle intact.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, malformed stored record, or exhausted request sequence.
+    pub async fn retry(&mut self, attempt: &mut MoveAttempt, bound: Duration) -> io::Result<bool> {
+        if attempt.phase != RebalancePhase::Abandoned {
+            return Ok(false);
+        }
+        let restart = self
+            .start(
+                &attempt.initial,
+                attempt.from,
+                attempt.to,
+                bound,
+                Some(attempt.admitted_address),
+            )
+            .await?;
+        if let MoveStart::Started(next) = restart {
+            *attempt = next;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn start(
+        &mut self,
+        initial: &RangeDescriptor,
+        from: ServerId,
+        to: ServerId,
+        bound: Duration,
+        admitted_address: Option<SocketAddr>,
+    ) -> io::Result<MoveStart> {
         let Some(voters) = initial.moved_voters(from, to) else {
             return Ok(MoveStart::Ineligible);
         };
@@ -229,7 +271,7 @@ impl<E: Environment> MoveDriver<E> {
         let Some(target) = self.lookup(to).await? else {
             return Ok(MoveStart::Unavailable);
         };
-        if target.draining {
+        if target.draining || admitted_address.is_some_and(|address| address != target.address) {
             return Ok(MoveStart::Ineligible);
         }
         match self
@@ -242,7 +284,11 @@ impl<E: Environment> MoveDriver<E> {
             .await?
         {
             Some((_, None)) => {}
-            Some((_, Some(_))) => return Ok(MoveStart::Ineligible),
+            Some((_, Some(bytes))) => {
+                if admitted_address.is_none() || RangeDescriptor::decode(bytes)? != *initial {
+                    return Ok(MoveStart::Ineligible);
+                }
+            }
             None => return Ok(MoveStart::Unavailable),
         }
         let mut endpoints = BTreeSet::new();
@@ -284,8 +330,8 @@ impl<E: Environment> MoveDriver<E> {
             .await?;
         endpoints.insert(target.address);
         let mut attempt = MoveAttempt {
-            range,
-            generation,
+            initial: Box::new(initial.clone()),
+            admitted_address: target.address,
             from,
             to,
             voters,
@@ -307,13 +353,18 @@ impl<E: Environment> MoveDriver<E> {
     pub async fn poll(&mut self, attempt: &mut MoveAttempt) -> io::Result<RebalancePhase> {
         if attempt.phase == RebalancePhase::Began
             && let Some((leader, observed)) = self
-                .descriptor(&attempt.endpoints, attempt.range, attempt.generation)
+                .descriptor(
+                    &attempt.endpoints,
+                    attempt.initial.range,
+                    attempt.initial.generation,
+                )
                 .await?
         {
-            if observed.generation > attempt.generation && observed.voters == attempt.voters {
+            if observed.generation > attempt.initial.generation && observed.voters == attempt.voters
+            {
                 attempt.record(&self.env, RebalancePhase::Done);
             } else if attempt.awaiting_add
-                && attempt.generation.checked_add(1) == Some(observed.generation)
+                && attempt.initial.generation.checked_add(1) == Some(observed.generation)
                 && observed
                     .voters
                     .iter()
@@ -324,13 +375,13 @@ impl<E: Environment> MoveDriver<E> {
                 };
                 self.send(
                     &BTreeSet::from([leader]),
-                    attempt.range,
+                    attempt.initial.range,
                     observed.generation,
                     add,
                 )
                 .await?;
                 attempt.awaiting_add = false;
-            } else if observed.generation >= attempt.generation
+            } else if observed.generation >= attempt.initial.generation
                 && self.env.clock().now() >= attempt.deadline
             {
                 attempt.record(&self.env, RebalancePhase::Abandoned);
