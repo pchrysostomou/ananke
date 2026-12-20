@@ -30756,4 +30756,4 @@ on the first hundred seeds of a tier, including check 22's first-entry rule.
 
 ---
 
-_Next entry: D-180. Add one before implementing anything not covered above._
+_Next entry: D-192. Add one before implementing anything not covered above._
