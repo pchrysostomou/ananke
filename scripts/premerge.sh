@@ -4,9 +4,9 @@
 # on the machine in front of you. The gate's twenty seeds catch the
 # shallow bugs and CI's hundred the next layer; this is the layer under that, in
 # about a quarter of an hour. Ten thousand seeds are the nightly's on GitHub, not a
-# laptop's job. Every sweep's catch rates are printed (`--nocapture`), so the numbers
-# a branch is merged on are in the terminal. Run it on a branch before asking for
-# the merge; the gate still precedes every commit.
+# laptop's job. Every sweep's catch rates are printed (`--nocapture`). Before a merge
+# the same tier runs on GitHub, in the nightly workflow's own jobs with `tier=premerge`
+# or `both` (D-154); a green run of this script on the head counts too.
 #
 # It prints the machine's state before and after, and its own wall time (D-070): a
 # premerge figure means nothing on its own, and one tree has run in 613 s and in
@@ -19,8 +19,9 @@ export RUSTFLAGS="-D warnings"
 export ANANKE_SEEDS="${ANANKE_SEEDS:-1000}"
 # The released phases' sweeps — Phase 1's storage sweeps and Phase 2's one-group Raft
 # sweeps, each with a ten-thousand-seed nightly of its own — run at CI's hundred here, so
-# the thousand is the current phase's (D-094). Only this script sets it: the
-# gate, CI and the nightly leave it unset and run those sweeps at their own count.
+# the thousand is the current phase's (D-094). Only the premerge sets it, here and in
+# the nightly workflow's premerge tier (D-154): the gate, CI and the nightly tier leave
+# it unset and run those sweeps at their own count.
 export ANANKE_RELEASED_SEEDS="${ANANKE_RELEASED_SEEDS:-100}"
 
 # The load, the power source and any thermal pressure, in one line, on macOS or on

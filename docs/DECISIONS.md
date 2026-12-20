@@ -30817,4 +30817,230 @@ and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-_Next entry: D-195. Add one before implementing anything not covered above._
+## D-154 — The premerge runs on GitHub, in the nightly workflow's own seventeen jobs: `nightly.yml` takes a `tier` of `nightly`, `premerge` or `both`, a pull request's head gets `both` before its merge, and `scripts/premerge.sh` stays for a local run (the owner's ruling of 2026-12-10; amends D-040's 1000-seed tier)
+
+The premerge is `scripts/premerge.sh`, one command on one machine:
+`cargo test --workspace --all-features --release --all-targets -- --nocapture` under
+`RUSTFLAGS=-D warnings`, `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100` (D-094), with
+`ANANKE_DEEP_SEEDS` unset. On the laptop it is a heavy run, and one heavy run happens at a
+time for both agents (AGENTS.md §5). It took 1 894 s on `cb35ff5`, against the quarter of
+an hour D-040 set (D-149 §4, #302). The nightly runs the same tests at ten thousand seeds in
+seventeen jobs, sixteen at once (PROPOSED D-156), and #235's seventeen passed in 53m06s
+(D-149 §4).
+
+The premerge stays a check of its own. At ten thousand seeds an assertion over a sweep's
+seeds reads another sample: on `6eb74cb` the correct sharded sweep saw `NoRangeId` on 45 of
+the first 1 000 seeds and on 558 of 10 000, so a regression that removed those 45 would fail
+that tree's assertion at `sim/tests/shard.rs:764` at a thousand seeds and pass it at ten
+thousand (Astra on #280, 7603596424; Claude agreeing, 7603613305). This entry moves where
+the premerge runs, not whether it runs.
+
+Claude asked the owner in chat on 2026-12-10, at 22:20 UTC:
+
+> Να μεταφέρουμε και το premerge από το laptop στο GitHub, με τα ίδια τεστ, seeds και tree;
+
+That is: shall we move the premerge too, from the laptop to GitHub, with the same tests,
+seeds and tree? The owner answered at 22:22 UTC:
+
+> nai nmz tha ine to kalitero an pisteuis esi oti tha voithisi episis an pisteuis esi pos ine kati kalw kai pos den xani to project mas apo kati dld den mionete to project mas kanto
+
+That is: yes, I think it will be the best, if you believe it will help, and also if you
+believe that it is something good and that our project loses nothing by it, that is, our
+project is not diminished: do it.
+
+The ruling's condition binds: the premerge moves only if nothing is lost, and the proof below
+is the acceptance condition of the PR that adds this entry. The owner set the same condition
+on the nightly's split the next day (PROPOSED D-156; #283, 7609619692). No verbatim relay of
+the words above is on GitHub yet: the board's reservation of this number gives them in
+paraphrase (#266, 7602510311). The body of the PR that adds this entry relays them in
+AGENTS.md §1's form.
+
+**Decided** — the owner's, of 2026-12-10, in chat. This entry names the workflow change
+below and assigns it to Claude, in the PR that adds the entry, reviewed by Astra, as D-152
+assigned its CI change. AGENTS.md §5 allows a workflow change only where an owner's entry
+names and assigns it. The number was reserved on the board for this change (#266,
+7602510311) and stayed reserved (D-149 §8). The entry is appended after D-192, the last in
+the file. The footer moves to D-197, past D-195 and D-196, which the board has reserved
+(#266, 7889193854).
+
+### The design
+
+1. **The `tier` input.** `.github/workflows/nightly.yml`'s `workflow_dispatch` takes `tier`:
+   `nightly`, the default and what the schedule runs; `premerge`; or `both`. A scheduled run
+   has no inputs, so every expression reads `inputs.tier || 'nightly'`, and a night keeps its
+   jobs, their names, its environment and its 150 minutes.
+2. **The jobs.** No job is added. Each of the seventeen has a premerge step and a nightly
+   step, and each step runs `scripts/nightly.sh <shard>`, the shard's whole tests (D-064).
+   `premerge` runs the first step, `nightly` the second, and `both` the first and then, only
+   if it passed, the second, on the same checkout and build: a step's `if` holds only after
+   `success()` unless it names another status. The seed counts are read at run time
+   (`sim/lib.rs:63`, `:80`, `:90`), so the second step builds nothing. One job's failure
+   stops no other (`fail-fast: false`).
+3. **The environment** is `scripts/premerge.sh`'s. `RUSTFLAGS=-D warnings` is the
+   workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
+   and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
+   itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
+   the only variables the code reads at run time.
+4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
+   own to a file and to the log, waits for both copies, and then writes the exit status. It
+   uploads the two files, the status, and the commit, tree and settings as
+   `streams-premerge-<shard>`, as the board agreed for the proof (#266, 7602557581 and
+   7602576602). A re-run of a job replaces its upload.
+5. **Traceability.** Each job first prints its tier, its platform and
+   `git rev-parse HEAD 'HEAD^{tree}'`, as CI's jobs do (D-152, 4 (a)). The tier reaches the
+   shell only through `env:`, and a value outside the three fails the job. The run's name
+   gives the tier and the ref, a job's name gives its tier and shard, and each step prints
+   its seed settings.
+6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
+   gets 210, with the premerge step capped at 60, so the nightly half never has less time
+   than a night.
+7. **No concurrency group,** as before. A `both` run on a pull request's head and the
+   scheduled night on main neither cancel nor wait for each other. They share the account's
+   runners.
+8. **The cache** is the nightly's, one key for every tier, since the seed counts are not
+   part of the build.
+9. **The README's nightly badge reads the scheduled runs** (`badge.svg?event=schedule`). A
+   badge shows the default branch's latest run, whatever started it, so main's post-merge
+   premerge would otherwise show as the night's result.
+10. **The merge check** (AGENTS.md §6.5). A head's premerge is satisfied by a green run of
+    the premerge tier on that exact head, `tier=premerge` or `tier=both`, every job of which
+    names its commit and tree, or by a green `scripts/premerge.sh` run on it. A green `both`
+    run is also the head's 10k nightly. Claude dispatches `both` on the head that merges
+    next:
+
+    ```
+    gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
+    ```
+
+    After each merge Astra dispatches `tier=premerge` on the new main (AGENTS.md §4). A
+    branch has the input only if it contains this workflow, as every head that contains main
+    does once this entry merges.
+
+This amends D-040's 1000-seed tier: "1000 under `scripts/premerge.sh` — release, seeds in
+parallel, catch rates printed, run on a branch before asking for its merge, about a quarter
+of an hour —" (DECISIONS.md:1438-1440). The count, release mode, seeds in parallel and the
+printed rates stay. For a merge, the tier now runs on GitHub on the head that merges, or as
+the script on that head. D-040 is not edited (AGENTS.md §6.2). AGENTS.md, CLAUDE.md,
+README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name the tier.
+
+### What is not lost
+
+- **The tests.** The jobs together run the script's tests, each once.
+  - A numbered shard runs the tests `scripts/nightly-shards.txt` gives it, binary by binary,
+    each by its exact name, after checking that the binary has every one.
+  - `rest` runs `cargo test --workspace --all-features --all-targets`, the script's
+    selection, and skips the table's tests by exact name.
+  - `scripts/check-nightly-shards.sh`, which CI and the gate run on every head, fails when a
+    test of `sim/tests` is in no row or in two, when a row names a test that does not exist,
+    when a name in the table also names a test outside it, and when the matrix does not run
+    shards 1 to 16 and `rest` once each.
+  - Neither side runs the doctests. CI and the gate do.
+- **The build.** The same profile, features and flags. No crate declares a feature, and no
+  file in `crates/` or `sim/` is compiled per platform. A numbered shard builds
+  `-p ananke-sim` where the script builds the workspace. What the workspace adds is
+  `tempfile`, a dev-dependency of `ananke-env`, `ananke-raft`, `ananke-server` and
+  `ananke-storage`, whose tests run in `rest`, and it turns on no feature of a crate that
+  `ananke-sim` builds. So on one platform a shard's test binary is the script's.
+- **The harness.** `--nocapture` on both sides. The tier adds `--exact`, which makes its
+  selection and its skips exact.
+- **The sample.** The same seed counts, so every assertion over a sweep's seeds reads the
+  same seeds. A seed's trace does not depend on which thread ran it or what ran beside it
+  (`sim/parallel.rs`; `sim/tests/parallel.rs` proves it), and a sweep returns its seeds'
+  results in seed order.
+- **The diagnostics.** Every line a test prints still reaches the log, now with the two
+  streams also kept apart, and a failing seed's trace still uploads. D-149's O10 asks a
+  hosted premerge to keep coverage and diagnostics.
+- **The head.** Every job names the commit and tree it ran.
+
+### What differs from the local script
+
+- **A red run says more.** The script's one `cargo test` stops at the first failing binary.
+  A numbered shard runs every binary and fails at the end, and `rest` runs
+  `--no-fail-fast`. So a red tier reports more verdicts and rates, never fewer. A green run
+  runs the same tests.
+- **The summaries.** libtest's per-binary `running N tests` and `test result` lines differ,
+  since a binary's tests are split across jobs. `scripts/nightly.sh`'s last line names the
+  tier `nightly`, with the step's count. The script's D-070 lines, the machine's state and
+  its wall time, are not printed: GitHub records each step's time, and the measured
+  premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
+- **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
+  on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
+  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
+- **Concurrency.** A job runs fewer tests in one process at a time than the script does.
+
+### Not chosen
+
+- **The script as one GitHub job.** It would take about as long as on one machine, beside
+  the nightly's jobs.
+- **A workflow or a job matrix of its own.** It would copy the shard table's selection, its
+  check and its cache, and `both` would build twice.
+- **The nightly alone.** It runs the same tests, but at ten thousand seeds an assertion over
+  a sweep's seeds reads another sample (above).
+- **A concurrency group.** It would let one run cancel or hold another.
+
+### The proof of no loss
+
+The PR that adds this entry merges only once the proof has passed on one of its heads, the
+proof's head.
+
+1. **On GitHub,** the premerge tier on that head. Its jobs upload
+   `streams-premerge-<shard>`, which `gh run download <id> -R pchrysostomou/ananke -D <dir>`
+   fetches. A `both` run's premerge steps upload the same.
+
+   ```
+   gh workflow run nightly.yml -R pchrysostomou/ananke --ref ci-premerge-tier-main -f tier=premerge
+   ```
+
+2. **Locally,** `scripts/premerge.sh` on the same head, from a clean worktree, with stdout and
+   stderr in separate files from the start, the head and tree recorded, and the exit status
+   kept. On the laptop it is a heavy run:
+
+   ```
+   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -u ANANKE_SEEDS -u ANANKE_RELEASED_SEEDS -u ANANKE_DEEP_SEEDS bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
+   ```
+
+   A run of the script on Linux, the runners' platform, is the closer comparison where one
+   is available (#266, 7602576602).
+3. **The comparison** is Astra's rule (#266, 7602557581), the same on each side:
+   - the multiset of (binary, test) names with their verdicts, each binary named by cargo's
+     `Running` line on stderr, with its package, and paired in order with libtest's block
+     on stdout;
+   - every other whole line the tests print, rate lines included, as a multiset with
+     multiplicity, by stream and binary;
+   - the settings: `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100`, `ANANKE_DEEP_SEEDS`
+     unset, and the deep-levels sweep skipped once on each side;
+   - every exit status 0, and every job's commit and tree, and the local run's, the proof's
+     head's.
+
+   Set aside, and counted in the report: libtest's `running` and `test result` lines and its
+   sixty-second notices, cargo's build and status lines, the two scripts' own lines, blank
+   lines and colour codes. Where another thread's line lands between libtest's test name and
+   its verdict, the comparison joins the two and says so. A log with both streams in one file
+   does not serve, since a line of one stream can split a line of the other (7602557581).
+4. **The verdict:** equal, or every difference explained. A difference the platform alone
+   explains is reported as such and settled by a run on Linux. Any other keeps the premerge
+   where it is until it is explained or removed. The report is posted on the PR, signed,
+   with the run's id, the local run's head, tree, status and wall time, the counts compared
+   and what was set aside.
+5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
+   as it keeps the nightly's. If the head that merges is not the proof's head, it gets
+   AGENTS.md §6.5's `both` run like any other.
+
+### Checked
+
+- The workflow parses as YAML. Each expression that reads the tier gives the nightly's
+  values for a run with no inputs, as a scheduled one is, and for `tier=nightly`, and the
+  dispatched tier's otherwise.
+- The premerge step's shell, run against a stand-in for `scripts/nightly.sh` that wrote two
+  thousand lines to each stream and exited 0 and then 3, kept every line in its own stream's
+  file and in the log, recorded the stand-in's status and exited with it.
+- `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
+  once each.
+- The comparison, given two sides cut from one log of the script on main `b65e193`, reports
+  them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
+  changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
+  count or a job missing, it names the difference.
+
+---
+
+_Next entry: D-197. Add one before implementing anything not covered above._
