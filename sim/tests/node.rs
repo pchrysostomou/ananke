@@ -9934,3 +9934,55 @@ fn replaying_a_split_on_an_incoming_learner_deletes_the_right_span_without_creat
     );
     assert!(count > 0);
 }
+
+/// Compare the incremental and whole-prefix readings of the same split crash.
+/// The recovered descriptor and inventory diagnose the victim on the broken system.
+#[test]
+fn the_descriptor_folds_agree_across_a_split_crash_at_the_first_sync() {
+    let count = range_folds_compared();
+    let outcomes = sweep(count, |seed| -> Result<bool, String> {
+        let mut caught = false;
+        for (name, variant) in [
+            ("correct split", RangeVariants::correct()),
+            (
+                "SplitNotAtomicWithDescriptor",
+                RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]),
+            ),
+        ] {
+            let report = ananke_sim::split::crash_splitting(seed, variant);
+            let (index, _) = report.first_sync()?;
+            let findings =
+                compare_with_checker(seed, name, &report.records, invariants::folded_for_moves)?;
+            let descriptor = findings.tripped.get(&Fold::DescriptorAgreement);
+            let right = findings.tripped.get(&Fold::RightHalf);
+            if !variant.contains(RangeVariant::SplitNotAtomicWithDescriptor) {
+                if !findings.tripped.is_empty() {
+                    return Err(format!(
+                        "seed {seed}: correct split: {:?}",
+                        findings.tripped
+                    ));
+                }
+            } else {
+                match (descriptor, right) {
+                    (None, None) => {}
+                    (Some(d), Some(r)) if d.contains(&format!("node Some(4)'s replica of range 2 was restated at index {index}"))
+                        && r.contains(&format!("node 4 is a voter of range 2's configuration at its split at index {index}"))
+                        && r.contains(&format!("no replica of the right half {}", report.right)) => caught = true,
+                    _ => return Err(format!("seed {seed}: restart of split {index}: {descriptor:?}, {right:?}")),
+                }
+            }
+        }
+        Ok(caught)
+    });
+    let caught = outcomes
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .filter(|caught| *caught)
+        .count();
+    println!(
+        "split crash: compared {count} correct and broken traces at {FOLD_PREFIXES} prefixes, {caught} mixed restarts"
+    );
+    assert!(caught > 0);
+}

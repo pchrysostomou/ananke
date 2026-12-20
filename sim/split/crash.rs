@@ -6,6 +6,8 @@ use crate::ranges::{META_RANGE, ROOT_RANGE};
 use ananke_env::RebalancePhase;
 
 const VICTIM: u64 = 4;
+const STALE_WRITER: u64 = 2 << 32;
+const STALE_VALUE: &[u8] = b"before route refresh";
 const POLL: Duration = Duration::from_micros(250);
 
 /// A split scenario fault drawn on its own stream.
@@ -161,7 +163,7 @@ impl SplitCrash {
         let ranges = ananke_shard::invariants::folded_for_moves(&self.records);
         ranges.verdict()?;
         ranges.verdict_of(ananke_shard::invariants::Fold::RightHalf)?;
-        verify_read_back(after)?;
+        verify_read_back(after, self.right)?;
         Ok(delay)
     }
 
@@ -217,8 +219,45 @@ impl SplitCrash {
     }
 }
 
-fn verify_read_back(after: &[TraceRecord]) -> Result<(), String> {
+fn verify_read_back(after: &[TraceRecord], right: u64) -> Result<(), String> {
     let history = crate::lin::History::from_trace(after);
+    let stale = history
+        .ops
+        .iter()
+        .find(|op| op.process == STALE_WRITER)
+        .ok_or("no write from the pre-split route")?;
+    let read = history
+        .ops
+        .iter()
+        .find(|op| op.process == LATE_COPY_CLIENT)
+        .ok_or("no read from the fresh route")?;
+    if !matches!(&stale.op, ClientOp::Put { key, value }
+        if key.as_ref() == RIGHT_KEY.as_bytes() && value.as_ref() == STALE_VALUE)
+        || stale.result != Some(ClientResult::Done)
+        || stale.ret.is_none_or(|ret| ret >= read.call)
+    {
+        return Err("the fresh read did not follow the stale write's acknowledgement".into());
+    }
+    let sends: Vec<_> = after
+        .iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::ClientSend {
+                client: STALE_WRITER,
+                invoked,
+                range,
+                to,
+                ..
+            } if invoked == stale.seq => Some((range, to)),
+            _ => None,
+        })
+        .collect();
+    if sends.first() != Some(&(PARENT, VICTIM))
+        || sends.last().is_none_or(|(range, _)| *range != right)
+    {
+        return Err(format!(
+            "the stale writer did not retry on the right half: {sends:?}"
+        ));
+    }
     for (key, value) in [
         (LEFT_KEY, b"left".as_slice()),
         (RIGHT_KEY, b"right".as_slice()),
@@ -235,13 +274,19 @@ fn verify_read_back(after: &[TraceRecord]) -> Result<(), String> {
             key: key.clone(),
             value: value.clone(),
         };
+        let right = key.as_ref() == RIGHT_KEY.as_bytes();
         let get = ClientOp::Get { key };
-        if observations
-            != [
-                (&put, Some(&ClientResult::Done)),
-                (&get, Some(&ClientResult::Value(Some(value)))),
-            ]
-        {
+        let observed_stale_write = ClientResult::Value(Some(Bytes::from_static(STALE_VALUE)));
+        let observed_fresh_write = ClientResult::Value(Some(value));
+        let mut expected = Vec::new();
+        if right {
+            expected.push((&get, Some(&observed_stale_write)));
+        }
+        expected.extend([
+            (&put, Some(&ClientResult::Done)),
+            (&get, Some(&observed_fresh_write)),
+        ]);
+        if observations != expected {
             return Err(format!("post-restart read-back failed: {observations:?}"));
         }
     }
@@ -381,18 +426,69 @@ fn crash_at_sync(cluster: &mut Cluster, seq: u64, fault: Fault) {
     panic!("no split sync: proposal {split:?}, committed {committed}");
 }
 
-fn resume_client(cluster: &mut Cluster, left: &RangeDescriptor, right: &RangeDescriptor) {
+fn resume_client(cluster: &mut Cluster, original: &RangeDescriptor) -> u64 {
+    // The restarted replica can lead P while R has a leader on a different node.
+    // The stale writer tries its pre-split route; the fresh reader asks R.
+    if crate::raft::leader_of_range(&cluster.sim, PARENT) != VICTIM {
+        assert_eq!(
+            cluster.call(PARENT, Command::Transfer { to: VICTIM }),
+            Reply::Outcome(Outcome::Done)
+        );
+        cluster.sim.run_for(Duration::from_secs(1));
+    }
+    assert_eq!(crate::raft::leader_of_range(&cluster.sim, PARENT), VICTIM);
+    let stale: SharedClient = Arc::default();
+    lock(&stale).cache.learn(original);
+    let writer_node = cluster.sim.add_node();
+    let env = cluster.sim.env(writer_node);
+    let finished = Arc::new(Mutex::new(None));
+    let observed = finished.clone();
+    env.clone()
+        .spawn("writer with the pre-split route", async move {
+            let socket = env.net().bind(client_addr(2)).await.unwrap();
+            let put = ClientOp::Put {
+                key: Bytes::from_static(RIGHT_KEY.as_bytes()),
+                value: Bytes::from_static(STALE_VALUE),
+            };
+            *lock(&observed) =
+                Some(operate_as(&env, &socket, &stale, STALE_WRITER, put, Some(VICTIM)).await);
+        });
+    let deadline = cluster.sim.now() + OPERATION_BUDGET + TICK;
+    while lock(&finished).is_none() && cluster.sim.now() < deadline {
+        cluster.sim.run_for(TICK);
+    }
+    assert_eq!(lock(&finished).take(), Some(Ok(())));
+
+    // The reader obtains a fresh route after the other client has received its reply.
+    // These real meta lookups also place the operations in distinct clock instants.
+    let left = lookup(cluster, LEFT_KEY);
+    let right = lookup(cluster, RIGHT_KEY);
+    assert_eq!(left.range.get(), PARENT);
+    assert_ne!(right.range.get(), PARENT);
     let client = cluster.sim.add_node();
     let env = cluster.sim.env(client);
     let state: SharedClient = Arc::default();
-    lock(&state).cache.learn(left);
-    lock(&state).cache.learn(right);
+    lock(&state).cache.learn(&left);
+    lock(&state).cache.learn(&right);
     let left_leader = crate::raft::leader_of_range(&cluster.sim, PARENT);
     let right_leader = crate::raft::leader_of_range(&cluster.sim, right.range.get());
     let result = Arc::new(Mutex::new(None));
     let finished = result.clone();
     env.clone().spawn("post-split client", async move {
+        let key = Bytes::from_static(RIGHT_KEY.as_bytes());
         let sock = env.net().bind(client_addr(1)).await.unwrap();
+        if let Err(why) = operate(
+            &env,
+            &sock,
+            &state,
+            ClientOp::Get { key },
+            Some(right_leader),
+        )
+        .await
+        {
+            *lock(&finished) = Some(Err(why));
+            return;
+        }
         for (k, v, leader) in [
             (LEFT_KEY, b"left".as_slice(), left_leader),
             (RIGHT_KEY, b"right".as_slice(), right_leader),
@@ -413,8 +509,9 @@ fn resume_client(cluster: &mut Cluster, left: &RangeDescriptor, right: &RangeDes
         }
         *lock(&finished) = Some(Ok(()));
     });
-    cluster.sim.run_for(OPERATION_BUDGET * 4);
+    cluster.sim.run_for(OPERATION_BUDGET * 6);
     assert_eq!(lock(&result).take(), Some(Ok(())));
+    right.range.get()
 }
 
 /// Move P to 2–4, stop the writes, observe the split, crash node 4 and
@@ -439,14 +536,10 @@ pub fn crash_splitting(seed: u64, variants: RangeVariants) -> SplitCrash {
     );
     crash_at_sync(&mut cluster, seq, Fault::splitting(seed));
     cluster.sim.run_for(Duration::from_secs(1));
-    let left = lookup(&mut cluster, LEFT_KEY);
-    let right = lookup(&mut cluster, RIGHT_KEY);
-    assert_eq!(left.range.get(), PARENT);
-    assert_ne!(right.range.get(), PARENT);
-    resume_client(&mut cluster, &left, &right);
+    let right = resume_client(&mut cluster, &parent);
     SplitCrash {
         records: cluster.sim.trace(),
         seq,
-        right: right.range.get(),
+        right,
     }
 }

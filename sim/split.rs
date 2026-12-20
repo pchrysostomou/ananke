@@ -2252,6 +2252,17 @@ async fn operate<E: Environment>(
     op: ClientOp,
     first: Option<u64>,
 ) -> Result<(), String> {
+    operate_as(env, sock, shared, LATE_COPY_CLIENT, op, first).await
+}
+
+async fn operate_as<E: Environment>(
+    env: &E,
+    sock: &<E::Net as Network>::Socket,
+    shared: &SharedClient,
+    client: u64,
+    op: ClientOp,
+    first: Option<u64>,
+) -> Result<(), String> {
     let key = op.key().clone();
     let encoded = user_key(&key);
     let command = crate::raft::to_command(&op);
@@ -2272,7 +2283,7 @@ async fn operate<E: Environment>(
         (state.seq, (range, generation), target)
     };
     env.trace(TraceEvent::ClientInvoke {
-        client: LATE_COPY_CLIENT,
+        client,
         seq: invoked,
         op: op.clone(),
     });
@@ -2280,7 +2291,7 @@ async fn operate<E: Environment>(
     loop {
         let seq = lock(shared).seq;
         env.trace(TraceEvent::ClientSend {
-            client: LATE_COPY_CLIENT,
+            client,
             seq,
             range,
             generation,
@@ -2291,7 +2302,7 @@ async fn operate<E: Environment>(
             range: RangeId(range),
             generation,
             request: Request {
-                client: LATE_COPY_CLIENT,
+                client,
                 seq,
                 command: command.clone(),
             },
@@ -2317,7 +2328,7 @@ async fn operate<E: Environment>(
             match race(env, recv, timer).await {
                 Either::Left(Ok((_, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
-                        && answer.response.client == LATE_COPY_CLIENT
+                        && answer.response.client == client
                         && answer.response.seq == seq
                     {
                         break Some(answer.response.reply);
@@ -2343,7 +2354,7 @@ async fn operate<E: Environment>(
                 state.seq = seq + 1;
                 drop(state);
                 env.trace(TraceEvent::ClientReturn {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq: invoked,
                     result: crate::raft::to_result(outcome),
                 });
@@ -2360,7 +2371,7 @@ async fn operate<E: Environment>(
                     .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
                     .collect();
                 env.trace(TraceEvent::ClientMismatch {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq,
                     descriptors: decoded
                         .iter()

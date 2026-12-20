@@ -1262,3 +1262,113 @@ fn a_crash_at_the_split_sync_recovers_both_halves_and_their_writes() {
         .expect("at least one seed");
     println!("split (iii): {count} crashes at the first apply sync, latest {worst:?} after sync");
 }
+
+/// Both descriptor checks read the first restart of the node whose apply lost its
+/// second batch. The independent clients expose an acknowledged write to the old span.
+#[test]
+fn a_split_applied_in_two_batches_can_lose_its_descriptors_and_an_acknowledged_write() {
+    fn check(seed: u64) -> Result<(bool, bool), String> {
+        use ananke_shard::invariants::{Fold, folded_for_moves};
+        let variant = RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]);
+        let report = split::crash_splitting(seed, variant);
+        let (index, _) = report.first_sync()?;
+        let records = &report.records;
+        let restart = records
+            .iter()
+            .position(|r| matches!(r.event, TraceEvent::NodeRestarted { node } if node.get() == 4))
+            .ok_or("node 4 never restarted")?;
+        let (at, ranges) = records[restart + 1..]
+            .iter()
+            .enumerate()
+            .find_map(|(i, r)| match &r.event {
+                TraceEvent::RangesRestated { ranges, .. }
+                    if r.node.is_some_and(|node| node.get() == 4) =>
+                {
+                    Some((restart + 1 + i, ranges))
+                }
+                _ => None,
+            })
+            .ok_or("node 4 never restated its ranges")?;
+        let mixed = !ranges.contains(&report.right);
+        if !mixed {
+            report.verify_recovery()?;
+            return Ok((false, false));
+        }
+        let folds = folded_for_moves(&records[..=at]);
+        let agreement = folds
+            .verdict_of(Fold::DescriptorAgreement)
+            .err()
+            .unwrap_or_default();
+        let right = folds.verdict_of(Fold::RightHalf).err().unwrap_or_default();
+        if !agreement.contains(&format!(
+            "node Some(4)'s replica of range 2 was restated at index {index}"
+        )) || !right.contains(&format!(
+            "node 4 is a voter of range 2's configuration at its split at index {index}"
+        )) || !right.contains(&format!("no replica of the right half {}", report.right))
+        {
+            return Err(format!(
+                "first recovered inventory {ranges:?} at {index}: {agreement}; {right}"
+            ));
+        }
+        let history = ananke_sim::lin::History::from_trace(&records[restart + 1..]);
+        let stale = history
+            .ops
+            .iter()
+            .find(|op| {
+                matches!(&op.op, ananke_env::ClientOp::Put { key, value }
+            if key.as_ref() == b"k1" && value.as_ref() == b"before route refresh")
+            })
+            .ok_or("no write from the pre-split route")?;
+        let read = history
+            .ops
+            .iter()
+            .find(|op| matches!(&op.op, ananke_env::ClientOp::Get { key } if key.as_ref() == b"k1"))
+            .ok_or("no read from the fresh route")?;
+        if stale.process == read.process
+            || stale.result != Some(ananke_env::ClientResult::Done)
+            || stale.ret.is_none_or(|ret| ret >= read.call)
+        {
+            return Err(
+                "the fresh reader did not follow the stale writer's acknowledgement".into(),
+            );
+        }
+        let wrote_old_span = records.iter().any(|r|matches!(r.event, TraceEvent::RaftProposed {
+            server: 4, range: split::PARENT, client, seq, .. } if client == stale.process && seq == stale.seq));
+        let read_right = records.iter().any(|r| {
+            matches!(r.event, TraceEvent::ClientSend { client, invoked, range, .. }
+            if client == read.process && invoked == read.seq && range == report.right)
+        });
+        let wrong_read = read.result
+            != Some(ananke_env::ClientResult::Value(Some(
+                bytes::Bytes::from_static(b"before route refresh"),
+            )));
+        let violation = ananke_sim::lin::check(&history).err();
+        if !read_right
+            || wrong_read && !wrote_old_span
+            || violation
+                .as_ref()
+                .is_some_and(|why| why.key.as_ref() != b"k1" || why.exhausted)
+            || violation.is_some() != wrong_read
+        {
+            return Err(format!(
+                "stale write on P: {wrote_old_span}, fresh read on R: {read_right}, return {:?}, history {violation:?}",
+                read.result
+            ));
+        }
+        Ok((true, wrong_read))
+    }
+    let count = seeds();
+    let outcomes = sweep(count, |seed| {
+        check(seed).map_err(|why| format!("seed {seed}: {why}"))
+    });
+    let mut mixed = 0;
+    let mut lost = 0;
+    for (m, l) in outcomes.into_iter().collect::<Result<Vec<_>, _>>().unwrap() {
+        mixed += usize::from(m);
+        lost += usize::from(l);
+    }
+    println!(
+        "split (iii): {count} crashes at the first apply sync, {mixed} mixed restarts caught by checks 7 and 8, {lost} acknowledged writes missing at a later read"
+    );
+    assert!(mixed > 0 && lost > 0);
+}
