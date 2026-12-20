@@ -81,6 +81,22 @@ impl Cluster {
         command: Command,
         target: std::net::SocketAddr,
     ) -> Reply {
+        let (seq, answer) = self.send_at(range, FIRST_GENERATION, command, target);
+        self.sim.run_for(Duration::from_millis(300));
+        answer.lock().unwrap().take().unwrap_or_else(|| {
+            panic!("no reply from {target} to operator request {seq} for range {range}")
+        })
+    }
+
+    /// Submit the same operator request without advancing past an observed
+    /// disk or Raft event. Its sequence identifies its proposal in the trace.
+    pub(crate) fn send_at(
+        &mut self,
+        range: u64,
+        generation: u64,
+        command: Command,
+        target: std::net::SocketAddr,
+    ) -> (u64, Arc<Mutex<Option<Reply>>>) {
         self.seq += 1;
         let seq = self.seq;
         let env = self.sim.env(self.operator);
@@ -88,7 +104,7 @@ impl Cluster {
         let received = answer.clone();
         let request = RangedRequest {
             range: RangeId(range),
-            generation: FIRST_GENERATION,
+            generation,
             request: Request {
                 client: 80,
                 seq,
@@ -104,10 +120,7 @@ impl Cluster {
             assert_eq!((reply.response.client, reply.response.seq), (80, seq));
             *received.lock().unwrap() = Some(reply.response.reply);
         });
-        self.sim.run_for(Duration::from_millis(300));
-        answer.lock().unwrap().take().unwrap_or_else(|| {
-            panic!("no reply from {target} to operator request {seq} for range {range}")
-        })
+        (seq, answer)
     }
 }
 

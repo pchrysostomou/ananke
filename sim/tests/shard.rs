@@ -2355,13 +2355,42 @@ fn node_of(record: &TraceRecord) -> Option<u64> {
 /// its restart before any node has traced the split, and grants 51's pre-vote. The fold without
 /// `RangesRestated` flags two other seeds there, 1006 and 7319, and on both a node traced the
 /// split before the restatement.
-// PROPOSED(D-127): re-pinned from seed 3291, whose schedule D-127 moved.
+///
+/// Reproposing an applied refill under Q17 moved the ordinary schedule off this window.
+/// Keep the original run and reproduce the window by crashing node 3 just before the sync
+/// of its split batch on directed seed 4. Its surviving disk and its real pre-vote supply
+/// both readings below.
 #[test]
-fn seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant() {
-    let (seed, node, parent, right, split) = (9699, 3, 2, 51, 84);
-    let report = pinned(seed);
-    report.check().unwrap();
-    let records = report.records();
+fn a_replica_restated_before_any_node_traced_its_split_may_grant() {
+    let ordinary = pinned(9699);
+    ordinary.check().unwrap();
+    let without_inventory = |records: &[TraceRecord]| {
+        let without: Vec<_> = records
+            .iter()
+            .filter(|record| !matches!(record.event, TraceEvent::RangesRestated { .. }))
+            .cloned()
+            .collect();
+        invariants::folded(&without).verdict_of(Fold::PlaceholderGrants)
+    };
+    without_inventory(ordinary.records())
+        .expect("ordinary seed 9699 no longer needs the restatement for a grant");
+    let (seed, node, parent) = (4, 3, 2);
+    let (split, records) = ananke_sim::split::restart_before_first_split_trace(seed);
+    ananke_raft::invariants::all(ananke_sim::traced(&records)).unwrap();
+    ananke_raft::invariants::commit_majority(ananke_sim::traced(&records), 3).unwrap();
+    invariants::all(&records).unwrap();
+    let right = records
+        .iter()
+        .find_map(|r| match r.event {
+            TraceEvent::RangeSplit {
+                range,
+                index,
+                right,
+                ..
+            } if range == parent && index == split => Some(right),
+            _ => None,
+        })
+        .expect("a follower traced the committed split");
     let on_node = |record: &TraceRecord| node_of(record) == Some(node);
     let after = |from: usize, what: &str, want: &dyn Fn(&TraceRecord) -> bool| {
         records[from..]
@@ -2417,13 +2446,7 @@ fn seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant() {
         "node {node} traced the split, a creation or a placeholder of range {right} before the \
          grant: the window is gone from this seed"
     );
-    let without: Vec<TraceRecord> = records
-        .iter()
-        .filter(|record| !matches!(record.event, TraceEvent::RangesRestated { .. }))
-        .cloned()
-        .collect();
-    let old_reading = invariants::folded(&without)
-        .verdict_of(Fold::PlaceholderGrants)
+    let old_reading = without_inventory(&records)
         .expect_err("the restatement is what check 20 holds this grant by");
     assert!(
         old_reading.contains(&format!("node {node} granted range {right}'s pre-vote"))
@@ -3929,37 +3952,39 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
     }
 }
 
-/// Seed 992 under `RefusedAfterRefill`, the instrument's pair at every tier (PROPOSED D-137, issue
-/// #222): the restart arm's split, refused `NoRangeId` on node 1's new run, is retried after the
-/// last fault's heal, and once the refill lands the variant refuses it `NotLive`. The asker stops on
-/// that answer and the split never applies. D-092's check names it as taking no effect, and the
-/// reading as first written, which took any answer but `NoRangeId` for one, passes the same asker.
-/// The correct half is asserted here too, on the same seed and schedule: on the correct node the
-/// same asker's retry is proposed and applied, and the split had applied when it was answered.
-/// Until the Stage C integration it was the pin above on the same seed; PROPOSED D-127 moved that
-/// pin's lost answer to seed 1314, where the variant's asker is never asked of, and this seed
-/// keeps the variant's catch. D-143 moved the lost answer again, to seed 448 on the sweep's
-/// schedule, and this pin holds on its tree unchanged.
-///
-/// Both halves run the schedule the pin was found on, `shard::Schedule::shaped`: on the sweep's,
-/// `Fault::MetaReorder` moved the restart arm's split off its `NoRangeId` (PROPOSED D-135; the Stage
-/// C integration, D-137 beside D-135), and under the variant no asker is asked of there. The pin
-/// asserts that absence ([`absent_from_the_sweep_of`], the variant on the sweep's schedule).
-// PROPOSED(D-137)
-// PROPOSED(D-135): on the shaped schedule, as the correct half; the situation absent from the sweep's.
+/// Q17's refill retries moved the paired refusal from shaped seed 992 to shaped seed 1248.
+/// Range 35's split at `k10` is refused `NoRangeId`. On the correct node it applies by the
+/// answer. Under `RefusedAfterRefill` the same split is answered `NotLive` and never applies.
+/// D-092 catches it, while the original any-answer reading passes it. The ordinary schedule
+/// draws no such refusal (D-135).
 #[test]
-fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
+fn seed_1248_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
     let refill = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
-    let report = shard::run_with(
+    let former = shard::run_with(
         992,
         shard::Schedule::shaped(992),
         Variants::default(),
         NodeVariants::correct(),
         refill,
     );
+    former.check().unwrap();
+    assert!(
+        !former
+            .retries_asked()
+            .iter()
+            .any(|asker| asker.refusal == Some(SplitRefusal::NotLive)),
+        "seed 992 again reaches the refusal on its original schedule"
+    );
+    let report = shard::run_with(
+        1248,
+        shard::Schedule::shaped(1248),
+        Variants::default(),
+        NodeVariants::correct(),
+        refill,
+    );
     absent_from_the_sweep_of(
         &report,
-        &shard::run_of(992, Variants::default(), NodeVariants::correct(), refill),
+        &shard::run_of(1248, Variants::default(), NodeVariants::correct(), refill),
         "an asker asked of under `RefusedAfterRefill` and refused `NotLive`",
         |report| {
             report
@@ -3972,10 +3997,14 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     assert_eq!(
         asked.len(),
         1,
-        "seed 992's asker is asked of under the variant: {:?}",
+        "seed 1248's asker is asked of under the variant: {:?}",
         report.driver.retried
     );
     let retried = &asked[0];
+    assert_eq!(
+        (retried.range, retried.key.as_ref()),
+        (35, b"k10".as_slice())
+    );
     assert_eq!(
         retried.refusal,
         Some(SplitRefusal::NotLive),
@@ -3989,7 +4018,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     let why = report.check().expect_err("the retry took no effect");
     assert!(
         why.contains("was answered `not-live`") && why.contains("and took no effect"),
-        "seed 992's catch under the variant is the retry's effect: {why}"
+        "seed 1248's catch under the variant is the retry's effect: {why}"
     );
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     assert_eq!(
@@ -3999,7 +4028,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, NodeVariants::correct());
+    let correct = shaped_of(1248, NodeVariants::correct());
     correct.check().unwrap();
     assert!(
         correct.retries_asked().iter().any(|asker| {
@@ -4009,7 +4038,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
                     .applied
                     .is_some_and(|at| at <= asker.ended)
         }),
-        "seed 992: on the correct node the same split's asker is not asked of, or its retry took \
+        "seed 1248: on the correct node the same split's asker is not asked of, or its retry took \
          no effect: {:?}",
         correct.retries_asked()
     );

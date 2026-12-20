@@ -97,6 +97,9 @@ use bytes::Bytes;
 use crate::raft::{TICK, admin_addr, client_addr, election_max, server_addr};
 use crate::ranges::{DIR, ID_BLOCK, INBOX_BYTES, REFILL_AT, SNAPSHOT_CAP};
 
+mod restated;
+pub use restated::restart_before_first_split_trace;
+
 /// The nodes: three bootstrap nodes and one that joins (SHARD.md §2, §10).
 pub const NODES: u64 = 4;
 /// The bootstrap nodes, `1..=BOOTSTRAP`.
