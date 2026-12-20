@@ -36,6 +36,8 @@ use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
+    /// Driver splits explicitly refused during an accepted move's learner round.
+    catchup_refusals: usize,
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
@@ -303,6 +305,7 @@ fn seen_of(seed: u64) -> Seen {
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
         driver: report.driver.clone(),
+        catchup_refusals: report.catchup_split_refusals().len(),
         readds: report.replica_readds().len(),
         learner_replays: replays.len(),
         delayed_readd_answer: folded.readd_window().first_delayed(),
@@ -446,6 +449,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     println!("shard: {begun} replica moves begun, {moved} confirmed, {abandoned} abandoned");
     let crashes: usize = seen.iter().map(|s| s.driver.catchup_crashes.len()).sum();
     println!("shard: {crashes} leaders crashed during an incoming learner's catch-up");
+    let catchup_refusals: usize = seen.iter().map(|s| s.catchup_refusals).sum();
+    let refusing_seeds = seen.iter().filter(|s| s.catchup_refusals > 0).count();
+    println!(
+        "shard: {catchup_refusals} splits refused at proposal during learner catch-up on {refusing_seeds}/{count} seeds"
+    );
     let readds: usize = seen.iter().map(|s| s.readds).sum();
     let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
     println!("shard: {replays} incoming learners applied a split and deleted its right span");
@@ -459,6 +467,10 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         delayed.first()
     );
     if count >= 100 {
+        assert!(
+            catchup_refusals > 0,
+            "no split was refused at proposal during learner catch-up on {count} seeds"
+        );
         assert!(
             replays > 0,
             "no learner replayed a split below its incoming move on {count} seeds"

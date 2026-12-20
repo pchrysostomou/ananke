@@ -78,8 +78,10 @@
 //! D-093, its instrument `SplitLeavesGap` (PROPOSED D-140).
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 
+mod catchup;
 mod moves;
 mod replay;
+pub use catchup::CatchupRefusal;
 pub use moves::{CatchupCrash, MoveWindow, ReplicaReadd};
 pub use replay::LearnerSplitReplay;
 
