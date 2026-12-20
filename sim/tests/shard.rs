@@ -45,6 +45,8 @@ struct Seen {
     splits_of_halves: usize,
     ranges_at_end: usize,
     driver: DriverStats,
+    readds: usize,
+    delayed_readd_answer: Option<invariants::DelayedAnswer>,
     refusals: BTreeMap<Loss, usize>,
     refused: usize,
     dropped: Vec<DroppedTable>,
@@ -294,6 +296,8 @@ fn seen_of(seed: u64) -> Seen {
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
         driver: report.driver.clone(),
+        readds: report.replica_readds().len(),
+        delayed_readd_answer: folded.readd_window().first_delayed(),
         refusals: report.refusals_by_loss(),
         refused: report.refusals().len(),
         dropped: report.dropped_tables(),
@@ -434,7 +438,21 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     println!("shard: {begun} replica moves begun, {moved} confirmed, {abandoned} abandoned");
     let crashes: usize = seen.iter().map(|s| s.driver.catchup_crashes.len()).sum();
     println!("shard: {crashes} leaders crashed during an incoming learner's catch-up");
+    let readds: usize = seen.iter().map(|s| s.readds).sum();
+    let delayed: Vec<_> = seen
+        .iter()
+        .filter_map(|s| Some((s.seed, s.delayed_readd_answer?)))
+        .collect();
+    println!(
+        "shard: {readds} replicas re-created by a move after collection, {} seeds received a collected incarnation after re-admission, first {:?}",
+        delayed.len(),
+        delayed.first()
+    );
     if count >= 100 {
+        assert!(
+            readds > 0,
+            "no collected replica was re-created by a move on {count} seeds"
+        );
         assert!(
             crashes > 0,
             "no move lost its leader during catch-up on {count} seeds"
@@ -4572,6 +4590,64 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+#[test]
+fn seed_5_a_collected_replica_rejoins_with_a_fresh_incarnation() {
+    use ananke_env::RebalancePhase;
+    let reused = RangeVariants::of(&[RangeVariant::IncarnationFromRangeStream]);
+    for variants in [RangeVariants::correct(), reused] {
+        let report = shard::run_of(5, Variants::default(), NodeVariants::correct(), variants);
+        let [readd] = &report.replica_readds()[..] else {
+            panic!("seed 5 must admit and recreate the collected replica");
+        };
+        assert_eq!((readd.range, readd.node), (30, 3));
+        assert!(readd.retired > ananke_raft::store::FIRST_INCARNATION);
+        let records = report.records();
+        let mut checker = invariants::Checker::for_moves();
+        for chunk in records.chunks(37) {
+            checker.extend(chunk);
+        }
+        let window = checker.readd_window();
+        assert_eq!(
+            window.verdict(),
+            invariants::folded_for_moves(records)
+                .readd_window()
+                .verdict()
+        );
+        if variants == reused {
+            assert_eq!(readd.retired, readd.created);
+            assert!(
+                window
+                    .verdict()
+                    .unwrap_err()
+                    .contains("was created with collected incarnation")
+            );
+            let answer = window
+                .first_delayed()
+                .expect("a reset carrying the reused number");
+            assert!(answer.reset);
+            assert_eq!(
+                (answer.range, answer.follower, answer.incarnation),
+                (readd.range, readd.node, readd.retired)
+            );
+            assert!(report.check().unwrap_err().contains("re-add window:"));
+        } else {
+            assert_ne!(readd.retired, readd.created);
+            assert_eq!(window.first_delayed(), None);
+            let returned = report
+                .move_windows()
+                .unwrap()
+                .into_iter()
+                .find(|w| (w.range, w.from, w.to) == (30, 5, 3))
+                .expect("the return move");
+            assert_eq!(
+                returned.terminal.map(|(p, _)| p),
+                Some(RebalancePhase::Done)
+            );
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
 }
 
 /// Read the operator's delivered DescribeRange replies on both sides of the

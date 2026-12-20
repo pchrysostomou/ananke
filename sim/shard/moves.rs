@@ -144,6 +144,146 @@ pub(super) struct Target {
 
 type SharedTarget = Arc<Mutex<Option<Target>>>;
 
+pub(super) enum MoveChoice {
+    Ordinary,
+    Crash(SharedTarget),
+    Return {
+        range: u64,
+        from: ServerId,
+        to: ServerId,
+    },
+}
+
+impl MoveChoice {
+    fn voters(&self, initial: &RangeDescriptor, pick: u64) -> Option<(ServerId, ServerId)> {
+        if let Self::Return { range, from, to } = self {
+            return (initial.range.get() == *range && initial.moved_voters(*from, *to).is_some())
+                .then_some((*from, *to));
+        }
+        let incoming: Vec<_> = (1..=NODES)
+            .map(ServerId)
+            .filter(|id| !initial.voters.contains(id))
+            .collect();
+        if initial.voters.is_empty() || incoming.is_empty() {
+            return None;
+        }
+        let from = initial.voters[pick as usize % initial.voters.len()];
+        let to = incoming[(pick as usize / initial.voters.len()) % incoming.len()];
+        Some((from, to))
+    }
+}
+
+/// Reverse one confirmed move after its outgoing store has been collected.
+/// The trace chooses a candidate. The operator still discovers its placement
+/// through meta and verifies that the destination has no initialized replica.
+pub(super) struct ReturnTrial {
+    pick: Option<u64>,
+    cursor: usize,
+    replacements: BTreeMap<(u64, u64), u64>,
+    empty: BTreeSet<(u64, u64)>,
+}
+
+impl ReturnTrial {
+    pub(super) fn new(pick: u64) -> Self {
+        Self {
+            pick: Some(pick),
+            cursor: 0,
+            replacements: BTreeMap::new(),
+            empty: BTreeSet::new(),
+        }
+    }
+
+    fn observe(&mut self, r: &TraceRecord) {
+        let Some(node) = r.node.map(|id| u64::from(id.get())) else {
+            return;
+        };
+        match r.event {
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase: RebalancePhase::Done,
+            } => {
+                self.replacements.insert((range, from), to);
+            }
+            TraceEvent::RangeRemoved {
+                range,
+                cause: ananke_env::RangeRemovedCause::Collected,
+                ..
+            } => {
+                self.empty.insert((range, node));
+            }
+            TraceEvent::RangeReplicaCreated { range } | TraceEvent::RangeCreated { range, .. } => {
+                self.empty.remove(&(range, node));
+            }
+            _ => {}
+        }
+    }
+
+    /// True while the admin is waiting for a confirmed move's collection.
+    pub(super) fn poll(
+        &mut self,
+        sim: &Sim,
+        admin: NodeId,
+        spans: &Spans,
+        variants: RangeVariants,
+        stats: &Driver,
+    ) -> bool {
+        let Some(pick) = self.pick else {
+            return false;
+        };
+        if lock(stats).moves_done == 0 {
+            return false;
+        }
+        let fresh = sim.trace_from(self.cursor);
+        self.cursor += fresh.len();
+        for r in &fresh {
+            self.observe(r);
+        }
+        let candidates: Vec<_> = self
+            .empty
+            .iter()
+            .filter_map(|&(range, to)| {
+                let &from = self.replacements.get(&(range, to))?;
+                let (_, span) = spans.user().find(|(id, _)| *id == range)?;
+                let keys = keys_in(span);
+                (span.voters.contains(&from) && !span.voters.contains(&to) && !keys.is_empty())
+                    .then(|| (range, from, to, keys[pick as usize % keys.len()]))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return true;
+        }
+        let (range, from, to, key) = candidates[pick as usize % candidates.len()];
+        self.pick = None;
+        let action = Action {
+            at: Duration::ZERO,
+            kind: ActionKind::Move,
+            range: key,
+            pick,
+            load: Load::Clients,
+        };
+        let env = sim.env(admin);
+        lock(stats).outstanding += 1;
+        env.spawn(
+            "return to collected replica",
+            run(
+                env.clone(),
+                241,
+                action,
+                variants,
+                stats.clone(),
+                MoveChoice::Return {
+                    range,
+                    from: ServerId(from),
+                    to: ServerId(to),
+                },
+            ),
+        );
+        false
+    }
+}
+
 pub(super) struct DonorCrash {
     target: SharedTarget,
     cursor: usize,
@@ -178,7 +318,7 @@ impl DonorCrash {
                 action,
                 variants,
                 stats.clone(),
-                Some(target.clone()),
+                MoveChoice::Crash(target.clone()),
             ),
         );
         Self {
@@ -271,9 +411,9 @@ pub(super) async fn run<E: Environment>(
     action: Action,
     variants: RangeVariants,
     stats: Driver,
-    directed: Option<SharedTarget>,
+    choice: MoveChoice,
 ) {
-    let result = replace(&env, n, action, variants, &stats, directed).await;
+    let result = replace(&env, n, action, variants, &stats, choice).await;
     lock(&stats).outstanding -= 1;
     result.expect("move operator transport or encoding error");
 }
@@ -284,7 +424,7 @@ async fn replace<E: Environment>(
     action: Action,
     variants: RangeVariants,
     stats: &Driver,
-    directed: Option<SharedTarget>,
+    choice: MoveChoice,
 ) -> io::Result<()> {
     // Every action has its own socket and client id. The address block is the
     // regular admins' low block, indexed by the same unique action number.
@@ -308,26 +448,35 @@ async fn replace<E: Environment>(
         return Ok(());
     }
     let _slot = MoveSlot { stats, range };
-    let incoming: Vec<_> = (1..=NODES)
-        .map(ServerId)
-        .filter(|id| !initial.voters.contains(id))
-        .collect();
-    if initial.voters.is_empty() || incoming.is_empty() {
+    let Some((from, to)) = choice.voters(&initial, action.pick) else {
         return Ok(());
-    }
-    let from = initial.voters[action.pick as usize % initial.voters.len()];
-    let to = incoming[(action.pick as usize / initial.voters.len()) % incoming.len()];
+    };
     if to.0 > BOOTSTRAP && !operator.register_node(to, server_addr(to.0)).await? {
         return Ok(());
     }
-    let MoveStart::Started(mut attempt) = operator
-        .begin(&initial, from, to, Duration::from_secs(2))
-        .await?
-    else {
-        return Ok(());
+    // A return is a single operator connection. A lost inventory or root
+    // lookup can be asked anew; each call obtains fresh evidence and a new
+    // request sequence. Once a change is sent, only its handle is polled.
+    let mut retries = if matches!(choice, MoveChoice::Return { .. }) {
+        3
+    } else {
+        0
     };
-    let mut retry = directed.is_some();
-    if let Some(target) = directed {
+    let mut attempt = loop {
+        match operator
+            .begin(&initial, from, to, Duration::from_secs(2))
+            .await?
+        {
+            MoveStart::Started(attempt) => break attempt,
+            MoveStart::Unavailable if retries > 0 => {
+                retries -= 1;
+                env.clock().sleep(Duration::from_millis(40)).await;
+            }
+            _ => return Ok(()),
+        }
+    };
+    let mut retry = matches!(choice, MoveChoice::Crash(_));
+    if let MoveChoice::Crash(target) = choice {
         *lock(&target) = Some(Target {
             range: initial.range.get(),
             from: from.0,
@@ -388,7 +537,103 @@ pub struct MoveWindow {
     pub terminal: Option<(RebalancePhase, Instant)>,
 }
 
+/// A snapshot-created replica whose previous store was collected before
+/// a leader accepted a move back to the same (range, node).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplicaReadd {
+    /// Range moved back.
+    pub range: u64,
+    /// Node receiving the new store.
+    pub node: u64,
+    /// Incarnation in the collected store's removal record.
+    pub retired: u64,
+    /// Incarnation in the subsequent snapshot's creation record.
+    pub created: u64,
+}
+
 impl Report {
+    /// Count a return only after removal, a new operator attempt, the leader's
+    /// admission and an actual snapshot creation on that same node.
+    #[must_use]
+    pub fn replica_readds(&self) -> Vec<ReplicaReadd> {
+        let mut retired = BTreeMap::new();
+        let mut attempts = BTreeMap::new();
+        let mut admitted = BTreeSet::new();
+        let mut found = Vec::new();
+        for r in self.records() {
+            let Some(node) = r.node.map(|node| u64::from(node.get())) else {
+                continue;
+            };
+            match &r.event {
+                TraceEvent::RangeRemoved {
+                    range,
+                    incarnation,
+                    cause,
+                    ..
+                } => {
+                    let replica = (*range, node);
+                    admitted.remove(&replica);
+                    attempts.remove(&replica);
+                    if *cause == ananke_env::RangeRemovedCause::Collected {
+                        retired.insert(replica, *incarnation);
+                    } else {
+                        retired.remove(&replica);
+                    }
+                }
+                TraceEvent::RebalanceMove {
+                    range,
+                    from,
+                    to,
+                    phase: RebalancePhase::Began,
+                } if retired.contains_key(&(*range, *to)) => {
+                    attempts.insert((*range, *to), *from);
+                }
+                TraceEvent::RaftChangeAccepted { range, voters, .. } => {
+                    for &to in voters {
+                        let replica = (*range, to);
+                        if attempts
+                            .get(&replica)
+                            .is_some_and(|from| !voters.contains(from))
+                        {
+                            admitted.insert(replica);
+                        }
+                    }
+                }
+                TraceEvent::RangeCreated {
+                    range,
+                    cause,
+                    incarnation,
+                    ..
+                } => {
+                    let replica = (*range, node);
+                    attempts.remove(&replica);
+                    let accepted = admitted.remove(&replica);
+                    if let Some(old) = retired.remove(&replica)
+                        && *cause == RangeCause::Snapshot
+                        && accepted
+                    {
+                        found.push(ReplicaReadd {
+                            range: *range,
+                            node,
+                            retired: old,
+                            created: *incarnation,
+                        });
+                    }
+                }
+                TraceEvent::RebalanceMove {
+                    range,
+                    to,
+                    phase: RebalancePhase::Abandoned,
+                    ..
+                } => {
+                    attempts.remove(&(*range, *to));
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// Pair the move phases. Distinct attempts on one range must not overlap.
     ///
     /// # Errors

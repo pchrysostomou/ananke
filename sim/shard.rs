@@ -79,7 +79,7 @@
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 
 mod moves;
-pub use moves::{CatchupCrash, MoveWindow};
+pub use moves::{CatchupCrash, MoveWindow, ReplicaReadd};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -394,6 +394,9 @@ pub struct Schedule {
     pub picks: Vec<u64>,
     /// The driver's actions, in chronological order.
     pub actions: Vec<Action>,
+    /// A draw among confirmed moves whose outgoing replica was collected.
+    /// The return operator waits within the existing admin drain.
+    pub readd_pick: Option<u64>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
     /// Each node's clock rate error in parts per million, by node index.
@@ -414,6 +417,18 @@ impl Schedule {
     /// The independent draw leaves all earlier fault and action choices intact.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::with_catchup_crashes(seed);
+        if !Self::draws_no_shape(seed) {
+            let mut draw = moirae_sched::stream(seed, "move-back-after-collection");
+            schedule.readd_pick = Some(draw.below(1 << 16));
+        }
+        schedule
+    }
+
+    /// The ordinary move and learner-crash draws, before collected replicas
+    /// were eligible for a return move.
+    #[must_use]
+    pub fn with_catchup_crashes(seed: u64) -> Self {
         let mut schedule = Self::with_replica_moves(seed);
         let mut crash = moirae_sched::stream(seed, "move-catchup-crash");
         if !Self::draws_no_shape(seed) && crash.below(3) == 0 {
@@ -616,6 +631,7 @@ impl Schedule {
             drifts,
             skews,
             clients_held_off: None,
+            readd_pick: None,
         }
     }
 
@@ -2280,7 +2296,14 @@ fn run_watched(
     // The driver's admins still asking finish before the liveness window opens: the
     // window is about a cluster the adversary has stopped touching.
     let drain = sim.now() + DRIVER_DRAIN;
-    while watch.checks.stopped.is_none() && lock(&driver).outstanding > 0 && sim.now() < drain {
+    let mut readd = schedule.readd_pick.map(moves::ReturnTrial::new);
+    while watch.checks.stopped.is_none() && sim.now() < drain {
+        let waiting = readd
+            .as_mut()
+            .is_some_and(|trial| trial.poll(&sim, admin, &watch.spans, range_variants, &driver));
+        if !waiting && lock(&driver).outstanding == 0 {
+            break;
+        }
         advance(&mut sim, SLICE, &mut watch);
     }
     let last_fault_healed = last_heal;
@@ -2771,7 +2794,14 @@ fn act(
             lock(driver).outstanding += 1;
             env.spawn(
                 "move-admin",
-                moves::run(inner, n, *action, variants, driver.clone(), None),
+                moves::run(
+                    inner,
+                    n,
+                    *action,
+                    variants,
+                    driver.clone(),
+                    moves::MoveChoice::Ordinary,
+                ),
             );
             None
         }
@@ -6111,6 +6141,11 @@ mod tests {
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
             let mut drawn = Schedule::draw(seed);
+            assert_eq!(
+                drawn.readd_pick.take().is_some(),
+                !Schedule::draws_no_shape(seed)
+            );
+            assert_eq!(drawn, Schedule::with_catchup_crashes(seed));
             if matches!(drawn.faults.last(), Some(Fault::CrashCatchingUp { .. })) {
                 drawn.faults.pop();
                 drawn.gaps.pop();
