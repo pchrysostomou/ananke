@@ -497,7 +497,61 @@ pub fn node_range_of_key(key: &Bytes) -> u64 {
     crate::ranges::FIRST_RANGE + (digits / 2).min(crate::ranges::RANGES - 1)
 }
 
-/// `RangeMismatchSent` over `records`, by where the server saw it (SHARD.md §3).
+/// What nodes with no replica of a range answered clients over `records` (SHARD.md §3;
+/// D-195), from `RangeUnheldAnswered`: a count of its own, since `RangeMismatchSent`, and
+/// every fold of it, counts replicas' refusals alone.
+// D-195
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnheldAnswers {
+    /// `RangeMismatch` carrying no descriptor.
+    pub empty: usize,
+    /// `RangeMismatch` carrying descriptors of other ranges.
+    pub carrying: usize,
+    /// `NotLeader` with no leader: the range was being created on the node.
+    pub creating: usize,
+}
+
+impl UnheldAnswers {
+    /// Every answer of the three kinds.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.empty + self.carrying + self.creating
+    }
+
+    /// Adds `other`'s counts to these.
+    pub fn add(&mut self, other: UnheldAnswers) {
+        self.empty += other.empty;
+        self.carrying += other.carrying;
+        self.creating += other.creating;
+    }
+}
+
+/// [`UnheldAnswers`] over `records`.
+// D-195
+#[must_use]
+pub fn unheld_answers_of(records: &[TraceRecord]) -> UnheldAnswers {
+    let mut out = UnheldAnswers::default();
+    for record in records {
+        if let TraceEvent::RangeUnheldAnswered {
+            creating,
+            descriptors,
+            ..
+        } = &record.event
+        {
+            if *creating {
+                out.creating += 1;
+            } else if descriptors.is_empty() {
+                out.empty += 1;
+            } else {
+                out.carrying += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `RangeMismatchSent` over `records`, by where the server saw it (SHARD.md §3): replicas'
+/// refusals, and none from a node with no replica (D-195).
 // D-097
 #[must_use]
 pub fn mismatches_sent_of(records: &[TraceRecord]) -> BTreeMap<MismatchAt, usize> {
@@ -2099,6 +2153,21 @@ pub struct ClientStats {
     /// came from another server than the send's target or named another range (K1).
     // D-195
     pub unattributed: u64,
+}
+
+impl ClientStats {
+    /// Adds `other`'s counts to these: one run's clients summed.
+    pub fn add(&mut self, other: &ClientStats) {
+        self.completed += other.completed;
+        self.abandoned += other.abandoned;
+        self.redirected += other.redirected;
+        self.mismatched += other.mismatched;
+        self.lookups += other.lookups;
+        self.unheld_refused += other.unheld_refused;
+        self.completed_after_unheld += other.completed_after_unheld;
+        self.resent_to_refuser += other.resent_to_refuser;
+        self.unattributed += other.unattributed;
+    }
 }
 
 pub(crate) type SharedStats = Arc<Mutex<ClientStats>>;
@@ -10151,12 +10220,7 @@ pub fn run_on(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = s.lock().unwrap();
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
-        clients_total.mismatched += s.mismatched;
-        clients_total.lookups += s.lookups;
+        clients_total.add(&s.lock().unwrap());
     }
     Report {
         seed,
