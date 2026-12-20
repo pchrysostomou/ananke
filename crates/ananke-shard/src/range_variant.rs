@@ -224,6 +224,9 @@ pub enum RangeVariant {
     /// Stage D's, and the clause is asserted from Stage C (PROPOSED D-141).
     // PROPOSED(D-141)
     RestartDropsRightHalves,
+    /// At each creation, derive this node and range's protocol stream anew.
+    /// Re-creating a replica then repeats its collected incarnation (Q26).
+    IncarnationFromRangeStream,
 }
 
 impl RangeVariant {
@@ -243,6 +246,7 @@ impl RangeVariant {
         RangeVariant::RefusedAfterRefill,
         RangeVariant::SplitLeavesGap,
         RangeVariant::RestartDropsRightHalves,
+        RangeVariant::IncarnationFromRangeStream,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -280,6 +284,7 @@ impl RangeVariant {
             // 11 on its own tree, which D-137's `RefusedAfterRefill` holds here, beside
             // D-140's at 12, and was renumbered at the Stage C integration.
             RangeVariant::RestartDropsRightHalves => 1 << 13,
+            RangeVariant::IncarnationFromRangeStream => 1 << 14,
         }
     }
 
@@ -302,7 +307,8 @@ impl RangeVariant {
             | RangeVariant::RefillNotResent
             | RangeVariant::RefusedAfterRefill
             | RangeVariant::SplitLeavesGap
-            | RangeVariant::RestartDropsRightHalves => false,
+            | RangeVariant::RestartDropsRightHalves
+            | RangeVariant::IncarnationFromRangeStream => false,
         }
     }
 
@@ -324,6 +330,7 @@ impl RangeVariant {
             RangeVariant::RefusedAfterRefill => "RefusedAfterRefill",
             RangeVariant::SplitLeavesGap => "SplitLeavesGap",
             RangeVariant::RestartDropsRightHalves => "RestartDropsRightHalves",
+            RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
         }
     }
 }
@@ -342,6 +349,19 @@ impl fmt::Display for RangeVariant {
 pub struct RangeVariants(u64);
 
 impl RangeVariants {
+    /// Draw an incarnation at a split, a snapshot creation or a re-seed.
+    pub(crate) fn new_incarnation<E: ananke_env::Environment>(self, env: &E, range: u64) -> u64 {
+        use ananke_env::Rng;
+        let draw = if self.contains(RangeVariant::IncarnationFromRangeStream) {
+            env.fresh_range_rng(range).next_u64()
+        } else if self.contains(RangeVariant::IncarnationPerRangeStream) {
+            env.range_rng(range).next_u64()
+        } else {
+            env.rng().next_u64()
+        };
+        draw.max(ananke_raft::store::FIRST_INCARNATION + 1)
+    }
+
     /// The correct range layer: no variant.
     #[must_use]
     pub const fn correct() -> Self {
@@ -445,7 +465,7 @@ mod tests {
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 14);
+        assert_eq!(RangeVariant::BUGS.len(), 15);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -463,7 +483,7 @@ mod tests {
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
-        // (the right halves a restart drops).
+        // (the right halves a restart drops), and D-165's repeated incarnation.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -477,7 +497,8 @@ mod tests {
                 "RefillNotResent",
                 "RefusedAfterRefill",
                 "SplitLeavesGap",
-                "RestartDropsRightHalves"
+                "RestartDropsRightHalves",
+                "IncarnationFromRangeStream"
             ],
             "the range layer's instruments outside §10's count"
         );

@@ -2549,15 +2549,7 @@ impl<E: Environment> ServerApplier<E> {
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
-        let incarnation = if self
-            .range_variants
-            .contains(RangeVariant::IncarnationPerRangeStream)
-        {
-            self.env.range_rng(right).next_u64()
-        } else {
-            self.env.rng().next_u64()
-        }
-        .max(FIRST_INCARNATION + 1);
+        let incarnation = self.range_variants.new_incarnation(&self.env, right);
         // A quarantined replica of P has lost its engine (D-035), and this apply cannot
         // tell a first apply of the split from a replay of one the lost engine held, which
         // would make R a second time with its votes gone. R takes the quarantine.
@@ -4695,12 +4687,7 @@ async fn reseed<E: Environment>(
                 store.engine().write(initial, true).await?;
             }
             // PROPOSED(D-108): the instrument read from the range layer's set.
-            let incarnation = if range_variants.contains(RangeVariant::IncarnationPerRangeStream) {
-                env.range_rng(range.id.get()).next_u64()
-            } else {
-                env.rng().next_u64()
-            }
-            .max(FIRST_INCARNATION + 1);
+            let incarnation = range_variants.new_incarnation(env, range.id.get());
             if !node_variants.contains(NodeVariant::ServeBeforeRefusedMark) {
                 // D-067: `ReseedMarkNotSynced` writes the same two keys, traces the
                 // same event and answers as the correct node would; the batch is
@@ -5178,6 +5165,10 @@ mod tests {
 
         fn range_rng(&self, range: u64) -> Self::Rng {
             self.inner.range_rng(range)
+        }
+
+        fn fresh_range_rng(&self, range: u64) -> Self::Rng {
+            self.inner.fresh_range_rng(range)
         }
 
         fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(
