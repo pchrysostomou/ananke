@@ -915,6 +915,8 @@
 # D-173 measures the learner split-replay pair on 1,000 seeds at 92.72 user
 # and 2.62 system seconds, on nightly shard 14 and CI shard 3.
 # The refill retry changes two pinned schedules. Both rows retain their nightly and CI shards.
+# D-193 adds the split proposal instrument (34.39 user + 1.02 sys) and its seed 12 pin
+# (0.32 user + 0.01 sys), measured separately on the built release test binary.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1150,13 +1152,14 @@
 14	engine	0.3	same_seed_gives_byte_identical_trace	1
 14	shard	0.3	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
 14	shard	0.2	a_replica_restated_before_any_node_traced_its_split_may_grant	5
-# shard 15: 930.8 cpu s
+# shard 15: 966.2 cpu s
 15	shard	257.7	every_seed_passes_on_the_correct_sharded_sweep	1
 15	node	243.4	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
 15	engine	148.9	the_range_delete_crash_test_passes_every_seed	3
 15	split	113.8	every_seed_of_the_vote_shape_passes_on_the_correct_node	6
 15	node	59.4	a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone	5
 15	node	40.3	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span	4
+15	shard	35.4	a_split_proposed_while_changing_can_be_refused_at_apply	5
 15	engine	30.1	an_install_whose_repair_precedes_its_switch_is_caught	1
 15	shard	22.4	a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep	5
 15	raft	8.7	the_incremental_checker_agrees_with_the_fold_over_the_whole_trace	3
@@ -1168,7 +1171,7 @@
 15	shard	0.3	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
 15	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
 15	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
-# shard 16: 930.8 cpu s
+# shard 16: 931.1 cpu s
 16	raft	257.2	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 16	raft	253.8	a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused	5
 16	shard	146.3	a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep	2
@@ -1183,6 +1186,7 @@
 16	node	0.5	the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignores_mismatch	6
 16	raft	0.4	the_seed_42_trace_is_written_for_the_studio	3
 16	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing	6
+16	shard	0.3	seed_12_the_joint_split_is_refused_at_proposal_or_at_apply_with_the_guard_bypassed	2
 16	raft	0.2	seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	4
 16	echo	0.1	different_seeds_give_different_traces	2
 16	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2

@@ -176,6 +176,8 @@ const STALE_WAIT: Duration = Duration::from_millis(150);
 const RESTART_ADMIN: u64 = 100;
 /// The admin number [`Load::StaleCache`]'s transfer takes, `STALE_ADMIN + j` for action `j`.
 const STALE_ADMIN: u64 = 200;
+/// The split during a joint configuration, beside the directed move operators 240–242.
+pub const JOINT_SPLIT_ADMIN: u64 = 243;
 /// What a split's asker adds to its request's number when it asks anew, past every admin
 /// number (PROPOSED D-131).
 const ASK_ANEW: u64 = 1 << 16;
@@ -404,6 +406,8 @@ pub struct Schedule {
     pub readd_pick: Option<u64>,
     /// Draw for a replacement immediately after a split's successful reply.
     pub split_move_pick: Option<u64>,
+    /// A cut key for a split sent as a moving range's leader appends a joint configuration.
+    pub joint_split_pick: Option<u64>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
     /// Each node's clock rate error in parts per million, by node index.
@@ -424,6 +428,17 @@ impl Schedule {
     /// The independent draw leaves all earlier fault and action choices intact.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::with_moves_after_splits(seed);
+        let mut draw = moirae_sched::stream(seed, "shard-split-during-joint");
+        if !Self::draws_no_shape(seed) && draw.below(3) == 0 {
+            schedule.joint_split_pick = Some(draw.below(1 << 16));
+        }
+        schedule
+    }
+
+    /// The workload before the directed split during a move's joint configuration.
+    #[must_use]
+    pub fn with_moves_after_splits(seed: u64) -> Self {
         let mut schedule = Self::with_replica_returns(seed);
         let mut draw = moirae_sched::stream(seed, "shard-move-after-split");
         if !Self::draws_no_shape(seed) && draw.below(3) == 0 {
@@ -652,6 +667,7 @@ impl Schedule {
             clients_held_off: None,
             readd_pick: None,
             split_move_pick: None,
+            joint_split_pick: None,
         }
     }
 
@@ -1044,6 +1060,8 @@ pub struct DriverStats {
     pub moves_abandoned: u64,
     /// Directed crashes of a range leader inside its learner round.
     pub catchup_crashes: Vec<CatchupCrash>,
+    /// The leader, range and joint entry that triggered the directed split, if reached.
+    pub split_during_joint: Option<(u64, u64, u64)>,
     /// Ranges reserved by the ordinary and directed move operators.
     pub moving: BTreeSet<u64>,
     /// A single move armed for the next acknowledged split.
@@ -1727,6 +1745,136 @@ fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
     });
 }
 
+/// The author of the joint entry must still lead in its term at the time
+/// the driver sends. Another node's last election alone cannot establish that.
+fn still_leads(sim: &Sim, leader: u64, group: u64, entry_term: u64) -> bool {
+    sim.trace()
+        .iter()
+        .rev()
+        .find_map(|r| match r.event {
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } if (server, range) == (leader, group) => Some(term == entry_term && role == "leader"),
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } if (server, range) == (leader, group) => Some(term == entry_term),
+            TraceEvent::RaftRecovered { server, range, .. }
+                if (server, range) == (leader, group) =>
+            {
+                Some(false)
+            }
+            TraceEvent::RaftRefused { server, .. } if server == leader => Some(false),
+            TraceEvent::NodeCrashed { node } if u64::from(node.get()) == leader => Some(false),
+            TraceEvent::RangeRemoved { range, .. } | TraceEvent::RangeCreated { range, .. }
+                if range == group && r.node == Some(node_id(leader)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// During an active move, observe the short joint window every two milliseconds.
+/// The existing timeline and admin drain supply the deadline. Once a split is
+/// sent, the ordinary slice resumes. The draw changes no other action's identity.
+fn advance_for_joint_split(
+    sim: &mut Sim,
+    until: Instant,
+    watch: &mut Watch,
+    admin: NodeId,
+    driver: &Driver,
+    heal: Instant,
+    pick: &mut Option<u64>,
+) {
+    while let Some(cut) = *pick {
+        if sim.now() >= until || watch.checks.stopped.is_some() || lock(driver).moving.is_empty() {
+            break;
+        }
+        let start = sim.trace_len();
+        advance_to(sim, until.min(sim.now() + Duration::from_millis(2)), watch);
+        if watch.checks.stopped.is_some() {
+            return;
+        }
+        let records = sim.trace_from(start.saturating_sub(1));
+        let mut latest = BTreeSet::new();
+        let joint = records.windows(2).rev().find_map(|pair| {
+            let TraceEvent::RaftConfig {
+                server,
+                range,
+                joint,
+                index,
+                ..
+            } = pair[1].event
+            else {
+                return None;
+            };
+            if !latest.insert((server, range)) || !joint || !lock(driver).moving.contains(&range) {
+                return None;
+            }
+            // append_local traces the append immediately before adopting the
+            // joint entry. A restart or install can also state a joint configuration.
+            let TraceEvent::RaftAppend {
+                server: who,
+                range: which,
+                index: at,
+                entry_term,
+                ..
+            } = pair[0].event
+            else {
+                return None;
+            };
+            ((who, which, at) == (server, range, index)
+                && still_leads(sim, server, range, entry_term))
+            .then_some((server, range, index))
+        });
+        let Some((leader, range, index)) = joint else {
+            continue;
+        };
+        watch.look(sim);
+        if watch.checks.stopped.is_some() {
+            return;
+        }
+        let Some(span) = watch.spans.latest().get(&range) else {
+            continue;
+        };
+        let keys = split_keys(span);
+        let Some(&cut_key) = keys.get((cut % keys.len().max(1) as u64) as usize) else {
+            continue;
+        };
+        *pick = None;
+        {
+            let mut stats = lock(driver);
+            stats.split_during_joint = Some((leader, range, index));
+            stats.splits_asked += 1;
+            stats.outstanding += 1;
+        }
+        let env = sim.env(admin);
+        env.clone().spawn(
+            "split-during-joint",
+            split_admin(
+                env,
+                JOINT_SPLIT_ADMIN,
+                leader,
+                range,
+                span.generation,
+                key(cut_key),
+                driver.clone(),
+                Duration::ZERO,
+                heal,
+            ),
+        );
+    }
+    advance_to(sim, until, watch);
+}
+
 /// Advances the run to `at`, if it is ahead.
 fn advance_to(sim: &mut Sim, at: Instant, watch: &mut Watch) {
     let now = sim.now();
@@ -2087,8 +2235,17 @@ fn run_watched(
     let mut meta_arms: Vec<Option<MetaArm>> = vec![None; schedule.faults.len()];
     let mut catchup = None;
     let mut last_heal = sim.now();
+    let mut joint_split = schedule.joint_split_pick;
     for (at, _, step) in steps {
-        advance_to(&mut sim, at, &mut watch);
+        advance_for_joint_split(
+            &mut sim,
+            at,
+            &mut watch,
+            admin,
+            &driver,
+            heal,
+            &mut joint_split,
+        );
         if watch.checks.stopped.is_some() {
             break;
         }
@@ -2335,7 +2492,16 @@ fn run_watched(
         if !waiting && lock(&driver).outstanding == 0 {
             break;
         }
-        advance(&mut sim, SLICE, &mut watch);
+        let until = sim.now() + SLICE;
+        advance_for_joint_split(
+            &mut sim,
+            until,
+            &mut watch,
+            admin,
+            &driver,
+            heal,
+            &mut joint_split,
+        );
     }
     let last_fault_healed = last_heal;
     // D-143: the asker's window opened at the heal D-092's check reads from.
@@ -6172,6 +6338,8 @@ mod tests {
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
             let mut drawn = Schedule::draw(seed);
+            drawn.joint_split_pick = None;
+            assert_eq!(drawn, Schedule::with_moves_after_splits(seed));
             drawn.split_move_pick = None;
             assert_eq!(drawn, Schedule::with_replica_returns(seed));
             assert_eq!(

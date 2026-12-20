@@ -155,7 +155,15 @@ fn seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection
 /// voter on node 3 is re-seeded, nodes 2 and 4 can still elect for range 35.
 #[test]
 fn seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range() {
-    let report = shard::run(0);
+    // D-193's joint split on seed 0 changes the ranges that the next move can draw.
+    // Keep the original move, lost store and surviving majority together here.
+    let report = shard::run_with(
+        0,
+        shard::Schedule::with_moves_after_splits(0),
+        Variants::correct(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     assert!(report.checked.uniform());
     let mut trace = report.records().iter();
     assert!(
@@ -233,6 +241,8 @@ struct Seen {
     catchup_refusals: usize,
     /// Every classified refusal, including replies lost before the driver received them.
     proposal_refusals: Vec<shard::ProposalRefusal>,
+    joint_at_apply: usize,
+    split_applies_below_joint: usize,
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
@@ -415,14 +425,22 @@ fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
     Ok(())
 }
 
+/// Q23's separate zero assertion. Check 18 only sees a split that took effect.
+fn joint_splits_must_not_be_refused(seed: u64, folded: &invariants::Checker) -> Result<(), String> {
+    folded
+        .no_split_refused_under_joint()
+        .map_err(|why| format!("seed {seed}: {why}"))
+}
+
 fn seen_of(seed: u64) -> Seen {
     let report = shard::run(seed);
+    let folded = invariants::folded(report.records());
     let replays = report.learner_split_replays();
     let proposal_refusals = report.split_proposal_refusals();
     // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the correct
     // system beside the sweep's own checks.
-    let verdict = report
-        .check()
+    let verdict = joint_splits_must_not_be_refused(seed, &folded)
+        .and_then(|()| report.check())
         .and_then(|()| {
             replays.iter().find(|r| r.created_right || !r.deleted_right).map_or(Ok(()), |r| {
                 Err(format!("seed {seed}: split replay without the learner's atomic right-span deletion: {r:?}"))
@@ -471,8 +489,6 @@ fn seen_of(seed: u64) -> Seen {
         .flatten();
     let count =
         |want: fn(&TraceEvent) -> bool| report.records().iter().filter(|r| want(&r.event)).count();
-    // PROPOSED(D-141)
-    let folded = invariants::folded(report.records());
     let owners = folded.owners();
     let mut installed_waits = Vec::new();
     let mut installed_restated = Vec::new();
@@ -508,6 +524,8 @@ fn seen_of(seed: u64) -> Seen {
             .collect::<BTreeSet<_>>()
             .len(),
         proposal_refusals,
+        joint_at_apply: folded.joint_split_refusals().len(),
+        split_applies_below_joint: folded.split_applies_below_joint(report.records()),
         readds: report.replica_readds().len(),
         learner_replays: replays.len(),
         replay_costs: replays.iter().filter_map(|r| r.cost).collect(),
@@ -663,6 +681,14 @@ fn print_replay_costs(seen: &[Seen], replays: usize) {
 fn every_seed_passes_on_the_correct_sharded_sweep() {
     let seen = sweep(seeds(), seen_of);
     let count = seen.len();
+    let joint_at_apply: usize = seen.iter().map(|s| s.joint_at_apply).sum();
+    println!(
+        "shard: {joint_at_apply} splits refused at apply under a joint configuration on the correct system"
+    );
+    let split_first: usize = seen.iter().map(|s| s.split_applies_below_joint).sum();
+    println!(
+        "shard: {split_first} replica split applies had a later joint entry already durable at the apply decision"
+    );
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
     let unsplit = seen.iter().filter(|s| s.splits == 0).count();
@@ -684,6 +710,30 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     println!(
         "shard: {catchup_refusals} splits refused at proposal during learner catch-up on {refusing_seeds}/{count} seeds"
     );
+    let joint_seeds = seen
+        .iter()
+        .filter(|s| {
+            s.proposal_refusals.iter().any(|r| {
+                matches!(
+                    r.cause,
+                    shard::ChangeAtProposal::JointUncommitted
+                        | shard::ChangeAtProposal::JointCommitted
+                )
+            })
+        })
+        .count();
+    let mut catchup_seeds = 0;
+    let mut catchup_sent = 0;
+    for seed in &seen {
+        let n = seed
+            .proposal_refusals
+            .iter()
+            .filter(|r| matches!(r.cause, shard::ChangeAtProposal::Catchup { .. }))
+            .count();
+        catchup_seeds += usize::from(n > 0);
+        catchup_sent += n;
+    }
+    println!("shard: {catchup_sent} catch-up refusals sent on {catchup_seeds}/{count} seeds");
     for cause in [
         shard::ChangeAtProposal::JointUncommitted,
         shard::ChangeAtProposal::JointCommitted,
@@ -702,6 +752,13 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         let total: usize = hits.iter().sum();
         let seeds = hits.iter().filter(|&&n| n > 0).count();
         println!("shard: {total} {cause:?} split refusals at proposal on {seeds}/{count} seeds");
+    }
+    // D-061: joint refusals occurred on 76/1,000 seeds, including 2/20 at the gate.
+    if count >= 20 {
+        assert!(
+            joint_seeds > 0,
+            "no split was refused at proposal under joint membership on {count} seeds"
+        );
     }
     let readds: usize = seen.iter().map(|s| s.readds).sum();
     let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
@@ -1183,6 +1240,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
 /// A variant's run of one seed: what the verdict said, and what each of the range layer's
 /// folds found on its own (D-106), since the verdict names only the first.
 struct Under {
+    joint_at_apply: usize,
     why: Option<String>,
     tripped: BTreeSet<Fold>,
     /// Check 18's split clause's own verdict, where it tripped (PROPOSED D-137).
@@ -1229,8 +1287,17 @@ fn under(
     let found = sweep(seeds, |seed| {
         let report = shard::run_of(seed, cores, node, range);
         let folded = invariants::folded(report.records());
+        let joint_verdict = joint_splits_must_not_be_refused(seed, &folded);
+        if range == RangeVariants::correct()
+            || RangeVariant::BUGS
+                .iter()
+                .any(|&v| v.in_section_10() && range.contains(v))
+        {
+            assert!(joint_verdict.is_ok(), "{joint_verdict:?}");
+        }
         Under {
-            why: report.check().err(),
+            joint_at_apply: folded.joint_split_refusals().len(),
+            why: joint_verdict.and_then(|()| report.check()).err(),
             tripped: folded
                 .verdicts()
                 .into_iter()
@@ -1276,6 +1343,72 @@ fn range_variant(name: &str, seeds: u64, variant: RangeVariant) -> Vec<Under> {
         RangeVariants::of(&[variant]),
         false,
     )
+}
+
+/// Bypass just the proposal guard. Each counted entry was a Split proposed in
+/// this term and applied as refused under the committed joint configuration.
+#[test]
+fn a_split_proposed_while_changing_can_be_refused_at_apply() {
+    let found = range_variant(
+        "SplitProposedWhileChanging",
+        share(),
+        RangeVariant::SplitProposedWhileChanging,
+    );
+    let seeds: Vec<_> = found
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| run.joint_at_apply > 0)
+        .map(|(i, _)| i)
+        .collect();
+    let entries: usize = found.iter().map(|run| run.joint_at_apply).sum();
+    println!(
+        "shard: {entries} splits refused at apply under a joint configuration on {}/{} instrumented seeds; first {:?}",
+        seeds.len(),
+        found.len(),
+        seeds.first()
+    );
+    // D-061: 66/1,000 instrumented seeds, 8/100 on the premerge share, 2/20 at the gate.
+    if found.len() >= 20 {
+        assert!(
+            !seeds.is_empty(),
+            "the bypass reached no split refused at apply under joint membership"
+        );
+    }
+}
+
+/// Seed 12. Both runs reach node 3's joint entry at 182 in term 2.
+#[test]
+fn seed_12_the_joint_split_is_refused_at_proposal_or_at_apply_with_the_guard_bypassed() {
+    let seed = 12;
+    let bypass = RangeVariants::of(&[RangeVariant::SplitProposedWhileChanging]);
+    for variants in [RangeVariants::correct(), bypass] {
+        let report = shard::run_of(seed, Variants::correct(), NodeVariants::correct(), variants);
+        assert_eq!(report.driver.split_during_joint, Some((3, 2, 182)));
+        let refused = report.split_proposal_refusals().iter().any(|r| {
+            (r.leader, r.range, r.term, r.seq) == (3, 2, Some(2), shard::JOINT_SPLIT_ADMIN)
+                && r.client == 96 << 32
+                && r.cause == shard::ChangeAtProposal::JointUncommitted
+        });
+        let proposed = report.records().iter().any(|r| {
+            matches!(r.event, TraceEvent::RaftProposed {
+            server: 3, range: 2, term: 2, index: 183, client, seq, ..
+        } if client == 96 << 32 && seq == shard::JOINT_SPLIT_ADMIN)
+        });
+        let folded = invariants::folded(report.records());
+        if variants == bypass {
+            assert!(!refused && proposed);
+            assert_eq!(
+                folded.joint_split_refusals(),
+                &BTreeSet::from([(2, 183, 2)])
+            );
+            let why = joint_splits_must_not_be_refused(seed, &folded).unwrap_err();
+            assert!(why.contains("(2, 183, 2)"), "{why}");
+        } else {
+            assert!(refused && !proposed);
+            joint_splits_must_not_be_refused(seed, &folded).unwrap();
+            report.check().unwrap();
+        }
+    }
 }
 
 fn core_variant(name: &str, variant: Variant) -> Vec<Under> {

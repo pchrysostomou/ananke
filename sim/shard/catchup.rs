@@ -65,6 +65,8 @@ pub struct ProposalRefusal {
 
 #[derive(Default)]
 struct Replica {
+    /// When the current explanation became effective and when the node recorded it.
+    changed: Option<ChangeTime>,
     /// Index, joint bit and old voters of the latest configuration in force.
     index: u64,
     joint: bool,
@@ -83,7 +85,33 @@ struct Evidence {
     acceptance: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct ChangeTime {
+    decided: Instant,
+    recorded: Instant,
+    position: usize,
+}
+
 impl Replica {
+    fn update(&mut self, step: ChangeTime, change: impl FnOnce(&mut Self)) {
+        let before = self.evidence();
+        change(self);
+        if self.evidence() != before {
+            self.changed = Some(step);
+        }
+    }
+
+    fn refusal_at(&self, delivery: (Instant, usize), sent: Instant) -> Option<Evidence> {
+        let changed = self.changed?;
+        // A request waits for any persist already decided at delivery (seed 54).
+        // If it waits across later steps (seed 716), the answers task drains its
+        // queue before Sim can advance time. Its send and the refusal decision
+        // therefore share an instant. A state durable strictly before that instant
+        // holds throughout it. Trace order breaks ties at the delivery boundary.
+        let in_force = (changed.decided, changed.position) <= delivery || changed.recorded < sent;
+        self.evidence().filter(|_| in_force)
+    }
+
     fn evidence(&self) -> Option<Evidence> {
         let term = self.leading?;
         let uncommitted = self.index > self.commit;
@@ -173,6 +201,11 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
     let mut replies: BTreeMap<_, ProposalRefusal> = BTreeMap::new();
     for (i, record) in records.into_iter().enumerate() {
         let server = record.node.map(|node| u64::from(node.get()));
+        let step = ChangeTime {
+            decided: record.decided,
+            recorded: record.at,
+            position: i,
+        };
         match &record.event {
             TraceEvent::RebalanceMove {
                 range,
@@ -189,18 +222,22 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 ..
             } => {
                 if let Some(server) = server {
-                    let replica = replicas.entry((server, *range)).or_default();
-                    replica.round = None;
-                    if let Some(&(from, learner)) = moving.get(range)
-                        && !replica.joint
-                        && replaces(&replica.voters, from, learner, voters)
-                    {
-                        replica.round = Some(Round {
-                            term: *term,
-                            learner,
-                            acceptance: i,
+                    replicas
+                        .entry((server, *range))
+                        .or_default()
+                        .update(step, |replica| {
+                            replica.round = None;
+                            if let Some(&(from, learner)) = moving.get(range)
+                                && !replica.joint
+                                && replaces(&replica.voters, from, learner, voters)
+                            {
+                                replica.round = Some(Round {
+                                    term: *term,
+                                    learner,
+                                    acceptance: i,
+                                });
+                            }
                         });
-                    }
                 }
             }
             TraceEvent::RaftLearnerRound {
@@ -212,7 +249,7 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 if let Some(replica) = server.and_then(|n| replicas.get_mut(&(n, *range)))
                     && replica.round.is_some_and(|round| round.learner == *learner)
                 {
-                    replica.round = None;
+                    replica.update(step, |r| r.round = None);
                 }
             }
             // A new right half starts with its parent's plain voters at its floor.
@@ -224,11 +261,15 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 ..
             } => {
                 if let Some(server) = server {
-                    let replica = replicas.entry((server, *range)).or_default();
-                    replica.voters.clone_from(voters);
-                    replica.index = *floor_index;
-                    replica.commit = *floor_index;
-                    replica.snapshot = *floor_index;
+                    replicas
+                        .entry((server, *range))
+                        .or_default()
+                        .update(step, |replica| {
+                            replica.voters.clone_from(voters);
+                            replica.index = *floor_index;
+                            replica.commit = *floor_index;
+                            replica.snapshot = *floor_index;
+                        });
                 }
             }
             TraceEvent::RaftConfig {
@@ -239,11 +280,15 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 index,
                 ..
             } => {
-                let replica = replicas.entry((*server, *range)).or_default();
-                replica.index = *index;
-                replica.joint = *joint;
-                replica.voters.clone_from(old);
-                replica.round = None;
+                replicas
+                    .entry((*server, *range))
+                    .or_default()
+                    .update(step, |replica| {
+                        replica.index = *index;
+                        replica.joint = *joint;
+                        replica.voters.clone_from(old);
+                        replica.round = None;
+                    });
             }
             TraceEvent::RaftCommit {
                 server,
@@ -251,7 +296,10 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 index,
                 ..
             } => {
-                replicas.entry((*server, *range)).or_default().commit = *index;
+                replicas
+                    .entry((*server, *range))
+                    .or_default()
+                    .update(step, |r| r.commit = *index);
             }
             TraceEvent::RaftSnapshot {
                 server,
@@ -262,12 +310,16 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 replicas.entry((*server, *range)).or_default().snapshot = *last_index;
             }
             TraceEvent::RaftRecovered { server, range, .. } => {
-                let replica = replicas.entry((*server, *range)).or_default();
-                // restore_compacted starts commit at the snapshot floor even when
-                // the store's applied index is already further along the retained log.
-                replica.commit = replica.snapshot;
-                replica.leading = None;
-                replica.round = None;
+                replicas
+                    .entry((*server, *range))
+                    .or_default()
+                    .update(step, |replica| {
+                        // restore_compacted starts commit at the snapshot floor even when
+                        // the store's applied index is already further along the retained log.
+                        replica.commit = replica.snapshot;
+                        replica.leading = None;
+                        replica.round = None;
+                    });
             }
             TraceEvent::RaftTerm {
                 server,
@@ -276,11 +328,15 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 role,
                 ..
             } => {
-                let replica = replicas.entry((*server, *range)).or_default();
-                replica.leading = (*role == "leader").then_some(*term);
-                if replica.leading != replica.round.map(|round| round.term) {
-                    replica.round = None;
-                }
+                replicas
+                    .entry((*server, *range))
+                    .or_default()
+                    .update(step, |replica| {
+                        replica.leading = (*role == "leader").then_some(*term);
+                        if replica.leading != replica.round.map(|round| round.term) {
+                            replica.round = None;
+                        }
+                    });
             }
             TraceEvent::RaftLeader {
                 server,
@@ -288,7 +344,10 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 term,
                 ..
             } => {
-                replicas.entry((*server, *range)).or_default().leading = Some(*term);
+                replicas
+                    .entry((*server, *range))
+                    .or_default()
+                    .update(step, |r| r.leading = Some(*term));
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(server) = server {
@@ -364,11 +423,12 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                     let seq = answer.response.seq;
                     let client = answer.response.client;
                     let key = (*to, leader, range, client, seq);
-                    if let Some(at_request) = received.get(&key)
+                    if let Some(&delivery) = received.get(&key)
                         && !proposed.contains_key(&(leader, range, client, seq))
                     {
-                        let at_send = replicas.get(&(leader, range)).and_then(Replica::evidence);
-                        let evidence = at_send.filter(|e| Some(*e) == *at_request);
+                        let evidence = replicas
+                            .get(&(leader, range))
+                            .and_then(|replica| replica.refusal_at(delivery, record.at));
                         replies.insert(
                             *id,
                             ProposalRefusal {
@@ -385,11 +445,8 @@ fn classify<'a>(records: impl IntoIterator<Item = &'a TraceRecord>) -> Vec<Propo
                 }
             }
             TraceEvent::MessageDelivered { id, .. } => {
-                if let Some(&key @ (_, server, range, _, _)) = requests.get(id) {
-                    received.insert(
-                        key,
-                        replicas.get(&(server, range)).and_then(Replica::evidence),
-                    );
+                if let Some(&key) = requests.get(id) {
+                    received.insert(key, (record.at, i));
                 }
                 if let Some(reply) = replies.get_mut(id) {
                     reply.delivered = true;
@@ -512,8 +569,59 @@ mod tests {
     }
 
     #[test]
+    fn a_split_delivered_during_a_persist_reads_the_configuration_already_decided() {
+        let report = super::super::run(54);
+        let replies = report.split_proposal_refusals();
+        let cause = |seq| {
+            replies
+                .iter()
+                .find(|r| {
+                    (r.leader, r.range, r.term, r.client, r.seq) == (2, 2, Some(1), DRIVER, seq)
+                })
+                .map(|r| r.cause)
+        };
+        assert_eq!(cause(1), Some(ChangeAtProposal::JointUncommitted));
+        assert_eq!(
+            cause(JOINT_SPLIT_ADMIN),
+            Some(ChangeAtProposal::FinalUncommitted)
+        );
+    }
+
+    #[test]
+    fn a_queued_split_is_classed_after_the_learner_joins_the_joint_configuration() {
+        let report = super::super::run(716);
+        let replies = report.split_proposal_refusals();
+        assert!(
+            replies
+                .iter()
+                .any(|r| (r.leader, r.range, r.term, r.client, r.seq, r.cause)
+                    == (
+                        3,
+                        35,
+                        Some(2),
+                        DRIVER,
+                        3,
+                        ChangeAtProposal::JointUncommitted
+                    ))
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|r| r.seq == 2 && r.cause == ChangeAtProposal::Catchup { learner: 4 })
+        );
+    }
+
+    #[test]
     fn a_split_refusal_counts_only_in_the_leaders_same_unfinished_learner_round() {
-        let report = super::super::run(0);
+        // The extra joint split on seed 0 changes the later move of the child.
+        // Keep D-182's original parent and child catch-up brackets in this pair.
+        let report = super::super::run_with(
+            0,
+            Schedule::with_moves_after_splits(0),
+            Variants::correct(),
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        );
         let records = report.records();
         let found = refusals(records);
         let child = found

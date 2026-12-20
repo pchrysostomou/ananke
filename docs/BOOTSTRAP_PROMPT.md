@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-20, Stage D. Splits during a membership change (#297, D-193).** The sharded sweep classifies a split refusal from the refusing leader's configuration when it sends the reply. On seed 12 the leader refuses the split before proposing it. Bypassing the proposal guard lets the split reach the log, where its apply under the joint configuration trips the new assertion.
+
 **2026-12-20, Stage D. Crash during cleanup of a collected replica.** The node records a collected replica when its deletion manifest becomes durable. The directed collection crash checks the switch of that replica's Raft and user spans at the recorded removal time. Obsolete-file cleanup can finish after that observation.
 
 **2026-12-20, Stage D. Retrying a lost range ID grant.** A node without a root replica can repeat an applied refill and obtain a fresh disjoint block under Q17. The directed test drops the first grant after the root commits it and retries through the same leader with the original sequence number. The retry's paired refusal now runs on shaped seed 1248. A separate three-node run keeps a split durable through a crash before any node has traced it, then observes the recovered right half grant a pre-vote.

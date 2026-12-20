@@ -30864,4 +30864,99 @@ Two regression histories exposed the previous replay. It reported a missed elect
 
 ---
 
-_Next entry: D-180. Add one before implementing anything not covered above._
+## D-193 — Classify split refusals during membership changes (SHARD.md §5, §12, Q23)
+
+The [ruling on #297](https://github.com/pchrysostomou/ananke/issues/297#issuecomment-7886805242)
+answers D-146 §5 and D-149's O2. At proposal a change in progress refuses the
+split before it gets a log index. At apply the configuration that matters is the
+last configuration entry **at or below the split index**. A joint entry appended
+above a split cannot make its earlier apply use the joint configuration.
+
+Count each `ConfigurationChanging` reply against the refusing leader, between the
+request's delivery and the reply's send. Use the leader's own range, term, latest
+configuration, commit index and D-182 learner round. Count joint first, separating
+joint entries above the commit index from committed joint entries. Next count an
+accepted learner round with no intervening configuration. Last, count a plain
+final configuration above the commit index (D-155). The delivered D-182 witness
+is retained. A disjoint count of replies without evidence exposes gaps in this
+classification. A request delivered during a persist waits for the step already
+decided there. Seed 54 therefore gets one joint-uncommitted reply and one
+final-uncommitted reply. A request can also wait across later steps. The
+answers task drains its queue before virtual time advances. On seed 716 the
+leader sent two catch-up replies to sequence 2 and a joint-uncommitted reply
+to sequence 3 after its learner joined the joint configuration. A state
+transition inside the send instant with no earlier decision evidence remains
+unclassified. A leader elected with an already committed joint configuration
+and no final entry remains covered by D-145 case (e).
+
+For every client, join its split request to the proposal and its exact
+(range, index, term) at apply. Count each distinct split applied as refused under
+the joint configuration at that index. The expected count is zero on the
+correct system and under §10's variants. `SplitProposedWhileChanging` is an
+instrument outside that list. It bypasses only the proposal guard, so the real
+apply guard can refuse the entry. Check 18 keeps its own verdict. Separately
+count replica applies with a later joint entry already durable on that same
+replica at the split's decision time. Report that observation without a floor.
+
+The sharded draw has its own stream, `shard-split-during-joint`. On one third
+of shaped seeds it observes active moves in two-millisecond slices and sends
+one split to the leader whose range entered joint configuration. Seed 12
+reaches node 3's joint entry 182 in range 2, term 2, in both runs. The correct
+leader refuses the directed request before proposing it. With the proposal
+guard bypassed, it proposes entry 183 and that split is refused at apply.
+
+On the first 20 seeds, the correct run has two joint-uncommitted refusals and
+one final-uncommitted refusal. There is one split-first replica apply. Under the
+instrument, seeds 0 and 12 each have one split refused at apply under joint.
+The directed split changes seed 0's ordinary move schedule. Its older
+post-move quorum witness still runs on its recorded pre-D-193 schedule.
+The ordinary draw also reached the same condition on seed 73. Node 2 left
+range 2, its replacement was node 4 and its final voters were 1, 3 and 4.
+Re-seeding node 1 left nodes 3 and 4 available.
+
+On seeds 0–999 the correct leaders sent 82 joint-uncommitted refusals on
+76 seeds and no joint-committed refusals. They sent 107 catch-up refusals on
+77 seeds, including 95 distinct requests whose catch-up refusals reached the
+driver. They sent 12 final-uncommitted refusals on 11 seeds. All 201 replies
+were classified. No split entry was refused at apply under joint membership.
+On 23 seeds a replica applied a split while it held a later durable joint
+entry, for 25 such replica applies. With a joint proposal refusal on 76 of
+1,000 seeds and 2 of the gate's 20, the combined joint coverage asserts a
+nonzero count at the gate and higher tiers under D-061.
+
+With the proposal guard bypassed, 66 of 1,000 instrumented seeds reached the
+joint refusal at apply, totalling 68 entries counted once per log entry per seed. The test's premerge share
+caught 8 of 100 seeds and the gate caught 2 of 20. Both samples and the full
+measurement support asserting a catch at the gate under D-061. Running the
+same test with the guard restored made this assertion fail on the gate seeds.
+
+The separate registered-read failure on seed 833 occurs on the predecessor
+workload as well. Range 28 on node 4 first exceeded the bound at 39 registered
+reads against 38. The D-193 split draw was unarmed there. The read-bound
+result remains a failure of this stack pending D-180's separate routing change.
+[Seed 833 ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7886723360)
+
+Across seeds 0–19 the unarmed 14 drew the original schedule and had identical
+full timed traces. The armed seeds 3, 4, 6 and 10 observed moves without
+sending a split: every record except `TimeAdvanced` was byte-identical.
+On seeds 0 and 12 the new split was sent and the subsequent schedule changed.
+The catch-up fixture on seed 0 also retains its original schedule so it still
+checks both the parent and a newly split range.
+
+**SHARD.md amendments in the ruling, verbatim**
+
+At 2685-2687, replace "a split drawn while a move's joint configuration is in force, between the joint entry's append and `C_new`'s, so that Q23's refusal at apply is reached;" with:
+
+> a split asked of a range's leader while a move's joint configuration is in force there, between the joint entry's append and `C_new`'s, so that §5's refusal at proposal under a joint configuration is reached (D-145, D-155); Q23's refusal at apply is unreachable on the correct system (D-146 §3, D-NNN) and is reached under `SplitProposedWhileChanging`;
+
+At 2703-2708, the bullet becomes:
+
+> - `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each asserted non-zero at the tier its measured per-seed rate supports (D-061): splits refused at proposal while a change catches up (D-182); splits refused at proposal while the refusing leader's configuration in force is joint, with the joint entry uncommitted and committed counted apart; learners that apply `s` and range-delete the right span; and re-adds of a collected replica. A count below that rate is first a hole in the driver's draw, fixed there. A refusal is classed by the refusing leader's state between the request's delivery and the answer's send, joint first, then catch-up; one given while its plain final configuration is appended and uncommitted (D-155) is counted and printed apart. A split asked while the joint entry is uncommitted is also refused by D-155's clause; the joint clause alone, for a leader elected with the joint entry committed and no `C_new`, is held by D-145's case (e). Splits applied as `refused` because the configuration at or below `s` was joint are counted, printed and asserted zero on every seed of the correct system and of §10's variants, and asserted non-zero under `SplitProposedWhileChanging` at the tier its rate supports; D-146's unit test holds the refusal's effects (D-NNN).
+
+In Stage D's equivalence-test line (2724-2731), add: "the zero assertion on splits refused at apply under a joint configuration, against `SplitProposedWhileChanging`".
+
+Also, in Q23 (3164-3166), name all of `changing()`'s clauses: "a split refused at proposal while a change is under way (catching up, joint, or the configuration in force uncommitted; §5, D-155) and at apply …". This closes the gap D-145 §4 and D-155 §6 left.
+
+---
+
+_Next entry: D-197. Add one before implementing anything not covered above._

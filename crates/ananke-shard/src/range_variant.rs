@@ -249,6 +249,10 @@ pub enum RangeVariant {
     /// A voter persists the parent's applied index before it writes either
     /// descriptor or the right replica's Raft state (SHARD.md §10).
     SplitNotAtomicWithDescriptor,
+    /// Let a split proposal through while a configuration change is in progress.
+    /// The apply task still checks the committed configuration at the split index.
+    /// D-193's instrument for Q23, outside §10's count.
+    SplitProposedWhileChanging,
 }
 
 impl RangeVariant {
@@ -277,6 +281,7 @@ impl RangeVariant {
         RangeVariant::SplitCreatesRightOnNonVoter,
         RangeVariant::MoveNeverRetried,
         RangeVariant::SplitNotAtomicWithDescriptor,
+        RangeVariant::SplitProposedWhileChanging,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -323,6 +328,7 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 20,
             RangeVariant::MoveNeverRetried => 1 << 21,
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 22,
+            RangeVariant::SplitProposedWhileChanging => 1 << 23,
         }
     }
 
@@ -354,7 +360,8 @@ impl RangeVariant {
             | RangeVariant::RefusedAfterRefill
             | RangeVariant::SplitLeavesGap
             | RangeVariant::RestartDropsRightHalves
-            | RangeVariant::IncarnationFromRangeStream => false,
+            | RangeVariant::IncarnationFromRangeStream
+            | RangeVariant::SplitProposedWhileChanging => false,
         }
     }
 
@@ -385,6 +392,7 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
             RangeVariant::MoveNeverRetried => "MoveNeverRetried",
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
+            RangeVariant::SplitProposedWhileChanging => "SplitProposedWhileChanging",
         }
     }
 }
@@ -519,7 +527,7 @@ mod tests {
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 23);
+        assert_eq!(RangeVariant::BUGS.len(), 24);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -552,7 +560,8 @@ mod tests {
                 "RefusedAfterRefill",
                 "SplitLeavesGap",
                 "RestartDropsRightHalves",
-                "IncarnationFromRangeStream"
+                "IncarnationFromRangeStream",
+                "SplitProposedWhileChanging"
             ],
             "the range layer's instruments outside §10's count"
         );

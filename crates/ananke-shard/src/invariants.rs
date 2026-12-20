@@ -96,7 +96,9 @@
 
 mod factor;
 mod readd;
+mod split_applications;
 pub use readd::{DelayedAnswer, ReaddWindow};
+use split_applications::SplitApplications;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -1808,6 +1810,7 @@ impl CommittedConfigurations {
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
     history: CommittedConfigurations,
+    applications: SplitApplications,
     nonvoter_creation: Option<String>,
     /// The leader of each (range, term), and the run it was in when it took office, as
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
@@ -1886,6 +1889,7 @@ impl SplitLineage {
     /// stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
         let applied = self.history.push(&record.event);
+        self.applications.push(&record.event, &self.history);
         let node = record.node.map(|node| u64::from(node.get()));
         if self.nonvoter_creation.is_none()
             && let (
@@ -3167,6 +3171,39 @@ impl Checker {
         }
     }
 
+    /// Distinct split entries (parent, index, term) applied as refused while the
+    /// parent's committed configuration at the split index was joint (Q23, D-193).
+    #[must_use]
+    pub fn joint_split_refusals(&self) -> &BTreeSet<(u64, u64, u64)> {
+        &self.lineage.applications.refused_under_joint
+    }
+
+    /// Q23's separate verdict on the committed configuration at split apply.
+    ///
+    /// # Errors
+    ///
+    /// Names the distinct refused splits as (parent, index, term).
+    pub fn no_split_refused_under_joint(&self) -> Result<(), String> {
+        let refused = self.joint_split_refusals();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "split refused at apply under joint configuration (range, index, term): {refused:?}"
+            ))
+        }
+    }
+
+    /// Number of replica applies of a proposed split where a later joint entry
+    /// was already durable on that same replica at the apply's decision. Pass
+    /// the records folded by this checker, in their original trace order.
+    #[must_use]
+    pub fn split_applies_below_joint(&self, records: &[TraceRecord]) -> usize {
+        self.lineage
+            .applications
+            .below_joint(records, &self.lineage.history)
+    }
+
     /// The re-add window, including delayed progress resets that the sweep pins.
     #[must_use]
     pub fn readd_window(&self) -> &ReaddWindow {
@@ -3259,7 +3296,11 @@ impl Checker {
         Fold::VERDICT
             .into_iter()
             .try_for_each(|fold| self.verdict_of(fold))
-            .and_then(|()| self.readd.verdict())
+            .and_then(|()| self.readd.verdict())?;
+        if self.factor.is_some() {
+            self.no_split_refused_under_joint()?;
+        }
+        Ok(())
     }
 }
 
@@ -5753,6 +5794,109 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn only_a_refused_split_whose_entry_follows_a_committed_joint_counts() {
+        use crate::client::RangedRequest;
+        use crate::range::RangeId;
+        use ananke_raft::apply::Command;
+        use ananke_raft::client::Request;
+
+        let mut records = a_committed_configuration(3, 0x31, &[1, 2, 3], &[2, 3, 4], true);
+        let ask = RangedRequest {
+            range: RangeId(2),
+            generation: 1,
+            request: Request {
+                client: 987,
+                seq: 4,
+                command: Command::Split {
+                    key: Bytes::from_static(b"k1"),
+                    right: 0,
+                },
+            },
+        };
+        records.push(record(
+            9,
+            TraceEvent::MessageSent {
+                id: ananke_env::MessageId::new(1),
+                from: ([10, 0, 0, 9], 9000).into(),
+                to: ([10, 0, 0, 1], 7000).into(),
+                payload: ask.encode(),
+            },
+        ));
+        let proposal = |seq, index| {
+            record(
+                1,
+                TraceEvent::RaftProposed {
+                    server: 1,
+                    range: 2,
+                    client: 987,
+                    seq,
+                    index,
+                    term: 2,
+                },
+            )
+        };
+        let apply = |server, index, entry_term, effect| {
+            record(
+                server,
+                TraceEvent::RaftApply {
+                    server,
+                    range: 2,
+                    index,
+                    entry_term,
+                    hash: 0x52,
+                    key: None,
+                    effect,
+                },
+            )
+        };
+        records.extend([proposal(4, 4), proposal(5, 5)]);
+        records.push(apply(1, 4, 3, ApplyEffect::Refused)); // a replacement entry
+        records.push(apply(1, 5, 2, ApplyEffect::Refused)); // a different request
+        records.push(apply(1, 4, 2, ApplyEffect::Took));
+        assert!(folded(&records).joint_split_refusals().is_empty());
+        records.pop();
+        // A later committed plain configuration cannot explain this replica's
+        // earlier split. Two replicas applying it still count as one split.
+        records.extend(a_committed_configuration(6, 0x66, &[2, 3, 4], &[], false));
+        records.push(apply(2, 4, 2, ApplyEffect::Refused));
+        records.push(apply(3, 4, 2, ApplyEffect::Refused));
+        records.push(proposal(4, 7));
+        records.push(apply(1, 7, 2, ApplyEffect::Refused));
+        assert_eq!(
+            folded(&records).joint_split_refusals(),
+            &BTreeSet::from([(2, 4, 2)])
+        );
+
+        // A joint entry above the split is physically present only on node 1.
+        // An apply that decided before the append but finished after it does
+        // not count. A subsequent truncation ends the window on that node.
+        records.extend(
+            a_committed_configuration(8, 0x88, &[2, 3, 4], &[1, 2, 4], true)
+                .into_iter()
+                .map(|r| at_ms(10, r)),
+        );
+        let mut started_earlier = at_ms(11, apply(1, 7, 2, ApplyEffect::Took));
+        started_earlier.decided = Instant::from_nanos(9_000_000);
+        records.push(started_earlier);
+        records.push(at_ms(12, apply(2, 7, 2, ApplyEffect::Took)));
+        assert_eq!(folded(&records).split_applies_below_joint(&records), 0);
+        records.push(at_ms(13, apply(1, 7, 2, ApplyEffect::Took)));
+        records.push(at_ms(
+            14,
+            record(
+                1,
+                TraceEvent::RaftTruncate {
+                    server: 1,
+                    range: 2,
+                    from_index: 8,
+                },
+            ),
+        ));
+        records.push(at_ms(15, apply(1, 7, 2, ApplyEffect::Took)));
+        assert_eq!(folded(&records).split_applies_below_joint(&records), 1);
     }
 
     /// A membership change the range committed — its joint entry at 5 and the plain

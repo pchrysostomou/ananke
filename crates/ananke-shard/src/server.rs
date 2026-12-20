@@ -1873,7 +1873,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 let held = lock(&self.descriptors).get(&range).cloned();
                 let refused = if range == ROOT_RANGE || range == META_RANGE {
                     Some(SplitRefusal::SystemRange)
-                } else if core.changing() {
+                } else if core.changing()
+                    && !self
+                        .range_variants
+                        .contains(RangeVariant::SplitProposedWhileChanging)
+                {
                     // Q23: a split is refused at proposal while a change is under way
                     // — servers catching up as learners, the joint configuration in
                     // force, or a configuration in force not yet committed — so that a
