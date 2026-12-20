@@ -30817,4 +30817,49 @@ and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-_Next entry: D-195. Add one before implementing anything not covered above._
+## PROPOSED D-201 — Measure the six CI groups at their own tier and bound their jobs (#282)
+
+**Question.** Should Astra measure the existing simulation tests individually in
+CI's debug profile at 100 seeds, use those costs to assign the six groups, bound the
+gate and matrix jobs, and pin the cache action used by Clippy and rustdoc?
+
+**Evidence.** The ten latest completed main CI runs as of 2026-12-20 17:44 UTC,
+from `2064de8` through `b65e193`, were all green. Job duration uses GitHub's start
+and finish timestamps and includes setup. The gate ranged from 19m00s to 42m54s.
+The slowest of the six simulation groups ranged from 15m53s to 29m44s and was
+group 5 on eight heads and group 6 on two. The gate finished last on four heads,
+and the matrix finished last on six. On `b65e193`, group 3 took 6m30s, group 5
+took 20m46s, and the gate took 24m09s. [Latest main run](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+
+To separate queue order from the work assigned to the jobs, take the seven
+measured matrix durations on each head and enumerate assignments to three
+identical runners. Start them when the matrix dependencies finish, omitting
+queue and dispatch delays, and hold the gate's actual finish fixed. Even in
+that optimistic calculation, keeping whole jobs intact could save at most
+3m14s on any of these ten runs, and nothing on four. Group-level timings cannot
+tell which individual tests to move. [Largest such saving](https://github.com/pchrysostomou/ananke/actions/runs/50604299014)
+
+**Recommendation.** Keep D-152's complete 20-seed gate and required aggregate,
+the six 100-seed groups, the workspace/doctest group and the three-job limit.
+Authorize a measurement-only branch as in D-156. On hosted runners build the
+same debug binaries with CI's flags and seed settings, then run each registered
+test by exact name and record its user and system CPU time. Account separately
+for setup, the workspace group and waiting for runners. Assign the largest
+measured tests first to the lightest group. Put just the resulting CI group
+in column five of `scripts/nightly-shards.txt`; the nightly rows, weights and
+assignments serve a different tier. Compare the old and new assignments on the
+same Rust tree and verify the full list and all verdicts before accepting a
+timing improvement. D-156's 1,000-seed release costs cannot price these tests
+at 100 seeds in debug.
+
+Set `timeout-minutes: 90` on the gate and each matrix job in
+`.github/workflows/ci.yml`. That is over twice the longest observed gate and
+three times the longest simulation job in this sample. A timeout is a failed
+check. Pin the Clippy and doc cache steps to the same full action commit the
+gate and matrix already use. Review those workflow changes independently of a
+table rebalance. The decision being requested would assign the measurements,
+CI column and the named workflow edits to Astra.
+
+---
+
+_Next entry: D-202. Add one before implementing anything not covered above._
