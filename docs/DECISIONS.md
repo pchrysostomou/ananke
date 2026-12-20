@@ -30817,7 +30817,7 @@ and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-## D-196 — A change that adds servers appends a no-op, the learners' first round target, and a round is judged on the answer's own match (RAFT.md §1; amends D-032 and D-069's round target; decided under the owner's delegation)
+## D-196 — A change that adds servers appends a no-op, the learners' first round target, and a round is judged on the answer's own match (RAFT.md §1; amends D-029, D-032, D-069's round target and item 5, and D-155's test; decided under the owner's delegation)
 
 A success from a removed replica's old store can end the catch-up round of the store that
 replaces it, and the joint entry then names a server that holds nothing. The schedule,
@@ -30853,8 +30853,11 @@ to land as its own PR before #312's rework.
    `next` at the no-op, so its first append carries it.
 2. A request for the voters of the change under way (D-029) appends nothing. A change that
    a step-down or a new leader abandoned (D-032) and that is asked again is taken on anew
-   and gets a no-op of its own, in the term of the leader that takes it on. A change that
-   only removes servers proposes the joint entry at once, as before, with no no-op.
+   and gets a no-op of its own, in the term of the leader that takes it on. An abort
+   (#309-2) must clear the change in the same way, so that the next acceptance appends a
+   fresh no-op: a change left in place would take a request for its voters as the change
+   under way, and append nothing. A change that only removes servers proposes the joint
+   entry at once, as before, with no no-op.
 3. The no-op goes to every replication peer at once, as every entry a leader appends does
    (`become_leader`, `on_propose`, `append_joint`). A leader that is a quorum alone
    commits it on the same step, as `become_leader` commits its own.
@@ -30873,15 +30876,21 @@ The no-op is the catch-up's one mark on the log.
   after the acceptance, which a replica collected before it cannot have received. An
   answer to an earlier append acknowledges at most the index before the no-op. A later
   round's target is at or past the no-op, so no such answer ends any round.
+- The no-op excludes only answers sent before the acceptance: a store that answers the
+  no-op append and is collected afterwards is #312's to exclude, through its `InChange`
+  refusal and void and the collector's `still_quiet` check (the ruling's §2-§3), and
+  #312's directed test should cover that order.
 - Why the answer's own match: any success raises `matched`, the held one included, and so
   does an install. Judged on `matched`, a round can end on what another answer or an
   install acknowledged. Judged on the answer, it ends only on an answer that itself
   acknowledges the target, and the next round starts from that answer's match (the
-  ruling's item 2). With the no-op as the target, no answer sent before the acceptance
-  reaches it either way. An install still judges no round, as before. After an install the
-  round ends on the first success that acknowledges the target: a heartbeat's, at the
-  installed index, when the snapshot covers the no-op, or else that of the append that
-  carries the no-op.
+  second fix bullet of the ruling's §7, board comment 7889183470). With the no-op as the
+  target, no answer sent before the acceptance reaches it either way. Where it matters is
+  a late answer whose own match lies below the target after `matched` has reached the
+  target some other way: through another answer, across a slow round (test 5 below), or
+  through an install (test 6). An install still judges no round, as before: the round
+  then ends on the first success after the install that acknowledges the target, an
+  append's or a heartbeat's.
 - Quarantined and re-seeded learners report true match indices, so their rounds end on
   their first success at or past the no-op. Only their echo is 0 (D-035, D-109).
 
@@ -30904,13 +30913,18 @@ The held success still raises the fresh progress's `matched` from 0 to `c` and t
 is harmless. Its match lies below the no-op, so it ends no round, and the new store's
 first answer carries another incarnation, which resets the progress (D-042). If the held
 success arrives after the new store has answered, its own incarnation resets the progress
-instead, and the new store's next answer resets it again. How SHARD.md §8 and D-166, which
-#312 adds, name this path is #312's rework, not this entry's.
+instead, and the new store's next answer resets it again. Tests 1 and 8 below assert the
+two orders. How SHARD.md §8 and D-166, which #312 adds, name this path is #312's rework,
+not this entry's.
 
 ### What it amends
 
-- **D-032.** The catch-up phase is no longer absent from the log: the no-op is in it.
-  What D-032 keeps leader-local and volatile stays so.
+- **D-032.** D-032 decided that "The catch-up phase is leader-local and not replicated".
+  The no-op is replicated now, the catch-up's one entry in the log. What D-032 keeps
+  leader-local and volatile, the learners, their rounds and the target voters, stays so.
+  A change abandoned during its catch-up now leaves its no-op in the log, kept or
+  truncated like any entry, so it no longer vanishes "without a trace entry beyond the
+  request's `Done`", as D-032's consequences put it.
 - **D-029 and D-069.** The first round's target is the no-op. A later round's target is
   the leader's last index when it starts, as before. `RaftLearnerRound`'s `to_index` is
   the no-op's index for a first round, and a later round's `from_index` is the match of
@@ -30936,22 +30950,29 @@ no no-op.
 
 ### Tests
 
-All in `crates/ananke-raft/tests/membership.rs`. The `Group` harness gains three things.
-It stamps each server's store incarnation on its AppendEntries answers as they are sent,
-as the server does (D-042): 0 for a server's first store, and a new one after each
-`reseed`. `reseed` gives a server a new, empty store. `rounds` lists the rounds the trace
-shows ending for a learner.
+All in `crates/ananke-raft/tests/membership.rs`. The `Group` harness gains four things.
+It stamps a store incarnation on each server's AppendEntries answers as they are sent
+(D-042). The harness numbers a server's stores 0, 1, ...: 0 for its first store, and the
+next number after each `reseed`. A server numbers its first store 1
+(`FIRST_INCARNATION`), but the core reads only whether the number changed (D-087), so the
+harness's numbers serve. `reseed` gives a server a new, empty store. `rounds` lists the
+rounds the trace shows ending for a learner. `incarnation` reads the number a server's
+answers carry from here.
 
 1. `a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one` is the schedule
-   above, at the core. Leader 1 of {1, 2, 3} removes 3, and 3's success for `C_new`, at 3,
-   is held. 3 is re-seeded and added back, and the held success is then delivered. No
-   round ends, no joint entry is appended, and the no-op of the leader's term is at 4. The
-   new store then catches up, and one round ends, from 0 to 4, caught up. The new store's
-   `RaftAppend` of the no-op comes before the joint entry that names 3. The change
-   completes, the new store holds the leader's log, and `invariants::all` and
-   `commit_majority` pass. On main's core it fails at its first assertion: "assertion
-   `left == right` failed: the held success ends no round of the new store", with
-   `left: [(0, 3, true)]` and `right: []`.
+   above, at the core, with `re_added_behind_a_held_success` building it up to the
+   re-add. Leader 1 of {1, 2, 3} removes 3, and 3's success for `C_new`, at 3, is held. 3
+   is re-seeded and added back, and the held success is then delivered, before the new
+   store has answered. No round ends, no joint entry is appended, and the no-op of the
+   leader's term is at 4. The held success traces `RaftMatchStarted` for 3 on the
+   collected store's incarnation, 0, at 3. The new store then catches up. Its first
+   answer traces `RaftProgressReset` for 3 on its own incarnation, 1, before the
+   `RaftLearnerRound` that ends the round, and one round ends, from 0 to 4, caught up.
+   The new store's `RaftAppend` of the no-op comes before the joint entry that names 3.
+   The change completes, the new store holds the leader's log, and `invariants::all` and
+   `commit_majority` pass. On main's core it fails at the first assertion after the
+   held success is delivered: "assertion `left == right` failed: the held success ends
+   no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
 2. `a_change_asked_again_appends_a_no_op_only_when_taken_on_anew`. A change that adds
    server 4 puts a no-op at 2, and the same request again appends nothing. Server 2 is
    elected and then server 1 again, which abandons the change. The request then gets a
@@ -30963,6 +30984,48 @@ shows ending for a learner.
    and the change completes.
 4. `a_slow_catch_up_round_starts_another_and_a_fast_one_promotes` gains assertions on its
    rounds: from 0 to the no-op at 7, slow, then from 7 to 7, caught up.
+5. `a_success_held_across_a_slow_round_ends_no_round`, for rule 4. It starts as test 4
+   does, with the no-op at 7, and the outputs of the step that accepts the change hold
+   an AppendEntries carrying the no-op to each voter, 2 and 3 (rule 3). The learner's
+   success at 6, the index below the no-op, is held while the slow first round ends at
+   7. The next round runs from 7 to 7, which `matched` already covers. The held success
+   then ends no round, and the next heartbeat's success ends the round, caught up.
+6. `a_success_held_across_an_install_ends_no_round`, for rule 4. With a snapshot
+   threshold of 2, the learner's success for its first entry is held. The learner goes
+   quiet and is designated snapshot-fed (D-037), and the leader compacts to the no-op at
+   3 and installs the snapshot there, which raises `matched` to 3 and judges no round.
+   The test records the install's `RaftSnapshot`, with `taken: false`, so that
+   `invariants::all` sees the learner's floor. The held success, at 1, then ends no
+   round. The heartbeats' successes end a slow round from 0 to 3 and then a fast one
+   from 3 to 3, and the change completes.
+7. `a_leader_of_one_commits_the_changes_no_op_on_the_accepting_step`, for rule 3. The
+   leader of {1} accepts a change that adds 2. After the accepting step the commit index
+   is the no-op's, 2, and among that step's events the no-op's `RaftCommit` comes before
+   `RaftChangeAccepted`.
+8. `a_success_held_past_the_new_stores_first_answer_ends_no_round` is test 1 in the other
+   order. The new store rejects the no-op's append first, and the leader only records
+   its incarnation. The held success then traces `RaftProgressReset` and
+   `RaftMatchStarted` for 3 on the collected store's incarnation, the latter at 3, and
+   ends no round. The new store's next answer resets the progress again, before the one
+   round, from 0 to 4, ends caught up. The change completes, and the invariants pass.
+
+The new tests fail with what they pin planted out. Each plant ran in a private export
+of this entry's tree, with `ananke-raft`'s whole suite:
+- `note_learner_round` given the running `matched` again, as before rule 4. Tests 5 and
+  6 fail, and nothing else. Test 5: "assertion `left == right` failed: the held success
+  ends no round", with `left: [(0, 7, false), (7, 7, true)]` and
+  `right: [(0, 7, false)]`. Test 6: "assertion `left == right` failed: a success that
+  acknowledges the first entry ends no round run to the no-op", with
+  `left: [(0, 3, false)]` and `right: []`.
+- The no-op sent to the learners alone. Test 5 fails at the accepting step's sends: "the
+  accepting step sends voter 2 the no-op". Test 6 ("the voters took the no-op") and
+  `an_election_while_joint_needs_majorities_of_both_voter_sets` ("uncommitted
+  everywhere") fail too, each with a commit of 2 for 3, on what the voters lack.
+- No commit on the accepting step for a leader of one. Test 7 fails, and nothing else:
+  "assertion `left == right` failed: a leader of one commits the change's no-op on the
+  accepting step", with `left: 1` and `right: 2`.
+- Main's core. Test 8 fails as test 1 does: "assertion `left == right` failed: the held
+  success ends no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
 
 Pinned expectations that moved:
 - `grown_to_joint`: the joint entry is at 4, not 3. Its catch-up now lets every link carry
@@ -30974,8 +31037,8 @@ Pinned expectations that moved:
   index): the accepted change is `(0, 2, 3)`, not `(0, 2, 2)`, and the joint state is
   `(4, 3, 4)`, not `(3, 2, 3)`. The `C_new` states, which the test derives from
   `joint + 1`, are `(5, 4, 5)`, `(5, 5, 5)` and `(5, 5, 6)`, not `(4, 3, 4)`, `(4, 4, 4)`
-  and `(4, 4, 5)`. Astra's control for PR-J (#266, comment 7603259604) asks the same
-  shape, one index on: the first refuses, and the other two do not.
+  and `(4, 4, 5)`. D-155's answer to Astra's control for PR-J (#266, comment 7603259604)
+  now sits one index further on: the first refuses, and the other two do not.
 
 ### Measured
 
@@ -31023,4 +31086,4 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-_Next entry: D-197. Add one before implementing anything not covered above._
+_Next entry: D-200. Add one before implementing anything not covered above._

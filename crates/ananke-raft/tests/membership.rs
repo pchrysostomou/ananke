@@ -6,7 +6,8 @@
 //! commits; one change is in flight at a time; a change is under way, for a split's
 //! refusal, from its acceptance until `C_new` commits; a learner's first catch-up
 //! round runs to a no-op the leader appends as it accepts the change, so an answer
-//! sent before the acceptance ends no round (D-196); a truncation reverts the
+//! sent before the acceptance ends no round, and a round is judged on what the
+//! answer that ends it acknowledged (D-196); a truncation reverts the
 //! configuration to the latest surviving entry; and the buggy variant that counts
 //! one merged majority is shown breaking its rule at the core level, before the
 //! simulator sees it (CLAUDE.md, the pair rule).
@@ -59,8 +60,10 @@ struct Group {
     inbox: Vec<(ServerId, ServerId, Message)>,
     events: Vec<TraceEvent>,
     /// The store incarnation each server's AppendEntries answers carry, stamped at
-    /// the send as the server stamps it (D-042): 0 for every server's first store,
-    /// and a new one from each [`Group::reseed`].
+    /// the send (D-042). The harness numbers a server's stores 0, 1, ...: 0 for its
+    /// first store, and the next number from each [`Group::reseed`]. A server
+    /// numbers its first store 1 (`FIRST_INCARNATION`), but the core reads only
+    /// whether the number changed (D-087), so the harness's numbers serve.
     incarnations: BTreeMap<ServerId, u64>,
 }
 
@@ -103,7 +106,7 @@ impl Group {
                 Output::Send { to, message } => {
                     let mut message = message.clone();
                     if let Message::AppendEntriesResponse { incarnation, .. } = &mut message {
-                        *incarnation = self.incarnations.get(&id).copied().unwrap_or(0);
+                        *incarnation = self.incarnation(id);
                     }
                     self.inbox.push((id, *to, message));
                 }
@@ -131,6 +134,12 @@ impl Group {
         );
         self.cores.insert(id, fresh);
         *self.incarnations.entry(id).or_insert(0) += 1;
+    }
+
+    /// The incarnation of `id`'s current store, as [`Group::incarnations`]
+    /// numbers it: what its AppendEntries answers carry from here.
+    fn incarnation(&self, id: ServerId) -> u64 {
+        self.incarnations.get(&id).copied().unwrap_or(0)
     }
 
     /// The catch-up rounds the trace shows ending for `learner`: each round's
@@ -779,23 +788,15 @@ fn a_slow_catch_up_round_starts_another_and_a_fast_one_promotes() {
     );
 }
 
-/// A success from a removed replica's old store, held on the wire while the replica
-/// is collected, re-seeded and added back, ends no catch-up round of the new store
-/// (D-196). The leader of {1, 2, 3} removes 3; 3's acknowledgement of the joint
-/// entry reaches the leader after the joint entry's commit appended `C_new`, and the
-/// answer path sends 3 `C_new` too, though `C_new` leaves 3 out. 3's success for it,
-/// at `C_new`'s index, is held. 3 then gets a new store, empty, with an incarnation
-/// of its own, and the operator adds it back: the leader takes 3 on as a learner
-/// behind a no-op of its term, the round's target. The held success arrives then.
-/// It acknowledges `C_new`'s index, below the no-op, so it ends no round and no joint
-/// entry names 3; the round ends on the new store's own acknowledgement of the no-op,
-/// and the change completes. The core before D-196 ran the round to its last index,
-/// `C_new`'s, and judged it on the running match the held success had just raised
-/// from 0: the round ended at once, and the joint entry named a server whose store
-/// held nothing.
-// D-196
-#[test]
-fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
+/// D-196's held success, up to the re-add. The leader of {1, 2, 3} removes 3; 3's
+/// acknowledgement of the joint entry reaches the leader after the joint entry's
+/// commit appended `C_new`, and the answer path sends 3 `C_new` too, though `C_new`
+/// leaves 3 out. 3's success for it, at `C_new`'s index, is held. 3 then gets a new
+/// store, empty, with an incarnation of its own, and the operator adds it back: the
+/// leader takes 3 on as a learner behind a no-op of its term, the round's target.
+/// Returns the group, with the no-op's appends in flight, the held success and
+/// `C_new`'s index.
+fn re_added_behind_a_held_success() -> (Group, Message, Index) {
     let mut group = Group::new(
         &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
         Variant::Correct,
@@ -803,7 +804,6 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
-    let term = group.cores[&s(1)].term();
 
     // 3 is removed, and the success it answers `C_new` with is held.
     let outputs = group.step(s(1), Input::Change(ids(&[1, 2])));
@@ -838,8 +838,42 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
     group.apply_committed(s(1));
     let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3])));
     assert!(!rejected(&outputs), "the re-add was accepted");
+    (group, success, c_new)
+}
+
+/// A success from a removed replica's old store, held on the wire while the replica
+/// is collected, re-seeded and added back, ends no catch-up round of the new store
+/// (D-196): [`re_added_behind_a_held_success`]'s schedule, with the held success
+/// arriving before the new store has answered. It acknowledges `C_new`'s index, below
+/// the no-op, so it ends no round and no joint entry names 3. It still raises the
+/// fresh progress's match to `C_new`'s index on the collected store's incarnation,
+/// SHARD.md §8's re-add window. The new store's first answer carries its own
+/// incarnation and resets the progress, the round ends on the new store's
+/// acknowledgement of the no-op, and the change completes. The core before D-196 ran
+/// the round to its last index, `C_new`'s, and judged it on the running match the held
+/// success had just raised from 0: the round ended at once, and the joint entry named
+/// a server whose store held nothing.
+// D-196
+#[test]
+fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
+    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let term = group.cores[&s(1)].term();
+    let range = group.cores[&s(1)].config().range;
+    let Message::AppendEntriesResponse {
+        incarnation: collected,
+        ..
+    } = success
+    else {
+        panic!("the held success is an AppendEntries answer: {success:?}");
+    };
+    let fresh = group.incarnation(s(3));
+    assert_ne!(
+        collected, fresh,
+        "the new store answers with an incarnation of its own"
+    );
 
     // The held success, from the old store, arrives now.
+    let delivered = group.events.len();
     group.step(
         s(1),
         Input::Message {
@@ -869,14 +903,52 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
         }),
         "the leader appended a no-op of its term as it accepted the change"
     );
+    assert!(
+        group.events[delivered..].contains(&TraceEvent::RaftMatchStarted {
+            range,
+            follower: 3,
+            incarnation: collected,
+            matched: c_new,
+        }),
+        "the held success raised the fresh match to C_new's index on the collected \
+         store's incarnation: SHARD.md §8's re-add window"
+    );
 
-    // The new store catches up from nothing, answering with its own incarnation; the
-    // round ends on its acknowledgement of the no-op, and the change completes.
+    // The new store catches up from nothing. Its first answer carries its own
+    // incarnation, which resets the progress; the round ends on its acknowledgement
+    // of the no-op, and the change completes.
     group.settle();
     assert_eq!(
         group.rounds(3),
         vec![(0, noop, true)],
         "one round, from nothing to the no-op"
+    );
+    let reset = group
+        .events
+        .iter()
+        .position(|e| {
+            matches!(e, TraceEvent::RaftProgressReset { server: 1, follower: 3, incarnation, .. }
+                if *incarnation == fresh)
+        })
+        .expect("the new store's first answer reset 3's progress");
+    let ended = group
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TraceEvent::RaftLearnerRound {
+                    learner: 3,
+                    caught_up: true,
+                    ..
+                }
+            )
+        })
+        .expect("3's round ended");
+    assert!(
+        delivered < reset && reset < ended,
+        "the new store's first answer reset the progress after the held success arrived \
+         and before the round ended"
     );
     let appended = group
         .events
@@ -896,6 +968,139 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
     assert!(
         appended < joint,
         "the joint entry names 3 only once its new store holds the no-op"
+    );
+    assert_eq!(
+        group.membership(s(1)),
+        &Configuration::of(&ids(&[1, 2, 3])),
+        "3 is a voter again"
+    );
+    assert_eq!(group.commit(s(1)), group.cores[&s(1)].last_index());
+    assert_eq!(
+        group.cores[&s(3)].log(),
+        group.cores[&s(1)].log(),
+        "the new store holds the leader's log"
+    );
+    invariants::all(&group.events).unwrap();
+    invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// [`re_added_behind_a_held_success`]'s held success, arriving after the new store
+/// has answered, ends no round either (D-196). The new store's first answer, its
+/// rejection of the no-op's append, only records its incarnation on the fresh progress.
+/// The held success carries the collected store's incarnation, which resets the
+/// progress, and raises the match to `C_new`'s index, below the no-op, on that
+/// incarnation. The new store's next answer resets the progress again, and the round
+/// ends on its acknowledgement of the no-op.
+// D-196
+#[test]
+fn a_success_held_past_the_new_stores_first_answer_ends_no_round() {
+    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let range = group.cores[&s(1)].config().range;
+    let Message::AppendEntriesResponse {
+        incarnation: collected,
+        ..
+    } = success
+    else {
+        panic!("the held success is an AppendEntries answer: {success:?}");
+    };
+    let fresh = group.incarnation(s(3));
+    let noop = c_new + 1;
+
+    // The new store answers first: holding nothing, it rejects the no-op's append,
+    // and the leader records its incarnation on the fresh progress, resetting nothing.
+    let added = group.events.len();
+    assert!(group.deliver_where(&|from, to, _| from == s(1) && to == s(3)));
+    assert!(group.deliver_where(&|from, to, _| from == s(3) && to == s(1)));
+    assert!(
+        !group.events[added..]
+            .iter()
+            .any(|e| matches!(e, TraceEvent::RaftProgressReset { follower: 3, .. })),
+        "the new store's first answer resets nothing"
+    );
+
+    // The held success, from the old store, arrives now.
+    let delivered = group.events.len();
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(3),
+            message: success,
+            now: 0,
+        },
+    );
+    assert_eq!(
+        group.rounds(3),
+        vec![],
+        "the held success ends no round of the new store"
+    );
+    assert_eq!(
+        group.membership(s(1)).new_voters,
+        None,
+        "no joint entry names 3 while its new store holds nothing"
+    );
+    let window: Vec<&TraceEvent> = group.events[delivered..]
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TraceEvent::RaftProgressReset { follower: 3, .. }
+                    | TraceEvent::RaftMatchStarted { follower: 3, .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        window,
+        vec![
+            &TraceEvent::RaftProgressReset {
+                server: 1,
+                range,
+                follower: 3,
+                incarnation: collected,
+            },
+            &TraceEvent::RaftMatchStarted {
+                range,
+                follower: 3,
+                incarnation: collected,
+                matched: c_new,
+            },
+        ],
+        "the held success reset the progress on the collected store's incarnation and \
+         raised the match to C_new's index on it"
+    );
+
+    // The new store's next answer resets the progress again; the round ends on its
+    // acknowledgement of the no-op, and the change completes.
+    group.settle();
+    assert_eq!(
+        group.rounds(3),
+        vec![(0, noop, true)],
+        "one round, from nothing to the no-op"
+    );
+    let reset = delivered
+        + group.events[delivered..]
+            .iter()
+            .position(|e| {
+                matches!(e, TraceEvent::RaftProgressReset { server: 1, follower: 3, incarnation, .. }
+                    if *incarnation == fresh)
+            })
+            .expect("the new store's next answer reset 3's progress again");
+    let ended = group
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TraceEvent::RaftLearnerRound {
+                    learner: 3,
+                    caught_up: true,
+                    ..
+                }
+            )
+        })
+        .expect("3's round ended");
+    assert!(
+        reset < ended,
+        "the new store's next answer reset the progress before the round ended"
     );
     assert_eq!(
         group.membership(s(1)),
@@ -1058,6 +1263,292 @@ fn a_quarantined_learner_that_echoes_zero_ends_its_round_at_the_no_op() {
     );
     invariants::all(&group.events).unwrap();
     invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// A round is judged on what the answer that ends it acknowledged, not on the
+/// leader's running match (D-196). The learner's success for the entry below the
+/// no-op is held while a slow first round ends at the no-op, and the next round runs
+/// from the no-op to the leader's last index, the no-op still, which the running
+/// match already covers. The held success arrives then and ends no round; the next
+/// heartbeat's success acknowledges the target and ends the round, caught up. The
+/// step that accepts the change sends the no-op to each voter as well as to the
+/// learner.
+// D-196
+#[test]
+fn a_success_held_across_a_slow_round_ends_no_round() {
+    let mut group = Group::new(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        Variant::Correct,
+    );
+    group.elect(s(1));
+    for i in 0..5 {
+        group.propose(s(1), &format!("c{i}"));
+    }
+    group.settle();
+    group.apply_committed(s(1));
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    assert_eq!(noop, 7, "the change's no-op follows the commands");
+    // The no-op goes to every replication peer on the accepting step, the voters
+    // included, as every entry a leader appends does.
+    for voter in [2, 3] {
+        assert!(
+            outputs.iter().any(|o| matches!(o,
+                Output::Send { to, message: Message::AppendEntries { entries, .. } }
+                    if *to == s(voter) && entries.iter().any(|e| e.index == noop))),
+            "the accepting step sends voter {voter} the no-op"
+        );
+    }
+
+    // The first round takes longer than the minimum election timeout, and the
+    // learner's success for the entry below the no-op is held.
+    let min = group.cores[&s(1)].config().election_ticks.0;
+    group.inbox.clear();
+    group.tick(s(1), min + 2);
+    let link =
+        |from: ServerId, to: ServerId| (from == s(1) && to == s(4)) || (from == s(4) && to == s(1));
+    let held = move |from: ServerId, m: &Message| {
+        from == s(4)
+            && matches!(m, Message::AppendEntriesResponse { success: true, match_index, .. }
+                if *match_index == noop - 1)
+    };
+    group.settle_where(|from, to, m| link(from, to) && !held(from, m));
+    assert_eq!(
+        group.rounds(4),
+        vec![(0, noop, false)],
+        "the first round ran to the no-op, too slowly"
+    );
+    assert!(
+        group.inbox.iter().any(|(from, _, m)| held(*from, m)),
+        "the learner's success for the entry below the no-op is held"
+    );
+
+    // The held success arrives in the next round, whose target the running match
+    // already covers: it acknowledges only the entry below, and ends no round.
+    group.settle_where(|from, to, m| link(from, to) && held(from, m));
+    assert_eq!(
+        group.rounds(4),
+        vec![(0, noop, false)],
+        "the held success ends no round"
+    );
+    assert!(
+        group.membership(s(1)).new_voters.is_none(),
+        "no joint entry while the learner's round is under way"
+    );
+
+    // The next heartbeat's success acknowledges the target and ends the round.
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, _| link(from, to));
+    assert_eq!(
+        group.rounds(4),
+        vec![(0, noop, false), (noop, noop, true)],
+        "the next round ended on the heartbeat's success, caught up"
+    );
+    assert!(
+        group.membership(s(1)).new_voters.is_some(),
+        "a round within the timeout promotes the learner"
+    );
+}
+
+/// A success the learner sent before an install, delivered after it, ends no round
+/// (D-196). The learner's success for its first entry is held; the learner goes
+/// quiet, and the leader designates it snapshot-fed (D-037), compacts to the no-op
+/// and installs the snapshot there. The install raises the running match to the
+/// round's target, the no-op, and judges no round, as before. The held success then
+/// arrives and ends no round either, since it acknowledges only the first entry; the
+/// heartbeats' successes end the round, too slow after the learner's silence, and
+/// then a fast one.
+// D-196
+#[test]
+fn a_success_held_across_an_install_ends_no_round() {
+    let mut group = Group::new(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        Variant::Correct,
+    );
+    // A snapshot threshold of 2 puts a learner that has acknowledged nothing far
+    // enough behind the no-op at 3 to be designated once it is quiet (D-037).
+    let small = RaftConfig {
+        snapshot_threshold: 2,
+        ..config(Variant::Correct)
+    };
+    for (&id, core) in group.cores.iter_mut() {
+        let membership = core.membership().clone();
+        *core = Raft::restore(id, membership, small.clone(), id.0 * 7919, 0, None, vec![]);
+    }
+    group.elect(s(1));
+    group.propose(s(1), "a");
+    group.settle();
+    group.apply_committed(s(1));
+    assert_eq!(group.commit(s(1)), 2, "the no-op and the command committed");
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    assert_eq!(noop, 3, "the change's no-op follows the command");
+
+    // The learner rejects the no-op's append, holding nothing, and acknowledges the
+    // probe for the first entry; that success is held.
+    let held = |from: ServerId, to: ServerId, m: &Message| {
+        from == s(4)
+            && to == s(1)
+            && matches!(m, Message::AppendEntriesResponse { success: true, .. })
+    };
+    group.settle_where(|from, to, m| !held(from, to, m));
+    let at = group
+        .inbox
+        .iter()
+        .position(|(from, to, m)| held(*from, *to, m))
+        .expect("the learner acknowledged the probe");
+    let (_, _, success) = group.inbox.remove(at);
+    assert!(
+        matches!(
+            success,
+            Message::AppendEntriesResponse { match_index: 1, .. }
+        ),
+        "the held success acknowledges the first entry: {success:?}"
+    );
+    assert_eq!(group.commit(s(1)), noop, "the voters took the no-op");
+    group.apply_committed(s(1));
+    let term = group.cores[&s(1)].term();
+    group.step(s(1), Input::SnapshotTaken { index: noop, term });
+
+    // The learner goes quiet: two minimum timeouts on the leader's clock, the
+    // voters' traffic delivered and the learner's dropped.
+    let min = group.cores[&s(1)].config().election_ticks.0;
+    for _ in 0..2 * min + 2 {
+        group.tick(s(1), 1);
+        group.settle_where(|from, to, _| from != s(4) && to != s(4));
+        group
+            .inbox
+            .retain(|(from, to, _)| *from != s(4) && *to != s(4));
+    }
+    assert_eq!(
+        group.cores[&s(1)].snapshot(),
+        (noop, term),
+        "the leader compacted to the no-op once the learner was designated"
+    );
+
+    // The install: the learner runs on the snapshot at the no-op, in the store it
+    // had. The snapshot task's record of it is traced too, so that the folds see the
+    // learner's floor.
+    let installed = Raft::restore_compacted(
+        s(4),
+        Configuration::default(),
+        small,
+        4 * 7919,
+        term,
+        None,
+        noop,
+        term,
+        Some(Configuration::of(&ids(&[1, 2, 3]))),
+        vec![],
+        false,
+    );
+    group.cores.insert(s(4), installed);
+    let range = group.cores[&s(1)].config().range;
+    group.events.push(TraceEvent::RaftSnapshot {
+        server: 4,
+        range,
+        last_index: noop,
+        last_term: term,
+        taken: false,
+    });
+    let incarnation = group.incarnation(s(4));
+    group.step(
+        s(1),
+        Input::SnapshotInstalled {
+            to: s(4),
+            index: noop,
+            incarnation,
+        },
+    );
+    assert_eq!(group.rounds(4), vec![], "an install judges no round");
+
+    // The success sent before the install arrives now.
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(4),
+            message: success,
+            now: 0,
+        },
+    );
+    assert_eq!(
+        group.rounds(4),
+        vec![],
+        "a success that acknowledges the first entry ends no round run to the no-op"
+    );
+
+    // The heartbeats' successes acknowledge the no-op: the first ends the round, too
+    // slow, and the next ends a fast one.
+    for _ in 0..6 {
+        group.tick(s(1), 2);
+        group.settle();
+    }
+    assert_eq!(
+        group.rounds(4),
+        vec![(0, noop, false), (noop, noop, true)],
+        "the heartbeats' successes ended the slow round and then a fast one"
+    );
+    assert_eq!(
+        group.membership(s(1)),
+        &Configuration::of(&ids(&[1, 2, 3, 4])),
+        "the change completed"
+    );
+    invariants::all(&group.events).unwrap();
+    invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// A leader that is a quorum alone commits the change's no-op on the step that
+/// accepts the change, as it commits its own no-op on taking office (D-196). Among
+/// that step's events the no-op's `RaftCommit` comes before the
+/// `RaftChangeAccepted` that reports the acceptance.
+// D-196
+#[test]
+fn a_leader_of_one_commits_the_changes_no_op_on_the_accepting_step() {
+    let mut group = Group::new(&[(1, &[1]), (2, &[])], Variant::Correct);
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    let accepting = group.events.len();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    assert_eq!(noop, 2, "the change's no-op follows the leader's own");
+    assert_eq!(
+        group.commit(s(1)),
+        noop,
+        "a leader of one commits the change's no-op on the accepting step"
+    );
+    let step = &group.events[accepting..];
+    let committed = step
+        .iter()
+        .position(
+            |e| matches!(e, TraceEvent::RaftCommit { server: 1, index, .. } if *index == noop),
+        )
+        .expect("the accepting step traces the no-op's commit");
+    let accepted = step
+        .iter()
+        .position(|e| matches!(e, TraceEvent::RaftChangeAccepted { .. }))
+        .expect("the accepting step traces the acceptance");
+    assert!(
+        committed < accepted,
+        "the no-op's RaftCommit comes before RaftChangeAccepted"
+    );
+
+    group.settle();
+    assert_eq!(
+        group.rounds(2),
+        vec![(0, noop, true)],
+        "the learner's one round ran to the no-op"
+    );
+    assert_eq!(
+        group.membership(s(1)),
+        &Configuration::of(&ids(&[1, 2])),
+        "the change completed"
+    );
+    invariants::all(&group.events).unwrap();
+    invariants::commit_majority(&group.events, 1).unwrap();
 }
 
 /// A truncation that removes the configuration entry in force reverts to the
