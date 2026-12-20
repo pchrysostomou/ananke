@@ -46,6 +46,7 @@ struct Seen {
     ranges_at_end: usize,
     driver: DriverStats,
     readds: usize,
+    learner_replays: usize,
     delayed_readd_answer: Option<invariants::DelayedAnswer>,
     refusals: BTreeMap<Loss, usize>,
     refused: usize,
@@ -218,10 +219,16 @@ fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
 
 fn seen_of(seed: u64) -> Seen {
     let report = shard::run(seed);
+    let replays = report.learner_split_replays();
     // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the correct
     // system beside the sweep's own checks.
     let verdict = report
         .check()
+        .and_then(|()| {
+            replays.iter().find(|r| r.created_right || !r.deleted_right).map_or(Ok(()), |r| {
+                Err(format!("seed {seed}: split replay without the learner's atomic right-span deletion: {r:?}"))
+            })
+        })
         .and_then(|()| {
             report
                 .driver
@@ -297,6 +304,7 @@ fn seen_of(seed: u64) -> Seen {
         ranges_at_end: report.spans().user().count(),
         driver: report.driver.clone(),
         readds: report.replica_readds().len(),
+        learner_replays: replays.len(),
         delayed_readd_answer: folded.readd_window().first_delayed(),
         refusals: report.refusals_by_loss(),
         refused: report.refusals().len(),
@@ -439,6 +447,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let crashes: usize = seen.iter().map(|s| s.driver.catchup_crashes.len()).sum();
     println!("shard: {crashes} leaders crashed during an incoming learner's catch-up");
     let readds: usize = seen.iter().map(|s| s.readds).sum();
+    let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
+    println!("shard: {replays} incoming learners applied a split and deleted its right span");
     let delayed: Vec<_> = seen
         .iter()
         .filter_map(|s| Some((s.seed, s.delayed_readd_answer?)))
@@ -449,6 +459,10 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         delayed.first()
     );
     if count >= 100 {
+        assert!(
+            replays > 0,
+            "no learner replayed a split below its incoming move on {count} seeds"
+        );
         assert!(
             readds > 0,
             "no collected replica was re-created by a move on {count} seeds"
@@ -4590,6 +4604,39 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+#[test]
+fn seed_14_an_incoming_learner_replays_the_parent_split_under_the_client_load() {
+    let creates = RangeVariants::of(&[RangeVariant::SplitCreatesRightOnNonVoter]);
+    for variants in [RangeVariants::correct(), creates] {
+        let report = shard::run_of(14, Variants::default(), NodeVariants::correct(), variants);
+        assert!(report.schedule.split_move_pick.is_some());
+        let [replay] = &report.learner_split_replays()[..] else {
+            panic!("seed 14 must replay the split on the incoming learner");
+        };
+        assert_eq!(
+            (
+                replay.parent,
+                replay.right,
+                replay.learner,
+                replay.floor,
+                replay.index
+            ),
+            (2, 35, 4, 172, 180)
+        );
+        let checker = invariants::folded_for_moves(report.records());
+        if variants == creates {
+            assert!(replay.created_right && !replay.deleted_right);
+            let why = checker.verdict_of(Fold::NonVoterSplit).unwrap_err();
+            assert!(why.contains("created right half 35 at split 2/180"));
+            assert!(report.check().unwrap_err().contains(&why));
+        } else {
+            assert!(replay.deleted_right && !replay.created_right);
+            assert_eq!(checker.verdict_of(Fold::NonVoterSplit), Ok(()));
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
 }
 
 #[test]

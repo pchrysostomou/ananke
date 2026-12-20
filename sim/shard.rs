@@ -79,9 +79,12 @@
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 
 mod moves;
+mod replay;
 pub use moves::{CatchupCrash, MoveWindow, ReplicaReadd};
+pub use replay::LearnerSplitReplay;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -397,6 +400,8 @@ pub struct Schedule {
     /// A draw among confirmed moves whose outgoing replica was collected.
     /// The return operator waits within the existing admin drain.
     pub readd_pick: Option<u64>,
+    /// Draw for a replacement immediately after a split's successful reply.
+    pub split_move_pick: Option<u64>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
     /// Each node's clock rate error in parts per million, by node index.
@@ -417,6 +422,18 @@ impl Schedule {
     /// The independent draw leaves all earlier fault and action choices intact.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::with_replica_returns(seed);
+        let mut draw = moirae_sched::stream(seed, "shard-move-after-split");
+        if !Self::draws_no_shape(seed) && draw.below(3) == 0 {
+            schedule.split_move_pick = Some(draw.below(1 << 16));
+        }
+        schedule
+    }
+
+    /// The workload with return moves, before a split could start a move of
+    /// its parent.
+    #[must_use]
+    pub fn with_replica_returns(seed: u64) -> Self {
         let mut schedule = Self::with_catchup_crashes(seed);
         if !Self::draws_no_shape(seed) {
             let mut draw = moirae_sched::stream(seed, "move-back-after-collection");
@@ -632,6 +649,7 @@ impl Schedule {
             skews,
             clients_held_off: None,
             readd_pick: None,
+            split_move_pick: None,
         }
     }
 
@@ -1026,6 +1044,8 @@ pub struct DriverStats {
     pub catchup_crashes: Vec<CatchupCrash>,
     /// Ranges reserved by the ordinary and directed move operators.
     pub moving: BTreeSet<u64>,
+    /// A single move armed for the next acknowledged split.
+    after_split: Option<(u64, RangeVariants)>,
     /// Admins still asking.
     pub outstanding: u64,
 }
@@ -1185,7 +1205,7 @@ pub fn window_closes(heal: Instant, refused: Instant) -> Instant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answered {
     /// Done: proposed, and applied on the leader that answered.
-    Done,
+    Done(SocketAddr),
     /// Refused for a reason the asker does not retry.
     Refused(SplitRefusal),
 }
@@ -1199,7 +1219,12 @@ fn reply_to(n: u64, bytes: Bytes) -> Option<Reply> {
 
 /// What an answer other than `NoRangeId` does to a split's asker, counted in the driver's
 /// figures: done or a refusal ends it; `NotLeader` and `RangeMismatch` move its target on.
-fn answered(reply: Reply, target: &mut u64, stats: &Driver) -> Option<Answered> {
+fn answered(
+    reply: Reply,
+    sender: SocketAddr,
+    target: &mut u64,
+    stats: &Driver,
+) -> Option<Answered> {
     match reply {
         Reply::Outcome(Outcome::Refused(reason)) => {
             *lock(stats).refused.entry(reason.name()).or_default() += 1;
@@ -1207,7 +1232,7 @@ fn answered(reply: Reply, target: &mut u64, stats: &Driver) -> Option<Answered> 
         }
         Reply::Outcome(_) => {
             lock(stats).splits_done += 1;
-            Some(Answered::Done)
+            Some(Answered::Done(sender))
         }
         Reply::NotLeader { leader } => {
             *target = leader.map_or(*target % BOOTSTRAP + 1, |leader| leader.0);
@@ -1221,11 +1246,11 @@ fn answered(reply: Reply, target: &mut u64, stats: &Driver) -> Option<Answered> 
 }
 
 /// The datagrams already on `sock`, taken without waiting for one (D-143).
-fn queued(sock: &impl Socket) -> Vec<Bytes> {
+fn queued(sock: &impl Socket) -> Vec<(SocketAddr, Bytes)> {
     let mut held = Vec::new();
     let mut cx = Context::from_waker(Waker::noop());
-    while let Poll::Ready(Ok((_, bytes))) = pin!(sock.recv()).poll(&mut cx) {
-        held.push(bytes);
+    while let Poll::Ready(Ok(datagram)) = pin!(sock.recv()).poll(&mut cx) {
+        held.push(datagram);
     }
     held
 }
@@ -1291,10 +1316,10 @@ async fn split_admin<E: Environment>(
         // D-143: what the socket already holds answers an earlier ask, never the next one.
         // PROPOSED(D-143): a queued `NoRangeId` dropped and not counted, any other answer taken
         // as after an ask, and the queue read before the asker stops as well as before each ask.
-        for bytes in queued(&sock) {
+        for (sender, bytes) in queued(&sock) {
             match reply_to(n, bytes) {
                 None | Some(Reply::Outcome(Outcome::Refused(SplitRefusal::NoRangeId))) => {}
-                Some(reply) => ended_on = answered(reply, &mut target, &stats),
+                Some(reply) => ended_on = answered(reply, sender, &mut target, &stats),
             }
             if ended_on.is_some() {
                 break;
@@ -1341,7 +1366,7 @@ async fn split_admin<E: Environment>(
             let timer = pin!(env.clock().sleep(wait));
             race(&env, recv, timer).await
         };
-        let Either::Left(Ok((_, bytes))) = answer else {
+        let Either::Left(Ok((sender, bytes))) = answer else {
             // PROPOSED(D-143): once refused, a silent wait still moves the asker to the next node.
             target = target % BOOTSTRAP + 1;
             // PROPOSED(D-131): the copy of a split the log holds is answered once; see above.
@@ -1370,10 +1395,13 @@ async fn split_admin<E: Environment>(
             }
             // PROPOSED(D-143): inside the window a bounce is asked again at once, as before it, its
             // asks bounded by the window's time and not by a count (P7).
-            reply => ended_on = answered(reply, &mut target, &stats),
+            reply => ended_on = answered(reply, sender, &mut target, &stats),
         }
     }
     let ended = env.clock().now();
+    if let Some(Answered::Done(sender)) = ended_on {
+        moves::after_split(&env, range, generation, &key, sender, &stats);
+    }
     let mut stats = lock(&stats);
     if ended_on.is_none() {
         stats.splits_unanswered += 1;
@@ -1387,7 +1415,7 @@ async fn split_admin<E: Environment>(
             answered: ended_on.is_some(),
             refusal: match ended_on {
                 Some(Answered::Refused(reason)) => Some(reason),
-                Some(Answered::Done) | None => None,
+                Some(Answered::Done(_)) | None => None,
             },
         });
     }
@@ -1951,6 +1979,7 @@ fn run_watched(
         );
     }
     let driver: Driver = Arc::default();
+    lock(&driver).after_split = schedule.split_move_pick.map(|pick| (pick, range_variants));
     advance(&mut sim, schedule.warmup, &mut watch);
 
     // The timeline: each fault's beginning and heal, and each action of the driver,
@@ -6141,6 +6170,8 @@ mod tests {
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
             let mut drawn = Schedule::draw(seed);
+            drawn.split_move_pick = None;
+            assert_eq!(drawn, Schedule::with_replica_returns(seed));
             assert_eq!(
                 drawn.readd_pick.take().is_some(),
                 !Schedule::draws_no_shape(seed)

@@ -258,6 +258,25 @@ impl<E: Environment> MoveDriver<E> {
         Ok((observed.range == range).then_some((sender, observed)))
     }
 
+    /// Ask the server that just answered an operator command for the
+    /// range's committed descriptor. A server that has lost leadership
+    /// cannot confirm the read.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, malformed descriptor or exhausted request sequence.
+    pub async fn describe_on(
+        &mut self,
+        server: SocketAddr,
+        range: RangeId,
+        generation: u64,
+    ) -> io::Result<Option<RangeDescriptor>> {
+        Ok(self
+            .descriptor(&BTreeSet::from([server]), range, generation)
+            .await?
+            .map(|(_, descriptor)| descriptor))
+    }
+
     /// Check the descriptor supplied by meta against the range leader and the
     /// destination's own inventory. Send one replacement to the confirming leader.
     /// The caller supplies the observation bound for this workload (Q39).

@@ -147,6 +147,12 @@ type SharedTarget = Arc<Mutex<Option<Target>>>;
 pub(super) enum MoveChoice {
     Ordinary,
     Crash(SharedTarget),
+    AfterSplit {
+        range: u64,
+        previous_generation: u64,
+        cut: Bytes,
+        contact: SocketAddr,
+    },
     Return {
         range: u64,
         from: ServerId,
@@ -155,6 +161,22 @@ pub(super) enum MoveChoice {
 }
 
 impl MoveChoice {
+    fn sees_split(&self, descriptor: &RangeDescriptor) -> bool {
+        match self {
+            Self::AfterSplit {
+                range,
+                previous_generation,
+                cut,
+                ..
+            } => {
+                descriptor.range.get() == *range
+                    && descriptor.generation > *previous_generation
+                    && descriptor.end == *cut
+            }
+            _ => true,
+        }
+    }
+
     fn voters(&self, initial: &RangeDescriptor, pick: u64) -> Option<(ServerId, ServerId)> {
         if let Self::Return { range, from, to } = self {
             return (initial.range.get() == *range && initial.moved_voters(*from, *to).is_some())
@@ -171,6 +193,42 @@ impl MoveChoice {
         let to = incoming[(pick as usize / initial.voters.len()) % incoming.len()];
         Some((from, to))
     }
+}
+
+/// A split is answered only after apply. Read the parent from the answering
+/// server or locate it through meta using the preceding client key.
+pub(super) fn after_split<E: Environment>(
+    env: &E,
+    range: u64,
+    generation: u64,
+    cut: &Bytes,
+    contact: SocketAddr,
+    stats: &Driver,
+) {
+    let Some((pick, variants)) = lock(stats).after_split.take() else {
+        return;
+    };
+    let Some(left_key) = (0..KEYS).rev().find(|&i| key(i) < *cut) else {
+        return;
+    };
+    let action = Action {
+        at: Duration::ZERO,
+        kind: ActionKind::Move,
+        range: left_key,
+        pick,
+        load: Load::Clients,
+    };
+    let choice = MoveChoice::AfterSplit {
+        range,
+        previous_generation: generation,
+        cut: user_key(cut),
+        contact,
+    };
+    lock(stats).outstanding += 1;
+    env.spawn(
+        "move split parent",
+        run(env.clone(), 242, action, variants, stats.clone(), choice),
+    );
 }
 
 /// Reverse one confirmed move after its outgoing store has been collected.
@@ -440,8 +498,41 @@ async fn replace<E: Environment>(
     )
     .await?
     .with_variants(variants);
-    let Some(initial) = operator.range_for_key(key(action.range)).await? else {
-        return Ok(());
+    // The parent can answer its split before meta has applied the update.
+    // Try that server immediately, falling back to meta if it lost office.
+    let mut lookups = if matches!(choice, MoveChoice::AfterSplit { .. }) {
+        4
+    } else {
+        1
+    };
+    let initial = loop {
+        let direct = if let MoveChoice::AfterSplit {
+            contact,
+            range,
+            previous_generation,
+            ..
+        } = &choice
+        {
+            operator
+                .describe_on(*contact, RangeId(*range), *previous_generation)
+                .await?
+        } else {
+            None
+        };
+        let observed = match direct {
+            Some(descriptor) => Some(descriptor),
+            None => operator.range_for_key(key(action.range)).await?,
+        };
+        if let Some(descriptor) = observed
+            && choice.sees_split(&descriptor)
+        {
+            break descriptor;
+        }
+        lookups -= 1;
+        if lookups == 0 {
+            return Ok(());
+        }
+        env.clock().sleep(Duration::from_millis(12)).await;
     };
     let range = initial.range.get();
     if !lock(stats).moving.insert(range) {
@@ -457,7 +548,10 @@ async fn replace<E: Environment>(
     // A return is a single operator connection. A lost inventory or root
     // lookup can be asked anew; each call obtains fresh evidence and a new
     // request sequence. Once a change is sent, only its handle is polled.
-    let mut retries = if matches!(choice, MoveChoice::Return { .. }) {
+    let mut retries = if matches!(
+        choice,
+        MoveChoice::Return { .. } | MoveChoice::AfterSplit { .. }
+    ) {
         3
     } else {
         0
