@@ -369,6 +369,7 @@ struct Coverage {
     /// writes applied through a right half.
     splits: raft::SplitStats,
     split_coverage: raft::SplitCoverage,
+    live_half_install_seeds: usize,
     leaders_by_range: BTreeMap<u64, usize>,
     applies_by_range: BTreeMap<u64, usize>,
     multi_range_frames: usize,
@@ -519,6 +520,7 @@ impl std::fmt::Debug for Coverage {
             .field("live_install_holds_first", &self.live_install_holds_first)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
+            .field("live_half_install_seeds", &self.live_half_install_seeds)
             .field("leaders_by_range", &self.leaders_by_range)
             .field("applies_by_range", &self.applies_by_range)
             .field("multi_range_frames", &self.multi_range_frames)
@@ -772,6 +774,8 @@ impl Coverage {
         self.split_coverage.right_writes += split.right_writes;
         self.split_coverage.right_reopened += split.right_reopened;
         self.split_coverage.halves_installed += split.halves_installed;
+        self.split_coverage.live_half_installs += split.live_half_installs;
+        self.live_half_install_seeds += usize::from(split.live_half_installs > 0);
         self.split_coverage.refused_at_apply += split.refused_at_apply;
         if !report.timer_gaps_held_by_a_live_install().is_empty() {
             self.live_install_holds += 1;
@@ -956,8 +960,8 @@ impl Coverage {
         // sees none about once in 10^22 at that rate; a shape the correct node must
         // reach follows the same rule as a variant's catch (D-061).
         println!(
-            "node: splits over {} seeds: {:?}; {:?}",
-            self.seeds, self.splits, self.split_coverage
+            "node: splits over {} seeds: {:?}; {:?}; live installs on a split half on {} seeds",
+            self.seeds, self.splits, self.split_coverage, self.live_half_install_seeds
         );
         let split = &self.split_coverage;
         assert!(
@@ -978,9 +982,11 @@ impl Coverage {
              crash after the batch restarts both replicas)",
             self.seeds
         );
+        // #296: the gate's twenty seeds had 44 live installs on 17 seeds and
+        // 41 snapshot records restated when a replica reopened its log.
         assert!(
-            split.halves_installed > 0,
-            "no live install switched onto a half after its split over {} seeds",
+            split.live_half_installs > 0,
+            "no live install switched onto a half after its split over {} seeds: {split:?}",
             self.seeds
         );
         if self.seeds >= 1000 {

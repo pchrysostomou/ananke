@@ -587,7 +587,9 @@ pub fn splits_of(records: &[TraceRecord]) -> SplitCoverage {
     let mut rights: BTreeSet<u64> = BTreeSet::new();
     let mut parents: BTreeSet<u64> = BTreeSet::new();
     let mut coverage = SplitCoverage::default();
+    let mut restating = Restating::default();
     for record in records {
+        restating.saw(record);
         match &record.event {
             TraceEvent::RangeSplit {
                 range,
@@ -610,6 +612,7 @@ pub fn splits_of(records: &[TraceRecord]) -> SplitCoverage {
                 ..
             } if rights.contains(range) || parents.contains(range) => {
                 coverage.halves_installed += 1;
+                coverage.live_half_installs += usize::from(!restating.restated());
             }
             TraceEvent::RangeMismatchSent {
                 range,
@@ -908,6 +911,9 @@ pub struct SplitCoverage {
     // PROPOSED(D-118): the restatement restates each record's `taken`, so a restated
     // take is no longer counted here.
     pub halves_installed: usize,
+    /// Live snapshot installs on either half after the split, excluding the
+    /// snapshot record emitted when a replica reopens its log.
+    pub live_half_installs: usize,
     /// Writes refused at apply on a parent after its split: proposed under the
     /// parent's old span and appended above the split's index (SHARD.md §3, §5).
     pub refused_at_apply: usize,
@@ -15132,6 +15138,46 @@ mod compaction_folds {
     ///
     /// The shape rejected: `RaftRefused` (one of the seven) not clearing the
     /// window. With it missing, the take below is read as a re-statement.
+    #[test]
+    fn split_coverage_distinguishes_live_installs_from_reopened_snapshots() {
+        let split = TraceEvent::RangeSplit {
+            range: 2,
+            right: 28,
+            key: user_key(b"k1"),
+            index: 4,
+        };
+        let snap = |range, taken| TraceEvent::RaftSnapshot {
+            server: 1,
+            range,
+            last_index: 6,
+            last_term: 1,
+            taken,
+        };
+        let reopening = TraceEvent::RaftTruncate {
+            server: 1,
+            range: 28,
+            from_index: 7,
+        };
+        let mut records = vec![
+            of(0, 1, snap(2, false)),
+            of(1, 2, split),
+            of(2, 1, reopening),
+            // Activity on another server does not interrupt this restatement.
+            of(2, 2, append(2, 9)),
+            of(2, 1, snap(28, false)),
+            of(3, 1, snap(2, true)),
+            of(4, 1, snap(19, false)),
+        ];
+        let counts = |records: &[TraceRecord]| {
+            let split = splits_of(records);
+            (split.halves_installed, split.live_half_installs)
+        };
+        assert_eq!(counts(&records), (1, 0));
+        records.push(of(5, 1, snap(2, false)));
+        records.push(of(6, 1, snap(28, false)));
+        assert_eq!(counts(&records), (3, 2));
+    }
+
     #[test]
     fn any_record_of_a_server_closes_its_restatement_window() {
         let take = |between: Option<TraceEvent>| {
