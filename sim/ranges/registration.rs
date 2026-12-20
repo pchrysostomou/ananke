@@ -49,10 +49,14 @@ impl Cluster {
     }
 
     fn call(&mut self, range: u64, command: Command) -> Reply {
+        let leader = raft::leader_of_range(&self.sim, range);
+        self.call_at(range, command, server_addr(leader))
+    }
+
+    fn call_at(&mut self, range: u64, command: Command, target: std::net::SocketAddr) -> Reply {
         self.seq += 1;
         let seq = self.seq;
         let env = self.sim.env(self.operator);
-        let target = raft::leader_of_range(&self.sim, range);
         let answer = Arc::new(Mutex::new(None));
         let received = answer.clone();
         let request = RangedRequest {
@@ -66,10 +70,7 @@ impl Cluster {
         };
         env.clone().spawn("operator", async move {
             let socket = env.net().bind(raft::admin_addr(seq)).await.unwrap();
-            socket
-                .send(server_addr(target), request.encode())
-                .await
-                .unwrap();
+            socket.send(target, request.encode()).await.unwrap();
             let (_, bytes) = socket.recv().await.unwrap();
             let reply = RangedResponse::decode(bytes).unwrap();
             assert_eq!(reply.range, request.range);
@@ -77,11 +78,9 @@ impl Cluster {
             *received.lock().unwrap() = Some(reply.response.reply);
         });
         self.sim.run_for(Duration::from_millis(300));
-        answer
-            .lock()
-            .unwrap()
-            .take()
-            .expect("the leader answered the operator")
+        answer.lock().unwrap().take().unwrap_or_else(|| {
+            panic!("no reply from {target} to operator request {seq} for range {range}")
+        })
     }
 
     fn installed(&self, node: u64) -> bool {
@@ -242,4 +241,33 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     );
     let voters: BTreeSet<_> = descriptor.voters.iter().map(|server| server.0).collect();
     assert_eq!(voters, BTreeSet::from([leader, 4, 5]));
+
+    // The moved voters still form a quorum when the root and meta groups are down.
+    for (node, _) in &cluster.nodes[..3] {
+        cluster.sim.crash(*node);
+    }
+    cluster.sim.run_for(Duration::from_secs(2));
+    assert!(matches!(
+        cluster.call_at(FIRST_RANGE, Command::DescribeRange, last_address),
+        Reply::NotLeader { .. }
+    ));
+    let start = cluster.sim.trace().len();
+    assert_eq!(
+        cluster.call_at(FIRST_RANGE, Command::DescribeRange, server_addr(4)),
+        Reply::Outcome(Outcome::Value(Some(descriptor.encode())))
+    );
+    let trace = cluster.sim.trace();
+    assert!(
+        trace[start..].iter().any(|r| matches!(&r.event,
+        TraceEvent::RangeDescriptorRead { server: 4, range: FIRST_RANGE, index, applied,
+            generation: Some(3), voters: read_voters, .. }
+            if applied >= index && read_voters.iter().copied().collect::<BTreeSet<_>>() == voters))
+    );
+    assert!(!trace[start..].iter().any(|r| matches!(
+        &r.event,
+        TraceEvent::RaftProposed {
+            range: FIRST_RANGE,
+            ..
+        }
+    )));
 }

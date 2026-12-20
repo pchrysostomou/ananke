@@ -492,9 +492,9 @@ impl Replica {
 
     /// Takes back the work in flight because the step refused it.
     ///
-    /// `Some` is a client to answer `NotLeader` at once. `None` is a read — whose
-    /// registration is taken back here, because the core that refused it will never
-    /// name its id again — or a step with nothing in flight.
+    /// An operator reading the range descriptor gets the leader hint, as a proposal
+    /// or change does. Other refused reads time out at the client. Their
+    /// registration is taken back here because the core will never name its id again.
     ///
     /// `leave_the_read` is [`NodeVariant::RefusedReadLeft`], the node as it was: the
     /// registration is left in `reads` and nothing ever takes it out again. The
@@ -507,8 +507,11 @@ impl Replica {
                 Some((from, client, seq))
             }
             InFlight::Read { id } => {
-                if !leave_the_read {
-                    self.reads.remove(&id);
+                if !leave_the_read
+                    && let Some((from, request)) = self.reads.remove(&id)
+                    && request.command == Command::DescribeRange
+                {
+                    return Some((from, request.client, request.seq));
                 }
                 None
             }
@@ -1993,6 +1996,32 @@ impl<E: Environment> Host for ServerHost<E> {
                     None => return Ok(()),
                 }
             };
+            if command == Command::DescribeRange {
+                // Q31: the addressed replica's record, at the same engine version as
+                // its applied index. A missing record supplies no evidence of a move.
+                let version = store.engine().snapshot();
+                let bytes = store
+                    .engine()
+                    .get_at(&store.prefix().descriptor_key(), &version)
+                    .await?;
+                let applied = store.applied_at(&version).await?;
+                drop(version);
+                let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
+                self.env.trace(TraceEvent::RangeDescriptorRead {
+                    server: self.id.0,
+                    range: range.get(),
+                    index,
+                    lease,
+                    applied,
+                    generation: descriptor.as_ref().map(|d| d.generation),
+                    voters: descriptor
+                        .as_ref()
+                        .map_or_else(Vec::new, |d| d.voters.iter().map(|v| v.0).collect()),
+                });
+                self.answer_read(range, id, Reply::Outcome(Outcome::Value(bytes)))
+                    .await;
+                return Ok(());
+            }
             // A lookup (SHARD.md §1, §3; D-098): asked of the root, the meta
             // range's descriptor; asked of the meta range, the descriptor of the range
             // whose span holds the key, by the bounded seek; asked of any other range,
@@ -2137,7 +2166,7 @@ impl<E: Environment> Host for ServerHost<E> {
         // returned before it registered the read, so no `ReadDropped` follows and
         // `answer_read` is never reached for it.
         //
-        // Its client is not answered at the step and waits for its own timeout:
+        // A descriptor reader gets the leader hint. An ordinary read still times out:
         // answering here queues a packet inside the round, which moves every
         // schedule of the scenario this slice measured. That answer is the next
         // slice's first job (D-076); what is fixed here is the entry left behind,

@@ -2263,6 +2263,7 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftLeader { server, .. }
         | TraceEvent::RaftVote { server, .. }
         | TraceEvent::RaftRead { server, .. }
+        | TraceEvent::RangeDescriptorRead { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
@@ -3020,6 +3021,7 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftRead { range, .. }
+        | TraceEvent::RangeDescriptorRead { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
@@ -3164,6 +3166,17 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                     ));
                 }
             },
+            TraceEvent::RangeDescriptorRead {
+                server,
+                range,
+                index,
+                applied,
+                ..
+            } if applied < index => {
+                return Err(format!(
+                    "the trace's payload: server {server} served range {range}'s descriptor at index {index} from applied index {applied}"
+                ));
+            }
             TraceEvent::RaftRead {
                 server,
                 index,

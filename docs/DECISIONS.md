@@ -30524,4 +30524,28 @@ server accepted a change before its leader's first apply in that term.
 
 ---
 
+## D-161 — Read the applied descriptor from the range leader
+
+The move driver and a replica seeking collection evidence need the moved
+range's own descriptor (Q31, SHARD.md §7). A ranged `DescribeRange` request
+asks the addressed Raft group for a read index. Its leader reads the stored
+descriptor and applied index from one engine snapshot after confirmation.
+The result carries the descriptor bytes, or no value if the record is
+absent. A follower returns the leader hint when the core refuses the read.
+The single-group protocol has no range descriptor and answers a mismatch.
+
+`RangeDescriptorRead` records the group, serving server, confirmation
+index, lease use, applied index, generation and voters. The trace check
+requires the applied index to reach the confirmed index. A structural
+read has no user key. Check 9 still checks the keys on ordinary reads.
+
+After two changes the five-node test takes down all three bootstrap
+nodes. The remaining majority serves generation 3 directly from node 4.
+Node 5 refuses the same request as a follower. The directed test also
+checks the voters and the absence of a log proposal. The existing read
+refusal path discarded the registration without informing the operator.
+Returning the leader hint for this command lets the operator retry.
+
+---
+
 _Next entry: D-180. Add one before implementing anything not covered above._
