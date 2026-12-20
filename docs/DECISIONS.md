@@ -31086,7 +31086,7 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-## PROPOSED D-199 — What the Phase 3 history checker returns (#93)
+## D-199 — What the Phase 3 history checker returns (#93, decided under the owner's delegation)
 
 **Question.** Should `lin::check` keep returning per-key value timelines when every
 scenario uses only its verdict?
