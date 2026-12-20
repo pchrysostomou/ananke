@@ -101,7 +101,7 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-20, Stage D. Retrying a lost range ID grant.** A node without a root replica can repeat an applied refill and obtain a fresh disjoint block under Q17. The directed test drops the first grant after the root commits it and retries through the same leader with the original sequence number.
+**2026-12-20, Stage D. Retrying a lost range ID grant.** A node without a root replica can repeat an applied refill and obtain a fresh disjoint block under Q17. The directed test drops the first grant after the root commits it and retries through the same leader with the original sequence number. The retry's paired refusal now runs on shaped seed 1248. A separate three-node run keeps a split durable through a crash before any node has traced it, then observes the recovered right half grant a pre-vote.
 
 **2026-12-20, Stage D. A collected split child across restarts.** Replaying a parent's applied split after a restart preserves an earlier collection of the right-hand replica. A trace regression covers two restarts and checks that a deletion at a different node or of a different range leaves the obligation in force.
 
