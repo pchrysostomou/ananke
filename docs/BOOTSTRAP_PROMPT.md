@@ -101,6 +101,10 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
+snapshot installs on split halves separately from checkpoint records emitted at
+restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
+
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
