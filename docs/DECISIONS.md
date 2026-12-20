@@ -31086,7 +31086,7 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-## PROPOSED D-201 — Measure the six CI groups at their own tier and bound their jobs (#282)
+## D-201 — Measure the six CI groups at their own tier and bound their jobs (#282)
 
 **Question.** Should Astra measure the existing simulation tests individually in
 CI's debug profile at 100 seeds, use those costs to assign the six groups, bound the
@@ -31148,6 +31148,45 @@ The 90-minute limits on the gate and each matrix job, and pinning the two cache
 steps to `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3), belong in a
 separate PR from the column change. The aggregate already requires success from
 every dependency and every matrix output.
+
+**Measurements on the CI tier.** The Rust sources were those of `b65e193`.
+Eight hosted jobs ran each of the 250 integration tests twice in debug at 100
+seeds. All 500 runs passed. Each pair used identical executable bytes. The
+median absolute difference between the two times was 1.097 s for wall time
+and 2.196 s for CPU time. The largest wall difference was 59.195 s and the
+largest CPU difference was 224.668 s, both on
+`reseed::the_reseed_shape_holds_on_every_seed`. The two wall observations were
+140.450 s and 81.254 s. [Per-test timings](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-costs.tsv)
+and [measurement run](https://github.com/pchrysostomou/ananke/actions/runs/50659278722).
+
+The candidate moved 196 of 250 CI assignments. Every nightly column and header
+was byte-identical. The shard checker found every test exactly once in both
+tiers. With the observed dispatch order 1, 4, 5, 6, 3, 2, then workspace, the
+three-slot model predicted 1,365 s for the old matrix and 1,330 s for the new
+one. The paired run measures the time from the matrix release to the last job's
+completion, including dispatch and post-job work. It uses one commit for all
+four trials in the order old, new, new, old. [Candidate assignment](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-candidate.tsv)
+and [paired run](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+
+| Assignment | Full matrix time |
+| --- | ---: |
+| Original, first run | 31m 33s |
+| Candidate, first run | 32m 11s |
+| Candidate, second run | 31m 24s |
+| Original, second run | 31m 12s |
+
+Keep the existing CI assignments. The candidate averaged 1,907.5 s, 25 s
+longer than the original's 1,882.5 s. The run-to-run spreads were 21 s for
+the original and 47 s for the candidate.
+Every trial passed all 936 tests from the original CI, including the 686 in the
+workspace and doctest group. Their names and verdicts matched by Cargo target.
+[Original CI](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+and [four comparison runs](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+For the measured inventory, numbered group 2 had the shortest average test
+step under the retained assignment (437.3 s over the two runs). Assign the
+next test to the lightest numbered group, using updated totals as tests land.
 
 ---
 
