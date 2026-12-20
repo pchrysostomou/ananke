@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-20, Stage D. Crash during cleanup of a collected replica.** The node records a collected replica when its deletion manifest becomes durable. The directed collection crash checks the switch of that replica's Raft and user spans at the recorded removal time. Obsolete-file cleanup can finish after that observation.
+
 **2026-12-20, Stage D. Retrying a lost range ID grant.** A node without a root replica can repeat an applied refill and obtain a fresh disjoint block under Q17. The directed test drops the first grant after the root commits it and retries through the same leader with the original sequence number.
 
 **2026-12-20, Stage D. A collected split child across restarts.** Replaying a parent's applied split after a restart preserves an earlier collection of the right-hand replica. A trace regression covers two restarts and checks that a deletion at a different node or of a different range leaves the obligation in force.

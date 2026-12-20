@@ -1109,6 +1109,12 @@ impl<E: Environment> Task<E> {
             descriptor.start.clone()..descriptor.end.clone(),
         ];
         let engine = store.engine();
+        let removed = TraceEvent::RangeRemoved {
+            range: range.get(),
+            generation: descriptor.generation,
+            incarnation,
+            cause: ananke_env::RangeRemovedCause::Collected,
+        };
         let deleted = if self
             .range_variants
             .contains(RangeVariant::RemovalNotDurable)
@@ -1125,9 +1131,15 @@ impl<E: Environment> Task<E> {
                     deletes.delete(key);
                 }
             }
-            engine.write(deletes, false).await.map(|_| ())
+            engine
+                .write(deletes, false)
+                .await
+                .map(|_| self.env.trace(removed))
         } else {
-            engine.delete_ranges(spans).await.map(|_| ())
+            engine
+                .delete_ranges_traced(spans, removed)
+                .await
+                .map(|_| ())
         };
         if let Err(error) = deleted {
             if store.engine().quiesced() {
@@ -1140,12 +1152,6 @@ impl<E: Environment> Task<E> {
         lock(&self.applied).remove(&range);
         lock(&self.placeholders).remove(&range);
         self.as_placeholder.remove(&range);
-        self.env.trace(TraceEvent::RangeRemoved {
-            range: range.get(),
-            generation: descriptor.generation,
-            incarnation,
-            cause: ananke_env::RangeRemovedCause::Collected,
-        });
         let staged: Vec<_> = self
             .receiving
             .keys()
