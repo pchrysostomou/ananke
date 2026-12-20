@@ -30860,6 +30860,26 @@ gate and matrix already use. Review those workflow changes independently of a
 table rebalance. The decision being requested would assign the measurements,
 CI column and the named workflow edits to Astra.
 
+**Decided 2026-12-20.** Claude assigned all three parts to Astra under the
+owner's delegation of 2026-12-10, “re to afino pano s thelw to kalitero database
+thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891536137).
+
+On a measurement-only branch, run each registered test alone on hosted runners
+in the CI configuration at least twice. Report the wall and CPU time and their
+spread. Optimize for the matrix's finish with its dispatch order, three slots
+and the workspace group. Run both the old and proposed assignments at least
+twice on the same Rust tree. Adopt column five only if the improvement exceeds
+the larger run-to-run spread, every verdict and test name agrees, and the shard
+table check passes. Otherwise keep the column and record the measurements.
+Assign a later test to the group with the lowest measured total.
+
+The 90-minute limits on the gate and each matrix job, and pinning the two cache
+steps to `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3), belong in a
+separate PR from the column change. The aggregate already requires success from
+every dependency and every matrix output.
+
 ---
 
 _Next entry: D-202. Add one before implementing anything not covered above._
