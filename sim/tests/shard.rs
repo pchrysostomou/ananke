@@ -34,6 +34,41 @@ use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
 
+/// The move finishes before the old voter's store is refused. When the current
+/// voter on node 3 is re-seeded, nodes 2 and 4 can still elect for range 35.
+#[test]
+fn seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range() {
+    let report = shard::run(0);
+    assert!(report.checked.uniform());
+    let mut trace = report.records().iter();
+    assert!(
+        trace.any(|r| matches!(&r.event, TraceEvent::RangeDescriptor {
+        range: 35, generation: 3, voters, ..
+    } if voters == &[2, 3, 4]))
+    );
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RebalanceMove {
+            range: 35,
+            from: 1,
+            to: 4,
+            phase: ananke_env::RebalancePhase::Done
+        }
+    )));
+    assert!(trace.any(|r| matches!(r.event, TraceEvent::RaftRefused { server: 1, .. })));
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftReseeded {
+            server: 3,
+            range: 35
+        }
+    )));
+    assert_eq!(report.checked.impaired_voters()[&35], BTreeSet::from([3]));
+    assert!(report.checked.ranges_with_a_majority_up().contains(&35));
+    report.check().unwrap();
+    report.checked.right_half_held().unwrap();
+}
+
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
     /// Driver splits explicitly refused during an accepted move's learner round.

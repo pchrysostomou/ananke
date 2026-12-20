@@ -3785,7 +3785,7 @@ impl Report {
 
     /// Per range of the run, the voters [`Report::ranges_with_a_majority_up`] counts as neither
     /// up nor able to help elect: refused, quarantined, or holding nothing of a right half on an
-    /// engine a re-seed built. That rule's reading, and nothing else.
+    /// engine a re-seed built. A moved range uses the voters of its latest descriptor.
     // D-113: §6 reads the sets as well as their sizes.
     #[must_use]
     pub fn impaired_voters(&self) -> BTreeMap<u64, BTreeSet<u64>> {
@@ -3869,10 +3869,12 @@ impl Report {
         ranges
             .into_iter()
             .map(|range| {
+                let placement = voters.get(&range);
                 let impaired: BTreeSet<u64> = down
                     .union(&quarantined)
                     .filter(|(g, _)| *g == range)
                     .map(|&(_, server)| server)
+                    .filter(|server| placement.is_none_or(|(_, named)| named.contains(server)))
                     .collect();
                 (range, impaired)
             })
@@ -13728,6 +13730,49 @@ mod tests {
                 incarnation: 2,
             },
         )
+    }
+
+    #[test]
+    fn a_moved_ranges_majority_uses_its_latest_voters() {
+        let placement = |generation, voters: &[u64]| TraceEvent::RangeDescriptor {
+            range: SINGLE_GROUP,
+            index: generation,
+            applied: generation,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        let mut records = vec![
+            record(ms(0), ms(0), Some(2), term_of(2, SINGLE_GROUP, 1, "leader")),
+            record(ms(0), ms(0), Some(1), replica_refused(1, SINGLE_GROUP)),
+            record(ms(1), ms(1), Some(3), replica_refused(3, SINGLE_GROUP)),
+        ];
+        let check = |records: &[TraceRecord], expected: &[u64], live| {
+            let run = report(records.to_vec(), Vec::new());
+            assert_eq!(
+                run.impaired_voters()[&SINGLE_GROUP],
+                expected.iter().copied().collect()
+            );
+            assert_eq!(
+                run.ranges_with_a_majority_up().contains(&SINGLE_GROUP),
+                live
+            );
+        };
+        check(&records, &[1, 3], false); // A Raft-only history has no range descriptor.
+        records.extend([
+            record(ms(2), ms(2), Some(2), placement(2, &[2, 3, 4])),
+            record(ms(3), ms(3), Some(1), placement(1, &[1, 2, 3])),
+        ]);
+        check(&records, &[3], true);
+        records.push(record(
+            ms(4),
+            ms(4),
+            Some(4),
+            replica_refused(4, SINGLE_GROUP),
+        ));
+        check(&records, &[3, 4], false);
     }
 
     /// SHARD.md §8: every replica on a refused node counts as refused in the per-range
