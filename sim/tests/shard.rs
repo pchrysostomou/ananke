@@ -231,6 +231,8 @@ fn seed_14_the_moved_replica_is_down_after_the_joiner_loses_its_store() {
 struct Seen {
     /// Driver splits explicitly refused during an accepted move's learner round.
     catchup_refusals: usize,
+    /// Every classified refusal, including replies lost before the driver received them.
+    proposal_refusals: Vec<shard::ProposalRefusal>,
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
@@ -416,6 +418,7 @@ fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
 fn seen_of(seed: u64) -> Seen {
     let report = shard::run(seed);
     let replays = report.learner_split_replays();
+    let proposal_refusals = report.split_proposal_refusals();
     // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the correct
     // system beside the sweep's own checks.
     let verdict = report
@@ -499,7 +502,12 @@ fn seen_of(seed: u64) -> Seen {
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
         driver: report.driver.clone(),
-        catchup_refusals: report.catchup_split_refusals().len(),
+        catchup_refusals: proposal_refusals
+            .iter()
+            .filter_map(shard::ProposalRefusal::delivered_catchup)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        proposal_refusals,
         readds: report.replica_readds().len(),
         learner_replays: replays.len(),
         replay_costs: replays.iter().filter_map(|r| r.cost).collect(),
@@ -676,6 +684,25 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     println!(
         "shard: {catchup_refusals} splits refused at proposal during learner catch-up on {refusing_seeds}/{count} seeds"
     );
+    for cause in [
+        shard::ChangeAtProposal::JointUncommitted,
+        shard::ChangeAtProposal::JointCommitted,
+        shard::ChangeAtProposal::FinalUncommitted,
+        shard::ChangeAtProposal::Unclassified,
+    ] {
+        let hits: Vec<_> = seen
+            .iter()
+            .map(|s| {
+                s.proposal_refusals
+                    .iter()
+                    .filter(|reply| reply.cause == cause)
+                    .count()
+            })
+            .collect();
+        let total: usize = hits.iter().sum();
+        let seeds = hits.iter().filter(|&&n| n > 0).count();
+        println!("shard: {total} {cause:?} split refusals at proposal on {seeds}/{count} seeds");
+    }
     let readds: usize = seen.iter().map(|s| s.readds).sum();
     let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
     println!("shard: {replays} incoming learners applied a split and deleted its right span");

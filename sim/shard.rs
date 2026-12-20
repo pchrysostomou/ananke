@@ -81,7 +81,7 @@
 mod catchup;
 mod moves;
 mod replay;
-pub use catchup::CatchupRefusal;
+pub use catchup::{CatchupRefusal, ChangeAtProposal, ProposalRefusal};
 pub use moves::{CatchupCrash, MoveWindow, ReplicaReadd};
 pub use replay::{LearnerSplitCost, LearnerSplitReplay};
 
