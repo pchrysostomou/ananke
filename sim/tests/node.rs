@@ -9346,3 +9346,67 @@ fn a_node_changes_two_of_its_ranges_at_once() {
         "both are ranges this node holds"
     );
 }
+
+/// Stage D shape (c): both runs hit the crash at the outgoing replica's own
+/// removal. The sync decides whether check 21 can see the retired store again.
+#[test]
+fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one() {
+    use ananke_sim::r#move::crash_collecting;
+    let seeds = ananke_sim::seeds();
+    let compared = range_folds_compared();
+    let outcomes = ananke_sim::sweep(seeds, |seed| {
+        let good = crash_collecting(seed, RangeVariants::correct());
+        good.shape()?;
+        good.durability()?;
+        if seed < compared {
+            let findings = compare_range_folds(seed, "correct collection", &good.records)?;
+            for fold in [
+                Fold::RemovalProof,
+                Fold::RemovalDurability,
+                Fold::ChangeAfterFirstApply,
+            ] {
+                if let Some(reason) = findings.tripped.get(&fold) {
+                    return Err(format!("seed {seed}: {reason}"));
+                }
+            }
+        }
+        let variant = crash_collecting(seed, RangeVariants::of(&[RangeVariant::RemovalNotDurable]));
+        variant.shape()?;
+        let error = variant.durability().err();
+        if seed < compared {
+            let findings = compare_range_folds(seed, "RemovalNotDurable", &variant.records)?;
+            if findings.tripped.get(&Fold::RemovalDurability) != error.as_ref()
+                || findings.tripped.contains_key(&Fold::RemovalProof)
+                || findings.tripped.contains_key(&Fold::ChangeAfterFirstApply)
+            {
+                return Err(format!(
+                    "seed {seed}: collection folds disagreed: {:?}",
+                    findings.tripped
+                ));
+            }
+        }
+        if let Some(reason) = &error
+            && !reason.contains(
+                "node 3 recovered or restated range 2 after removal without a new creation",
+            )
+        {
+            return Err(format!("seed {seed}: {reason}"));
+        }
+        Ok(error.is_some())
+    });
+    let mut caught = Vec::new();
+    for (seed, result) in outcomes.into_iter().enumerate() {
+        if result.unwrap_or_else(|why| panic!("{why}")) {
+            caught.push(seed);
+        }
+    }
+    println!(
+        "move (c): both collection crashes fired on {seeds} seeds. Check 21 caught the unsynced delete on {}. First catch: {:?}.",
+        caught.len(),
+        caught.first()
+    );
+    assert!(
+        !caught.is_empty(),
+        "the crash recovered no unsynced deletion in {seeds} seeds"
+    );
+}

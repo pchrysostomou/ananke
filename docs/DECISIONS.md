@@ -30734,6 +30734,26 @@ voter case. On seed 20 only range 3 splits. The old meta overwrite on
 range 4 at index 57 disappears. Seeds 12 and 30 retain a higher meta
 index with a lower descriptor generation under MetaOverwritesByArrival.
 
+## D-167 — Crash the outgoing replica at collection (SHARD.md §10, move shape c)
+
+Move the first user range from node 3 to node 4 after eight completed puts
+have compacted its leader's log. Isolate node 3 across the change, then heal
+it so its old generation can obtain the committed exclusion. No user request
+follows the puts. On the independent `collect-crash` stream, sample an interval
+from 250 to 5,000 microseconds. Crash node 3 on the first observation of its
+own collection, restart it, and require the trace to show the crash within
+five milliseconds of collection and a subsequent boot restatement.
+
+The correct collector syncs the deletion. The test variant writes unsynced
+tombstones for the same key spans in one batch and reports the removal. In
+the first twenty seeds both arms fired every time. Check 14 found committed
+evidence for every removal. Check 21 found the retired replica again on six
+variant restarts, first on seed 2, and on zero correct restarts. At 1,000
+seeds both arms fired on every seed. The unsynced deletion was lost on 505
+restarts while every synced deletion survived. The same
+records go through the whole-trace and incremental checks at eight prefixes
+on the first hundred seeds of a tier, including check 22's first-entry rule.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._

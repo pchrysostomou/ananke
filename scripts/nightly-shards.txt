@@ -902,6 +902,8 @@
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
 # D-166 reweighs the four pins whose executed schedules changed with collection.
 # The release measurements keep their existing assignments.
+# D-167 measures the collection-crash pair on 1,000 seeds at 167.69 user
+# and 4.59 system seconds, on nightly shard 3 and CI shard 3.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -928,8 +930,9 @@
 2	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 2	echo	0.1	trace_hash_matches_the_pinned_golden	3
 2	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 3: 912.9 cpu s
+# shard 3: 1085.2 cpu s
 3	node	641.5	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
+3	node	172.3	a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one	3
 3	raft	122.6	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 3	node	40.5	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
 3	engine	42.9	a_span_checkpoint_without_syncs_is_caught	6

@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, crash at collection (D-167).** The directed move
+crashes the outgoing voter within five milliseconds of collection. All 1,000
+correct restarts kept the deletion. The unsynced variant recovered the
+retired replica on 505 of the same seeds.
+
 **2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
 leader located through meta for a strictly newer exclusion. Its synced delete
 survives a restart and a later refusal of the shared store. The four-node
