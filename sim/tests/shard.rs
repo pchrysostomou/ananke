@@ -4694,6 +4694,110 @@ fn seed_14_an_incoming_learner_replays_the_parent_split_under_the_client_load() 
     }
 }
 
+/// Compare the named Q26 assertion at the standard eight prefixes and on each
+/// side of the records that retire, re-admit and recreate this replica.
+fn compare_readd_prefixes(
+    records: &[TraceRecord],
+    readd: &shard::ReplicaReadd,
+) -> invariants::Checker {
+    let node = node_id(readd.node);
+    let next = |start: usize, event: &dyn Fn(&TraceRecord) -> bool| {
+        records[start..].iter().position(event).map(|p| start + p)
+    };
+    let removed = next(0, &|r| {
+        r.node == node
+            && matches!(
+                r.event,
+                TraceEvent::RangeRemoved {
+                    range, incarnation, cause: ananke_env::RangeRemovedCause::Collected, ..
+                } if (range, incarnation) == (readd.range, readd.retired)
+            )
+    })
+    .expect("the collected replica");
+    let (admitted, leader, term) = records
+        .iter()
+        .enumerate()
+        .skip(removed + 1)
+        .find_map(|(i, r)| match &r.event {
+            TraceEvent::RaftChangeAccepted {
+                range,
+                voters,
+                term,
+                ..
+            } if *range == readd.range && voters.contains(&readd.node) => {
+                Some((i, u64::from(r.node?.get()), *term))
+            }
+            _ => None,
+        })
+        .expect("the leader admitted the returning replica");
+    let created = next(admitted + 1, &|r| {
+        r.node == node
+            && matches!(
+                r.event,
+                TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, incarnation, .. }
+                    if (range, incarnation) == (readd.range, readd.created)
+            )
+    })
+    .expect("the returning replica's snapshot");
+    let reset = next(admitted + 1, &|r| {
+        r.node == node_id(leader)
+            && matches!(
+                r.event,
+                TraceEvent::RaftProgressReset { server, range, follower, incarnation }
+                    if (server, range, follower, incarnation) == (leader, readd.range, readd.node, readd.retired)
+            )
+    });
+    let reused = readd.created == readd.retired;
+    assert_eq!(reset.is_some(), reused);
+
+    let mut stops: BTreeSet<_> = (1..=8).map(|p| records.len() * p / 8).collect();
+    for i in [removed, admitted, created].into_iter().chain(reset) {
+        stops.extend([i, i + 1]);
+    }
+    let mut checker = invariants::Checker::for_moves();
+    let mut fed = 0;
+    let mut before_removal = None;
+    for stop in stops {
+        for chunk in records[fed..stop].chunks(37) {
+            checker.extend(chunk);
+        }
+        fed = stop;
+        let current = checker.readd_window();
+        let prefix = invariants::folded_for_moves(&records[..stop]);
+        let batch = prefix.readd_window();
+        if stop == removed {
+            before_removal = Some(current.collections());
+        } else if stop == removed + 1 {
+            let (all, drawn) = before_removal.expect("compared the prefix before collection");
+            assert_eq!(current.collections(), (all + 1, drawn + 1));
+        }
+        assert_eq!(current.collections(), batch.collections(), "prefix {stop}");
+        assert_eq!(current.verdict(), batch.verdict(), "prefix {stop}");
+        assert_eq!(
+            current.first_delayed(),
+            batch.first_delayed(),
+            "prefix {stop}"
+        );
+        assert_eq!(
+            current.verdict().is_err(),
+            reused && stop > created,
+            "prefix {stop}"
+        );
+        let expected = reset
+            .filter(|&i| i < stop)
+            .map(|_| invariants::DelayedAnswer {
+                range: readd.range,
+                leader,
+                term,
+                follower: readd.node,
+                incarnation: readd.retired,
+                reset: true,
+            });
+        assert_eq!(current.first_delayed(), expected, "prefix {stop}");
+    }
+    checker
+}
+
 #[test]
 fn seed_5_a_collected_replica_rejoins_with_a_fresh_incarnation() {
     use ananke_env::RebalancePhase;
@@ -4705,18 +4809,8 @@ fn seed_5_a_collected_replica_rejoins_with_a_fresh_incarnation() {
         };
         assert_eq!((readd.range, readd.node), (30, 3));
         assert!(readd.retired > ananke_raft::store::FIRST_INCARNATION);
-        let records = report.records();
-        let mut checker = invariants::Checker::for_moves();
-        for chunk in records.chunks(37) {
-            checker.extend(chunk);
-        }
+        let checker = compare_readd_prefixes(report.records(), readd);
         let window = checker.readd_window();
-        assert_eq!(
-            window.verdict(),
-            invariants::folded_for_moves(records)
-                .readd_window()
-                .verdict()
-        );
         if variants == reused {
             assert_eq!(readd.retired, readd.created);
             assert!(
