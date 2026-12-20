@@ -1,6 +1,8 @@
 //! [`RealEnv`]: the production environment on tokio.
 //!
-//! An uncaught panic in a task spawned through either constructor aborts the process.
+//! A panic escaping a task spawned by [`Environment::spawn`] aborts the process
+//! for either constructor. The transport tasks and blocking filesystem operations
+//! run directly on Tokio.
 //! For example, the storage engine detaches its flusher. Continuing to accept writes
 //! after that task dies leaves the engine without a working flusher (D-200, #112).
 //!
@@ -20,7 +22,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-
 use std::task::{Context, Poll};
 
 use tokio::runtime::Handle;
@@ -55,7 +56,8 @@ impl RealEnv {
     /// Builds a multi-threaded tokio runtime, runs `f` on it to completion, then shuts
     /// the runtime down. Tasks still running at that point are cancelled.
     ///
-    /// This is how `ananke-server` starts.
+    /// This is how `ananke-server` starts. A panic escaping an environment task
+    /// aborts the process, including if its destructor panics during shutdown.
     ///
     /// # Panics
     ///
@@ -200,7 +202,11 @@ fn at_task_boundary<T>(id: TaskId, name: &'static str, action: impl FnOnce() -> 
         Err(_) => {
             // The panic hook has already reported the panic. A closed stderr
             // must still allow the process to abort.
-            let _ = writeln!(std::io::stderr().lock(), "{id} ({name}) panicked, aborting");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "task#{} ({name}) panicked, aborting",
+                id.get()
+            );
             std::process::abort();
         }
     }

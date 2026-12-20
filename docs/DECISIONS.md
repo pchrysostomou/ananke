@@ -31086,7 +31086,7 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-## PROPOSED D-200 — What happens when a real environment task panics (#112)
+## D-200 — What happens when a real environment task panics (#112, decided under the owner's delegation)
 
 **Question.** Should an uncaught panic in a task spawned through `RealEnv` terminate
 the host process, including when a library user supplied the Tokio runtime?
@@ -31135,21 +31135,28 @@ kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
 [Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
 and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891357167).
 
-A panic escaping the poll or destruction of a spawned real task writes its id
+A panic escaping the poll or destruction of a task started by `RealEnv` through
+`Environment::spawn` writes its id
 and static name to stderr and calls `std::process::abort()`. This applies even
 to a detached task and when Tokio cancels a pending future. Rust's panic hook has
-already reported the original panic. A failed write of the naming line still
-leads to the abort. The policy belongs to each environment task, so an embedder's
-own tasks and the simulator retain their panic handling. SIGABRT lets the node
-recover as it does from a crash. It avoids allowing a second task to continue
-serving from an engine whose flusher died.
+already handled the original panic. If a destructor unwinds while handling an
+earlier panic, Rust aborts before the boundary can write a naming line. A failed
+write of the naming line still leads to the abort. The policy belongs to each environment task, so an embedder's
+own tasks and the simulator retain their panic handling. The transport tasks and
+blocking filesystem operations use Tokio directly. Once the process aborts,
+service requires restart and recovery as after a crash. A node whose flusher
+died cannot continue to serve indefinitely.
 
 For both constructors the child tests require SIGABRT and exactly one copy
 each of the panic message and the line naming the task. They cover first poll,
 a later poll and a destructor that panics on cancellation. In the first two
-cases a sibling waits for the failing task to drop and cannot report subsequent
-work. The simulator still delivers the original panic to its caller. The real
-controls cover ordinary return, cancellation and pending work at runtime shutdown.
+cases a sender drops during unwinding and wakes a sibling. On the test's single
+worker the boundary aborts before the sibling can run again. On a multithreaded
+runtime a peer on another worker can run between the unwind and the abort.
+Each constructor also aborts with a broken stderr. A caller of `from_handle`
+can still catch its own panic. The simulator delivers the original panic to its
+caller. The real controls cover ordinary return, cancellation and pending work
+at runtime shutdown.
 
 ---
 

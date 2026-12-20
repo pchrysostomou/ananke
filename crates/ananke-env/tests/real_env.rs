@@ -197,8 +197,8 @@ async fn exercise_cancellation_panic(env: RealEnv) {
         .unwrap_err();
 }
 
-/// The sibling can run past its receive only after the panicking task has been
-/// dropped. With one worker it cannot run during that task's unwind.
+/// The lifetime sender drops during the panic unwind and wakes the sibling.
+/// The single worker aborts before it can poll the sibling again.
 async fn exercise_task_panic(env: RealEnv, case: &str) {
     use tokio::sync::oneshot;
 
@@ -237,13 +237,21 @@ async fn exercise_task_panic(env: RealEnv, case: &str) {
 
 fn assert_task_panic_aborts(test: &str, run_child: impl FnOnce(String)) {
     use std::os::unix::process::ExitStatusExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     const CASE: &str = "ANANKE_REAL_TASK_PANIC_TEST_CASE";
     if let Ok(case) = std::env::var(CASE) {
         run_child(case);
         return;
     }
+    let child = |case: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(CASE, case)
+            .env("TOKIO_WORKER_THREADS", "1");
+        command
+    };
     for (case, message, task) in [
         (
             "first-poll",
@@ -261,27 +269,39 @@ fn assert_task_panic_aborts(test: &str, run_child: impl FnOnce(String)) {
             "task#1 (cancel-probe)",
         ),
     ] {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(CASE, case)
-            .env("TOKIO_WORKER_THREADS", "1")
-            .output()
-            .expect("run the isolated panic case");
+        let output = child(case).output().expect("run the isolated panic case");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.signal(),
             Some(libc::SIGABRT),
             "{case}: {stderr}"
         );
-        assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches(message).count(), 1, "{case}: {stderr}");
         let diagnostic = format!("{task} panicked, aborting");
         assert_eq!(
             stderr.lines().filter(|line| *line == diagnostic).count(),
             1,
-            "{stderr}"
+            "{case}: {stderr}"
         );
-        assert!(!stderr.contains("sibling ran after the panic"), "{stderr}");
+        assert!(
+            !stderr.contains("sibling ran after the panic"),
+            "{case}: {stderr}"
+        );
     }
+
+    // With no pipe reader, the diagnostic write fails. The boundary must still abort.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = child("first-poll")
+        .stderr(writer)
+        .stdout(Stdio::null())
+        .status()
+        .expect("run the panic case with a broken stderr");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGABRT),
+        "{test}: broken stderr"
+    );
 }
 
 #[test]
@@ -308,8 +328,19 @@ fn a_detached_task_panic_aborts_the_embedding_process() {
 }
 
 #[test]
+fn an_embedder_can_still_catch_its_own_panic() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _env = RealEnv::from_handle(runtime.handle().clone());
+    let panic = std::panic::catch_unwind(|| panic!("intentional embedder panic"));
+    assert!(panic.is_err());
+}
+
+#[test]
 fn a_pending_detached_task_is_cancelled_at_runtime_shutdown() {
-    let (lifetime, task_ended) = tokio::sync::oneshot::channel::<()>();
+    let (lifetime, mut task_ended) = tokio::sync::oneshot::channel::<()>();
     RealEnv::run(|env| async move {
         let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
         env.spawn("pending", async move {
@@ -319,7 +350,10 @@ fn a_pending_detached_task_is_cancelled_at_runtime_shutdown() {
         });
         wait_for_entry.await.unwrap();
     });
-    assert!(task_ended.blocking_recv().is_err());
+    assert_eq!(
+        task_ended.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
 }
 
 fn frame(n: u32) -> Bytes {
