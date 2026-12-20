@@ -81,6 +81,22 @@ impl Cluster {
         command: Command,
         target: std::net::SocketAddr,
     ) -> Reply {
+        let (seq, answer) = self.send_at(range, FIRST_GENERATION, command, target);
+        self.sim.run_for(Duration::from_millis(300));
+        answer.lock().unwrap().take().unwrap_or_else(|| {
+            panic!("no reply from {target} to operator request {seq} for range {range}")
+        })
+    }
+
+    /// Submit the same operator request without advancing past an observed
+    /// disk or Raft event. Its sequence identifies its proposal in the trace.
+    pub(crate) fn send_at(
+        &mut self,
+        range: u64,
+        generation: u64,
+        command: Command,
+        target: std::net::SocketAddr,
+    ) -> (u64, Arc<Mutex<Option<Reply>>>) {
         self.seq += 1;
         let seq = self.seq;
         let env = self.sim.env(self.operator);
@@ -88,7 +104,7 @@ impl Cluster {
         let received = answer.clone();
         let request = RangedRequest {
             range: RangeId(range),
-            generation: FIRST_GENERATION,
+            generation,
             request: Request {
                 client: 80,
                 seq,
@@ -104,10 +120,7 @@ impl Cluster {
             assert_eq!((reply.response.client, reply.response.seq), (80, seq));
             *received.lock().unwrap() = Some(reply.response.reply);
         });
-        self.sim.run_for(Duration::from_millis(300));
-        answer.lock().unwrap().take().unwrap_or_else(|| {
-            panic!("no reply from {target} to operator request {seq} for range {range}")
-        })
+        (seq, answer)
     }
 }
 
@@ -193,4 +206,80 @@ pub(crate) fn start_move(
         panic!("no terminal observation for the move");
     });
     observed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_shard::system::LeaseRecord;
+
+    #[test]
+    fn a_node_without_the_root_can_retry_a_refill_whose_reply_was_lost() {
+        let mut cluster = Cluster::new((1..=NODES).map(config));
+        let leader = raft::leader_of_range(&cluster.sim, ROOT_RANGE);
+        let peer = cluster.sim.add_node();
+        let leader_node = cluster.nodes[leader as usize - 1].0;
+        cluster.sim.block(leader_node, peer);
+
+        let env = cluster.sim.env(peer);
+        let answer = Arc::new(Mutex::new(None));
+        let received = answer.clone();
+        let resume = ananke_raft::queue::Queue::new();
+        let retry = resume.clone();
+        let run = 123456;
+        env.clone().spawn("refill requester", async move {
+            let socket = env.net().bind(server_addr(5)).await.unwrap();
+            let request = RangedRequest {
+                range: RangeId(ROOT_RANGE),
+                generation: FIRST_GENERATION,
+                request: Request {
+                    client: ananke_shard::server::meta_client(ServerId(5)),
+                    seq: run + 1,
+                    command: Command::Refill { node: 5, run },
+                },
+            }
+            .encode();
+            socket
+                .send(server_addr(leader), request.clone())
+                .await
+                .unwrap();
+            retry.pop().await.expect("retry requested");
+            socket.send(server_addr(leader), request).await.unwrap();
+            let (_, bytes) = socket.recv().await.unwrap();
+            let response = RangedResponse::decode(bytes).unwrap();
+            assert_eq!(response.response.seq, run + 1);
+            let Reply::Outcome(Outcome::Value(Some(bytes))) = response.response.reply else {
+                panic!("expected a block of range ids")
+            };
+            *received.lock().unwrap() = Some(LeaseRecord::decode(bytes).unwrap());
+        });
+        cluster.sim.run_for(Duration::from_millis(300));
+        let first = cluster
+            .sim
+            .trace()
+            .iter()
+            .find_map(|r| match r.event {
+                TraceEvent::RangeIdsLeased {
+                    node: 5,
+                    run: granted,
+                    first,
+                    last,
+                    ..
+                } if r.node == Some(leader_node) && granted == run => Some((first, last)),
+                _ => None,
+            })
+            .expect("the root applied the first refill");
+        assert!(answer.lock().unwrap().is_none());
+
+        cluster.sim.heal();
+        resume.push(());
+        cluster.sim.run_for(Duration::from_millis(300));
+        let grant = answer
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the retry obtains a grant from the same leader");
+        assert_eq!(grant.run, run);
+        assert!(grant.first > first.1 || (grant.first, grant.last) == first);
+    }
 }

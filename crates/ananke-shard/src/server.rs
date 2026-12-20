@@ -443,8 +443,8 @@ struct Replica {
     /// Entries proposed and not yet applied, by index.
     pending: BTreeMap<Index, Waiting>,
     /// Requests this replica proposed, by client and sequence number, with the index
-    /// and term their entry took: a duplicate of one still in the log is not
-    /// proposed again.
+    /// and term their entry took. A duplicate waits for the pending apply. A
+    /// refill already applied can be proposed again if its grant was lost (Q17).
     proposed: BTreeMap<(u64, u64), (Index, Term)>,
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, (SocketAddr, Request)>,
@@ -1936,9 +1936,12 @@ impl<E: Environment> Host for ServerHost<E> {
             _ => {
                 if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
                     && core.term_at(index) == Some(term)
+                    && !(matches!(request.command, Command::Refill { .. })
+                        && core.applied() >= index)
                 {
-                    // A copy of a request whose entry is in the log: it is answered
-                    // when that entry applies, once.
+                    // A pending entry still owes its one reply. For a refill already
+                    // applied, the earlier reply may have been lost. Q17 permits a
+                    // fresh disjoint block, including for a node without the root store.
                     return None;
                 }
                 state.in_flight = Some(InFlight::Propose {

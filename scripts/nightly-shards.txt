@@ -914,6 +914,7 @@
 # and 5.26 system seconds, on nightly shard 12 and CI shard 2.
 # D-173 measures the learner split-replay pair on 1,000 seeds at 92.72 user
 # and 2.62 system seconds, on nightly shard 14 and CI shard 3.
+# The refill retry changes two pinned schedules. Both rows retain their nightly and CI shards.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1043,7 +1044,7 @@
 8	engine	0.2	the_seed_42_trace_is_written_for_the_studio	6
 8	ranges	0.2	a_seed_replays_to_the_same_trace	2
 8	split	0.1	a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why	5
-# shard 9: 931.0 cpu s
+# shard 9: 931.2 cpu s
 9	shard	296.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep	4
 9	split	193.8	every_seed_of_the_overlap_shape_passes_on_the_correct_node	5
 9	raft	167.4	a_server_whose_adoption_is_as_built_is_caught	6
@@ -1055,7 +1056,7 @@
 9	engine	8.1	the_correct_engine_passes_every_seed_with_deep_levels	2
 9	echo	2.1	every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults	5
 9	node	1.0	seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_moved	5
-9	shard	0.7	seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so	6
+9	shard	0.9	seed_1248_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so	6
 9	node	0.4	seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	4
 9	shard	0.4	seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first_no_range_id	4
 9	install	0.2	a_stream_flows_and_an_install_completes_on_every_range_and_every_follower	6
@@ -1148,7 +1149,7 @@
 14	shard	0.5	seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly	6
 14	engine	0.3	same_seed_gives_byte_identical_trace	1
 14	shard	0.3	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
-14	shard	0.2	seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant	5
+14	shard	0.2	a_replica_restated_before_any_node_traced_its_split_may_grant	5
 # shard 15: 930.8 cpu s
 15	shard	257.7	every_seed_passes_on_the_correct_sharded_sweep	1
 15	node	243.4	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
