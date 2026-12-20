@@ -30852,6 +30852,20 @@ operation in an otherwise successful order, an invalid value transition and a
 real-time reversal. Check the real public entry point detects each, then compare the
 correct and known-buggy seed verdicts before and after the change.
 
+**Decided 2026-12-20.** Claude accepted this recommendation and assigned it to
+Astra under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890794198).
+
+A bad witness is a checker bug. Panic with the key and the first offending
+operation so a negative control cannot score it as a violation. Exercise all three
+plants above plus #87's mask update without a corresponding order entry through
+the public checker. Compare correct and buggy sweep verdicts, including catch and
+checked-operation counts, and time the checker on the heaviest history scenario.
+The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
+§4 and the module documentation accordingly.
+
 ---
 
 _Next entry: D-200. Add one before implementing anything not covered above._
