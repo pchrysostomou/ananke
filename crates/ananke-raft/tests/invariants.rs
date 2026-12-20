@@ -406,6 +406,54 @@ fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
     );
 }
 
+/// An installed snapshot can replace either half of a joint configuration. A
+/// commit by the restored leader must satisfy precisely the membership it restated.
+#[test]
+fn the_majority_after_install_follows_the_restored_configuration() {
+    for (joint, replica, passes) in [
+        (false, 4, true),
+        (true, 4, false),
+        (false, 3, false),
+        (true, 2, true),
+    ] {
+        let config = |index, old: &[u64], new: &[u64]| TraceEvent::RaftConfig {
+            server: 1,
+            range: B,
+            index,
+            old: old.to_vec(),
+            new: new.to_vec(),
+            joint: !new.is_empty(),
+            learners: vec![],
+        };
+        let recovery = if joint {
+            config(1, &[1, 2, 3], &[1, 2, 4])
+        } else {
+            config(1, &[1, 2, 4], &[])
+        };
+        let events = [
+            config(0, &[1, 2, 3], &[]),
+            TraceEvent::RaftSnapshot {
+                server: 1,
+                range: B,
+                last_index: 1,
+                last_term: 1,
+                taken: false,
+            },
+            recovery,
+            leader(1, B, 2),
+            append(1, B, 2, 2, 0xab),
+            append(replica, B, 2, 2, 0xab),
+            commit(1, B, 2, 2),
+        ];
+        let result = invariants::commit_majority(&events, SERVERS);
+        if passes {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains("commit majority:"));
+        }
+    }
+}
+
 /// Only the first creation that names voters is the birth: a later one naming others,
 /// as an install's names the descriptor its snapshot carried, does not replace it. A
 /// split's right half traces no `RaftConfig`, so a checker that took the last creation

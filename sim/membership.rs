@@ -1848,7 +1848,9 @@ impl Driver {
     // PROPOSED(D-084): a change is a change of a range.
     fn change_complete(&self, range: u64, voters: &[u64]) -> bool {
         let mut in_force: BTreeSet<u64> = BTreeSet::new();
-        for record in self.sim.trace() {
+        let records = self.sim.trace();
+        let mut records = records.iter().peekable();
+        while let Some(record) = records.next() {
             if let TraceEvent::RaftConfig {
                 server,
                 range: of,
@@ -1860,6 +1862,13 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
+                // A node synchronously restates its configuration immediately before recovery.
+                // This includes a joiner installing the initial voters during the grow.
+                && !(self.cluster == Cluster::Node && matches!(
+                    records.peek().map(|next| &next.event),
+                    Some(TraceEvent::RaftRecovered { server: who, range: which, .. })
+                        if who == server && which == of
+                ))
             {
                 in_force.insert(*server);
             }

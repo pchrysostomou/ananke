@@ -8684,6 +8684,25 @@ fn membership_node(seed: u64, variants: impl Into<Variants>) -> membership::Repo
 fn membership_checked(report: &membership::Report) -> Result<(), String> {
     let seed = report.seed;
     report.check()?;
+    // Both bootstrap and snapshot recovery state the effective configuration synchronously.
+    // The scenario checks below require every joiner to install every range.
+    for (i, record) in report.records.iter().enumerate() {
+        if let TraceEvent::RaftRecovered {
+            server,
+            range,
+            applied,
+            ..
+        } = record.event
+            && !matches!(i.checked_sub(1).map(|p| &report.records[p].event),
+                Some(TraceEvent::RaftConfig { server: who, range: group, .. })
+                    if *who == server && *group == range)
+        {
+            return Err(format!(
+                "seed {seed}: server {server} recovered range {range} at {applied} without stating its configuration"
+            ));
+        }
+    }
+
     // Issue #46's extension the node makes possible: a change of a range while
     // another range **on the same node** is changing. One group has one range and no
     // overlap to have, which is why this could not be asserted before.

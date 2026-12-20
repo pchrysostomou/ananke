@@ -785,6 +785,58 @@ mod tests {
         }
     }
 
+    /// A snapshot feeds the learner before the change and a retained voter after the
+    /// change. Each must state the configuration its core will use for quorum checks.
+    #[test]
+    fn a_live_install_restates_the_membership_used_by_the_restored_replica() {
+        let seed = 96;
+        let mut cluster = ready_cluster(seed, RangeVariants::correct());
+        let initial = compact_first_range(&mut cluster, seed);
+        let leader = leader_of_range(&cluster.sim, FIRST_RANGE);
+        let lagging = if leader == 1 { 2 } else { 1 };
+        let node = cluster.nodes[lagging as usize - 1].0;
+        cluster.isolate(node);
+        let before = cluster.sim.trace_len();
+        let change = start_move(&mut cluster, initial, SOURCE, DESTINATION);
+        cluster.sim.run_for(Duration::from_secs(3));
+        assert_eq!(
+            *change.lock().unwrap(),
+            Some(MoveResult::Finished(RebalancePhase::Done))
+        );
+        cluster.write_first_range(&Bytes::from_static(b"k0"), 12);
+        cluster.sim.heal();
+        cluster.sim.run_for(Duration::from_secs(2));
+
+        let records = cluster.sim.trace_from(before);
+        for (server, voters) in [(DESTINATION, [1, 2, 3]), (lagging, [1, 2, 4])] {
+            let switch = records.iter().position(|r| matches!(r.event,
+                TraceEvent::RaftSnapshot { server: who, range: FIRST_RANGE, taken: false, .. }
+                    if who == server
+            )).expect("the replica installed a snapshot");
+            let TraceEvent::RaftSnapshot { last_index, .. } = records[switch].event else {
+                unreachable!()
+            };
+            let recovery = records[switch + 1..]
+                .iter()
+                .position(|r| {
+                    matches!(r.event,
+                        TraceEvent::RaftRecovered { server: who, range: FIRST_RANGE, applied, .. }
+                            if who == server && applied == last_index
+                    )
+                })
+                .expect("the replica recovered at the installed floor")
+                + switch
+                + 1;
+            assert!(
+                matches!(&records[recovery - 1].event,
+                    TraceEvent::RaftConfig { server: who, range: FIRST_RANGE, index, old, joint: false, new, .. }
+                        if *who == server && *index >= last_index && old == &voters && new.is_empty()
+                ),
+                "server {server} recovered at {last_index} without stating voters {voters:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_abandoned_move_can_reuse_its_installed_learner_at_the_same_generation() {
         retry_after_install(false);
