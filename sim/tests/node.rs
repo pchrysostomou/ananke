@@ -9580,3 +9580,126 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         latencies.last().unwrap()
     );
 }
+
+/// The leader received a success from node 4 that covered the very index check
+/// 3 rejected. At that commit node 4 had neither created X nor appended to it.
+fn placeholder_witness(run: &ananke_sim::r#move::HeldMove, error: &str) -> bool {
+    use ananke_raft::message::Message;
+    use ananke_sim::raft::{messages_of, server_addr};
+    use ananke_sim::ranges::FIRST_RANGE;
+    use std::collections::BTreeMap;
+
+    let leader = run.leader;
+    if !(error.ends_with("of voters [1, 2, 4]") || error.ends_with("joint with [1, 2, 4]")) {
+        return false;
+    }
+    let Some(index) = error
+        .strip_prefix(&format!(
+            "commit majority: leader {leader} committed index "
+        ))
+        .and_then(|rest| rest.split_once(" of group 2 (term "))
+        .and_then(|(index, _)| index.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let mut replies = BTreeMap::new();
+    let mut acknowledged_term = None;
+    for record in &run.records {
+        match &record.event {
+            TraceEvent::RangeCreated {
+                range: FIRST_RANGE, ..
+            } if record.node.is_some_and(|id| id.get() == 4) => return false,
+            TraceEvent::RaftAppend {
+                server: 4,
+                range: FIRST_RANGE,
+                ..
+            } => return false,
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+                ..
+            } if *from == server_addr(4) && *to == server_addr(leader) => {
+                for (range, message) in messages_of(payload) {
+                    if range == FIRST_RANGE
+                        && let Message::AppendEntriesResponse {
+                            success: true,
+                            refused: false,
+                            incarnation: 0,
+                            match_index,
+                            term,
+                            ..
+                        } = message
+                        && match_index >= index
+                    {
+                        replies.insert(*id, term);
+                    }
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(term) = replies.remove(id) {
+                    acknowledged_term = Some(term);
+                }
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range: FIRST_RANGE,
+                index: committed,
+                term,
+            } if *server == leader && *committed >= index => {
+                return acknowledged_term == Some(*term);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// SHARD.md §8 check 3, move (a). Compare the actual durable voter logs at
+/// commit with the majority of the configuration in force on that leader.
+#[test]
+fn a_placeholder_cannot_supply_the_missing_voters_log_for_a_commit() {
+    use ananke_sim::r#move::crash_stayer;
+    let seeds = seeds();
+    let outcomes = sweep(seeds, |seed| -> Result<_, String> {
+        let good = crash_stayer(seed, RangeVariants::correct());
+        good.hold_write()?
+            .ok_or_else(|| format!("seed {seed}: correct hold write stayed pending"))?;
+        ananke_raft::invariants::commit_majority(ananke_sim::traced(&good.records), 3)?;
+        let bad = crash_stayer(
+            seed,
+            RangeVariants::of(&[RangeVariant::PlaceholderAcknowledges]),
+        );
+        let wrote = bad.hold_write()?.is_some();
+        let err =
+            ananke_raft::invariants::commit_majority(ananke_sim::traced(&bad.records), 3).err();
+        if let Some(why) = &err
+            && !placeholder_witness(&bad, why)
+        {
+            return Err(format!(
+                "seed {seed}: no delivered placeholder match for {why}"
+            ));
+        }
+        Ok((err, wrote, bad.incoming_traffic()))
+    });
+    let mut caught = 0;
+    let mut written = 0;
+    let mut transport_seeds = Vec::new();
+    let mut first = None;
+    for (seed, outcome) in outcomes.into_iter().enumerate() {
+        let (error, wrote, (dropped, delivered)) = outcome.unwrap_or_else(|why| panic!("{why}"));
+        if let Some(error) = error {
+            caught += 1;
+            first.get_or_insert((seed, error));
+        }
+        written += usize::from(wrote);
+        if dropped > 0 && delivered > 0 {
+            transport_seeds.push(seed);
+        }
+    }
+    println!(
+        "move (a): placeholder acknowledgements on {seeds} seeds. Check 3 failed on {caught}, writes completed on {written}, both a dropped X snapshot and delivered X append on seeds {transport_seeds:?}. First catch {first:?}"
+    );
+    assert!(caught > 0, "no commit depended on an absent log");
+}

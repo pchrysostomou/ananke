@@ -1522,21 +1522,30 @@ impl<E: Environment> Host for ServerHost<E> {
             .contains(RangeVariant::UninitialisedReplicaVotes);
         match message {
             Message::AppendEntries {
-                term, prev_index, ..
-            } => outputs.push(Output::Send {
-                to: from,
-                message: Message::AppendEntriesResponse {
-                    term,
-                    success: false,
-                    prev_index,
-                    match_index: 0,
-                    hint: 1,
-                    echo: 0,
-                    local: 0,
-                    incarnation: 0,
-                    refused: true,
-                },
-            }),
+                term,
+                prev_index,
+                entries,
+                ..
+            } => {
+                let acknowledges = self
+                    .range_variants
+                    .contains(RangeVariant::PlaceholderAcknowledges);
+                let matched = entries.last().map_or(prev_index, |entry| entry.index);
+                outputs.push(Output::Send {
+                    to: from,
+                    message: Message::AppendEntriesResponse {
+                        term,
+                        success: acknowledges,
+                        prev_index,
+                        match_index: if acknowledges { matched } else { 0 },
+                        hint: u64::from(!acknowledges),
+                        echo: 0,
+                        local: 0,
+                        incarnation: 0,
+                        refused: !acknowledges,
+                    },
+                });
+            }
             Message::PreVote { term, .. } if grants => {
                 outputs.push(Output::Trace(TraceEvent::RaftVote {
                     server: self.id.0,
