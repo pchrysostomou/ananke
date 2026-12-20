@@ -1,0 +1,26 @@
+name: D-201 paired CI group comparison
+on:
+  push:
+    branches: ['astra/compare-ci-d201']
+permissions:
+  contents: read
+jobs:
+  old_1:
+    uses: ./.github/workflows/compare-d201-matrix.yml
+    with:
+      trial: old-1
+  new_1:
+    needs: old_1
+    uses: ./.github/workflows/compare-d201-matrix.yml
+    with:
+      trial: new-1
+  new_2:
+    needs: new_1
+    uses: ./.github/workflows/compare-d201-matrix.yml
+    with:
+      trial: new-2
+  old_2:
+    needs: new_2
+    uses: ./.github/workflows/compare-d201-matrix.yml
+    with:
+      trial: old-2
