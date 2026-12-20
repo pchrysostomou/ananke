@@ -295,6 +295,8 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::RemoveNode { .. } => "remove-node",
             Command::LookupNode { .. } => "lookup-node",
             Command::DescribeRange => "describe-range",
+            Command::ProbeReplica => "probe-replica",
+            Command::MoveReplica { .. } => "move-replica",
         };
         let mut fields = vec![
             ("type", Json::str("client.request")),
@@ -306,6 +308,17 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
                 fields.push(("node", int(*node)));
                 fields.push(("address", text(address)));
+            }
+            Command::MoveReplica {
+                generation,
+                from,
+                to,
+            } => {
+                fields.extend([
+                    ("generation", int(*generation)),
+                    ("from", int(*from)),
+                    ("to", int(*to)),
+                ]);
             }
             Command::LookupNode { node } => fields.push(("node", int(*node))),
             Command::Transfer { to } => fields.push(("to", int(*to))),

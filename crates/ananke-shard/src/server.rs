@@ -490,6 +490,20 @@ impl Replica {
         id
     }
 
+    fn register_change(
+        &mut self,
+        from: SocketAddr,
+        request: &Request,
+        voters: Vec<ServerId>,
+    ) -> Input {
+        self.in_flight = Some(InFlight::Change {
+            from,
+            client: request.client,
+            seq: request.seq,
+        });
+        Input::Change(voters)
+    }
+
     /// Takes back the work in flight because the step refused it.
     ///
     /// An operator reading the range descriptor gets the leader hint, as a proposal
@@ -824,6 +838,37 @@ impl<E: Environment> ServerHost<E> {
     #[must_use]
     pub fn gaps(&self) -> Gaps {
         *lock(&self.gaps)
+    }
+
+    /// Revalidate the operator's observation before handing the single change to Raft.
+    fn replacement_voters(
+        &self,
+        core: &Raft,
+        range: RangeId,
+        generation: u64,
+        from: ServerId,
+        to: ServerId,
+    ) -> Result<Vec<ServerId>, Reply> {
+        if core.role() != Role::Leader {
+            return Err(Reply::NotLeader {
+                leader: core.leader(),
+            });
+        }
+        let held = lock(&self.descriptors);
+        let descriptor = held.get(&range);
+        descriptor
+            .filter(|d| {
+                d.generation == generation
+                    && core.membership().new_voters.is_none()
+                    && core.membership().voters == d.voters
+            })
+            .and_then(|d| d.moved_voters(from, to))
+            .ok_or_else(|| Reply::RangeMismatch {
+                descriptors: descriptor
+                    .map(RangeDescriptor::encode)
+                    .into_iter()
+                    .collect(),
+            })
     }
 
     fn replica(&self, range: RangeId) -> Option<Arc<Mutex<Replica>>> {
@@ -1311,6 +1356,33 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
+    fn inspect_local(&self, local: &Self::Local, has_core: bool) -> bool {
+        let Local::Request {
+            range,
+            from,
+            request,
+        } = local
+        else {
+            return false;
+        };
+        if request.command != Command::ProbeReplica {
+            return false;
+        }
+        // A placeholder alone has no durable state. The descriptor and store maps
+        // also cover a replica whose creation has not yet reached the core table.
+        let descriptor = lock(&self.descriptors)
+            .get(range)
+            .map(RangeDescriptor::encode);
+        let reply = if descriptor.is_none() && (has_core || lock(&self.stores).contains_key(range))
+        {
+            Reply::NotLeader { leader: None }
+        } else {
+            Reply::Outcome(Outcome::Value(descriptor))
+        };
+        self.answer_later(*range, *from, request.client, request.seq, reply);
+        true
+    }
+
     fn local_insert(&self, local: &Self::Local) -> Option<(Box<Raft>, Option<RangeId>)> {
         match local {
             // The node's apply of the split made the right half, and its placeholder,
@@ -1577,12 +1649,26 @@ impl<E: Environment> Host for ServerHost<E> {
             // An operator's membership change (RAFT.md §1): answered at the step.
             Command::Change { voters } => {
                 let voters = voters.iter().copied().map(ServerId).collect();
-                state.in_flight = Some(InFlight::Change {
-                    from,
-                    client: request.client,
-                    seq: request.seq,
-                });
-                Some(Input::Change(voters))
+                Some(state.register_change(from, &request, voters))
+            }
+            Command::MoveReplica {
+                generation,
+                from: leaving,
+                to,
+            } => {
+                match self.replacement_voters(
+                    core,
+                    range,
+                    *generation,
+                    ServerId(*leaving),
+                    ServerId(*to),
+                ) {
+                    Ok(voters) => Some(state.register_change(from, &request, voters)),
+                    Err(reply) => {
+                        self.answer_later(range, from, request.client, request.seq, reply);
+                        None
+                    }
+                }
             }
             // A meta update is the meta range's alone (SHARD.md §1): asked of any
             // other range it is a mismatch, carrying the meta range's descriptor where

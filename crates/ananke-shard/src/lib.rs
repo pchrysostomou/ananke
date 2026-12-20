@@ -73,6 +73,7 @@ pub mod inbox;
 pub mod install;
 pub mod invariants;
 pub mod meta;
+pub mod movement;
 pub mod node;
 pub mod outbox;
 pub mod range;

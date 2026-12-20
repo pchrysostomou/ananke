@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, one-replica moves (D-163).** The operator sends a
+generation-checked replacement and reads the outcome from the range leader.
+A four-node test loses the first change in a leader crash and completes a
+second after the heal. Returning to the former voter waits for collection.
+
 **2026-12-19, Stage D, collection checks (D-162).** Check 14 requires a
 higher-generation descriptor excluding a collected node, or the preceding
 merge for a merged replica. Check 21 checks for a deleted replica returning
