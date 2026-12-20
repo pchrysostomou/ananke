@@ -467,6 +467,8 @@ impl std::fmt::Debug for Coverage {
         let (median_lag, per_range) = medians(&self.lags_by_range);
         let mut holds = self.holds.clone();
         holds.sort_unstable();
+        let mut installed_open = self.installed_open.clone();
+        installed_open.sort_unstable();
         f.debug_struct("Coverage")
             .field("seeds", &self.seeds)
             .field("uniform_seeds", &self.uniform_seeds)
@@ -559,7 +561,7 @@ impl std::fmt::Debug for Coverage {
             .field("installed_wait_max", &self.installed_waits.iter().max())
             .field("installed_restated", &self.installed_restated.len())
             .field("installed_refused", &self.installed_refused)
-            .field("installed_open", &self.installed_open)
+            .field("installed_open", &installed_open)
             .field("installed_seeds", &self.installed_seeds)
             .field("installed_late", &self.installed_late.len())
             .field("placeholders_made", &self.placeholders.made)
@@ -587,12 +589,6 @@ impl std::fmt::Debug for Coverage {
 }
 
 impl Coverage {
-    /// Keep a seed's own refusal order and print different seeds in input order.
-    fn in_seed_order(mut self) -> Self {
-        self.refused.sort_by_key(|&(seed, _, _)| seed);
-        self
-    }
-
     /// On a tie between seeds, keep the first seed in the serial sweep.
     fn record_read_peak(&mut self, seed: u64, peak: Option<(u64, u64, u64)>) {
         if let Some((server, range, outstanding)) = peak
@@ -732,8 +728,12 @@ impl Coverage {
         self.took_an_index_twice += usize::from(took_an_index_twice_on_the_node(report));
         self.retook_into_one_directory += usize::from(retook_into_one_directory(report));
         self.refusals += report.refused.len();
-        for (server, reason) in &report.refused {
-            self.refused.push((report.seed, *server, reason.clone()));
+        if !report.refused.is_empty() {
+            for (server, reason) in &report.refused {
+                self.refused.push((report.seed, *server, reason.clone()));
+            }
+            // Both diagnostics print this list. Keep the report's order within a seed.
+            self.refused.sort_by_key(|&(seed, _, _)| seed);
         }
         self.record_read_peak(report.seed, report.reads_outstanding_worst());
         self.highest_index = self.highest_index.max(report.highest_index());
@@ -1171,45 +1171,45 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
     let test = "the_node_names_the_same_tied_read_peak_with_one_worker_and_four";
     if std::env::var_os(worker_counts::REPLAY).is_some() {
         let coverage = std::sync::Mutex::new(Coverage::default());
-        let peaks = sweep(2, |seed| {
+        let reports = sweep(2, |seed| {
             let report = correct(seed);
-            let peak = report.reads_outstanding_worst();
-            assert_eq!(peak.unwrap().2, 2);
+            assert_eq!(report.reads_outstanding_worst().unwrap().2, 2);
             coverage.lock().unwrap().add(&report);
-            (seed, peak)
+            report
         });
-        let coverage = coverage.into_inner().unwrap().in_seed_order();
-        // Force seed 1 first as well: a broken tie-break must fail even when
-        // four workers happen to finish their simulations in seed order.
+        let coverage = coverage.into_inner().unwrap();
+        // Force seed 1 first. The correct histories have no refusals. Add enough
+        // distinct rows to detect reordering within a seed as well as across seeds.
+        let refusals: Vec<_> = (0..32)
+            .map(|row| (3 - row % 3, format!("fixture {row}")))
+            .collect();
         let mut reversed = Coverage::default();
-        for (seed, peak) in peaks.into_iter().rev() {
-            reversed.record_read_peak(seed, peak);
-            // The real correct histories have no refusals. Add two diagnostic
-            // rows per seed to check that their within-seed order survives.
-            for server in [3, 1] {
-                reversed.refused.push((seed, server, "fixture".into()));
-            }
+        for mut report in reports.into_iter().rev() {
+            assert!(report.refused.is_empty());
+            report.refused.clone_from(&refusals);
+            reversed.add(&report);
         }
-        let reversed = reversed.in_seed_order();
+        reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
+        assert!(format!("{reversed:?}").contains("installed_open: [1ms, 3ms]"));
         assert_eq!(coverage.reads_outstanding_worst, Some((0, 3, 14, 2)));
         assert_eq!(
             reversed.reads_outstanding_worst,
             coverage.reads_outstanding_worst
         );
-        assert_eq!(
-            reversed
-                .refused
-                .iter()
-                .map(|(seed, server, _)| (*seed, *server))
-                .collect::<Vec<_>>(),
-            [(0, 3), (0, 1), (1, 3), (1, 1)]
-        );
+        let expected: Vec<_> = (0..2)
+            .flat_map(|seed| {
+                refusals
+                    .iter()
+                    .map(move |(server, reason)| (seed, *server, reason.clone()))
+            })
+            .collect();
+        assert_eq!(reversed.refused, expected);
         eprintln!(
             "node: tied read peak {:?}",
             coverage.reads_outstanding_worst
         );
     } else {
-        let record = |workers| worker_counts::record(test, workers, "node: tied read peak ");
+        let record = |workers| worker_counts::records(test, workers, "node: tied read peak ");
         assert_eq!(record("1"), record("4"));
     }
 }
@@ -1229,7 +1229,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         }
         outcome
     });
-    let coverage = coverage.into_inner().expect("the coverage").in_seed_order();
+    let coverage = coverage.into_inner().expect("the coverage");
     let (median_lag, per_range_median) = medians(&coverage.lags_by_range);
     let worst_range_lag = per_range_median.values().copied().max();
     let mut holds = coverage.holds.clone();
