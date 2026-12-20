@@ -1085,10 +1085,13 @@ pub enum TraceEvent {
         range: u64,
         /// The learner.
         learner: u64,
-        /// The learner's match index when the round started.
+        /// Where the round started from: 0 for the first round, and for a later one
+        /// the match index of the answer that ended the round before it (D-196).
         from_index: u64,
-        /// The index the round ran to: the leader's last index when it started,
-        /// which the acknowledgement that ends the round covers.
+        /// The index the round ran to, which the answer that ends the round
+        /// acknowledges: for the first round, the no-op the leader appended when it
+        /// accepted the change; for a later one, the leader's last index when the
+        /// round started (D-196).
         to_index: u64,
         /// How many of the leader's ticks the round took.
         ticks: u64,
