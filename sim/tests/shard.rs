@@ -2340,6 +2340,96 @@ fn node_of(record: &TraceRecord) -> Option<u64> {
     record.node.map(|node| u64::from(node.get()))
 }
 
+/// On seed 1 the recovered leader sends its durable split descriptor to meta before
+/// any replica traces the split. Check 16 waits for the follower's apply (D-192).
+#[test]
+fn a_recovered_descriptor_reaches_meta_before_the_first_split_trace() {
+    let (split, records) = ananke_sim::split::restart_before_first_split_trace(1);
+    let find = |from: usize, event: &str, predicate: &dyn Fn(&TraceRecord) -> bool| {
+        records[from..]
+            .iter()
+            .position(predicate)
+            .map(|offset| from + offset)
+            .unwrap_or_else(|| panic!("seed 1 did not reach {event}"))
+    };
+    let parent_descriptor = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::RangeDescriptor { range: 2, generation: 2, applied, .. }
+            if applied == split)
+    };
+    let committed = find(0, "node 3's commit", &|record| {
+        matches!(record.event, TraceEvent::RaftCommit { server: 3, range: 2, index, .. }
+            if index == split)
+    });
+    let crashed = find(
+        0,
+        "node 3's crash",
+        &|record| matches!(record.event, TraceEvent::NodeCrashed { node } if node.get() == 3),
+    );
+    let statement = find(0, "node 3's parent descriptor", &|record| {
+        node_of(record) == Some(3) && parent_descriptor(record)
+    });
+    let inventory = find(statement, "node 3's range inventory", &|record| {
+        node_of(record) == Some(3)
+            && matches!(&record.event, TraceEvent::RangesRestated { ranges, .. } if ranges.contains(&2))
+    });
+    let first_split = find(
+        0,
+        "the first split trace",
+        &|record| matches!(record.event, TraceEvent::RangeSplit { range: 2, index, .. } if index == split),
+    );
+    let named = find(0, "meta's apply", &|record| {
+        matches!(&record.event, TraceEvent::MetaApplied { descriptors, .. }
+            if descriptors.iter().any(|d| d.range == 2 && d.generation == 2))
+    });
+    assert!(
+        committed < crashed
+            && crashed < statement
+            && statement < inventory
+            && inventory < named
+            && named < first_split,
+        "commit {committed}, crash {crashed}, statement {statement}, inventory {inventory}, meta {named}, first split {first_split}"
+    );
+    let follower = node_of(&records[first_split]).expect("the split is attributed to a node");
+    assert_ne!(follower, 3, "a follower traced the split");
+
+    let mut checker = invariants::folded(&records[..=named]);
+    checker.verdict().unwrap();
+    assert_eq!((checker.meta().waited(), checker.meta().waiting()), (1, 1));
+    let landed = find(first_split, "the follower's parent descriptor", &|record| {
+        node_of(record) == Some(follower) && parent_descriptor(record)
+    });
+    checker.extend(&records[named + 1..landed]);
+    assert_eq!(checker.meta().waiting(), 1);
+    checker.push(&records[landed]);
+    assert_eq!((checker.meta().agreed(), checker.meta().waiting()), (1, 0));
+    checker.extend(&records[landed + 1..]);
+    for fold in Fold::ALL {
+        checker.verdict_of(fold).unwrap();
+    }
+    checker.ended().unwrap();
+    assert_eq!((checker.meta().agreed(), checker.meta().waiting()), (1, 0));
+
+    // With node 3's restart statements removed, meta names a generation with no
+    // prior evidence. Check 16 must fail on that very record, as the old rule did.
+    let mut without = invariants::Checker::new(true);
+    for (i, record) in records[..named].iter().enumerate() {
+        if (crashed + 1..inventory).contains(&i)
+            && node_of(record) == Some(3)
+            && matches!(record.event, TraceEvent::RangeDescriptor { .. })
+        {
+            continue;
+        }
+        without.push(record);
+    }
+    without.verdict_of(Fold::MetaNeverGoesBack).unwrap();
+    without.push(&records[named]);
+    let why = without.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
+    assert!(
+        why.contains("names range 2 at generation 2") && why.contains("had not traced before it"),
+        "{why}"
+    );
+}
+
 /// The window seed 3291 showed, the sweep's first failure of check 20 on the correct system, at
 /// the nightly's ten thousand, and seed 88 the payload oracle (D-113 §5): a node commits
 /// a split, crashes with the apply's batch durable and neither `RangeSplit` nor `RangeCreated`

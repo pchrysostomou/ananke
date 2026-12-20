@@ -915,6 +915,7 @@
 # D-173 measures the learner split-replay pair on 1,000 seeds at 92.72 user
 # and 2.62 system seconds, on nightly shard 14 and CI shard 3.
 # The refill retry changes two pinned schedules. Both rows retain their nightly and CI shards.
+# D-192: seed 1 of the split-restart fixture took 0.1 CPU s in release, on nightly shard 15 and CI shard 5.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
@@ -1150,7 +1151,7 @@
 14	engine	0.3	same_seed_gives_byte_identical_trace	1
 14	shard	0.3	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
 14	shard	0.2	a_replica_restated_before_any_node_traced_its_split_may_grant	5
-# shard 15: 930.8 cpu s
+# shard 15: 930.9 cpu s
 15	shard	257.7	every_seed_passes_on_the_correct_sharded_sweep	1
 15	node	243.4	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
 15	engine	148.9	the_range_delete_crash_test_passes_every_seed	3
@@ -1168,6 +1169,7 @@
 15	shard	0.3	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
 15	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
 15	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
+15	shard	0.1	a_recovered_descriptor_reaches_meta_before_the_first_split_trace	5
 # shard 16: 930.8 cpu s
 16	raft	257.2	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 16	raft	253.8	a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused	5
