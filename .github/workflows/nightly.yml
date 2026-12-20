@@ -107,17 +107,23 @@ jobs:
           ANANKE_RELEASED_SEEDS: 100
         run: |
           unset ANANKE_DEEP_SEEDS
-          settings="ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=$ANANKE_RELEASED_SEEDS ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS='$RUSTFLAGS'"
+          # The settings line gives RUSTFLAGS only as the tier's own `-D warnings`, and any
+          # other value as `<unexpected>`, never the value: the artifact is public (D-154).
+          rustflags="<unexpected>"
+          if [ "${RUSTFLAGS-}" = "-D warnings" ]; then rustflags="'-D warnings'"; fi
+          settings="ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=$ANANKE_RELEASED_SEEDS ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS=$rustflags"
           echo "premerge tier, shard $SHARD: $settings"
           streams="$RUNNER_TEMP/streams-premerge"
           pipes="$RUNNER_TEMP/pipes-premerge"
           mkdir -p "$streams" "$pipes"
-          # settings.txt ends with scripts/premerge-env.sh's record of the environment
-          # scripts/nightly.sh starts in, the record the local run writes too (D-154): the
-          # values of the listed RUST*, CARGO* and ANANKE* settings, and the names alone of
-          # the others, since the artifact is public and AGENTS.md §3 keeps environment
-          # dumps and tokens off GitHub.
-          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; scripts/premerge-env.sh; } > "$streams/settings.txt"
+          # settings.txt holds the shard, the commit and tree, and the settings line.
+          # env.txt is scripts/premerge-env.sh's record of the environment cargo runs in,
+          # which scripts/nightly.sh takes itself, after its own export, into the file
+          # PREMERGE_ENV_RECORD names, as scripts/premerge.sh takes the local run's (D-154).
+          # It gives values only from a fixed vocabulary, and names alone for the rest,
+          # since the artifact is public and AGENTS.md §3 keeps environment dumps and
+          # tokens off GitHub. A record that cannot be taken or written fails nightly.sh.
+          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; } > "$streams/settings.txt"
           # Each stream reaches its file and the log through a copy of its own, and the
           # step waits for both copies to finish before it records the exit status.
           mkfifo "$pipes/stdout" "$pipes/stderr"
@@ -126,7 +132,7 @@ jobs:
           tee "$streams/stderr.txt" < "$pipes/stderr" >&2 &
           stderr_copy=$!
           status=0
-          scripts/nightly.sh "$SHARD" > "$pipes/stdout" 2> "$pipes/stderr" || status=$?
+          PREMERGE_ENV_RECORD="$streams/env.txt" scripts/nightly.sh "$SHARD" > "$pipes/stdout" 2> "$pipes/stderr" || status=$?
           wait "$stdout_copy"
           wait "$stderr_copy"
           echo "$status" > "$streams/status.txt"
@@ -150,9 +156,10 @@ jobs:
           path: sim/out/*.jsonl
           if-no-files-found: ignore
       - name: Upload the premerge tier's streams
-        # stdout, stderr, the exit status, and the commit, tree, seed settings and
-        # environment record. A re-run of the job replaces its earlier attempt's upload
-        # rather than failing on the name.
+        # stdout.txt, stderr.txt, status.txt with the exit status, settings.txt with the
+        # shard, commit, tree and seed settings, and env.txt with the environment record.
+        # A re-run of the job replaces its earlier attempt's upload rather than failing on
+        # the name.
         if: always() && ((inputs.tier || 'nightly') == 'premerge' || (inputs.tier || 'nightly') == 'both')
         uses: actions/upload-artifact@v4
         with:

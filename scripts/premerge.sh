@@ -23,6 +23,13 @@ export ANANKE_SEEDS="${ANANKE_SEEDS:-1000}"
 # the nightly workflow's premerge tier (D-154): the gate, CI and the nightly tier leave
 # it unset and run those sweeps at their own count.
 export ANANKE_RELEASED_SEEDS="${ANANKE_RELEASED_SEEDS:-100}"
+# With PREMERGE_ENV_RECORD set, scripts/premerge-env.sh records the environment cargo runs
+# in to the file it names, here, after the exports above and before cargo, and a record
+# that cannot be taken or written fails the run (D-154, the proof's step 2). Unset,
+# nothing is recorded.
+if [ -n "${PREMERGE_ENV_RECORD+set}" ]; then
+    scripts/premerge-env.sh > "$PREMERGE_ENV_RECORD"
+fi
 
 # The load, the power source and any thermal pressure, in one line, on macOS or on
 # Linux. Whatever a machine does not report reads `unknown`, never nothing.
