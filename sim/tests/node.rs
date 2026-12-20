@@ -9375,6 +9375,60 @@ fn a_node_changes_two_of_its_ranges_at_once() {
     );
 }
 
+fn removal_at_durable_switch(records: &[TraceRecord]) -> Result<(), String> {
+    let (at, removal) = records
+        .iter()
+        .enumerate()
+        .find(|(_, r)| {
+            r.node.is_some_and(|node| node.get() == 3)
+                && matches!(
+                    r.event,
+                    TraceEvent::RangeRemoved {
+                        range: 2,
+                        cause: ananke_env::RangeRemovedCause::Collected,
+                        ..
+                    }
+                )
+        })
+        .ok_or("node 3 never collected range 2")?;
+    let raft_span = ananke_raft::store::KeyPrefix::group(2).span();
+    let mut previous = records[..at]
+        .iter()
+        .rev()
+        .filter(|r| r.node == removal.node);
+    let user_span = previous
+        .clone()
+        .find_map(|r| match &r.event {
+            TraceEvent::RangeDescriptor {
+                range: 2,
+                start,
+                end,
+                ..
+            } => Some((start.clone(), end.clone())),
+            _ => None,
+        })
+        .ok_or("the collected replica has no descriptor")?;
+    let (manifest, switched) = previous
+        .find_map(|r| match r.event {
+            TraceEvent::CurrentSwitched { manifest } => Some((manifest, r.at)),
+            _ => None,
+        })
+        .ok_or("the collected replica has no manifest switch")?;
+    let expected_spans = [(raft_span.start, raft_span.end), user_span];
+    let deletion = previous.any(|r| {
+        matches!(&r.event,
+        TraceEvent::SpanInstalled { manifest: planned, spans, added, repair: None, .. }
+        if *planned == manifest && added.is_empty() && *spans == expected_spans)
+    });
+    if !deletion || switched != removal.at {
+        return Err(format!(
+            "node 3 switched manifest {manifest} at {switched:?}, deletion of range 2 matched: {deletion}, removal traced at {:?}",
+            removal.at
+        ));
+    }
+    Ok(())
+}
+
 /// Stage D shape (c): both runs hit the crash at the outgoing replica's own
 /// removal. The sync decides whether check 21 can see the retired store again.
 #[test]
@@ -9386,6 +9440,7 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
         let good = crash_collecting(seed, RangeVariants::correct());
         good.shape()?;
         good.durability()?;
+        removal_at_durable_switch(&good.records).map_err(|why| format!("seed {seed}: {why}"))?;
         if seed < compared {
             let findings = compare_range_folds(seed, "correct collection", &good.records)?;
             for fold in [
