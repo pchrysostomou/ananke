@@ -69,6 +69,47 @@ fn seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range() {
     report.checked.right_half_held().unwrap();
 }
 
+/// A range bootstrapped on nodes 1 to 3 reaches node 4 by a move. Its
+/// store refusal leaves no replica on 4, while node 2 is quarantined.
+#[test]
+fn seed_14_the_moved_replica_is_down_after_the_joiner_loses_its_store() {
+    let report = shard::run(14);
+    let mut trace = report.records().iter();
+    assert!(trace.any(|r| r.node == node_id(4)
+        && matches!(
+            r.event,
+            TraceEvent::RangeCreated {
+                range: 2,
+                cause: RangeCause::Snapshot,
+                ..
+            }
+        )));
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RebalanceMove {
+            range: 2,
+            from: 3,
+            to: 4,
+            phase: ananke_env::RebalancePhase::Done
+        }
+    )));
+    assert!(trace.any(|r| matches!(r.event, TraceEvent::RaftRefused { server: 4, .. })));
+    let restarted = trace
+        .find(|r| r.node == node_id(4) && matches!(r.event, TraceEvent::RangesRestated { .. }))
+        .expect("the joiner restated its inventory after losing its store");
+    assert!(
+        matches!(&restarted.event, TraceEvent::RangesRestated { ranges, .. } if ranges.is_empty())
+    );
+    assert!(
+        !trace.any(|r| r.node == node_id(4)
+            && matches!(r.event, TraceEvent::RangeCreated { range: 2, .. }))
+    );
+    assert_eq!(report.spans().latest()[&2].voters, [1, 2, 4]);
+    assert_eq!(report.checked.impaired_voters()[&2], BTreeSet::from([2, 4]));
+    assert!(!report.checked.ranges_with_a_majority_up().contains(&2));
+    report.check().unwrap();
+}
+
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
     /// Driver splits explicitly refused during an accepted move's learner round.

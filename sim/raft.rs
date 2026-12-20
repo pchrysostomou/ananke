@@ -3771,6 +3771,9 @@ impl Report {
     /// (D-109). Configuration's ranges are read as they were, from the events
     /// the node traces of them: `RefuseOneRangeOnly` is the node naming too few, which
     /// this must not paper over.
+    ///
+    /// A range bootstrapped on one node can be a dynamic replica on another.
+    /// Collection also ends its original bootstrap placement on the collecting node.
     // PROPOSED(D-071): the checks about time are asked per range.
     // PROPOSED(D-077): a refusal marks down the ranges its node held, which its
     // per-replica refusal events name, and not every range in the run.
@@ -3792,7 +3795,7 @@ impl Report {
         let ranges = self.ranges();
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut configured: BTreeSet<u64> = BTreeSet::new();
+        let mut configured: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut on_a_reseed: BTreeSet<u64> = BTreeSet::new();
         let mut voters: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
@@ -3823,7 +3826,7 @@ impl Report {
                         .collect();
                     for range in lost {
                         held.remove(&(range, *server));
-                        if !configured.contains(&range) {
+                        if !configured.contains(&(range, *server)) {
                             down.insert((range, *server));
                         }
                     }
@@ -3836,13 +3839,29 @@ impl Report {
                     voters: named,
                     ..
                 } => {
-                    if *cause == ananke_env::RangeCause::Bootstrap {
-                        configured.insert(*range);
-                    }
                     if let Some(node) = record.node {
-                        held.insert((*range, u64::from(node.get())));
+                        let replica = (*range, u64::from(node.get()));
+                        held.insert(replica);
+                        if *cause == ananke_env::RangeCause::Bootstrap {
+                            configured.insert(replica);
+                        }
                     }
                     state(*range, *generation, named);
+                }
+                TraceEvent::RangeRemoved {
+                    range,
+                    cause: ananke_env::RangeRemovedCause::Collected,
+                    ..
+                } => {
+                    if let Some(node) = record.node {
+                        let replica = (*range, u64::from(node.get()));
+                        // Collection retires the incarnation. A later placement
+                        // on this node is dynamic, including on a bootstrap node.
+                        configured.remove(&replica);
+                        held.remove(&replica);
+                        down.remove(&replica);
+                        quarantined.remove(&replica);
+                    }
                 }
                 TraceEvent::RangeDescriptor {
                     range,
@@ -3857,12 +3876,13 @@ impl Report {
         // never named: it grants no vote from a placeholder, and the install that ends the
         // placeholder quarantines it (D-109), so it helps elect nobody either way.
         for (range, (_, named)) in &voters {
-            if configured.contains(range) {
-                continue;
-            }
             for server in named {
-                if on_a_reseed.contains(server) && !held.contains(&(*range, *server)) {
-                    down.insert((*range, *server));
+                let replica = (*range, *server);
+                if !configured.contains(&replica)
+                    && on_a_reseed.contains(server)
+                    && !held.contains(&replica)
+                {
+                    down.insert(replica);
                 }
             }
         }
@@ -13732,9 +13752,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_moved_ranges_majority_uses_its_latest_voters() {
-        let placement = |generation, voters: &[u64]| TraceEvent::RangeDescriptor {
+    fn placement(generation: u64, voters: &[u64]) -> TraceEvent {
+        TraceEvent::RangeDescriptor {
             range: SINGLE_GROUP,
             index: generation,
             applied: generation,
@@ -13743,7 +13762,11 @@ mod tests {
             generation,
             voters: voters.to_vec(),
             state: RangeState::Live,
-        };
+        }
+    }
+
+    #[test]
+    fn a_moved_ranges_majority_uses_its_latest_voters() {
         let mut records = vec![
             record(ms(0), ms(0), Some(2), term_of(2, SINGLE_GROUP, 1, "leader")),
             record(ms(0), ms(0), Some(1), replica_refused(1, SINGLE_GROUP)),
@@ -13773,6 +13796,44 @@ mod tests {
             replica_refused(4, SINGLE_GROUP),
         ));
         check(&records, &[3, 4], false);
+    }
+
+    #[test]
+    fn collection_ends_a_replicas_bootstrap_placement_on_that_node() {
+        use ananke_env::RangeCause::{Bootstrap, Snapshot};
+
+        let mut records: Vec<_> = (1..=3)
+            .map(|node| created_on(node, 0, SINGLE_GROUP, Bootstrap))
+            .collect();
+        let hurt = |records: &[TraceRecord]| {
+            report(records.to_vec(), Vec::new())
+                .impaired_voters()
+                .remove(&SINGLE_GROUP)
+                .unwrap()
+        };
+        records.extend([
+            created_on(4, 1, SINGLE_GROUP, Snapshot),
+            record(ms(2), ms(2), Some(2), placement(3, &[2, 3, 4])),
+            record(ms(3), ms(3), Some(1), range_removed(SINGLE_GROUP)),
+            created_on(1, 4, SINGLE_GROUP, Snapshot),
+            record(ms(5), ms(5), Some(2), placement(4, &[1, 2, 3])),
+        ]);
+        assert!(hurt(&records).is_empty());
+        // Node 1 now holds a dynamic placement. Its whole-store loss
+        // takes down that replica even without a per-replica refusal.
+        records.push(record(ms(6), ms(6), Some(1), refused(1)));
+        assert_eq!(hurt(&records), BTreeSet::from([1]));
+        // Node 2 still has its original placement. A missing per-replica
+        // event must remain visible to the D-077 refusal control.
+        records.push(record(ms(7), ms(7), Some(2), refused(2)));
+        assert_eq!(hurt(&records), BTreeSet::from([1]));
+        records.push(record(
+            ms(7),
+            ms(7),
+            Some(2),
+            replica_refused(2, SINGLE_GROUP),
+        ));
+        assert_eq!(hurt(&records), BTreeSet::from([1, 2]));
     }
 
     /// SHARD.md §8: every replica on a refused node counts as refused in the per-range
