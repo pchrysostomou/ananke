@@ -21,7 +21,9 @@ impl std::fmt::Display for ServerId {
 /// What an entry carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
-    /// A leader's first entry of its term: nothing to apply, something to commit.
+    /// A leader's first entry of its term, or the entry a leader appends as it
+    /// accepts a membership change with learners, their first catch-up round's
+    /// target (D-196): nothing to apply, something to commit.
     Noop,
     /// A state machine command, opaque to the protocol.
     Command(Bytes),
