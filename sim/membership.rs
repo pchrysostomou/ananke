@@ -1331,12 +1331,9 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
-            return fail(violation);
-        }
-        if let Err(violation) =
-            invariants::commit_majority(crate::traced(&self.records), INITIAL_VOTERS as usize)
-        {
+        let mut checker = membership_checker();
+        checker.extend(crate::traced(&self.records));
+        if let Err(violation) = checker.verdict() {
             return fail(violation);
         }
         // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18 on the node cluster (Q40).
@@ -1605,12 +1602,19 @@ struct Leadership {
     waited: Duration,
 }
 
+fn membership_checker() -> invariants::Checker {
+    invariants::Checker::for_membership(
+        INITIAL_VOTERS as usize,
+        RaftConfig::default().election_ticks.0,
+    )
+}
+
 impl Default for Watch {
     fn default() -> Self {
         Self {
             slices: 0,
             stopped: None,
-            checker: invariants::Checker::new(INITIAL_VOTERS as usize),
+            checker: membership_checker(),
             checked: 0,
         }
     }

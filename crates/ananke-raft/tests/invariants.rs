@@ -636,3 +636,148 @@ fn a_nodes_refusal_ends_every_groups_memory_on_it() {
     ])
     .unwrap();
 }
+
+// SHARD.md §8, check 13: catch-up before promotion.
+
+fn joint(server: u64, range: u64, new: &[u64]) -> TraceEvent {
+    TraceEvent::RaftConfig {
+        server,
+        range,
+        index: 8,
+        old: vec![1, 2, 3],
+        new: new.to_vec(),
+        joint: true,
+        learners: vec![],
+    }
+}
+
+fn learner_round(range: u64, learner: u64, ticks: u64, caught_up: bool) -> TraceEvent {
+    TraceEvent::RaftLearnerRound {
+        range,
+        learner,
+        from_index: 0,
+        to_index: 7,
+        ticks,
+        caught_up,
+    }
+}
+
+fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
+    let mut checker = invariants::Checker::for_membership(SERVERS, 10);
+    checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    checker.verdict()
+}
+
+#[test]
+fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
+    let initial = [(1, leader(1, A, 3)), (4, append(4, A, 7, 3, 5))];
+    let good = (1, learner_round(A, 4, 9, true));
+    let change = (1, joint(1, A, &[1, 2, 4]));
+    for bad in [
+        (1, learner_round(A, 4, 10, true)),
+        (1, learner_round(A, 4, 9, false)),
+        (1, learner_round(B, 4, 9, true)),
+        (2, learner_round(A, 4, 9, true)),
+        (1, learner_round(A, 5, 9, true)),
+    ] {
+        let all = [initial.as_slice(), &[bad, change.clone()]].concat();
+        assert!(
+            incoming_verdict(&all)
+                .unwrap_err()
+                .starts_with("incoming voters:")
+        );
+    }
+    let all = [initial.as_slice(), &[good.clone(), change.clone()]].concat();
+    incoming_verdict(&all).unwrap();
+    let another = [all.as_slice(), std::slice::from_ref(&change)].concat();
+    incoming_verdict(&another).unwrap();
+    let plain = TraceEvent::RaftConfig {
+        server: 1,
+        range: A,
+        index: 9,
+        old: vec![1, 2, 4],
+        new: vec![],
+        joint: false,
+        learners: vec![],
+    };
+    let subsequent = [all.as_slice(), &[(1, plain), change.clone()]].concat();
+    assert!(
+        incoming_verdict(&subsequent)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let new_term = [
+        initial.as_slice(),
+        &[good.clone(), (1, leader(1, A, 4)), change.clone()],
+    ]
+    .concat();
+    assert!(
+        incoming_verdict(&new_term)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let extra = [initial.as_slice(), &[good, (1, joint(1, A, &[1, 2, 4, 5]))]].concat();
+    assert!(incoming_verdict(&extra).unwrap_err().contains("added 5"));
+}
+
+#[test]
+fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
+    let initial = [(1, leader(1, A, 3)), (1, learner_round(A, 4, 1, true))];
+    let change = (1, joint(1, A, &[1, 2, 4]));
+    for (node, range, index, passes) in [
+        (4, A, 7, true),
+        (4, A, 8, true),
+        (4, A, 6, false),
+        (5, A, 7, false),
+        (4, B, 7, false),
+    ] {
+        let floor = TraceEvent::RaftSnapshot {
+            server: node,
+            range,
+            last_index: index,
+            last_term: 3,
+            taken: false,
+        };
+        let all = [initial.as_slice(), &[(node, floor), change.clone()]].concat();
+        let result = incoming_verdict(&all);
+        if passes {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().starts_with("incoming voters:"));
+        }
+    }
+    let truncated = [
+        initial.as_slice(),
+        &[
+            (4, append(4, A, 7, 3, 5)),
+            (4, truncate(4, A, 7)),
+            change.clone(),
+        ],
+    ]
+    .concat();
+    assert!(
+        incoming_verdict(&truncated)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let restart = [
+        initial.as_slice(),
+        &[
+            (
+                1,
+                TraceEvent::NodeCrashed {
+                    node: ananke_env::NodeId::new(1),
+                },
+            ),
+            change,
+        ],
+    ]
+    .concat();
+    incoming_verdict(&restart).unwrap();
+    incoming_verdict(&[
+        (1, leader(1, A, 3)),
+        (2, joint(2, A, &[1, 2, 4])),
+        (1, joint(1, A, &[1, 2])),
+    ])
+    .unwrap();
+}

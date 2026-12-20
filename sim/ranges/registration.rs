@@ -482,4 +482,10 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
         })
         .expect("one joint entry replaced the outgoing voter");
     assert!(caught_up < joint);
+    let mut checker = ananke_raft::invariants::Checker::for_membership(
+        NODES as usize,
+        config(1).raft.election_ticks.0,
+    );
+    checker.extend(crate::traced(&cluster.sim.trace()));
+    checker.verdict().unwrap();
 }

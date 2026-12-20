@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, incoming voters (D-164).** The membership sweep
+checks each incoming voter's completed catch-up round and replayed log at
+the joint entry. The four-node move scenario checks its snapshot-fed voter
+the same way.
+
 **2026-12-19, Stage D, one-replica moves (D-163).** The operator sends a
 generation-checked replacement and reads the outcome from the range leader.
 A four-node test loses the first change in a leader crash and completes a
