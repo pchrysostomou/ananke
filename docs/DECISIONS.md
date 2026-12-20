@@ -30817,4 +30817,49 @@ and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-_Next entry: D-195. Add one before implementing anything not covered above._
+## PROPOSED D-200 — What happens when a real environment task panics (#112)
+
+**Question.** Should an uncaught panic in a task spawned through `RealEnv` terminate
+the host process, including when a library user supplied the Tokio runtime?
+
+At `b65e193`, the simulator polls the future on the caller's thread. A detached
+task that slept for one millisecond of virtual time and panicked caused the scenario
+process to exit with status 101. In the corresponding real-environment probe, the
+default panic hook printed the panic. A guard confirmed that the task unwound, then
+a second task spawned on the same environment completed and the process exited 0.
+The issue is continued service after the failure. The default hook already reports it.
+
+`RealEnv::spawn` holds the Tokio join handle only for cancellation.
+`TaskHandle` promises that dropping it detaches the task. The storage engine detaches
+its flusher in `Engine::open`. A caller waiting for the result of a retained handle
+could therefore miss the failure of the flusher. The real server enters through
+`RealEnv::run`. The library also exposes `RealEnv::from_handle`, where the runtime
+and other tasks may belong to the embedding program.
+
+**Recommendation.** Stop the process when a panic escapes a spawned environment
+task. Apply this to both constructors and document the consequence for embedders.
+Report the environment task's static name and id at error severity before aborting,
+and make that identity visible with the default logging configuration. Retain the
+existing panic diagnostic. Perform the escalation at the failing task so it still
+works after detachment and during runtime shutdown. A future that returns normally,
+a dropped handle and ordinary task cancellation keep their existing behavior.
+
+The alternative is a supervised engine or node failure. It needs a supervisor that
+owns intake, can stop every sibling that serves from affected state, and propagates
+failure to both entry points. There is no such boundary on `Environment::spawn`
+today. The process boundary also covers the server's non-storage tasks. Its cost
+is that every component sharing the embedding process stops with it.
+
+**Acceptance if chosen.** Exercise first-poll and post-await panics in a child
+process through the public environment, including a detached task. Check for the
+specified termination and task identity. A swallowed panic must fail the test.
+In separate cases, normal return, explicit cancellation, dropping a handle and
+cancelling still-pending tasks at runtime shutdown must succeed. Pin the simulator
+with the same intentional panic and check that its original payload reaches the
+scenario caller. Keep the scope at `Environment::spawn`. The filesystem's blocking
+operations return I/O errors, and transport-internal Tokio workers have their own
+lifecycles.
+
+---
+
+_Next entry: D-201. Add one before implementing anything not covered above._
