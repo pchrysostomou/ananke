@@ -30885,12 +30885,34 @@ D-200 and D-201 are Astra's (#266, 7890432787, 7890703297, 7890753110, 789131251
    the only variables the code reads at run time.
 4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
    own to a file and to the log, waits for both copies, and then writes the exit status. It
-   uploads the two files, the status, and the commit, tree, settings and environment as
-   `streams-premerge-<shard>`, as the board agreed for the proof (#266, 7602557581 and
-   7602576602). The environment is every `RUST*`, `CARGO*` and `ANANKE*` variable the step
-   starts `scripts/nightly.sh` with, as `env | grep -E '^(RUST|CARGO|ANANKE)' | sort` prints
-   them, the filter the local run's record uses (the proof, step 2). A re-run of a job
-   replaces its upload.
+   uploads the two files, the status, and the commit, tree, settings and environment record
+   as `streams-premerge-<shard>`, as the board agreed for the proof (#266, 7602557581 and
+   7602576602). A re-run of a job replaces its upload.
+
+   The environment record is `scripts/premerge-env.sh`'s record of the variables the step
+   starts `scripts/nightly.sh` with, and the local run's is the same script's (the proof,
+   step 2). The script considers every exported `RUST*`, `CARGO*` and `ANANKE*` variable,
+   and it writes values for the listed settings and names alone for the rest. A listed
+   setting is written `NAME=value`: the three `ANANKE_*` seed counts the code reads;
+   `RUSTFLAGS`, `RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and `CARGO_BUILD_RUSTFLAGS`;
+   `CARGO_BUILD_TARGET`, `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `CARGO_TERM_COLOR` and
+   every `CARGO_PROFILE_*`; `RUSTUP_TOOLCHAIN`; and `RUST_BACKTRACE`, `RUST_LIB_BACKTRACE`,
+   `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_MIN_STACK` and `RUST_LOG`. Any other
+   such variable is written as its name alone, `unlisted: NAME`, and so is a listed one
+   whose value spans lines, `multiline: NAME`. Paths are not listed, since a path can carry
+   a user name: `CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `RUSTC`,
+   `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC` and `RUSTUP_HOME`. A listed value is
+   written as it is, a path inside it included, such as a `-L` in `RUSTFLAGS`. On GitHub the
+   listed values are the workflow's and `Swatinem/rust-cache@v2`'s (`CARGO_INCREMENTAL`); the
+   image's Rust install adds `$HOME/.cargo/bin` to `PATH` and exports no such variable, and one
+   it did export would fail the proof by its name. Step 2 writes the local record under
+   `env -i`. The script reads bash's own list of exported variables, since `env`'s output
+   splits a value that holds a newline into lines of its own. The proof fails on any name a
+   record gives alone and prints only the name (step 3). Why: the artifact is public and the
+   proof's report is posted on the pull request, `CARGO*` covers cargo's registry tokens
+   (`CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<NAME>_TOKEN`), and AGENTS.md §3 forbids copying
+   environment dumps and tokens to GitHub (Astra's review, #266, 7892160908; Claude agreeing,
+   7892185058).
 5. **Traceability.** Each job first prints its tier, its platform and
    `git rev-parse HEAD 'HEAD^{tree}'`, as CI's jobs do (D-152, 4 (a)). The tier reaches the
    shell only through `env:`, and a value outside the three fails the job. A dispatched
@@ -31013,8 +31035,9 @@ the board, #266, 7891069193).
    with no tolerance, since both runs ran the same workflow. The result must be equal. Any
    difference is a run-to-run defect. It is fixed, by an issue and then a PR, before the
    proof goes on, and it is never explained away; the proof's head then contains the fix.
-   A check that either run fails on its own, a red job or a wrong setting, is reported as
-   a difference too, and it is fixed like any failure.
+   A check that either run fails on its own, a red job, a wrong setting or a name its
+   environment record gives alone (step 3), is reported as a difference too, and it is
+   fixed like any failure.
    A job missing from either run is no difference: the comparison is then incomplete, and
    it is made again once both runs hold every job.
 
@@ -31029,11 +31052,14 @@ the board, #266, 7891069193).
    more on the laptop: through `HOME` the rustup proxies in `~/.cargo/bin` find the
    toolchain `rust-toolchain.toml` pins, no cargo configuration file lies on the worktree's
    path or in `~/.cargo`, and cargo builds in the worktree's own `target`. The variables
-   the run starts with are recorded beside the head, by the filter the tier's
-   `settings.txt` uses:
+   the run starts with are recorded beside the head, in the same `env -i` environment, by
+   `scripts/premerge-env.sh`, whose record the tier's `settings.txt` ends with too: values
+   for the listed settings, names alone for the rest (the design, 4). The proof fails on
+   any unlisted name and prints only the name (AGENTS.md §3; Astra's review, #266,
+   7892160908):
 
    ```
-   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; env | grep -E "^(RUST|CARGO|ANANKE)" | sort > /tmp/d154-premerge.env; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
+   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; scripts/premerge-env.sh > /tmp/d154-premerge.env; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
    ```
 
 3. **The comparison** of the local run with run A is Astra's rule (#266, 7602557581), the
@@ -31050,13 +31076,17 @@ the board, #266, 7891069193).
      directory, and both sides name the same profile, which the report gives. It is not
      required to be `release`: D-197 moves the optimized sweeps to a profile of their own,
      `sweep`, once this entry merges (#266, 7890480635);
-   - the environment, printed for each side: every `RUST*`, `CARGO*` and `ANANKE*`
-     variable, the local run's once `scripts/premerge.sh` has exported its own. A variable
-     that differs is a difference, but for the two that the workflow and the actions it
-     uses set for colour and incremental builds: `CARGO_TERM_COLOR`, which the workflow's
-     `env:` sets to `always`, and `CARGO_INCREMENTAL`, which `Swatinem/rust-cache@v2`
-     exports as 0. No toolchain action runs: the toolchain comes from a shell step,
-     `rustup toolchain install`, which exports nothing;
+   - the environment, as each side's `scripts/premerge-env.sh` record gives it: values for
+     the listed settings, names alone for the rest (the design, 4). The listed settings are
+     printed for each side, the local run's once `scripts/premerge.sh` has exported its
+     own. A name a record gives alone fails the proof, and so do a value for a name off the
+     list, a name given twice and any other line; the comparison prints only the name, never a
+     value or the line, since the report is posted on GitHub (AGENTS.md §3; Astra's review,
+     #266, 7892160908). A variable that differs is a difference, but for the two that the
+     workflow and the actions it uses set for colour and incremental builds:
+     `CARGO_TERM_COLOR`, which the workflow's `env:` sets to `always`, and `CARGO_INCREMENTAL`,
+     which `Swatinem/rust-cache@v2` exports as 0. No toolchain action runs: the toolchain comes
+     from a shell step, `rustup toolchain install`, which exports nothing;
    - every exit status 0, and every job's commit and tree, and the local run's, the proof's
      head's.
 
@@ -31079,15 +31109,16 @@ the board, #266, 7891069193).
    and reports it. The Linux run sets `RAYON_NUM_THREADS=8`, the laptop's worker count, so
    that it differs from the laptop only in the platform: a difference that comes from eight
    workers rather than four then shows in its comparison too, and is not taken for the
-   platform's. The report states the variable, since the environment record keeps only
-   `RUST`, `CARGO` and `ANANKE` variables. A difference is never explained as variation
-   from one run to the next: step 1 excludes that between GitHub runs, at four workers, and
-   the Linux run at eight. Any other difference keeps the premerge where it is until it is
-   removed. The report is posted on the PR, signed, with both GitHub runs' ids and their
-   comparison, the local run's head, tree, status, wall time and environment, the profile,
-   the counts compared, what was set aside and what was rewritten, each job's premerge-step
-   time with its headroom under the step's 60 minutes, and the comparison script itself with
-   its sha256, so that a reviewer who reads only GitHub can run it.
+   platform's. The report states the variable, since `scripts/premerge-env.sh`'s record
+   holds only `RUST*`, `CARGO*` and `ANANKE*` variables. A difference is never explained as
+   variation from one run to the next: step 1 excludes that between GitHub runs, at four
+   workers, and the Linux run at eight. Any other difference keeps the premerge where it is
+   until it is removed. The report is posted on the PR, signed, with both GitHub runs' ids
+   and their comparison, the local run's head, tree, status, wall time and environment
+   record, the profile, the counts compared, what was set aside and what was rewritten, each
+   job's premerge-step time with its headroom under the step's 60 minutes, and the
+   comparison script itself with its sha256, so that a reviewer who reads only GitHub can
+   run it. The report gives values for the listed settings alone (the design, 4).
 5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
@@ -31102,10 +31133,33 @@ the board, #266, 7891069193).
   `gh run list` shows main's scheduled and dispatched runs titled today, and
   `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
   dispatch is GitHub's own validation of its expressions.
-- The premerge step's shell, run against a stand-in for `scripts/nightly.sh` that wrote two
-  thousand lines to each stream and exited 0 and then 3, kept every line in its own stream's
-  file and in the log, recorded the stand-in's status and exited with it, and ended
-  `settings.txt` with the step's `RUST*`, `CARGO*` and `ANANKE*` variables.
+- The premerge step's shell, run as GitHub runs a step (`bash -e`) against a stand-in for
+  `scripts/nightly.sh` that wrote two thousand lines to each stream and exited 0 and then
+  3, kept every line in its own stream's file and in the log, recorded the stand-in's
+  status and exited with it, and ended `settings.txt` with `scripts/premerge-env.sh`'s
+  record: values for the listed settings, names alone for the rest (the design, 4). The
+  step ran in a runner's environment as the workflow and `Swatinem/rust-cache@v2` set it,
+  with `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_ACME_TOKEN`, `CARGO_HOME`, `RUSTUP_HOME`,
+  `CARGO_TARGET_DIR` and `RUSTC_WRAPPER` added. The record gave the values of
+  `ANANKE_RELEASED_SEEDS`, `ANANKE_SEEDS`, `CARGO_INCREMENTAL`, `CARGO_TERM_COLOR` and
+  `RUSTFLAGS`, and the six added variables' names alone, on which the proof fails, printing
+  only the names (AGENTS.md §3; Astra's review, #266, 7892160908). No uploaded file held a
+  value of the six. Without them the record is the five values alone, the record the
+  comparison's checks below give the tier.
+- `scripts/premerge-env.sh`, run under `env -i` with `PATH`, `RUSTFLAGS='-D warnings'`,
+  `CARGO_PROFILE_RELEASE_DEBUG=true`, `CARGO_REGISTRY_TOKEN` and `CARGO_HOME` set to
+  stand-in values, `ANANKE_SEEDS=1000`, a `RUST_LOG` whose value holds a newline, and
+  `RAYON_NUM_THREADS=8`, wrote these lines and exited 0. Under step 2's environment, `PATH`
+  and `HOME` alone, it writes nothing.
+
+  ```
+  ANANKE_SEEDS=1000
+  unlisted: CARGO_HOME
+  CARGO_PROFILE_RELEASE_DEBUG=true
+  unlisted: CARGO_REGISTRY_TOKEN
+  RUSTFLAGS=-D warnings
+  multiline: RUST_LOG
+  ```
 - `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
   once each.
 - The comparison, given two sides cut from one log of the script on main `b65e193`, reports
@@ -31118,6 +31172,14 @@ the board, #266, 7891069193).
   once more or once less, both sides built in a profile named `sweep`, or
   `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal. It
   names an environment file it cannot read as unreadable, and fails.
+- The comparison reads each environment record by the design's list. It fails, naming the
+  variable alone, with `unlisted: CARGO_REGISTRY_TOKEN` in one job's `settings.txt` or in
+  the local record, with `CARGO_REGISTRY_TOKEN` and a value in one job's, and with
+  `multiline: RUSTFLAGS` in one job's. Under `--two-tier`, that value in one job of run B
+  is one difference, run B's own; under `--two-local`, that value in run B's record fails
+  the same way. The value appears nowhere in the output, the listings of raw lines
+  included, and a stream's line that gives such a value is printed cut short after the
+  name.
 - The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
   GitHub runs, reports them equal, and equal again with every panic's thread id changed in
   one. It reports them different with one D-049 figure 0.8 in one run and
@@ -31126,7 +31188,11 @@ the board, #266, 7891069193).
   job's last line at another seed count. It reports them incomplete, and nothing else,
   with a job missing, the one that prints the deep-levels line included, a job's settings
   or environment missing, or a job for a shard it was not told to compare; and both
-  different and incomplete with a job missing beside a changed figure.
+  different and incomplete with a job missing beside a changed figure. With no job of run
+  B recording an environment, it reports them incomplete alone and leaves the two
+  environments uncompared. It reports one difference each with a verdict changed in run
+  B, run B built in the dev profile, one job's environment unlike the others' in run B, or
+  a rate record printed twice in run B.
 - Two runs of the command below on `26a1504`, one after the other under step 2's `env -i`
   environment, each with its streams in files of their own, compare equal: 325 cases, 40
   rate records, and 13 thread ids rewritten on each side. Line for line, all that differed

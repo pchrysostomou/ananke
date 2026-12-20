@@ -112,9 +112,12 @@ jobs:
           streams="$RUNNER_TEMP/streams-premerge"
           pipes="$RUNNER_TEMP/pipes-premerge"
           mkdir -p "$streams" "$pipes"
-          # settings.txt ends with the environment scripts/nightly.sh starts in, filtered as
-          # the local run's is (D-154): every RUST*, CARGO* and ANANKE* variable.
-          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; env | grep -E '^(RUST|CARGO|ANANKE)' | sort; } > "$streams/settings.txt"
+          # settings.txt ends with scripts/premerge-env.sh's record of the environment
+          # scripts/nightly.sh starts in, the record the local run writes too (D-154): the
+          # values of the listed RUST*, CARGO* and ANANKE* settings, and the names alone of
+          # the others, since the artifact is public and AGENTS.md §3 keeps environment
+          # dumps and tokens off GitHub.
+          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; scripts/premerge-env.sh; } > "$streams/settings.txt"
           # Each stream reaches its file and the log through a copy of its own, and the
           # step waits for both copies to finish before it records the exit status.
           mkfifo "$pipes/stdout" "$pipes/stderr"
@@ -148,8 +151,8 @@ jobs:
           if-no-files-found: ignore
       - name: Upload the premerge tier's streams
         # stdout, stderr, the exit status, and the commit, tree, seed settings and
-        # environment. A re-run of the job replaces its earlier attempt's upload rather
-        # than failing on the name.
+        # environment record. A re-run of the job replaces its earlier attempt's upload
+        # rather than failing on the name.
         if: always() && ((inputs.tier || 'nightly') == 'premerge' || (inputs.tier || 'nightly') == 'both')
         uses: actions/upload-artifact@v4
         with:
