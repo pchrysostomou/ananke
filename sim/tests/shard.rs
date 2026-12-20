@@ -49,6 +49,7 @@ struct Seen {
     driver: DriverStats,
     readds: usize,
     learner_replays: usize,
+    replay_costs: Vec<shard::LearnerSplitCost>,
     delayed_readd_answer: Option<invariants::DelayedAnswer>,
     refusals: BTreeMap<Loss, usize>,
     refused: usize,
@@ -308,6 +309,7 @@ fn seen_of(seed: u64) -> Seen {
         catchup_refusals: report.catchup_split_refusals().len(),
         readds: report.replica_readds().len(),
         learner_replays: replays.len(),
+        replay_costs: replays.iter().filter_map(|r| r.cost).collect(),
         delayed_readd_answer: folded.readd_window().first_delayed(),
         refusals: report.refusals_by_loss(),
         refused: report.refusals().len(),
@@ -420,6 +422,33 @@ fn seen_of(seed: u64) -> Seen {
     }
 }
 
+fn print_replay_costs(seen: &[Seen], replays: usize) {
+    let mut elapsed = Vec::new();
+    let mut tables = BTreeMap::<(usize, usize), usize>::new();
+    let mut possible = 0;
+    for cost in seen.iter().flat_map(|s| &s.replay_costs) {
+        elapsed.push(cost.apply);
+        *tables
+            .entry((cost.removed_tables, cost.rewritten_tables))
+            .or_default() += 1;
+        possible += usize::from(cost.possible_other_restart);
+    }
+    elapsed.sort_unstable();
+    let measured = elapsed.len();
+    let percentile = |p: usize| elapsed[..(measured * p).div_ceil(100)].last();
+    println!(
+        "shard: {measured}/{replays} learner split replays had a completed apply and matching \
+         span delete, apply time min {:?}, median {:?}, p95 {:?}, max {:?}, \
+         counts by (tables removed, tables rewritten) {tables:?}; \
+         {possible}/{measured} had an Unusable reply for another range on that node \
+         between the apply start and the end of the run",
+        elapsed.first(),
+        percentile(50),
+        percentile(95),
+        elapsed.last()
+    );
+}
+
 /// The correct system, under every check, at every tier. Seeds 3870 and 5303, the two the nightly
 /// failed on with a committed entry lost (#175), pass since a right half made on a quarantined
 /// parent takes the quarantine (D-130), and are pinned below on that mechanism.
@@ -457,6 +486,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let readds: usize = seen.iter().map(|s| s.readds).sum();
     let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
     println!("shard: {replays} incoming learners applied a split and deleted its right span");
+    print_replay_costs(&seen, replays);
     let delayed: Vec<_> = seen
         .iter()
         .filter_map(|s| Some((s.seed, s.delayed_readd_answer?)))
@@ -4640,11 +4670,24 @@ fn seed_14_an_incoming_learner_replays_the_parent_split_under_the_client_load() 
         let checker = invariants::folded_for_moves(report.records());
         if variants == creates {
             assert!(replay.created_right && !replay.deleted_right);
+            assert_eq!(replay.cost, None);
             let why = checker.verdict_of(Fold::NonVoterSplit).unwrap_err();
             assert!(why.contains("created right half 35 at split 2/180"));
             assert!(report.check().unwrap_err().contains(&why));
         } else {
             assert!(replay.deleted_right && !replay.created_right);
+            let cost = replay
+                .cost
+                .expect("the incoming learner finished its split apply");
+            let apply = report.records().iter().find(|r| {
+                r.node == node_id(replay.learner)
+                    && matches!(r.event, TraceEvent::RaftApply { range, index, effect: ananke_env::ApplyEffect::Took, .. }
+                        if (range, index) == (replay.parent, replay.index))
+            }).expect("the learner's completed entry");
+            assert_eq!(cost.apply, apply.at.duration_since(apply.decided));
+            assert!(!cost.apply.is_zero());
+            assert_eq!((cost.removed_tables, cost.rewritten_tables), (3, 3));
+            assert!(!cost.possible_other_restart);
             assert_eq!(checker.verdict_of(Fold::NonVoterSplit), Ok(()));
             assert_eq!(report.check(), Ok(()));
         }

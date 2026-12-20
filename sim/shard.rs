@@ -83,7 +83,7 @@ mod moves;
 mod replay;
 pub use catchup::CatchupRefusal;
 pub use moves::{CatchupCrash, MoveWindow, ReplicaReadd};
-pub use replay::LearnerSplitReplay;
+pub use replay::{LearnerSplitCost, LearnerSplitReplay};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
