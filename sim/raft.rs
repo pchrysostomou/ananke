@@ -4194,19 +4194,22 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
-        self.check_with(Self::liveness)
+        self.check_with(Self::liveness, ananke_shard::invariants::folded)
     }
 
     /// [`Report::check`] for a run whose ranges are made by splits, its write bound asked
-    /// per range the run ended with ([`Report::liveness_by_final_range`]); every other
-    /// check is the same, in the same order.
+    /// per range the run ended with ([`Report::liveness_by_final_range`]) and the
+    /// replication factor checked for the sharded workload (Q32).
     ///
     /// # Errors
     ///
     /// A message naming the seed and the violation.
     // D-113: the write bound per range the run ended with.
     pub fn check_by_final_range(&self) -> Result<(), String> {
-        self.check_with(Self::liveness_by_final_range)
+        self.check_with(
+            Self::liveness_by_final_range,
+            ananke_shard::invariants::folded_for_moves,
+        )
     }
 
     /// Check 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141):
@@ -4229,7 +4232,11 @@ impl Report {
     }
 
     /// The checks, with `liveness` as the reading of the write bound.
-    fn check_with(&self, liveness: fn(&Self) -> Result<(), String>) -> Result<(), String> {
+    fn check_with(
+        &self,
+        liveness: fn(&Self) -> Result<(), String>,
+        range_checks: fn(&[TraceRecord]) -> ananke_shard::invariants::Checker,
+    ) -> Result<(), String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         if let Some(why) = &self.stopped {
@@ -4247,7 +4254,7 @@ impl Report {
         // of a run that traces descriptors: the node's. One group traces none (Q40).
         // D-097
         if self.traces_descriptors()
-            && let Err(violation) = ananke_shard::invariants::all(&self.records)
+            && let Err(violation) = range_checks(&self.records).verdict()
         {
             return fail(violation);
         }
@@ -9862,9 +9869,9 @@ impl Default for Watch {
 
 impl Watch {
     /// A watch whose range layer's checks fold, as the node's traces need.
-    pub(crate) fn of_descriptors() -> Self {
+    pub(crate) fn for_sharded_moves() -> Self {
         Self {
-            shard: ananke_shard::invariants::Checker::new(true),
+            shard: ananke_shard::invariants::Checker::for_moves(),
             ..Self::default()
         }
     }

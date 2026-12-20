@@ -17,6 +17,7 @@ use bytes::Bytes;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
 use crate::system::ROOT_RANGE;
 
@@ -39,6 +40,7 @@ pub struct MoveAttempt {
     from: ServerId,
     to: ServerId,
     voters: Vec<ServerId>,
+    awaiting_add: bool,
     endpoints: BTreeSet<SocketAddr>,
     deadline: Instant,
     phase: RebalancePhase,
@@ -65,6 +67,7 @@ pub struct MoveDriver<E: Environment> {
     client: u64,
     seq: u64,
     timeout: Duration,
+    variants: RangeVariants,
 }
 
 impl<E: Environment> MoveDriver<E> {
@@ -94,7 +97,15 @@ impl<E: Environment> MoveDriver<E> {
             client,
             seq: 0,
             timeout,
+            variants: RangeVariants::correct(),
         })
+    }
+
+    /// Select the rebalancer's known-buggy behavior for a fault-model run.
+    #[must_use]
+    pub fn with_variants(mut self, variants: RangeVariants) -> Self {
+        self.variants = variants;
+        self
     }
 
     fn deadline(&self, duration: Duration) -> io::Result<Instant> {
@@ -252,17 +263,25 @@ impl<E: Environment> MoveDriver<E> {
             return Ok(MoveStart::Ineligible);
         }
         let deadline = self.deadline(bound)?;
-        self.send(
-            &BTreeSet::from([leader]),
-            range,
-            generation,
+        let awaiting_add = self.variants.contains(RangeVariant::RemoveBeforeCaughtUp);
+        let command = if awaiting_add {
+            Command::Change {
+                voters: initial
+                    .voters
+                    .iter()
+                    .filter(|id| **id != from)
+                    .map(|id| id.0)
+                    .collect(),
+            }
+        } else {
             Command::MoveReplica {
                 generation,
                 from: from.0,
                 to: to.0,
-            },
-        )
-        .await?;
+            }
+        };
+        self.send(&BTreeSet::from([leader]), range, generation, command)
+            .await?;
         endpoints.insert(target.address);
         let mut attempt = MoveAttempt {
             range,
@@ -270,6 +289,7 @@ impl<E: Environment> MoveDriver<E> {
             from,
             to,
             voters,
+            awaiting_add,
             endpoints,
             deadline,
             phase: RebalancePhase::Began,
@@ -286,12 +306,30 @@ impl<E: Environment> MoveDriver<E> {
     /// A socket error, malformed descriptor, or exhausted request sequence.
     pub async fn poll(&mut self, attempt: &mut MoveAttempt) -> io::Result<RebalancePhase> {
         if attempt.phase == RebalancePhase::Began
-            && let Some((_, observed)) = self
+            && let Some((leader, observed)) = self
                 .descriptor(&attempt.endpoints, attempt.range, attempt.generation)
                 .await?
         {
             if observed.generation > attempt.generation && observed.voters == attempt.voters {
                 attempt.record(&self.env, RebalancePhase::Done);
+            } else if attempt.awaiting_add
+                && attempt.generation.checked_add(1) == Some(observed.generation)
+                && observed
+                    .voters
+                    .iter()
+                    .eq(attempt.voters.iter().filter(|id| **id != attempt.to))
+            {
+                let add = Command::Change {
+                    voters: attempt.voters.iter().map(|id| id.0).collect(),
+                };
+                self.send(
+                    &BTreeSet::from([leader]),
+                    attempt.range,
+                    observed.generation,
+                    add,
+                )
+                .await?;
+                attempt.awaiting_add = false;
             } else if observed.generation >= attempt.generation
                 && self.env.clock().now() >= attempt.deadline
             {

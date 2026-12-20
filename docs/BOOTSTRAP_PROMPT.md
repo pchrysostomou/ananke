@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, replication factor (D-168).** The sharded sweep
+checks both sides of a leader's joint configuration. In move (a) the
+correct replacement kept writing with one stayer down. Removal before
+addition lost the write window and violated check 15 on all 1,000 seeds.
+
 **2026-12-19, Stage D, crash at collection (D-167).** The directed move
 crashes the outgoing voter within five milliseconds of collection. All 1,000
 correct restarts kept the deletion. The unsynced variant recovered the

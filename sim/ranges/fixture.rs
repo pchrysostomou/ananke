@@ -144,6 +144,7 @@ pub(crate) fn start_move(
     use ananke_shard::movement::{MoveDriver, MoveStart};
     cluster.seq += 1;
     let seq = cluster.seq;
+    let variants = cluster.nodes[0].1.range_variants;
     let env = cluster.sim.env(cluster.operator);
     let observed = Arc::new(Mutex::new(None));
     let finished = observed.clone();
@@ -159,7 +160,8 @@ pub(crate) fn start_move(
             Duration::from_millis(100),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_variants(variants);
         let mut attempt = match driver
             .begin(
                 &initial,

@@ -30754,6 +30754,34 @@ restarts while every synced deletion survived. The same
 records go through the whole-trace and incremental checks at eight prefixes
 on the first hundred seeds of a tier, including check 22's first-entry rule.
 
+## D-168 — Keep the replication factor during a move (SHARD.md §8 check 15)
+
+A sharded placement or move checks the configuration in force on each range's
+leader. Once the range has its three voters, a plain configuration and both
+sides of a joint configuration must retain at least three distinct voters.
+A follower may receive an entry that never takes effect on a leader. Keep its
+local configuration for a subsequent election. The raw Raft membership
+scenario can grow and shrink its own voter sets independently of placement.
+
+In move (a), compact X on nodes 1 to 3, register node 4 and ask the range
+leader to replace 3 with 4. At the leader's first plain configuration without
+3, limit all three incoming paths to node 4 to 1,024-byte frames and crash
+the other stayer. Submit a put to X on a separate client socket, then lift
+the limits and restart the stayer. The trace must show the stayer down for
+the entire hold and the three limits on the right links.
+
+Measured over twenty seeds with a one-second hold, the correct write took
+37.885 ms at the median and 47.429 ms at most from the crash. A 200 ms
+hold completed the same twenty writes. The removal-first operator instead
+asks for [1,2], then [1,2,4] after it reads the reduced configuration.
+Check 15 caught its joint entry on every seed and all twenty writes stayed
+pending through the hold. After the heal the addition completed. The
+removal-first variant had no seed with both a dropped X snapshot and an
+X append delivered to node 4 during the hold. At 1,000 seeds every correct
+write finished (median 12.662 ms, maximum 51.237 ms). Removal first tripped
+check 15 and stalled the write on all 1,000. The two other move variants
+are measured separately.
+
 ---
 
 _Next entry: D-180. Add one before implementing anything not covered above._
