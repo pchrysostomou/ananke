@@ -992,8 +992,8 @@ impl JoinerReseed {
     }
 }
 
-/// The user ranges `JOINER` is a voter of in the last `RaftConfig` each range's leaders
-/// traced.
+/// The user ranges whose last recorded `RaftConfig` names `JOINER` as a voter.
+/// The record can come from any replica, including one stating an install.
 fn joiner_voter_of(records: &[TraceRecord]) -> BTreeSet<u64> {
     let mut last: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for record in records {

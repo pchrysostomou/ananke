@@ -546,11 +546,12 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
     cluster.sim.heal();
     cluster.sim.run_for(Duration::from_secs(2));
 
-    let records = cluster.sim.trace_from(from);
+    let records = cluster.sim.trace();
     for (server, voters) in [(4, vec![1, 2, 3]), (retained, final_voters)] {
         let (switch, floor) = records
             .iter()
             .enumerate()
+            .skip(from)
             .find_map(|(i, r)| match r.event {
                 TraceEvent::RaftSnapshot {
                     server: who,
@@ -562,6 +563,34 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no live install on server {server}"));
+        if server == 4 {
+            assert!(
+                records[from..switch].iter().any(|r| {
+                    r.node.is_some_and(|node| u64::from(node.get()) == server)
+                        && matches!(r.event, TraceEvent::RangeCreated {
+                        range: FIRST_RANGE, cause: ananke_env::RangeCause::Snapshot, floor_index, ..
+                    } if floor_index == floor)
+                }),
+                "the joining server's install did not create its replica at {floor}"
+            );
+        } else {
+            let previous = records[..switch].iter().rev().find_map(|r| match &r.event {
+                TraceEvent::RaftConfig {
+                    server: who,
+                    range: FIRST_RANGE,
+                    old,
+                    joint,
+                    new,
+                    ..
+                } if *who == server => Some((old.as_slice(), *joint, new.as_slice())),
+                _ => None,
+            });
+            assert_eq!(
+                previous,
+                Some((&[1, 2, 3][..], false, &[][..])),
+                "the retained voter must still be using the original configuration before its install"
+            );
+        }
         let recovery = records[switch + 1..]
             .iter()
             .position(|r| {
@@ -581,4 +610,10 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
             "server {server} recovered at {floor} without stating voters {voters:?}"
         );
     }
+    let mut checker = ananke_raft::invariants::Checker::for_membership(
+        NODES as usize,
+        config(1).raft.election_ticks.0,
+    );
+    checker.extend(crate::traced(&records));
+    checker.verdict().unwrap();
 }

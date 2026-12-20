@@ -444,9 +444,9 @@ fn the_majority_after_install_follows_the_restored_configuration() {
             let verdict = invariants::commit_majority(trace, 5);
             if joint {
                 let why = verdict.expect_err("the shrink's second majority is missing");
-                assert!(
-                    why.contains("commit majority:") && why.contains("joint with [1, 2, 3]"),
-                    "{why}"
+                assert_eq!(
+                    why,
+                    "commit majority: leader 3 committed index 20 of group 3 (term 3) in term 3 with it durable on [3, 4, 5] of voters [1, 2, 3, 4, 5] joint with [1, 2, 3]"
                 );
             } else {
                 verdict.expect("three of the plain five have the entry");

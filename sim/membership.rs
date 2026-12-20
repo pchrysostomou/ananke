@@ -1308,8 +1308,9 @@ impl Report {
     ///
     /// # Errors
     ///
-    /// A completed install did not state its effective membership immediately
-    /// before recovery, or a switch was left unfinished at the end of the run.
+    /// A completed install failed to state its effective membership immediately
+    /// before recovery, or the trace ended before a live switch could be verified.
+    /// The latter also occurs when the observation ends with the switch in flight.
     pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
         let mut pending = BTreeMap::new();
         let mut completed = BTreeSet::new();
@@ -1361,7 +1362,7 @@ impl Report {
         }
         if self.stopped.is_none() && !pending.is_empty() {
             return Err(format!(
-                "seed {}: live installs without a recovery: {pending:?}",
+                "seed {}: trace ended after snapshot read-back and before recovery; cannot verify installed membership for {pending:?}",
                 self.seed
             ));
         }
@@ -1928,8 +1929,12 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
-                // A node synchronously restates its configuration immediately before recovery.
-                // This includes a joiner installing the initial voters during the grow.
+                // Count adoptions of log entries. Both an install and startup state
+                // the restored configuration immediately before recovery. Today each
+                // node starts once, at index zero. After compaction a restart could
+                // instead state old voters at a positive floor and advance the driver
+                // early. A committed final configuration already has adoption records
+                // from its quorum, independently of any recovery statements.
                 && !(self.cluster == Cluster::Node && matches!(
                     records.peek().map(|next| &next.event),
                     Some(TraceEvent::RaftRecovered { server: who, range: which, .. })

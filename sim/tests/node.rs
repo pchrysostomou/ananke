@@ -8664,7 +8664,7 @@ struct NodeMembershipCoverage {
     /// Seeds on which both joiners' replicas of every range were created by an install
     /// into their placeholders (D-109).
     joiners_installed_on_every_range: u64,
-    /// Distinct (replica, range) pairs per seed observed restoring a live install.
+    /// Sum across seeds of the distinct (server, range) pairs stating a live install.
     replicas_stating_a_live_install: usize,
     /// Ranges that elected a leader and ranges that applied something, over the tier.
     leaders: BTreeMap<u64, usize>,
