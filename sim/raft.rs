@@ -529,8 +529,7 @@ pub fn lookups_served_of(records: &[TraceRecord]) -> usize {
             matches!(
                 &record.event,
                 TraceEvent::RaftRead { range, .. }
-                    if *range == ananke_shard::system::ROOT_RANGE.get()
-                        || *range == ananke_shard::system::META_RANGE.get()
+                    if RangeId(*range).is_system()
             )
         })
         .count()

@@ -112,7 +112,7 @@ use ananke_raft::apply::user_key;
 use ananke_raft::store::RAFT_TENANT;
 use bytes::Bytes;
 
-use crate::system::{META_RANGE, ROOT_RANGE};
+use crate::range::RangeId;
 
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1412,8 +1412,7 @@ impl ServingWithinSpan {
             // A read served by the root or the meta range is a lookup, which any key
             // may ask (SHARD.md §1, §3; Q36): check 16 holds meta to account.
             // D-098
-            TraceEvent::RaftRead { range, .. }
-                if *range == ROOT_RANGE.get() || *range == META_RANGE.get() => {}
+            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => {}
             TraceEvent::RaftRead {
                 server,
                 range,
@@ -1753,7 +1752,7 @@ impl SplitLineage {
         configuration: &Candidate,
         descriptors: &Descriptors,
     ) {
-        if range < crate::system::FIRST_USER_RANGE {
+        if RangeId(range).is_system() {
             return;
         }
         let previous = descriptors.before(range, index);

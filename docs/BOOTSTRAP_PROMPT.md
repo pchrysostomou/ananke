@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-20, system range IDs (#212).** The server and simulator use
+`RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
+fixture names the root and meta ranges explicitly because it expects those two to
+recover from the log.
+
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.

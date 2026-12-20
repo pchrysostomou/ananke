@@ -69,13 +69,13 @@ pub const RANGES: u64 = 4;
 /// The first user range's id. SHARD.md §2 keeps range 0 for the root span and range 1
 /// for the meta span, so the keyspace starts at 2 — which is the one group a server
 /// runs today (`SINGLE_GROUP`).
-pub const FIRST_RANGE: u64 = 2;
+pub const FIRST_RANGE: u64 = ananke_shard::system::FIRST_USER_RANGE;
 /// Range 0, the root, which every bootstrap node hosts (SHARD.md §1, §2).
 // D-096
-pub const ROOT_RANGE: u64 = 0;
+pub const ROOT_RANGE: u64 = ananke_shard::system::ROOT_RANGE.get();
 /// Range 1, the meta range, which every bootstrap node hosts (SHARD.md §1, §2).
 // D-096
-pub const META_RANGE: u64 = 1;
+pub const META_RANGE: u64 = ananke_shard::system::META_RANGE.get();
 /// The ranges a bootstrap node hosts: the two system ranges and [`RANGES`] user ranges.
 // D-096
 pub const HOSTED: u64 = RANGES + 2;
