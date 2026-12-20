@@ -1,5 +1,7 @@
 //! Directed replica moves on a compacted range (SHARD.md §10).
 
+mod collection_time;
+
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};

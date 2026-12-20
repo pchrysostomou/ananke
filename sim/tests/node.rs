@@ -9441,6 +9441,9 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
         good.shape()?;
         good.durability()?;
         removal_at_durable_switch(&good.records).map_err(|why| format!("seed {seed}: {why}"))?;
+        let lag = good
+            .commit_to_collection()
+            .map_err(|why| format!("seed {seed}: {why}"))?;
         if seed < compared {
             let findings = compare_range_folds(seed, "correct collection", &good.records)?;
             for fold in [
@@ -9475,11 +9478,14 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
         {
             return Err(format!("seed {seed}: {reason}"));
         }
-        Ok(error.is_some())
+        Ok((error.is_some(), lag))
     });
     let mut caught = Vec::new();
+    let mut lags = Vec::new();
     for (seed, result) in outcomes.into_iter().enumerate() {
-        if result.unwrap_or_else(|why| panic!("{why}")) {
+        let (failed_durability, lag) = result.unwrap_or_else(|why| panic!("{why}"));
+        lags.push(lag);
+        if failed_durability {
             caught.push(seed);
         }
     }
@@ -9487,6 +9493,14 @@ fn a_crash_at_collection_preserves_a_synced_removal_and_catches_the_unsynced_one
         "move (c): both collection crashes fired on {seeds} seeds. Check 21 caught the unsynced delete on {}. First catch: {:?}.",
         caught.len(),
         caught.first()
+    );
+    lags.sort_unstable();
+    println!(
+        "move (c): {seeds} final commits to durable collection on the correct system, \
+         median {:?}, p95 {:?}, longest {:?}; the source was isolated during the move",
+        lags[..lags.len().div_ceil(2)].last(),
+        lags[..(lags.len() * 95).div_ceil(100)].last(),
+        lags.last(),
     );
     assert!(
         !caught.is_empty(),
