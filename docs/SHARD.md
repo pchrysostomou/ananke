@@ -305,6 +305,11 @@ rotation reach the new ones, and `RangeMismatch` with the new voters corrects th
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
+[single-group-socket]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L689-L697
+[single-group-core]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L876-L890
+[single-group-ticker]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L1032-L1044
+[single-group-outputs]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L2447-L2559
+
 Phase 3 builds batching per peer and proves it at 1 000 ranges. 10 000 ranges is an
 explicit non-goal of Phase 3, and SPEC §4 says so (Q12). The figures below for 10 000
 ranges are arithmetic from today's constants, kept as the analysis behind that
@@ -313,7 +318,7 @@ decision; nothing in Phase 3 promises that 10 000 ranges run.
 **Today's unit is a group.** One server is one Raft group. `run` binds one socket and
 spawns `net` (node.rs:349, 357), `apply` (node.rs:1088) and `snapshot` (node.rs:617-618),
 and runs the `raft` loop itself, racing its inbox against one `sleep_until` per tick
-(node.rs:718-728); its engine spawns a `flusher` (engine.rs:969) and a `wal-writer`
+([ticker loop][single-group-ticker]); its engine spawns a `flusher` (engine.rs:969) and a `wal-writer`
 (wal.rs:647). Each `run` takes its own listen address and engine directory
 (`NodeConfig`, node.rs:122-142), so N groups in one process are N `run` calls, each with
 all of that. Nothing on the wire, in the store or in the trace names a group: a frame is
@@ -403,7 +408,7 @@ groups (Q2, Q14):
   `Persist` — its sends, `Apply`, `ReadReady` and `ReadDropped`, snapshot actions and
   the step's trace events — is executed only when that core's own persist resolves, as
   `execute` handles each of them only after `store.persist(..)` returns today
-  (node.rs:2083-2180). Before the sync go only the outputs that precede a core's
+  ([output loop][single-group-outputs]). Before the sync go only the outputs that precede a core's
   `Persist` and all outputs of a core that persisted nothing. An `Apply` handed out
   early would let the `apply` task make an applied index durable above the durable log,
   since a follower's step appends entries and pushes `Apply` for them in one step
@@ -417,7 +422,7 @@ groups (Q2, Q14):
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
   and ticks are stepped in the order they arrived or fell due, every missed tick
   stepped, none collapsed, as today's loop steps each tick it missed while `execute`
-  awaited a persist (node.rs:718-728). Sends leave through a per-peer outbox, one frame
+  awaited a persist ([ticker loop][single-group-ticker]). Sends leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
@@ -1894,10 +1899,9 @@ and its Phase 2 variants, and never names a descriptor or a span.
    `Outcome` or `NotLeader` (client.rs:39-59). The batch frame of §4 and a studio
    decoder that yields several messages per frame (`studio`, message.rs:659) are new.
 2. *A node that runs many groups.* `run` is one group: one socket, one core, one ticker
-   (node.rs:315-357, 718-728). §4's node steps many cores on one ticker and keeps each
+   ([socket setup][single-group-socket], [core][single-group-core], [ticker loop][single-group-ticker]). §4's node steps many cores on one ticker and keeps each
    core's order of outputs as `execute` keeps one core's today, awaiting each persist
-   before the outputs that follow it (node.rs:2073-2180, the outputs handled in order at
-   2098-2178; RAFT.md §3, D-026): it flushes before the round's sync the sends RAFT.md
+   before the outputs that follow it ([output loop][single-group-outputs], RAFT.md §3, D-026): it flushes before the round's sync the sends RAFT.md
    §3 lets leave early, submits the round's persists together for one group-commit sync,
    executes every output that follows a persisting core's `Persist` — sends, `Apply`,
    `ReadReady` and `ReadDropped`, snapshot actions and trace events — only when that
@@ -3313,7 +3317,7 @@ DECISIONS.md:831-834); chunks batched with heartbeats would lose small messages 
 large ones under a frame-length limit (§4, §10). Keeping that order covers every output
 that follows a core's `Persist`, not only its sends: its `Apply`, `ReadReady` and
 `ReadDropped`, snapshot actions and trace events also wait for that core's own persist,
-as `execute` makes them wait today (node.rs:2098-2178), and the core's messages and
+as `execute` makes them wait today ([output loop][single-group-outputs]), and the core's messages and
 ticks are held until then (§4).
 
 **Q42. How the rebalancer chooses a move.** _Tunable._ Start with the draft's policy
