@@ -34,6 +34,123 @@ use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
 
+/// A former leader reopens its own exclusion at index 58 above snapshot 54.
+/// Only a later generation can authorize collecting the recovered replica.
+#[test]
+fn seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection() {
+    use ananke_env::RangeRemovedCause;
+    use ananke_raft::ServerId;
+    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::client::Reply;
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::descriptor::RangeDescriptor;
+
+    let report = shard::run(20);
+    let records = report.records();
+    let crash = records
+        .iter()
+        .position(|r| {
+            matches!(r.event,
+                TraceEvent::NodeCrashed { node } if node.get() == 3
+            )
+        })
+        .expect("the departing leader crashes");
+    let mut resumed = records[crash + 1..].iter();
+    assert!(resumed.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: 2,
+            last_index: 54,
+            taken: true,
+            ..
+        }
+    )));
+    assert!(resumed.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftRecovered {
+            server: 3,
+            range: 2,
+            applied: 58,
+            last_index: 58,
+            incarnation: 1,
+            ..
+        }
+    )));
+    assert!(resumed.any(|r| r.node == node_id(3)
+        && matches!(&r.event,
+            TraceEvent::RangeDescriptor { range: 2, applied: 58, generation: 3, voters, .. }
+            if voters == &[1, 2, 5]
+        )));
+
+    let local = raft::server_addr(3);
+    let mut asks = BTreeSet::new();
+    let mut replies = BTreeMap::new();
+    let mut generations = BTreeSet::new();
+    let mut removed = false;
+    for r in resumed {
+        match &r.event {
+            TraceEvent::MessageSent {
+                from, to, payload, ..
+            } if *from == local => {
+                if let Ok(q) = RangedRequest::decode(payload.clone())
+                    && q.range.get() == 2
+                    && q.request.command == Command::DescribeRange
+                {
+                    asks.insert((*to, q.request.client, q.request.seq));
+                }
+            }
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+                ..
+            } if *to == local => {
+                if let Ok(reply) = RangedResponse::decode(payload.clone())
+                    && reply.range.get() == 2
+                    && asks.contains(&(*from, reply.response.client, reply.response.seq))
+                    && let Reply::Outcome(Outcome::Value(Some(bytes))) = reply.response.reply
+                    && let Ok(d) = RangeDescriptor::decode(bytes)
+                    && d.range.get() == 2
+                    && d.voters == [ServerId(1), ServerId(2), ServerId(5)]
+                {
+                    replies.insert(*id, d.generation);
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(generation) = replies.remove(id) {
+                    generations.insert(generation);
+                }
+            }
+            TraceEvent::RangeRemoved {
+                range: 2,
+                generation: 3,
+                incarnation: 1,
+                cause: RangeRemovedCause::Collected,
+            } if r.node == node_id(3) => {
+                assert_eq!(generations, BTreeSet::from([3, 4]));
+                removed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        removed,
+        "the recovered replica received generations {generations:?} and stayed on disk"
+    );
+    assert!(
+        report
+            .replica_readds()
+            .iter()
+            .any(|r| { (r.range, r.node, r.retired) == (2, 3, 1) && r.created != r.retired }),
+        "the operator returned range 2 to node 3 with a fresh incarnation"
+    );
+    report.check().unwrap();
+    report.checked.right_half_held().unwrap();
+}
+
 /// The move finishes before the old voter's store is refused. When the current
 /// voter on node 3 is re-seeded, nodes 2 and 4 can still elect for range 35.
 #[test]
