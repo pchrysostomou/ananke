@@ -1,5 +1,7 @@
 name: Nightly sweep
-run-name: "tier=${{ inputs.tier || 'nightly' }} on ${{ github.ref_name }}"
+# A scheduled run keeps the title every run had before D-154, the workflow's name; a
+# dispatched one gives its tier and ref.
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('tier={0} on {1}', inputs.tier || 'nightly', github.ref_name) || github.workflow }}"
 
 # The full sweep: every simulation scenario over 10 000 seeds, in release mode, the
 # only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge 1000 here
@@ -110,7 +112,9 @@ jobs:
           streams="$RUNNER_TEMP/streams-premerge"
           pipes="$RUNNER_TEMP/pipes-premerge"
           mkdir -p "$streams" "$pipes"
-          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; } > "$streams/settings.txt"
+          # settings.txt ends with the environment scripts/nightly.sh starts in, filtered as
+          # the local run's is (D-154): every RUST*, CARGO* and ANANKE* variable.
+          { echo "shard $SHARD"; git rev-parse HEAD 'HEAD^{tree}'; echo "$settings"; env | grep -E '^(RUST|CARGO|ANANKE)' | sort; } > "$streams/settings.txt"
           # Each stream reaches its file and the log through a copy of its own, and the
           # step waits for both copies to finish before it records the exit status.
           mkfifo "$pipes/stdout" "$pipes/stderr"
@@ -143,8 +147,9 @@ jobs:
           path: sim/out/*.jsonl
           if-no-files-found: ignore
       - name: Upload the premerge tier's streams
-        # stdout, stderr, the exit status, and the commit, tree and seed settings. A re-run
-        # of the job replaces its earlier attempt's upload rather than failing on the name.
+        # stdout, stderr, the exit status, and the commit, tree, seed settings and
+        # environment. A re-run of the job replaces its earlier attempt's upload rather
+        # than failing on the name.
         if: always() && ((inputs.tier || 'nightly') == 'premerge' || (inputs.tier || 'nightly') == 'both')
         uses: actions/upload-artifact@v4
         with:

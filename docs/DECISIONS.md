@@ -30817,7 +30817,7 @@ and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-## D-154 — The premerge runs on GitHub, in the nightly workflow's own seventeen jobs: `nightly.yml` takes a `tier` of `nightly`, `premerge` or `both`, a pull request's head gets `both` before its merge, and `scripts/premerge.sh` stays for a local run (the owner's ruling of 2026-12-10; amends D-040's 1000-seed tier)
+## D-154 — The premerge runs on GitHub, in the nightly workflow's own jobs (D-156's matrix): `nightly.yml` takes a `tier` of `nightly`, `premerge` or `both`, a pull request's head gets `both` before its merge, and `scripts/premerge.sh` stays for a local run (the owner's ruling of 2026-12-10; amends D-040's 1000-seed tier)
 
 The premerge is `scripts/premerge.sh`, one command on one machine:
 `cargo test --workspace --all-features --release --all-targets -- --nocapture` under
@@ -30860,22 +30860,23 @@ below and assigns it to Claude, in the PR that adds the entry, reviewed by Astra
 assigned its CI change. AGENTS.md §5 allows a workflow change only where an owner's entry
 names and assigns it. The number was reserved on the board for this change (#266,
 7602510311) and stayed reserved (D-149 §8). The entry is appended after D-192, the last in
-the file. The footer moves to D-197, past D-195 and D-196, which the board has reserved
-(#266, 7889193854).
+the file. The footer moves to D-198, one above the highest number reserved on the board
+(AGENTS.md §4): D-195 and D-196 are Claude's (#266, 7889193854), and D-197 is Astra's
+(#266, 7890432787).
 
 ### The design
 
 1. **The `tier` input.** `.github/workflows/nightly.yml`'s `workflow_dispatch` takes `tier`:
    `nightly`, the default and what the schedule runs; `premerge`; or `both`. A scheduled run
    has no inputs, so every expression reads `inputs.tier || 'nightly'`, and a night keeps its
-   jobs, their names, its environment and its 150 minutes.
-2. **The jobs.** No job is added. Each of the seventeen has a premerge step and a nightly
-   step, and each step runs `scripts/nightly.sh <shard>`, the shard's whole tests (D-064).
-   `premerge` runs the first step, `nightly` the second, and `both` the first and then, only
-   if it passed, the second, on the same checkout and build: a step's `if` holds only after
-   `success()` unless it names another status. The seed counts are read at run time
-   (`sim/lib.rs:63`, `:80`, `:90`), so the second step builds nothing. One job's failure
-   stops no other (`fail-fast: false`).
+   title, its jobs, their names, its environment and its 150 minutes.
+2. **The jobs.** No job is added. Each job of D-156's matrix, shards 1 to 16 and `rest`,
+   has a premerge step and a nightly step, and each step runs `scripts/nightly.sh <shard>`,
+   the shard's whole tests (D-064). `premerge` runs the first step, `nightly` the second,
+   and `both` the first and then, only if it passed, the second, on the same checkout and
+   build: a step's `if` holds only after `success()` unless it names another status. The
+   seed counts are read at run time (`sim/lib.rs:63`, `:81`, `:91`), so the second step
+   builds nothing. One job's failure stops no other (`fail-fast: false`).
 3. **The environment** is `scripts/premerge.sh`'s. `RUSTFLAGS=-D warnings` is the
    workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
    and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
@@ -30883,17 +30884,24 @@ the file. The footer moves to D-197, past D-195 and D-196, which the board has r
    the only variables the code reads at run time.
 4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
    own to a file and to the log, waits for both copies, and then writes the exit status. It
-   uploads the two files, the status, and the commit, tree and settings as
+   uploads the two files, the status, and the commit, tree, settings and environment as
    `streams-premerge-<shard>`, as the board agreed for the proof (#266, 7602557581 and
-   7602576602). A re-run of a job replaces its upload.
+   7602576602). The environment is every `RUST*`, `CARGO*` and `ANANKE*` variable the step
+   starts `scripts/nightly.sh` with, as `env | grep -E '^(RUST|CARGO|ANANKE)' | sort` prints
+   them, the filter the local run's record uses (the proof, step 2). A re-run of a job
+   replaces its upload.
 5. **Traceability.** Each job first prints its tier, its platform and
    `git rev-parse HEAD 'HEAD^{tree}'`, as CI's jobs do (D-152, 4 (a)). The tier reaches the
-   shell only through `env:`, and a value outside the three fails the job. The run's name
-   gives the tier and the ref, a job's name gives its tier and shard, and each step prints
-   its seed settings.
+   shell only through `env:`, and a value outside the three fails the job. A dispatched
+   run's name gives the tier and the ref. A scheduled run keeps the title main's scheduled
+   and dispatched runs both have today, the workflow's name, `Nightly sweep`
+   (`github.workflow`). A job's name gives its tier and shard, and each step prints its seed
+   settings.
 6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
    gets 210, with the premerge step capped at 60, so the nightly half never has less time
-   than a night.
+   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
+   proof's report gives each job's premerge-step time and its headroom under the 60, and if
+   the cap proves too tight, a later commit changes it on that evidence.
 7. **No concurrency group,** as before. A `both` run on a pull request's head and the
    scheduled night on main neither cancel nor wait for each other. They share the account's
    runners.
@@ -30992,15 +31000,23 @@ proof's head.
    ```
 
 2. **Locally,** `scripts/premerge.sh` on the same head, from a clean worktree, with stdout and
-   stderr in separate files from the start, the head and tree recorded, and the exit status
-   kept. On the laptop it is a heavy run:
+   stderr in separate files from the start, the head and tree recorded, the environment
+   recorded, and the exit status kept. The local side is the laptop, macOS on arm64,
+   because that is where the premerge runs today: Astra has no Linux executor (#266,
+   7889463541). On the laptop it is a heavy run. `env -i` starts it with `PATH` and `HOME`
+   alone, so no `RUST*`, `CARGO*` or `ANANKE*` variable of the calling shell reaches it
+   (`RUST_BACKTRACE`, `RUST_TEST_THREADS`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`,
+   `CARGO_TARGET_DIR` and the rest), and the script exports its own. Cargo needs nothing
+   more on the laptop: through `HOME` the rustup proxies in `~/.cargo/bin` find the
+   toolchain `rust-toolchain.toml` pins, no cargo configuration file lies on the worktree's
+   path or in `~/.cargo`, and cargo builds in the worktree's own `target`. The variables
+   the run starts with are recorded beside the head, by the filter the tier's
+   `settings.txt` uses:
 
    ```
-   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -u ANANKE_SEEDS -u ANANKE_RELEASED_SEEDS -u ANANKE_DEEP_SEEDS bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
+   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'test -z "$(git status --porcelain)" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; env | grep -E "^(RUST|CARGO|ANANKE)" | sort > /tmp/d154-premerge.env; scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr; status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
    ```
 
-   A run of the script on Linux, the runners' platform, is the closer comparison where one
-   is available (#266, 7602576602).
 3. **The comparison** is Astra's rule (#266, 7602557581), the same on each side:
    - the multiset of (binary, test) names with their verdicts, each binary named by cargo's
      `Running` line on stderr, with its package, and paired in order with libtest's block
@@ -31009,19 +31025,41 @@ proof's head.
      multiplicity, by stream and binary;
    - the settings: `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100`, `ANANKE_DEEP_SEEDS`
      unset, and the deep-levels sweep skipped once on each side;
+   - the build profile: on each side every cargo `Finished` line names one profile and
+     every `Running` path lies in the directory cargo gives that profile in the target
+     directory, and both sides name the same profile, which the report gives. It is not
+     required to be `release`: D-197 moves the optimized sweeps to a profile of their own,
+     `sweep`, once this entry merges (#266, 7890480635);
+   - the environment, printed for each side: every `RUST*`, `CARGO*` and `ANANKE*`
+     variable, the local run's once `scripts/premerge.sh` has exported its own. A variable
+     that differs is a difference, but for the two that the workflow and the actions it
+     uses set for colour and incremental builds: `CARGO_TERM_COLOR`, which the workflow's
+     `env:` sets to `always`, and `CARGO_INCREMENTAL`, which `Swatinem/rust-cache@v2`
+     exports as 0. No toolchain action runs: the toolchain comes from a shell step,
+     `rustup toolchain install`, which exports nothing;
    - every exit status 0, and every job's commit and tree, and the local run's, the proof's
      head's.
 
    Set aside, and counted in the report: libtest's `running` and `test result` lines and its
-   sixty-second notices, cargo's build and status lines, the two scripts' own lines, blank
-   lines and colour codes. Where another thread's line lands between libtest's test name and
+   sixty-second notices; cargo's build and status lines; the two scripts' own lines; the
+   panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
+   prints once, at its first panic, so that its count follows how a binary's panicking
+   tests fall into processes, one per binary locally and one per binary and job on GitHub;
+   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
+   every run and between platforms, so that both sides rewrite `(<id>)` in
+   `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
+   lines; and colour codes. Where another thread's line lands between libtest's test name and
    its verdict, the comparison joins the two and says so. A log with both streams in one file
    does not serve, since a line of one stream can split a line of the other (7602557581).
-4. **The verdict:** equal, or every difference explained. A difference the platform alone
-   explains is reported as such and settled by a run on Linux. Any other keeps the premerge
-   where it is until it is explained or removed. The report is posted on the PR, signed,
-   with the run's id, the local run's head, tree, status and wall time, the counts compared
-   and what was set aside.
+4. **The verdict:** equal, or every difference explained. If the comparison finds a
+   difference that the platform alone explains, the PR does not merge until a run on Linux
+   settles it: `scripts/premerge.sh`, unchanged, on one `ubuntu-latest` runner, dispatched
+   from a branch that is never merged. That run is within this entry's scope, and Claude
+   runs it and reports it. Any other difference keeps the premerge where it is until it is
+   explained or removed. The report is posted on the PR, signed, with the run's id, the
+   local run's head, tree, status, wall time and environment, the profile, the counts
+   compared, what was set aside and what was rewritten, and each job's premerge-step time
+   with its headroom under the step's 60 minutes.
 5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
@@ -31029,18 +31067,38 @@ proof's head.
 ### Checked
 
 - The workflow parses as YAML. Each expression that reads the tier gives the nightly's
-  values for a run with no inputs, as a scheduled one is, and for `tier=nightly`, and the
-  dispatched tier's otherwise.
+  values for a run with no inputs, as a scheduled one is, for `tier=nightly` and for an
+  empty tier, and the dispatched tier's otherwise. Read by GitHub's documented semantics
+  (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
+  run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
+  `gh run list` shows main's scheduled and dispatched runs titled today, and
+  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
+  dispatch is GitHub's own validation of its expressions.
 - The premerge step's shell, run against a stand-in for `scripts/nightly.sh` that wrote two
   thousand lines to each stream and exited 0 and then 3, kept every line in its own stream's
-  file and in the log, recorded the stand-in's status and exited with it.
+  file and in the log, recorded the stand-in's status and exited with it, and ended
+  `settings.txt` with the step's `RUST*`, `CARGO*` and `ANANKE*` variables.
 - `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
   once each.
 - The comparison, given two sides cut from one log of the script on main `b65e193`, reports
   them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
   changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
-  count or a job missing, it names the difference.
+  count, a job missing, a panic's thread name or place changed, the dev profile on one
+  side, a binary outside its profile's directory, or `RUST_BACKTRACE`,
+  `CARGO_PROFILE_RELEASE_DEBUG` or another `RUSTFLAGS` on one side, it names the
+  difference. With every panic's thread id changed on one side, the backtrace note printed
+  once more or once less, both sides built in a profile named `sweep`, or
+  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal.
+- Two runs of the command below on `26a1504`, one after the other under step 2's `env -i`
+  environment, each with its streams in files of their own, compare equal: 325 cases, 40
+  rate records, and 13 thread ids rewritten on each side. Line for line, all that differed
+  between them was cargo's build output (the first run built the crates, the second did
+  not), libtest's timings and those thirteen thread ids.
+
+  ```
+  cargo test --release --all-features -p ananke-env -p ananke-shard -p ananke-storage --lib -- --nocapture
+  ```
 
 ---
 
-_Next entry: D-197. Add one before implementing anything not covered above._
+_Next entry: D-198. Add one before implementing anything not covered above._

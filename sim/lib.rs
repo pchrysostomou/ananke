@@ -70,10 +70,11 @@ pub fn seeds() -> u64 {
 /// if set and a number, else [`seeds`]. Phase 1's storage sweeps (`echo`, `wal`, the
 /// engine sweep and its Phase 1 variants) and Phase 2's one-group Raft sweeps (every
 /// sweep of `sim/tests/raft.rs`) call this instead of [`seeds`]. `scripts/premerge.sh`
-/// sets it to CI's hundred beside `ANANKE_SEEDS=1000`, so the premerge's thousand is
-/// the current phase's, and a released phase's assertion gated `>= 1000` runs in the
-/// nightly alone, which sets nothing and sweeps every test at ten thousand. The gate
-/// and CI set nothing either, so their twenty and hundred are unchanged.
+/// and the premerge tier of `nightly.yml` (D-154) set it to CI's hundred beside
+/// `ANANKE_SEEDS=1000`, so the premerge's thousand is the current phase's, and a released
+/// phase's assertion gated `>= 1000` runs in the nightly tier alone, which sets nothing
+/// and sweeps every test at ten thousand. The gate and CI set nothing either, so their
+/// twenty and hundred are unchanged.
 // D-094: the released phases' sweeps at CI's hundred under the premerge.
 #[must_use]
 pub fn released_seeds() -> u64 {
