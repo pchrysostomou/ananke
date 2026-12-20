@@ -9934,6 +9934,9 @@ fn replaying_a_split_on_an_incoming_learner_deletes_the_right_span_without_creat
                 if findings.tripped.get(&Fold::NonVoterSplit) != expected.as_ref() {
                     return Err(format!("seed {seed}: non-voter verdict differs"));
                 }
+                if let Some(why) = findings.tripped.get(&Fold::ChangeAfterFirstApply) {
+                    return Err(format!("seed {seed}, {name}: {why}"));
+                }
             }
             caught |= broken && error.is_some();
         }
@@ -9967,6 +9970,9 @@ fn the_descriptor_folds_agree_across_a_split_crash_at_the_first_sync() {
             let (index, _) = report.first_sync()?;
             let findings =
                 compare_with_checker(seed, name, &report.records, invariants::folded_for_moves)?;
+            if let Some(why) = findings.tripped.get(&Fold::ChangeAfterFirstApply) {
+                return Err(format!("seed {seed}, {name}: {why}"));
+            }
             let descriptor = findings.tripped.get(&Fold::DescriptorAgreement);
             let right = findings.tripped.get(&Fold::RightHalf);
             if !variant.contains(RangeVariant::SplitNotAtomicWithDescriptor) {
@@ -9999,4 +10005,95 @@ fn the_descriptor_folds_agree_across_a_split_crash_at_the_first_sync() {
         "split crash: compared {count} correct and broken traces at {FOLD_PREFIXES} prefixes, {caught} mixed restarts"
     );
     assert!(caught > 0);
+}
+
+/// Check 22 also runs on the move variants whose named failures are a missing
+/// majority, an unfinished move and the reuse of a collected incarnation.
+#[test]
+fn move_acceptances_have_applied_the_first_entry_on_both_arms() {
+    use RangeVariant::{IncarnationFromRangeStream, MoveNeverRetried, PlaceholderAcknowledges};
+
+    for (variant, seed, range, incoming) in [
+        (PlaceholderAcknowledges, 0, 2, 4),
+        (MoveNeverRetried, 4, 2, 5),
+        (IncarnationFromRangeStream, 5, 30, 3),
+    ] {
+        for config in [RangeVariants::correct(), RangeVariants::of(&[variant])] {
+            let mut records = if variant == PlaceholderAcknowledges {
+                ananke_sim::r#move::crash_stayer(seed, config).records
+            } else {
+                ananke_sim::shard::run_of(
+                    seed,
+                    Variants::default(),
+                    NodeVariants::correct(),
+                    config,
+                )
+                .checked
+                .records
+            };
+            let name = if config.contains(variant) {
+                variant.name()
+            } else {
+                "correct"
+            };
+            let findings =
+                compare_with_checker(seed, name, &records, invariants::folded_for_moves).unwrap();
+            assert_eq!(
+                findings.tripped.get(&Fold::ChangeAfterFirstApply),
+                None,
+                "{name}"
+            );
+
+            let at = records
+                .iter()
+                .rposition(|r| {
+                    matches!(&r.event,
+                        TraceEvent::RaftChangeAccepted { range: group, voters, .. }
+                        if *group == range && voters.contains(&incoming)
+                    )
+                })
+                .expect("the leader accepted this replacement");
+            let (before, acceptance) = records.split_at_mut(at);
+            let server = u64::from(acceptance[0].node.expect("the accepting leader").get());
+            let TraceEvent::RaftChangeAccepted { term, applied, .. } = &mut acceptance[0].event
+            else {
+                unreachable!()
+            };
+            let term = *term;
+            let (elected, inherited) = before
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, r)| match r.event {
+                    TraceEvent::RaftLeader {
+                        server: id,
+                        range: group,
+                        term: t,
+                        last_index,
+                    } if (id, group, t) == (server, range, term) => Some((i, last_index)),
+                    _ => None,
+                })
+                .expect("the accepting leader's election");
+            let first = inherited + 1;
+            assert!(*applied >= first);
+            assert!(before[elected + 1..].iter().any(|r| matches!(r.event,
+                TraceEvent::RaftApply { server: id, range: group, entry_term, index, .. }
+                    if (id, group, entry_term, index) == (server, range, term, first)
+            )));
+
+            // Change only what the acceptance claims to have applied. The actual
+            // apply record still establishes the boundary for this leader and term.
+            *applied = inherited;
+            let control =
+                compare_with_checker(seed, name, &records[..=at], invariants::folded_for_moves)
+                    .unwrap();
+            let expected = format!(
+                "membership change before first apply: server Some({server}) accepted a change of range {range} in term {term} at applied index {inherited}. Its first observed apply in that term was Some({first})"
+            );
+            assert_eq!(
+                control.tripped.get(&Fold::ChangeAfterFirstApply),
+                Some(&expected)
+            );
+        }
+    }
 }
