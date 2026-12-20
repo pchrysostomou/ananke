@@ -234,7 +234,11 @@ pub fn spread_addr(n: u64) -> SocketAddr {
 /// The server bound to `addr`, if it is a server's.
 #[must_use]
 pub fn server_of(addr: SocketAddr) -> Option<u64> {
-    (1..=SERVERS).find(|&id| server_addr(id) == addr)
+    let std::net::IpAddr::V4(ip) = addr.ip() else {
+        return None;
+    };
+    let id = u64::from(ip.octets()[3]);
+    (id != 0 && server_addr(id) == addr).then_some(id)
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.

@@ -1,5 +1,5 @@
 //! `sim/shard.rs`, the sharded sweep (SHARD.md §10; §12, Stage C): five nodes, three of
-//! them the bootstrap nodes, ranges made by the splits the driver draws on stream
+//! them the bootstrap nodes, seeded replica replacements, and ranges made by splits on stream
 //! `shard`, leadership transfers, four clients over sixteen keys, and Phase 2's network
 //! and disk faults.
 //!
@@ -8,8 +8,8 @@
 //! layer's folds (7, 8, 9, 10, 16, 17, 18, 19, 20), linearizability of every key across every
 //! split, pre-vote's property, on uniform seeds the timer check, the write bound per key
 //! and per range the run ended with and the meta convergence bound — and, beside them, check
-//! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that nodes 4
-//! and 5 hold nothing, that each of the workload's shapes reached its window (D-131),
+//! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that joining
+//! nodes acquire only placements traced to a move or a split of a moved range, that each of the workload's shapes reached its window (D-131),
 //! and that `Fault::MetaReorder` fired and reordered meta's updates (PROPOSED D-135); over the
 //! thousand, that it reordered more than half the seeds meta applied its second split's update
 //! on. It prints the driver's work, the refusals by the loss that made them (#45), the empty
@@ -421,6 +421,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let unanswered: u64 = seen.iter().map(|s| s.driver.splits_unanswered).sum();
     let transfers: u64 = seen.iter().map(|s| s.driver.transfers_asked).sum();
     let transferred: u64 = seen.iter().map(|s| s.driver.transfers_done).sum();
+    let begun: u64 = seen.iter().map(|s| s.driver.moves_begun).sum();
+    let moved: u64 = seen.iter().map(|s| s.driver.moves_done).sum();
+    let abandoned: u64 = seen.iter().map(|s| s.driver.moves_abandoned).sum();
+    println!("shard: {begun} replica moves begun, {moved} confirmed, {abandoned} abandoned");
+    if count >= 100 {
+        assert!(
+            moved > 0,
+            "the ordinary sharded workload completed no replacement"
+        );
+    }
     let mut refused: BTreeMap<&str, u64> = BTreeMap::new();
     for s in &seen {
         for (reason, n) in &s.driver.refused {
@@ -3520,7 +3530,19 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     // The drawn run therefore ends with two impaired voters. Keep that finding
     // and repeat the same faults with the final crash 100 ms later to isolate
     // the original case, in which node 2 can still vote.
-    let drawn = shard::run(seed);
+    let moving = shard::run(seed);
+    moving.check().unwrap();
+    assert_eq!(
+        moving.checked.impaired_voters().get(&range),
+        Some(&BTreeSet::from([1, 3]))
+    );
+    let drawn = shard::run_with(
+        seed,
+        shard::Schedule::with_meta_reorder(seed),
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     drawn.check().unwrap();
     assert_eq!(
         drawn.checked.impaired_voters().get(&range),
@@ -3840,7 +3862,17 @@ fn seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_
 #[test]
 fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound() {
     let seed = 448;
-    let report = shard::run(seed);
+    let moving = shard::run(seed);
+    moving.check().unwrap();
+    assert!(!restart_arms_answer_lost_and_asked_anew(&moving));
+    assert!(moving.driver.retried.is_empty());
+    let report = shard::run_with(
+        seed,
+        shard::Schedule::with_meta_reorder(seed),
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     report.check().unwrap();
     assert!(
         restart_arms_answer_lost_and_asked_anew(&report),

@@ -19,7 +19,7 @@ use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
-use crate::system::ROOT_RANGE;
+use crate::system::{META_RANGE, ROOT_RANGE};
 
 /// The result of checking eligibility and sending the change.
 #[derive(Debug)]
@@ -173,6 +173,57 @@ impl<E: Environment> MoveDriver<E> {
             }
         }
         Ok(None)
+    }
+
+    /// Submit an explicit node registration to the fixed root voters (Q8).
+    /// A successful reply confirms the address and clears draining according to
+    /// the semantics of `AddNode`.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, malformed stored record, or exhausted request sequence.
+    pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
+        let roots = self.roots.values().copied().collect();
+        let reply = self
+            .read(
+                &roots,
+                ROOT_RANGE,
+                FIRST_GENERATION,
+                Command::AddNode {
+                    node: id.0,
+                    address: Bytes::from(address.to_string()),
+                },
+            )
+            .await?;
+        let Some((_, Some(value))) = reply else {
+            return Ok(false);
+        };
+        let observed = NodeRecord::decode(&value)?;
+        Ok(observed.address == address && !observed.draining)
+    }
+
+    /// Look up the user range covering a raw key through the fixed meta voters.
+    /// The caller can present the result to [`Self::begin`] for confirmation.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, malformed stored descriptor, or exhausted request sequence.
+    pub async fn range_for_key(&mut self, key: Bytes) -> io::Result<Option<RangeDescriptor>> {
+        let roots = self.roots.values().copied().collect();
+        let encoded = ananke_raft::apply::user_key(&key);
+        let reply = self
+            .read(
+                &roots,
+                META_RANGE,
+                FIRST_GENERATION,
+                Command::Lookup { key },
+            )
+            .await?;
+        let Some((_, Some(value))) = reply else {
+            return Ok(None);
+        };
+        let descriptor = RangeDescriptor::decode(value)?;
+        Ok(descriptor.contains(&encoded).then_some(descriptor))
     }
 
     async fn lookup(&mut self, id: ServerId) -> io::Result<Option<NodeRecord>> {
