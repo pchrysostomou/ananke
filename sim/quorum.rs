@@ -552,7 +552,7 @@ pub fn node_run(
         u32::try_from(SERVERS + CLIENTS).expect("small"),
         Duration::from_secs(8),
     );
-    let mut sim = Sim::new(config);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let mut drifts = Vec::new();
     for _ in 0..SERVERS {
         let magnitude = i64::try_from(rng.below(334)).expect("small");
@@ -1463,7 +1463,7 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
         u32::try_from(SERVERS + CLIENTS).expect("small"),
         Duration::from_secs(8),
     );
-    let mut sim = Sim::new(config);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
     // Clocks within a third of the drift bound, as the sweep's lenient half draws.
     let mut drifts = Vec::new();
     for _ in 0..SERVERS {

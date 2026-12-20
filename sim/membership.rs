@@ -2060,7 +2060,10 @@ pub fn run_on_with_node(
     range: RangeVariants,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::new(config_on(cluster, seed, &schedule));
+    let mut sim = Sim::with_panic_decoder(
+        config_on(cluster, seed, &schedule),
+        &ananke_raft::message::studio,
+    );
     let servers: Vec<NodeId> = (0..SERVERS as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();

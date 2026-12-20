@@ -65,6 +65,7 @@ dependencies = [
  "moirae-sched",
  "moirae-trace",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]
