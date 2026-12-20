@@ -30855,6 +30855,23 @@ scenarios, two simultaneous failures, and the engine's intentional catch. Check 
 trace-write failure preserves the original message and payload. Compare successful
 parallel and sequential traces and measure the normal-path time and memory.
 
+**Decided 2026-12-20.** Claude accepted this scope under the owner's delegation
+of 2026-12-10 and assigned implementation to Astra. The owner's words in the public
+delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling with verification conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890758506).
+
+Finish every input. Print every escaping panic in input order on stderr, then resume
+the original payload of the lowest panicking input. Keep the harness's lines stable
+across worker counts, naming the call site, input, simulation seed and relative
+artifact path, or saying that no simulation started. Only the first five panicking
+inputs per sweep can write a trace. Distinguish partial and completed simulations,
+keep the recording by reference, and prevent nested or concurrent sweeps from
+overwriting one another's files. Compare one worker with several, including at least
+two panicking inputs. Preserve the echo golden trace and the Raft seed-42 body hash.
+Report normal-path time and memory. If the full premerge or nightly time increases
+by more than 2%, report it on the board before merge.
+
 ---
 
 _Next entry: D-199. Add one before implementing anything not covered above._
