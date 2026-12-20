@@ -101,6 +101,8 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-19, Stage D, split replay on a learner (D-173).** In 1,000 seeded moves following a split, the incoming learner replayed the split and removed the right span. Check 8 used the parent’s committed voters to identify the erroneous right-hand creation on every variant seed.
+
 **2026-12-19, Stage D, retry after learner install (D-172).** An abandoned move can reuse its original destination admission after its donor crashes. The paired split test keeps the learner at its original descriptor and verifies that the leader’s new generation fences the retry.
 
 **2026-12-19, Stage D, uncommitted exclusion (D-171).** In all 1,000 moves, a new leader replaced the outgoing leader’s uncommitted final entry. Check 14 caught collection on append on every seed.
