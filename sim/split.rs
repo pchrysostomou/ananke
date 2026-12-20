@@ -1,7 +1,9 @@
 //! `sim/split.rs` (SHARD.md §10): directed shapes about a split, on four nodes, nodes 1
 //! to 3 the bootstrap nodes and node 4 a node that joins and holds nothing (SHARD.md §2).
-//! This file builds shape (i), *overlap*, and shape (ii), *vote*; (iii), *crash*, is
-//! Stage D's.
+//! Shapes (i) and (ii) exercise snapshot overlap and placeholder voting. In shape (iii),
+//! [`crash_splitting`] moves the parent to nodes 2–4 and crashes node 4 at the first WAL
+//! sync after it commits the split. The first restart inventory and subsequent client
+//! reads establish whether both halves survived.
 //!
 //! **Shape (i)** (SHARD.md:1615-1622): P on nodes 1 to 3, and the same cut-off follower
 //! `x` as (ii), its cut lasting until P's leader and R have compacted past `s`. P's left
@@ -96,6 +98,9 @@ use bytes::Bytes;
 
 use crate::raft::{TICK, admin_addr, client_addr, election_max, server_addr};
 use crate::ranges::{DIR, ID_BLOCK, INBOX_BYTES, REFILL_AT, SNAPSHOT_CAP};
+
+mod crash;
+pub use crash::{Fault, SplitCrash, crash_splitting};
 
 mod restated;
 pub use restated::restart_before_first_split_trace;

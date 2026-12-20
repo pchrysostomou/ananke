@@ -1,6 +1,6 @@
 //! `sim/split.rs` under the sweep (SHARD.md §10, §12): directed shapes about a split, on
 //! four nodes, nodes 1 to 3 the bootstrap nodes and node 4 a node that joins and holds
-//! nothing. Shapes (i), *overlap*, and (ii), *vote*, are built here; (iii) is Stage D's.
+//! nothing. Shape (i) tests overlapping snapshots, (ii) placeholder votes and (iii) a crash at split apply.
 //!
 //! Shape (i), at every tier (D-110): the correct system passes every seed, and on
 //! every seed the shape is built, its premise holds, and while the limit held a chunk of
@@ -1241,4 +1241,24 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
         .map(|(outcome, _, _, _)| outcome)
         .collect();
     verdict(&verdicts).expect("with the apply check off a late copy takes effect again");
+}
+
+/// SHARD.md §10, shape (iii): the crash fires on every seed at the first WAL
+/// sync after node 4 commits the split. Both recovered halves serve writes and reads.
+#[test]
+fn a_crash_at_the_split_sync_recovers_both_halves_and_their_writes() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| {
+        split::crash_splitting(seed, RangeVariants::correct())
+            .verify_recovery()
+            .map_err(|why| format!("seed {seed}: {why}"))
+    });
+    let worst = outcomes
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("every crash recovered both halves")
+        .into_iter()
+        .max()
+        .expect("at least one seed");
+    println!("split (iii): {count} crashes at the first apply sync, latest {worst:?} after sync");
 }
