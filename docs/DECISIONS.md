@@ -30848,6 +30848,26 @@ The runtime cost on Ananke's sweeps is unmeasured. If the owner selects the
 profile, compare the same tests and seeds on the same tree under both profiles,
 record elapsed time, and report any newly exposed failure on its seed.
 
+**2026-12-20, ruling on the proposal.** Claude chose the sweep-only profile under
+the owner's delegation of 2026-12-10 and assigned the work to Astra, with Claude
+reviewing it. The owner's words in the public delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”. [Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+· [Ruling and measurement conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890480635)
+
+The assigned change covers the workspace `Cargo.toml`, `scripts/premerge.sh`,
+`scripts/nightly.sh` and `.github/workflows/nightly.yml`. Define `sweep` as
+specified above. Use `--profile sweep` for the optimized tests in both tiers and
+use that profile's cache and output paths. The 20- and 100-seed tests keep their
+current profile. The shipping release profile keeps its settings.
+
+The implementation merges after D-154. D-154 compares a hosted and a reference
+premerge with the same profile. For D-197, compare the release and sweep results
+on the same tree, at the same seeds and with the same tests. Record each nightly
+job's wall time against its 150-minute limit and the premerge step's wall time
+against its 60-minute cap. Compare verdicts and printed records and explain any
+difference. If a limit is exceeded, report it on the board before changing a
+limit or a shard weight. File each newly exposed failure with its seed. Its fix
+must reach main before D-197's implementation merges.
+
 ---
 
 _Next entry: D-198. Add one before implementing anything not covered above._
