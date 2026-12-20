@@ -4,12 +4,15 @@
 //! with every fault on. A disk that lied about a sync shows as a refusal, never as
 //! a state with a hole.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Environment, FileSystem, NodeId};
+use ananke_env::{Clock, Environment, FileSystem};
 use ananke_raft::apply::{Command, Outcome, apply_command, user_key};
 use ananke_raft::core::Persist;
 use ananke_raft::node::SINGLE_GROUP;
@@ -42,25 +45,6 @@ fn entry(term: u64, index: u64, command: &str) -> Entry {
 }
 
 type Out<T> = Arc<Mutex<Option<T>>>;
-
-/// Runs `f` on `node` until it finishes and returns what it produced.
-fn on_node<T: Send + 'static>(
-    sim: &mut Sim,
-    node: NodeId,
-    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
-) -> T {
-    let out: Out<T> = Arc::default();
-    let o = out.clone();
-    let env = sim.env(node);
-    let fut = f(env.clone());
-    env.spawn("test", async move {
-        *o.lock().unwrap() = Some(fut.await);
-    });
-    while out.lock().unwrap().is_none() {
-        sim.run_for(Duration::from_millis(1));
-    }
-    out.lock().unwrap().take().expect("the task finished")
-}
 
 #[test]
 fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
