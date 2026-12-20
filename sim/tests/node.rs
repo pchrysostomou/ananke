@@ -587,6 +587,25 @@ impl std::fmt::Debug for Coverage {
 }
 
 impl Coverage {
+    /// Keep a seed's own refusal order and print different seeds in input order.
+    fn in_seed_order(mut self) -> Self {
+        self.refused.sort_by_key(|&(seed, _, _)| seed);
+        self
+    }
+
+    /// On a tie between seeds, keep the first seed in the serial sweep.
+    fn record_read_peak(&mut self, seed: u64, peak: Option<(u64, u64, u64)>) {
+        if let Some((server, range, outstanding)) = peak
+            && self
+                .reads_outstanding_worst
+                .is_none_or(|(previous_seed, _, _, worst)| {
+                    outstanding > worst || (outstanding == worst && seed < previous_seed)
+                })
+        {
+            self.reads_outstanding_worst = Some((seed, server, range, outstanding));
+        }
+    }
+
     fn add(&mut self, report: &raft::Report) {
         use ananke_env::{ClientOp, DropReason, TraceEvent};
         self.seeds += 1;
@@ -716,13 +735,7 @@ impl Coverage {
         for (server, reason) in &report.refused {
             self.refused.push((report.seed, *server, reason.clone()));
         }
-        if let Some((server, range, outstanding)) = report.reads_outstanding_worst()
-            && self
-                .reads_outstanding_worst
-                .is_none_or(|(_, _, _, worst)| outstanding > worst)
-        {
-            self.reads_outstanding_worst = Some((report.seed, server, range, outstanding));
-        }
+        self.record_read_peak(report.seed, report.reads_outstanding_worst());
         self.highest_index = self.highest_index.max(report.highest_index());
         for record in &report.records {
             match &record.event {
@@ -1148,6 +1161,59 @@ impl Coverage {
     }
 }
 
+#[path = "support/worker_counts.rs"]
+mod worker_counts;
+
+/// Seeds 0 and 1 tie on the number of registered reads while naming different
+/// ranges. The whole 20-seed sweep has a unique higher peak on seed 17.
+#[test]
+fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
+    let test = "the_node_names_the_same_tied_read_peak_with_one_worker_and_four";
+    if std::env::var_os(worker_counts::REPLAY).is_some() {
+        let coverage = std::sync::Mutex::new(Coverage::default());
+        let peaks = sweep(2, |seed| {
+            let report = correct(seed);
+            let peak = report.reads_outstanding_worst();
+            assert_eq!(peak.unwrap().2, 2);
+            coverage.lock().unwrap().add(&report);
+            (seed, peak)
+        });
+        let coverage = coverage.into_inner().unwrap().in_seed_order();
+        // Force seed 1 first as well: a broken tie-break must fail even when
+        // four workers happen to finish their simulations in seed order.
+        let mut reversed = Coverage::default();
+        for (seed, peak) in peaks.into_iter().rev() {
+            reversed.record_read_peak(seed, peak);
+            // The real correct histories have no refusals. Add two diagnostic
+            // rows per seed to check that their within-seed order survives.
+            for server in [3, 1] {
+                reversed.refused.push((seed, server, "fixture".into()));
+            }
+        }
+        let reversed = reversed.in_seed_order();
+        assert_eq!(coverage.reads_outstanding_worst, Some((0, 3, 14, 2)));
+        assert_eq!(
+            reversed.reads_outstanding_worst,
+            coverage.reads_outstanding_worst
+        );
+        assert_eq!(
+            reversed
+                .refused
+                .iter()
+                .map(|(seed, server, _)| (*seed, *server))
+                .collect::<Vec<_>>(),
+            [(0, 3), (0, 1), (1, 3), (1, 1)]
+        );
+        eprintln!(
+            "node: tied read peak {:?}",
+            coverage.reads_outstanding_worst
+        );
+    } else {
+        let record = |workers| worker_counts::record(test, workers, "node: tied read peak ");
+        assert_eq!(record("1"), record("4"));
+    }
+}
+
 #[test]
 fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let seeds = seeds();
@@ -1163,7 +1229,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         }
         outcome
     });
-    let coverage = coverage.into_inner().expect("the coverage");
+    let coverage = coverage.into_inner().expect("the coverage").in_seed_order();
     let (median_lag, per_range_median) = medians(&coverage.lags_by_range);
     let worst_range_lag = per_range_median.values().copied().max();
     let mut holds = coverage.holds.clone();

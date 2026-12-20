@@ -899,6 +899,11 @@
 # Longest-first into the lightest shard: shard 2 was the lightest at
 # 1442.9 and takes the first, and shard 4 at 1462.4 takes the second.
 #
+# The fixed-seed worker-count replays for #334 and #335 took 4.89 CPU s for Raft
+# (4.68 user + 0.21 system) and 0.97 for node (0.94 + 0.03), measured alone
+# on the laptop in release. Nightly shards 11 and 12 were the first lightest.
+# CI group 3 was shortest on the base main run and stays shortest after both additions.
+#
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
 # shard 1: 930.9 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
@@ -1063,7 +1068,7 @@
 10	raft	0.2	seed_102_no_longer_reaches_a_lost_state_refusal	6
 10	shard	0.2	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 10	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 11: 930.8 cpu s
+# shard 11: 935.7 cpu s
 11	node	285.2	every_seed_passes_the_membership_scenario_on_the_correct_node	3
 11	shard	217.2	a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20	2
 11	raft	148.5	a_server_whose_refusal_is_not_durable_is_caught	3
@@ -1073,13 +1078,14 @@
 11	engine	28.0	a_range_delete_that_skips_the_memtables_is_caught	6
 11	node	20.1	the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at_receipt_only	4
 11	shard	8.2	a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep	5
+11	raft	4.9	the_reseed_episode_record_is_identical_with_one_worker_and_four	3
 11	shard	4.7	a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_sharded_sweep	2
 11	shard	0.6	a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep	5
 11	raft	0.4	seed_164_which_a_local_ten_thousand_seed_run_found_stays_green	1
 11	shard	0.4	seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too	6
 11	raft	0.2	seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing	4
 11	shard	0.2	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
-# shard 12: 930.8 cpu s
+# shard 12: 931.8 cpu s
 12	node	272.6	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 12	raft	221.8	a_server_without_pre_vote_is_caught_on_the_term_raise_schedule	4
 12	ranges	152.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
@@ -1090,6 +1096,7 @@
 12	split	20.9	under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log	6
 12	install	11.3	the_correct_node_installs_on_every_seed	6
 12	raft	2.0	the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches	4
+12	node	1.0	the_node_names_the_same_tied_read_peak_with_one_worker_and_four	3
 12	node	0.8	seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder	5
 12	shard	0.6	seed_16725_a_hold_let_go_with_no_switch_is_held_to_its_release_by_the_timer_check	5
 12	raft	0.4	seed_5909_passes_under_both_bugs_together_which_is_the_finding	3
