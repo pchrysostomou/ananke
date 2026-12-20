@@ -1205,6 +1205,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             });
         }
+        state_membership(&self.env, self.id.0, range, &restored);
         self.env.trace(TraceEvent::RaftRecovered {
             server: self.id.0,
             range: range.get(),
@@ -1319,6 +1320,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             });
         }
+        state_membership(&self.env, self.id.0, range, &core);
         self.env.trace(TraceEvent::RaftRecovered {
             server: self.id.0,
             range: range.get(),
@@ -4736,6 +4738,28 @@ struct Reseeded<E: Environment> {
     engine: EngineConfig,
 }
 
+/// State the core's effective membership, including a configuration in a retained log tail.
+fn state_membership<E: Environment>(env: &E, server: u64, range: RangeId, core: &Raft) {
+    let membership = core.membership();
+    env.trace(TraceEvent::RaftConfig {
+        server,
+        range: range.get(),
+        index: core.membership_index(),
+        old: membership.voters.iter().map(|voter| voter.0).collect(),
+        new: membership
+            .new_voters
+            .as_ref()
+            .map(|new| new.iter().map(|voter| voter.0).collect())
+            .unwrap_or_default(),
+        joint: membership.new_voters.is_some(),
+        learners: membership
+            .learners
+            .iter()
+            .map(|learner| learner.0)
+            .collect(),
+    });
+}
+
 /// The restatement of one replica at the node's start (RAFT.md §2): the log as the
 /// disk holds it, the snapshot it records, the configuration in force and the term,
 /// each naming the range (§8), and then its descriptor (`state_descriptor`).
@@ -4812,24 +4836,7 @@ fn restate<E: Environment>(
             hash: entry.payload.hash(),
         });
     }
-    let membership = core.membership();
-    env.trace(TraceEvent::RaftConfig {
-        server,
-        range: range.get(),
-        index: core.membership_index(),
-        old: membership.voters.iter().map(|voter| voter.0).collect(),
-        new: membership
-            .new_voters
-            .as_ref()
-            .map(|new| new.iter().map(|voter| voter.0).collect())
-            .unwrap_or_default(),
-        joint: membership.new_voters.is_some(),
-        learners: membership
-            .learners
-            .iter()
-            .map(|learner| learner.0)
-            .collect(),
-    });
+    state_membership(env, server, range, core);
     env.trace(TraceEvent::RaftRecovered {
         server,
         range: range.get(),

@@ -1302,6 +1302,72 @@ impl Report {
         })
     }
 
+    /// The node's completed live installs, by (server, range). A restart that
+    /// merely restates a snapshot does not open an install. A crash can interrupt
+    /// the switch before the restored core becomes visible.
+    ///
+    /// # Errors
+    ///
+    /// A completed install did not state its effective membership immediately
+    /// before recovery, or a switch was left unfinished at the end of the run.
+    pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
+        let mut pending = BTreeMap::new();
+        let mut completed = BTreeSet::new();
+        let mut restating = raft::Restating::default();
+        for (i, record) in self.records.iter().enumerate() {
+            restating.saw(record);
+            match record.event {
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    taken: false,
+                    ..
+                } if !restating.restated() => {
+                    if pending.insert((server, range), last_index).is_some() {
+                        return Err(format!(
+                            "seed {}: second switch before recovery of server {server} range {range}",
+                            self.seed
+                        ));
+                    }
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    let server = u64::from(node.get());
+                    pending.retain(|&(n, _), _| n != server);
+                }
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    applied,
+                    ..
+                } => {
+                    if let Some(floor) = pending.remove(&(server, range)) {
+                        let previous = i.checked_sub(1).map(|p| &self.records[p].event);
+                        if floor != applied
+                            || !matches!(previous,
+                            Some(TraceEvent::RaftConfig { server: who, range: group, index, .. })
+                                if *who == server && *group == range && *index >= floor)
+                        {
+                            return Err(format!(
+                                "seed {}: server {server} recovered range {range} at {applied} without stating its installed configuration at floor {floor}",
+                                self.seed
+                            ));
+                        }
+                        completed.insert((server, range));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.stopped.is_none() && !pending.is_empty() {
+            return Err(format!(
+                "seed {}: live installs without a recovery: {pending:?}",
+                self.seed
+            ));
+        }
+        Ok(completed)
+    }
+
     /// The highest index any replica of any range appended, committed or applied:
     /// the condition behind every snapshot action a core can ask for, which the node
     /// cluster asserts stayed below its threshold.
@@ -1848,7 +1914,9 @@ impl Driver {
     // PROPOSED(D-084): a change is a change of a range.
     fn change_complete(&self, range: u64, voters: &[u64]) -> bool {
         let mut in_force: BTreeSet<u64> = BTreeSet::new();
-        for record in self.sim.trace() {
+        let records = self.sim.trace();
+        let mut records = records.iter().peekable();
+        while let Some(record) = records.next() {
             if let TraceEvent::RaftConfig {
                 server,
                 range: of,
@@ -1860,6 +1928,13 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
+                // A node synchronously restates its configuration immediately before recovery.
+                // This includes a joiner installing the initial voters during the grow.
+                && !(self.cluster == Cluster::Node && matches!(
+                    records.peek().map(|next| &next.event),
+                    Some(TraceEvent::RaftRecovered { server: who, range: which, .. })
+                        if who == server && which == of
+                ))
             {
                 in_force.insert(*server);
             }

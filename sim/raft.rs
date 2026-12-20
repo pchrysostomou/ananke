@@ -2308,7 +2308,7 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
 /// with both.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 #[derive(Default)]
-struct Restating {
+pub(crate) struct Restating {
     after_truncate: BTreeSet<u64>,
     restated: bool,
 }
@@ -2324,7 +2324,7 @@ impl Restating {
     /// between, and the second reading costs nothing; what it buys is that a new
     /// event kind, or one missing from `replica_of`, cannot silently turn an
     /// install into a re-statement.
-    fn saw(&mut self, record: &TraceRecord) {
+    pub(crate) fn saw(&mut self, record: &TraceRecord) {
         self.restated = false;
         match &record.event {
             TraceEvent::RaftTruncate { server, .. } => {
@@ -2345,7 +2345,7 @@ impl Restating {
     }
 
     /// Whether the record just folded in is a re-statement's snapshot.
-    fn restated(&self) -> bool {
+    pub(crate) fn restated(&self) -> bool {
         self.restated
     }
 

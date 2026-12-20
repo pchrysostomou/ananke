@@ -406,6 +406,58 @@ fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
     );
 }
 
+/// Seed 48's historical shape (#235). Servers 3, 4 and 5 are a majority of the
+/// plain five, but only 3 belongs to the shrink's other half, [1, 2, 3].
+/// Omitting the install's statement gives the opposite verdict in each direction.
+#[test]
+fn the_majority_after_install_follows_the_restored_configuration() {
+    let membership = |index, joint| TraceEvent::RaftConfig {
+        server: 3,
+        range: B,
+        index,
+        old: vec![1, 2, 3, 4, 5],
+        new: if joint { vec![1, 2, 3] } else { vec![] },
+        joint,
+        learners: vec![],
+    };
+    for restored_joint in [false, true] {
+        let mut events = vec![
+            membership(7, !restored_joint),
+            TraceEvent::RaftSnapshot {
+                server: 3,
+                range: B,
+                last_index: 18,
+                last_term: 1,
+                taken: false,
+            },
+            membership(18, restored_joint),
+            leader(3, B, 3),
+        ];
+        events.extend((1..=5).map(|server| append(server, B, 19, 3, 0x19)));
+        events.extend([
+            append(3, B, 20, 3, 0xab),
+            append(4, B, 20, 3, 0xab),
+            append(5, B, 20, 3, 0xab),
+            commit(3, B, 3, 20),
+        ]);
+        let check = |trace: &[TraceEvent], joint: bool| {
+            let verdict = invariants::commit_majority(trace, 5);
+            if joint {
+                let why = verdict.expect_err("the shrink's second majority is missing");
+                assert!(
+                    why.contains("commit majority:") && why.contains("joint with [1, 2, 3]"),
+                    "{why}"
+                );
+            } else {
+                verdict.expect("three of the plain five have the entry");
+            }
+        };
+        check(&events, restored_joint);
+        events.remove(2);
+        check(&events, !restored_joint);
+    }
+}
+
 /// Only the first creation that names voters is the birth: a later one naming others,
 /// as an install's names the descriptor its snapshot carried, does not replace it. A
 /// split's right half traces no `RaftConfig`, so a checker that took the last creation

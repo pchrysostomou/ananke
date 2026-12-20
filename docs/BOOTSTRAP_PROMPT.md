@@ -101,6 +101,12 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
+configuration of the core restored by a snapshot install before reporting recovery.
+The membership workload distinguishes that statement from a completed change.
+On seeds 0–15, 48, 292, 374 and 519 the trace changed by eight installed
+configuration records per seed. All other timed records and driver draws matched main.
+
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
