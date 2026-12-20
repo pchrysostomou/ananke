@@ -694,11 +694,17 @@ impl OneOwnerPerKey {
     /// Records that `node`'s replica of `parent` applied the split at `index`, and
     /// what it then owes, where the split is known.
     fn applied_split(&mut self, node: u64, parent: u64, index: u64) {
-        self.applied_splits
+        // A restart can restate the same split after a move collected its right half.
+        // Only the first observation starts an obligation. If the split is still
+        // unknown, register() establishes it when the voters become known.
+        if self
+            .applied_splits
             .entry(node)
             .or_default()
-            .insert((parent, index));
-        self.owe(node, parent, index);
+            .insert((parent, index))
+        {
+            self.owe(node, parent, index);
+        }
     }
 
     fn owe(&mut self, node: u64, parent: u64, index: u64) {
@@ -5316,6 +5322,31 @@ mod tests {
             owners.push(record);
         }
         owners.right_half_verdict()
+    }
+
+    #[test]
+    fn restating_the_parent_after_collection_does_not_repeat_the_split() {
+        for (node, range, released) in [(3, 6, true), (2, 6, false), (3, 7, false)] {
+            let mut records = three_voters();
+            records.extend(a_split_on(3, true));
+            records.push(record(
+                node,
+                TraceEvent::RangeRemoved {
+                    range,
+                    generation: 3,
+                    incarnation: 7,
+                    cause: ananke_env::RangeRemovedCause::Collected,
+                },
+            ));
+            records.extend(node_3_restarts(500, false));
+            records.extend(node_3_restarts(700, false));
+            let result = right_half_verdict_of(&records);
+            if released {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("right half 6"));
+            }
+        }
     }
 
     #[test]
