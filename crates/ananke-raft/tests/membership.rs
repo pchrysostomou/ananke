@@ -2303,6 +2303,22 @@ fn a_left_out_server_counts_no_vote_of_its_own() {
     }
 }
 
+/// How many servers these outputs ask for a vote or a pre-vote.
+fn asks(outputs: &[Output]) -> usize {
+    outputs
+        .iter()
+        .filter(|output| {
+            matches!(
+                output,
+                Output::Send {
+                    message: Message::PreVote { .. } | Message::RequestVote { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
 /// A server outside its configuration: what it is, its checkpoint's index and term, the log
 /// past that, its applied index, whether its store was re-seeded, and whether it is silent.
 type Outsider = (&'static str, (Index, u64), Vec<Entry>, Index, bool, bool);
@@ -2311,8 +2327,9 @@ type Outsider = (&'static str, (Index, u64), Vec<Entry>, Index, bool, bool);
 /// date, a replica made again from a checkpoint that leaves it out, a server that knows its
 /// removal is committed, before and after a restart, and a re-seeded server even where its
 /// configuration's entry is not committed. And who does not: the same servers where they do
-/// not know, a restart among them that forgot. The range layer's ask is under the same rule.
-/// A leader's wish is not: only a voter follows it.
+/// not know, a restart among them that forgot. The range layer's ask, which is repeated every
+/// heartbeat interval (D-100), is under the same rule. A leader's wish is not: only a voter
+/// follows it.
 // D-213
 #[test]
 fn who_stays_silent_outside_its_configuration() {
@@ -2401,20 +2418,6 @@ fn who_stays_silent_outside_its_configuration() {
             true,
         ),
     ];
-    let asks = |outputs: &[Output]| {
-        outputs
-            .iter()
-            .filter(|output| {
-                matches!(
-                    output,
-                    Output::Send {
-                        message: Message::PreVote { .. } | Message::RequestVote { .. },
-                        ..
-                    }
-                )
-            })
-            .count()
-    };
     // The leader is heard, and asks the server to take over.
     let wished = |core: &mut Raft| {
         let term = core.term().max(1);
@@ -2460,8 +2463,15 @@ fn who_stays_silent_outside_its_configuration() {
             .sum();
         assert_eq!(asked == 0, silent, "{what}: {asked} pre-votes at its timer");
         let mut hurried = start();
-        let asked = asks(&hurried.step(Input::Campaign));
-        assert_eq!(asked == 0, silent, "{what}: {asked} pre-votes when asked");
+        for (when, input) in [
+            ("when asked", Input::Campaign),
+            ("a tick later", Input::Tick),
+            ("a heartbeat later", Input::Tick),
+        ] {
+            let asked = asks(&hurried.step(input));
+            let silent = silent || when == "a tick later";
+            assert_eq!(asked == 0, silent, "{what}: {asked} pre-votes {when}");
+        }
         assert_eq!(hurried.role() == Role::Follower, silent, "{what}");
         assert_eq!(wished(&mut start()), Role::Follower, "{what}");
     }
@@ -2656,4 +2666,49 @@ fn a_leader_whose_log_beats_its_successors_stands_at_its_next_tick() {
     assert_eq!(group.stood_since(1, from), 0);
     group.tick(s(1), 1);
     assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+}
+
+/// Nobody else waits. A leader that check quorum removes stands at its next tick, since no
+/// newer term means that nobody else has stood. A candidate that an answer in a newer term
+/// puts back keeps the timer that it started when it stood.
+// D-219
+#[test]
+fn only_a_leader_that_a_newer_term_deposes_waits() {
+    let mut group = before_the_change(Variant::Correct);
+    let mut stays = group.cores.remove(&s(2)).expect("server 2");
+
+    let (from, term) = (group.events.len(), group.cores[&s(1)].term());
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |_, _, _| false,
+    );
+    assert_eq!(group.cores[&s(1)].term(), term, "it heard from nobody");
+    assert_eq!(group.stood_since(1, from), 0);
+    group.tick(s(1), 1);
+    assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+
+    stays.step(Input::Message {
+        from: s(1),
+        message: Message::TimeoutNow { term },
+        now: 0,
+    });
+    for _ in 0..5 {
+        stays.step(Input::Tick);
+    }
+    assert_eq!(stays.role(), Role::Candidate);
+    let mut back = stays.clone();
+    back.step(Input::Message {
+        from: s(3),
+        message: Message::RequestVoteResponse {
+            term: term + 2,
+            granted: false,
+        },
+        now: 0,
+    });
+    assert_eq!(back.role(), Role::Follower);
+    let stands = |core: &mut Raft| (1..=TIMEOUT).find(|_| asks(&core.step(Input::Tick)) > 0);
+    let next = stands(&mut stays);
+    assert!(next.is_some(), "within one election timeout");
+    assert_eq!(stands(&mut back), next);
 }

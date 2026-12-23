@@ -6369,16 +6369,11 @@ impl Report {
                 }
                 continue;
             }
-            // D-213: what the replica knows to be committed. A start forgets the commit index
-            // and states the applied one, and an install states its snapshot's.
+            // D-213: what the replica knows to be committed. A crash forgets the commit index,
+            // and a start or an install states the applied one. An apply says nothing more: the
+            // commit before it is traced.
             match &record.event {
                 TraceEvent::RaftCommit {
-                    server,
-                    range,
-                    index,
-                    ..
-                }
-                | TraceEvent::RaftApply {
                     server,
                     range,
                     index,
@@ -6388,13 +6383,6 @@ impl Report {
                     server,
                     range,
                     applied: index,
-                    ..
-                }
-                | TraceEvent::RaftSnapshot {
-                    server,
-                    range,
-                    last_index: index,
-                    taken: false,
                     ..
                 } => clocks.restate((*range, *server), at, |own| {
                     own.known = own.known.max(*index);
@@ -7289,9 +7277,9 @@ impl Report {
     ///   prefix of that sequence; the status differs only if the two prefixes do,
     ///   and some status record is before `X` under one reading and after it under
     ///   the other. Whether it may campaign is status too (D-174), and is said by its
-    ///   `RaftConfig`s, by what tells it that one is committed (its `RaftCommit`s,
-    ///   `RaftApply`s and `RaftRecovered`s, D-213) and by its node's `RangeCreated`,
-    ///   `RangeReplicaCreated`, `RangeRemoved` and `RangesRestated` of the range.
+    ///   `RaftConfig`s, by the `RaftCommit`s that tell it of them (D-213) and by its
+    ///   node's `RangeCreated`, `RangeReplicaCreated`, `RangeRemoved` and
+    ///   `RangesRestated` of the range.
     /// - [`TimerRemoval::ResetMovedBack`]: `S'` is later than `gap.since`. The
     ///   record behind `S'` is replayed before `X` by decision time; had it been
     ///   before `X` in the trace's order the replay by durability time would have
@@ -7382,19 +7370,9 @@ impl Report {
                         range: g,
                         ..
                     } => (*g, *s) == (range, server),
-                    // D-213: and so is what it knows to be committed, where that is what
-                    // keeps it from campaigning.
+                    // D-213: and so is what it commits, where that is what keeps it from
+                    // campaigning.
                     TraceEvent::RaftCommit {
-                        server: s,
-                        range: g,
-                        ..
-                    }
-                    | TraceEvent::RaftApply {
-                        server: s,
-                        range: g,
-                        ..
-                    }
-                    | TraceEvent::RaftRecovered {
                         server: s,
                         range: g,
                         ..
@@ -12172,6 +12150,38 @@ mod tests {
             run.timer_removal(&gap),
             Ok(vec![TimerRemoval::StatusMoved { record: 3 }])
         );
+        // Where something else took the check off the server, a commit is no reason. This one
+        // committed and then won, and both records are traced after the flag.
+        let commits = TraceEvent::RaftCommit {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            index: 7,
+        };
+        let leads = TraceEvent::RaftLeader {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            last_index: 7,
+        };
+        let run = report(
+            vec![
+                record(ms(0), ms(0), Some(1), term(1, 1, "candidate", None)),
+                record(
+                    ms(401),
+                    ms(401),
+                    None,
+                    TraceEvent::TimeAdvanced { to: ms(401) },
+                ),
+                record(ms(402), ms(398), Some(1), commits),
+                record(ms(402), ms(399), Some(1), leads),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            run.timer_removal(&removed_gap(&run)),
+            Ok(vec![TimerRemoval::StatusMoved { record: 3 }])
+        );
         // And the statement that ends a removal, the other way round: the node says at 300
         // ms that it holds the replica, and the flag record, traced at 601 ms, was decided
         // at 200 ms, when the replica was still removed.
@@ -13655,6 +13665,23 @@ mod tests {
             ]),
             Vec::new(),
             "a start that has"
+        );
+        // What a replica is created from is committed.
+        let mut created = range_created(SINGLE_GROUP, 1);
+        if let TraceEvent::RangeCreated {
+            voters,
+            floor_index,
+            ..
+        } = &mut created
+        {
+            *voters = vec![2, 3];
+            *floor_index = 7;
+        }
+        let learner = report(vec![on_1(0, created), follows(0), time(401)], Vec::new());
+        assert_eq!(
+            learner.timer_gaps(TimerResets::ALL),
+            Vec::new(),
+            "a creation that leaves it out"
         );
         // One that knew it was out, and that takes a later entry that leaves it out too, is
         // measured from there.
