@@ -34487,9 +34487,9 @@ Each plant is alone on this tree, at the gate's twenty seeds, beside a control t
 | the hold's client gives up after 150 ms | the directed test: the client stopped listening before the hold ended |
 | the same, and the silence is believed | the move's unit test |
 | `RemoveBeforeCaughtUp` without effect | the directed test: the variant asked for [1, 2, 4] at once |
-| check 15 judges nothing | both of its unit tests, and the directed test |
-| check 15 reads one side of a joint entry | its unit test |
-| check 15 judges a follower | its unit test |
+| check 15 judges nothing | both of the unit tests it had then, and the directed test |
+| check 15 reads one side of a joint entry | the unit test of the shapes |
+| check 15 judges a follower | the same |
 | a fold nobody asked reads as asked | the unit test of who asks |
 | one link to node 4 is not limited | the directed test: only two were |
 
@@ -34686,7 +34686,7 @@ On GitHub's machines, in release.
   20,000 correct runs (run 51342332512). On bare cores the tree before this change does the
   same (run 51335854593). Shape (a) cannot reach it, since nothing is cut off or crashed
   before node 3 is out. The rule is D-164's and SHARD.md §8's and stays as it is here. It has
-  to be settled in a change of its own before moves join the sharded sweep.
+  to be settled in a change of its own before moves join the sharded sweep (#354).
 - The nightly was not run. Only the variant's arm ran at its ten thousand seeds.
 
 ---

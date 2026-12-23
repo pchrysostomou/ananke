@@ -7612,7 +7612,8 @@ mod tests {
     /// A removal, a crash and a refused store also end what a replica held. Node 2 held three
     /// voters of range 2, and its replica is created again after that with two. Elected, it is
     /// judged by the two. What another node loses, or node 2 of another range, leaves node 2
-    /// with what it holds.
+    /// with what it holds. So do its own candidacy, which every election traces first, and its
+    /// start, which end an office and nothing else.
     // D-168
     #[test]
     fn check_15_judges_a_replica_made_again_by_its_new_creation() {
@@ -7628,7 +7629,14 @@ mod tests {
             let error = factor_kept(&[&led[..], &again].concat()).expect_err("two voters");
             assert!(error.contains("leader 2 of range 2"), "{end:?}: {error}");
         }
-        for other in [removed(2, 9), removed(3, 2), crashed(3), refused(3)] {
+        for other in [
+            removed(2, 9),
+            removed(3, 2),
+            crashed(3),
+            refused(3),
+            in_role(2, 2, 4, "candidate"),
+            recovered(2, 2, 7),
+        ] {
             let held = [
                 configured(2, 2, &[1, 2], None),
                 other.clone(),
