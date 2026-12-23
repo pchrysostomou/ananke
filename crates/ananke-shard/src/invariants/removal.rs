@@ -27,18 +27,18 @@
 //!
 //! - **(i)** a descriptor that leaves the node out: one stated for the range at a later
 //!   generation, whoever stated it, or the replica's own as its node last stated it, at `g`.
-//!   Its voters are a committed configuration's, which check 18 holds them to. A removal by
-//!   merge needs its `RangeMerged` in this one's place, and nothing more;
+//!   Check 18 ties the voters of a descriptor to the committed configuration that set them. A
+//!   removal by merge needs its `RangeMerged` in this one's place, and nothing more;
 //! - **(ii)** a leader's answer to that node's collector which leaves the node out at `g` or
 //!   later, traced after the node's latest `RangesRestated` and the replica's creation, to a
 //!   read of the run that `RangesRestated` states ([`RemovalEvidence::answer`]).
 //!
-//! **What it does not see.** It does not hold an answer's descriptor to check 7's value at its
-//! generation, which check 7 can hold only as a statement (D-192), so that a correct run would
-//! fail. A read's number names the run that asked and not the poll. And when a replica last
-//! heard its leader is not traced, so a collector that deletes without asking whether it has
-//! heard one since it asked passes here: the re-add window's assertion is the one that can see
-//! what that does ([`super::ReaddWindow`]).
+//! **What it does not see.** It does not hold an answer's descriptor to check 7's value at that
+//! generation: check 7 can have that value from a restatement alone (D-192), and then a correct
+//! run would fail. A read's number names the run that asked and not the poll. And when a
+//! replica last heard its leader is not traced, so a collector that deletes without asking
+//! whether it has heard one since it asked passes here: the re-add window's assertion is the
+//! one that can see what that does ([`super::ReaddWindow`]).
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,13 +274,13 @@ impl RemovalEvidence {
             ));
         }
         let answered = self.answered.get(&replica);
-        (cause == RangeRemovedCause::Collected && answered.is_none_or(|at| *at < generation)).then(
-            || {
-                format!(
-                    "removal proof: node {node} removed range {range} at generation {generation} as collected without its leader's answer"
-                )
-            },
-        )
+        if cause == RangeRemovedCause::Collected && answered.is_none_or(|at| *at < generation) {
+            return Some(format!(
+                "removal proof: node {node} removed range {range} at generation {generation} as \
+                 collected without its leader's answer"
+            ));
+        }
+        None
     }
 
     /// The first violation, if one was folded.
