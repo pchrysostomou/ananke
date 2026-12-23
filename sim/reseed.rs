@@ -963,7 +963,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
 
 /// A writer of one range, which keeps that range's log growing so it passes its
 /// threshold and its leader compacts.
-async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<Mutex<u64>>) {
+pub(crate) async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<Mutex<u64>>) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
@@ -1435,7 +1435,7 @@ fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn spawn(
+pub(crate) fn spawn(
     sim: &Sim,
     at: NodeId,
     id: u64,
