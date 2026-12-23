@@ -1,0 +1,20 @@
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/echo.rs (target/release/deps/echo-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-fedcba9876543210)
+CheckpointVersionPerSpan: caught on 47 of 100 seeds, first: seed 2 CheckpointVersionPerSpan epoch 0: checkpoint /stage/0001 at version 260: key k02 holds Some(b"n\x90\x17wX") but the model has None
+SpanCheckpointUnsynced: caught on 77 of 100 seeds, first: seed 1 SpanCheckpointUnsynced epoch 0: checkpoint /stage/0002 at version 354 opened with 1 tables dropped and 0 records replayed
+InstallInTwoSwitches: caught on 580 of 1000 seeds, first: seed 1 InstallInTwoSwitches epoch 3: the write of k11 at record 536 is in no table manifest 54 lists, no compaction dropped it, and no fault explains it
+seek, Correct: 196904 live seeks, 132680 of them stopped at their limit, 80402 seeks walking a recovered engine
+range delete, Correct: 19746 deletes asked for, 14923 resolved, 322592 reads left unjudged while a delete ran; after the crashes: InstallOutcomes { aimed: 7425, kept: 13042, crashed_after_switch: 487, crashed_before_record_durable: 142, crashed_between_replacement_and_switch: 621, crashed_otherwise_before_switch: 3477, lost_to_a_fault: 1511, keys_written_after: 388264, spans_judged: 3599, repairs_present: 0, repairs_absent: 0 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 983, crashed_after_switch: 396, crashed_before_record_durable: 131, crashed_between_replacement_and_switch: 468, crashed_otherwise_before_switch: 966, lost_to_a_fault: 489, keys_written_after: 983, spans_judged: 965, repairs_present: 0, repairs_absent: 0 }
+RepairBeforeSwitch: caught on 52 of 100 seeds, first: seed 1 RepairBeforeSwitch epoch 2: the install at record 204 is not in force (manifest 17) but a table in service holds its repair's write of k26 at record 205: a repair without its tables
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-fedcba9876543210)

@@ -1,0 +1,52 @@
+
+running 1 test
+test different_seeds_give_different_traces ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.00s
+
+
+running 1 test
+test an_install_that_keeps_its_sources_numbers_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 1.00s
+
+
+running 5 tests
+test a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused ... ok
+test a_server_that_applies_before_commit_is_caught_on_the_node ... ok
+test a_server_without_pre_vote_is_caught_on_the_node ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignores_mismatch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 1.00s
+
+
+running 4 tests
+test seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing ... ok
+test seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused ... ok
+test the_seed_42_trace_is_written_for_the_studio ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_node_whose_tasks_stay_on_the_refused_directory_is_caught ... ok
+test a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep ... ok
+test seed_13283_a_split_inside_an_install_waits_for_switched_and_nothing_is_applied_twice ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+nightly: shard 16 green at 1000 seeds

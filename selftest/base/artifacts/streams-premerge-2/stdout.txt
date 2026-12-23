@@ -1,0 +1,62 @@
+
+running 1 test
+test trace_hash_matches_the_pinned_golden ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.00s
+
+
+running 1 test
+test an_install_whose_repair_follows_its_switch_is_caught ... ok
+NoWalBeforeMemtable: caught on 98 of 100 seeds, first: seed 0 NoWalBeforeMemtable epoch 0: record 254 was acknowledged with no sync attempted before the crash
+ReleaseBeforeManifest: caught on 58 of 100 seeds, first: seed 2 ReleaseBeforeManifest epoch 1: record 202 was acknowledged after a sync the simulator honoured but it is gone with the log from record 202 on, and no fault explains the stop there (records 202..=201, tables through 201, stop Some(WalStop { segment: 14, offset: 0, reason: Gap { expected: 202, found: 225 } }))
+DeleteBeforeManifest: caught on 59 of 100 seeds, first: seed 0 DeleteBeforeManifest epoch 6: CURRENT named manifest 35 and recovery used 1, but the last switch was to 35: manifest 34 was passed over as TableMissing(37) and no fault explains it
+SeekCountsTombstones: caught on 98 of 100 seeds, first: seed 0 SeekCountsTombstones epoch 0: seek of 1 of k15..k30 at version 17 saw 0 keys but the model has 1: [] against ["k23"]
+RangeDeleteSkipsMemtables: caught on 95 of 100 seeds, first: seed 0 RangeDeleteSkipsMemtables epoch 0: live read of k12 saw Some(b"G\x9f6\xc1\xc1\xc1=\t\xc7+t\xc3 ") but the model has None
+CheckpointVersionPerSpan: 25 of those caught by the span checkpoint's check
+ANANKE_DEEP_SEEDS is not set: skipped
+live install, Correct: 13003 installs asked for, 8525 resolved, 257381 live reads over an install, 5632 span checkpoints verified, 236200 reads left unjudged while an install ran; after the crashes: InstallOutcomes { aimed: 7177, kept: 7329, crashed_after_switch: 477, crashed_before_record_durable: 28, crashed_between_replacement_and_switch: 604, crashed_otherwise_before_switch: 3295, lost_to_a_fault: 964, keys_written_after: 229108, spans_judged: 6202, repairs_present: 7806, repairs_absent: 604 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 984, crashed_after_switch: 392, crashed_before_record_durable: 27, crashed_between_replacement_and_switch: 459, crashed_otherwise_before_switch: 957, lost_to_a_fault: 455, keys_written_after: 984, spans_judged: 983, repairs_present: 984, repairs_absent: 459 }
+Correct: Coverage { seeds: 100, epochs: 739, ops: 82317, reads: 73402, scans: 19524, rotations: 4215, flushes: 3164, crashes_mid_flush: 624, recoveries_with_records: 619, excused: 714, lost_fsyncs: 100, bit_rot: 100, torn_writes: 100, tables_written: 7007, segments_deleted: 3880, orphans_removed: 2266, tables_dropped: 217, manifest_fallbacks: 188, head_gaps: 116, flusher_failures: 0, refusals: 17, batches: 15625, unsynced_writes: 20833, checkpoints_verified: 181, checkpoints_damaged: 875, compactions: 1484, compactions_below_level_0: 723, tables_deleted: 5760, versions_dropped: 65844, tombstones_dropped: 9099, crashes_mid_compaction: 161, installs: 544, range_deletes: 393, span_checkpoints: 787, seeks: 19364, recovery_seeks: 7714 }
+RepairAfterSwitch: caught on 61 of 100 seeds, first: seed 1 RepairAfterSwitch epoch 2: the install at record 204 is in force (manifest 17) but its repair's write of k26 at record 205 is in no table in service and no fault explains it: the installed tables without their repair
+InstallSwitchPerSpan: caught on 90 of 100 seeds, first: seed 0 InstallSwitchPerSpan epoch 1: the install at record 114 over k13..k20, k43..k46 is in force for k13..k20 and not for k43..k46 (manifest 12): a mixture across its spans
+RepairBeforeSwitch: 52 of those caught by the repair's own check
+RepairAfterSwitch: 61 of those caught by the repair's own check
+InstallSwitchPerSpan: 90 of those caught by the spans' agreement
+InstallKeepsSourceNumbers: caught on 98 of 100 seeds by the oracle and 0 by the table writer's order assertion, first: seed 0 InstallKeepsSourceNumbers epoch 0: the install at record 194 is in force (manifest 16) but its table 18 carries records 143..=166, not the install's number
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 1.00s
+
+
+running 3 tests
+test a_leader_that_trusts_the_clock_is_caught_on_the_node ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps ... ok
+test the_range_layers_folds_agree_one_by_one_on_the_correct_node ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 1.00s
+
+
+running 3 tests
+test seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation ... ok
+test on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count ... ok
+test the_nightlies_removed_catches_meet_the_sweeps_assertions ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_ranges_replicas_are_created_with_one_descriptor_and_created_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 1.00s
+
+
+running 1 test
+test clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 1.00s
+
+nightly: shard 2 green at 1000 seeds

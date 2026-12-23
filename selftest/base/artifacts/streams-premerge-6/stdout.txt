@@ -1,0 +1,52 @@
+
+running 1 test
+test an_engine_that_releases_a_memtable_before_the_manifest_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 1.00s
+
+
+running 5 tests
+test a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node ... ok
+test a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+test seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second ... ok
+test the_first_violation_print_cuts_a_verdict_on_a_character_boundary ... ok
+test the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 1.00s
+
+
+running 4 tests
+test a_replica_that_never_compacts_outgrows_the_follower_log_bound ... ok
+test seed_5909_which_the_nightly_found_stays_green ... ok
+test seed_6325_which_the_nightly_found_stays_green ... ok
+test the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 1.00s
+
+
+running 1 test
+test no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 2 tests
+test seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape ... ok
+test the_shape_reaches_its_situation_and_says_what_it_saw ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect ... ok
+test a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 6 green at 1000 seeds

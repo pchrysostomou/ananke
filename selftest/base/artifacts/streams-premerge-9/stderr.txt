@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/echo.rs (target/release/deps/echo-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-fedcba9876543210)

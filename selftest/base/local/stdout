@@ -1,0 +1,1348 @@
+premerge: Darwin 27.0.0 arm64, Apple M2, 8 cores
+premerge: before, load 19.72/25.14/24.42, AC Power, no thermal warning recorded
+
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 69 tests
+test collections::tests::debug_hides_the_keys ... ok
+test collections::tests::different_keys_give_different_iteration_order ... ok
+test collections::tests::set_works_the_same_way ... ok
+test future::tests::pending_when_neither_is_ready ... ok
+test future::tests::the_only_ready_side_wins_whatever_the_draw ... ok
+test collections::tests::same_keys_give_same_iteration_order ... ok
+test future::tests::the_stream_decides_who_wins_when_both_are_ready ... ok
+test rng::tests::below_one_is_always_zero ... ok
+test rng::tests::below_rejects_the_partial_top_bucket ... ok
+test moirae::tests::same_seed_same_bytes ... ok
+test moirae::tests::a_term_record_carries_when_its_message_was_received_and_exports_it_only_when_it_differs ... ok
+test moirae::tests::verify_accepts_its_own_export_and_names_the_first_divergent_line ... ok
+test moirae::tests::a_decided_record_carries_its_decision_time_and_exports_it_only_when_it_differs ... ok
+test moirae::tests::polls_can_be_left_out_and_the_decoder_is_used ... ok
+test moirae::tests::exports_every_kind_in_moirae_v2 ... ok
+test rng::tests::next_u64_is_little_endian_over_fill_bytes ... ok
+thread 'sim::tests::a_busy_loop_fails_the_run_instead_of_hanging' (24953795) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+test rng::tests::below_zero_panics - should panic ... ok
+test sim::tests::a_frame_takes_time_on_a_link_faster_than_a_byte_a_nanosecond ... ok
+test sim::tests::a_frame_waits_only_behind_the_frames_to_its_own_destination ... ok
+test sim::tests::a_frame_length_limit_loses_long_frames_only_until_the_heal ... ok
+test sim::tests::a_duplicate_can_arrive_before_the_original ... ok
+test sim::tests::a_frame_waits_only_for_the_frames_ahead_of_it_on_its_sockets_link ... ok
+test sim::tests::a_frame_written_at_this_instant_has_already_left_the_queue ... ok
+test sim::tests::a_busy_loop_fails_the_run_instead_of_hanging - should panic ... ok
+test sim::tests::a_race_never_moves_a_protocol_draw ... ok
+test sim::tests::a_range_stream_is_derived_from_the_seed_and_its_name ... ok
+test sim::tests::a_full_queue_drops_its_oldest_waiting_frame_and_the_frames_behind_it_move_up ... ok
+test sim::tests::abort_drops_a_task_without_a_completion_event ... ok
+test sim::tests::a_written_frame_leaves_the_queue_so_the_bound_counts_what_is_outstanding ... ok
+test sim::tests::bind_rejects_duplicate_addresses_and_assigns_ports ... ok
+test sim::tests::bit_rot_flips_one_bit_per_block_at_crash_and_is_traced ... ok
+test sim::tests::crash_kills_tasks_and_unbinds_sockets ... ok
+test sim::tests::equal_delivery_times_keep_send_order ... ok
+test sim::tests::equal_timestamps_fire_in_registration_order ... ok
+test sim::tests::every_env_handle_continues_a_nodes_range_stream ... ok
+test sim::tests::duplicates_arrive_twice_at_probability_one_and_never_at_zero ... ok
+test sim::tests::every_env_handle_shares_the_node_stream ... ok
+test sim::tests::filesystem_operations_take_time_and_one_in_flight_at_a_crash_is_lost ... ok
+test sim::tests::fault_draws_do_not_move_when_the_policy_changes ... ok
+test sim::tests::filesystem_semantics ... ok
+test sim::tests::lost_fsync_returns_ok_but_persists_nothing ... ok
+test sim::tests::injected_drops_lose_everything_at_probability_one ... ok
+test sim::tests::message_ids_correlate_send_delivery_and_drop ... ok
+test sim::tests::messages_are_delivered_after_the_configured_delay ... ok
+test sim::tests::no_bit_rot_by_default_and_none_on_empty_files ... ok
+test sim::tests::node_rng_is_seeded_and_independent_of_scheduling ... ok
+test sim::tests::partition_heal_block_and_restart_are_traced ... ok
+test sim::tests::a_rename_without_sync_dir_may_be_lost_at_crash_but_never_both_or_neither ... ok
+test sim::tests::random_delays_reorder_messages ... ok
+test sim::tests::partitions_drop_with_reason_and_heal ... ok
+test sim::tests::run_steps_takes_one_poll_at_a_time_and_advances_time_only_when_idle ... ok
+test sim::tests::skewed_clocks_disagree_with_global_time ... ok
+test sim::tests::sleep_honours_the_clock_contract_under_skew_and_drift ... ok
+test sim::tests::synced_data_survives_a_crash_in_strict_mode ... ok
+test sim::tests::sync_dir_makes_entries_durable_and_an_unsynced_create_may_vanish ... ok
+test sim::tests::scheduler_records_every_poll_and_interleaves_deterministically ... ok
+test sim::tests::the_policy_comes_from_the_seed_unless_fixed ... ok
+test sim::tests::taking_a_range_stream_perturbs_no_other_stream ... ok
+test sim::tests::timers_advance_virtual_time_in_order ... ok
+test sim::tests::unbound_destinations_are_unreachable ... ok
+test time::std_conversions::tests::rejects_times_before_the_epoch ... ok
+test time::std_conversions::tests::round_trips_through_system_time ... ok
+test time::tests::debug_formats_are_stable ... ok
+test sim::tests::unsynced_writes_survive_a_crash_only_as_a_prefix ... ok
+test time::tests::durations_beyond_u64_nanos_do_not_fit ... ok
+test time::tests::instant_arithmetic_mirrors_std ... ok
+test time::tests::wall_time_arithmetic ... ok
+test sim::tests::race_lets_a_timer_fire_under_a_flood_of_ready_messages ... ok
+test sim::tests::the_poll_budget_restarts_when_time_moves ... ok
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+running 7 tests
+test a_range_stream_is_os_entropy ... ok
+test rng_draws_fresh_entropy_and_seeds_maps ... ok
+test spawn_runs_tasks_and_abort_cancels_them ... ok
+test sockets_exchange_messages_both_ways ... ok
+test filesystem_round_trip ... ok
+test clock_is_monotonic_and_timers_wait ... ok
+test killed_connection_recovers_without_duplicates ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+running 2 tests
+test different_seeds_different_traces ... ok
+test same_seed_same_trace ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 22 tests
+test core::tests::a_set_holds_what_was_put_in_it ... ok
+test client::tests::the_studio_sees_client_packets_and_nothing_else ... ok
+test core::tests::a_set_is_a_set ... ok
+test core::tests::every_bug_has_its_own_bit_and_correct_has_none ... ok
+test core::tests::the_debug_reads ... ok
+test core::tests::the_empty_set_is_the_correct_server ... ok
+test client::tests::requests_and_responses_round_trip_and_torn_ones_are_refused ... ok
+test apply::tests::commands_round_trip_and_torn_ones_are_refused ... ok
+test message::tests::every_snapshot_status_round_trips_through_its_tag ... ok
+test message::tests::the_studio_sees_a_snapshot_chunks_file_offset_and_identity ... ok
+test message::tests::the_studio_sees_the_incarnation_on_an_append_response ... ok
+test message::tests::the_studio_sees_the_kind_the_term_and_the_range ... ok
+test message::tests::every_kind_round_trips_and_a_torn_frame_is_refused ... ok
+test node::tests::a_compactions_record_invents_no_version ... ok
+test node::tests::a_compactions_record_is_not_a_take_and_carries_the_counter_forward ... ok
+test queue::tests::items_come_out_in_order_and_a_closed_queue_drains_then_ends ... ok
+test snapshot::tests::the_records_walk_refuses_a_key_it_could_not_see ... ok
+test store::tests::every_raft_key_lies_under_its_group_prefix_and_purpose ... ok
+test store::tests::no_format_2_key_has_a_0_3_0_shape ... ok
+test snapshot::tests::the_records_walk_finds_the_descriptor_in_any_table_and_nothing_where_there_is_none ... ok
+test store::tests::the_single_group_prefix_is_0_2 ... ok
+test store::tests::user_keys_are_tenant_2_and_tenant_1_is_the_system_tenant ... ok
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 2 tests
+test a_campaign_does_nothing_for_a_server_that_knows_a_leader_or_cannot_win ... ok
+test a_campaign_pre_votes_now_and_every_heartbeat_interval_until_a_leader_is_heard ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 10 tests
+format 1: the store in /raft records Raft store format 1; this build reads format 2 only and refuses the store rather than read or migrate it
+test a_fresh_stores_record_is_made_durable_before_anything_else_is_written ... ok
+test a_store_this_build_writes_records_format_2_and_opens_again ... ok
+a fresh store's whole first start takes 3ms
+format 3: the store in /raft records Raft store format 3, newer than format 2, the only one this build reads; it is refused unread
+test a_directory_without_a_record_is_refused_or_fresh_by_what_it_holds ... ok
+test a_store_recording_format_1_or_3_is_refused_naming_both_and_left_untouched ... ok
+test a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unread ... ok
+test the_format_record_survives_the_engine_the_adoptions_and_the_sweeps ... ok
+64 flips of 592 read as another version without the checksum: [3, 0, 6, 10, 18, 34, 66, 130]
+test the_format_record_survives_one_flip_and_never_reads_as_another_version ... ok
+the correct start at p_durable 1 over 200 seeds: Outcomes { fresh: 86, with_state: 82, lost_engine: 32, lost_format: 0, format: [], broke_i1: [], windows: [29, 10, 47, 114] }
+test an_unreadable_record_beside_a_store_is_lost_state_and_the_adoption_rewrites_it ... ok
+the correct start at p_durable 0.7 over 200 seeds: Outcomes { fresh: 89, with_state: 57, lost_engine: 47, lost_format: 7, format: [], broke_i1: [], windows: [31, 9, 49, 111] }
+the record written after the first batch over 200 seeds: 89 caught of 200, windows [54, 0, 0, 146], first: the store in /raft holds a Raft store's files and no RAFT-FORMAT record: it is in Raft store format 1, ananke-raft 0.3.0's, which records no format version; this build reads format 2 only and refuses the store rather than read or migrate it
+test a_crash_in_a_fresh_stores_first_open_never_leaves_it_refused_for_its_format ... ok
+Correct, targeted crashes: 153 healed, 7 still half, 0 unreadable over 160 seeds
+HealByRename, targeted crashes: 141 healed, 12 still half, 7 unreadable over 160 seeds
+test a_record_with_one_bad_copy_is_healed_in_place_and_a_crash_never_loses_the_other_copy ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+running 29 tests
+test a_commit_short_of_the_voters_a_creation_named_is_a_violation_in_either_order ... ok
+test a_created_replica_starts_at_the_floor_its_creation_names ... ok
+test a_creation_forgets_the_entries_of_the_store_it_replaced ... ok
+test a_creation_with_no_voters_is_not_a_groups_first_configuration_in_either_order ... ok
+test a_group_commits_on_a_majority_of_the_voters_it_was_created_with ... ok
+test a_commit_index_in_one_group_does_not_bind_another_groups_truncation ... ok
+test a_group_created_only_with_no_voters_takes_the_initial_configuration ... ok
+test a_group_may_not_commit_on_a_minority_of_the_voters_it_was_created_with ... ok
+test a_later_creation_naming_other_voters_does_not_replace_the_groups_birth ... ok
+test a_leader_may_not_commit_an_older_terms_entry_of_its_own_group ... ok
+test a_leader_of_one_group_is_not_a_leader_of_another ... ok
+test a_new_leader_of_one_group_need_not_hold_another_groups_committed_entries ... ok
+test a_new_leader_of_the_group_that_committed_an_entry_must_hold_it ... ok
+test a_nodes_refusal_ends_every_groups_memory_on_it ... ok
+test a_removal_ends_one_replicas_memory_and_no_other ... ok
+test a_removed_replica_created_again_applies_from_its_new_floor ... ok
+test a_replica_may_not_apply_one_index_twice ... ok
+test a_replica_may_not_truncate_below_its_own_groups_commit_index ... ok
+test a_servers_applies_are_consecutive_within_each_group ... ok
+test an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor ... ok
+test each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term ... ok
+test one_group_may_not_apply_one_entry_to_two_effects ... ok
+test one_group_may_not_apply_two_entries_at_one_index ... ok
+test one_group_may_not_elect_two_leaders_in_one_term ... ok
+test one_group_may_not_hold_two_payloads_at_one_index_and_term ... ok
+test two_groups_may_apply_different_entries_at_one_index ... ok
+test two_groups_may_elect_different_leaders_in_one_term ... ok
+test two_groups_on_one_server_may_differ_at_one_index ... ok
+test two_groups_snapshots_at_one_index_may_carry_different_terms ... ok
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 11 tests
+test a_server_with_no_configuration_sits_quiet ... ok
+test a_restart_restores_the_latest_configuration_entry_from_the_log ... ok
+test a_truncation_reverts_the_configuration_and_the_persist_carries_it ... ok
+test a_leader_outside_c_new_steps_down_once_c_new_commits_and_does_not_count_itself ... ok
+test an_election_while_joint_needs_majorities_of_both_voter_sets ... ok
+test a_joint_entry_commits_only_with_majorities_of_both_voter_sets ... ok
+test a_change_is_under_way_from_its_acceptance_until_its_c_new_commits ... ok
+test a_slow_catch_up_round_starts_another_and_a_fast_one_promotes ... ok
+test membership_changes_wait_for_the_leaders_first_apply_in_its_term ... ok
+test one_change_is_in_flight_at_a_time ... ok
+test the_single_majority_variant_commits_without_an_old_majority_and_is_seen ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 5 tests
+test a_store_whose_log_record_rotted_reseeds_and_keeps_its_record ... ok
+test a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody ... ok
+test a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing ... ok
+test a_refusal_is_durable_and_the_refused_engine_does_no_work ... ok
+test three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 28 tests
+test a_follower_that_heard_from_its_leader_ignores_a_vote_request ... ok
+test a_duplicated_older_append_does_not_truncate ... ok
+test a_lease_read_is_served_within_the_promise_and_not_after ... ok
+test a_new_incarnation_forgets_what_the_old_store_said ... ok
+test a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored ... ok
+test a_leader_refuses_a_read_it_can_never_confirm_and_names_nobody ... ok
+test a_lease_still_serves_until_it_runs_out ... ok
+test a_new_leader_starts_with_every_follower_able ... ok
+test a_read_index_read_needs_acknowledgements_sent_after_it ... ok
+test a_follower_with_a_new_incarnation_is_probed_from_its_hint ... ok
+test a_refused_followers_echo_of_zero_counts_as_a_quarantined_ones ... ok
+test a_refused_server_is_a_quarantined_one_with_nothing_of_this_log_in_it ... ok
+test a_replayed_success_response_does_not_move_match_index_back ... ok
+test a_silent_follower_counts_as_able_until_an_answer_says_otherwise ... ok
+test an_echo_that_is_not_zero_makes_a_follower_able_again ... ok
+test a_partitioned_server_does_not_disrupt_a_leader_when_it_rejoins ... ok
+test check_quorum_steps_a_leader_down_that_hears_from_no_majority ... ok
+test figure_7_votes_follow_last_term_then_length ... ok
+test a_refused_followers_rejections_count_for_check_quorum_only_beside_reseed_progress ... ok
+test figure_8_with_batching_commits_only_at_the_no_ops_batch ... ok
+test leadership_transfer_makes_the_target_leader_without_a_pre_vote ... ok
+test stale_requests_do_not_reset_the_election_timer ... ok
+test the_drop_takes_only_a_read_no_round_can_confirm ... ok
+test figure_7_append_entries_repairs_every_follower ... ok
+test the_variant_keeps_the_read_it_can_never_confirm ... ok
+test figure_8_an_older_terms_entry_is_not_committed_by_count ... ok
+test while_joint_each_voter_set_must_be_able_to_confirm ... ok
+test the_guard_revokes_a_follower_whose_clock_moves ... ok
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 22 tests
+test a_record_past_the_log_compacts_nothing ... ok
+test a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing ... ok
+test a_leader_feeds_the_snapshot_when_a_follower_falls_below_the_prefix ... ok
+test a_leader_compacts_only_when_every_follower_is_past_the_checkpoint ... ok
+test a_lagging_follower_blocks_compaction_until_it_is_designated ... ok
+test a_refusal_is_recorded_in_the_store_and_refuses_every_later_open ... ok
+test a_marked_directory_without_a_valid_current_is_a_lost_store_never_a_fresh_one ... ok
+test a_replica_that_is_not_leading_records_at_its_applied_index ... ok
+test a_damaged_staging_current_is_refused_and_not_swept ... ok
+test a_stream_survives_a_newer_take_and_the_shared_directory_does_not ... ok
+test an_append_must_agree_with_the_last_included_term ... ok
+test an_append_reaching_below_the_prefix_is_answered_for_its_suffix ... ok
+test an_identity_change_restarts_the_staging ... ok
+test an_abandoned_staging_keeps_its_current_so_no_start_opens_the_old_store ... ok
+test the_compacted_log_answers_at_its_boundary ... ok
+test an_install_carries_the_receivers_identity_and_is_adopted_at_open ... ok
+test an_install_clears_the_lost_mark ... ok
+test the_variant_that_writes_current_early_adopts_the_leaders_state_on_a_crash ... ok
+test the_sweep_deletes_only_unpinned_versions ... ok
+test two_takes_at_one_index_are_two_directories ... ok
+the adoption's crash windows over 24 seeds, (the old CURRENT still named, the staging still there): {(false, false): 10, (false, true): 1, (true, true): 13}
+test a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts ... ok
+test two_designated_followers_are_streamed_at_once_and_both_install ... ok
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+running 8 tests
+test a_log_key_of_another_length_under_the_log_purpose_refuses_the_open ... ok
+test a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail ... ok
+test user_keys_are_tenant_2_and_tenant_1_stays_empty ... ok
+test two_group_prefixes_share_one_engine_and_nothing_else ... ok
+test the_config_key_comes_back_consistent_and_a_mismatch_is_refused ... ok
+test a_right_half_takes_its_parents_quarantine_in_the_splits_batch ... ok
+an entry's writes and the applied index: 23 of 40 seeds came back as a state, 17 refused
+test an_entrys_writes_and_the_applied_index_are_durable_together ... ok
+test a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+running 5 tests
+the v0.3.0 store's refusal: the store in /raft holds a Raft store's files and no RAFT-FORMAT record: it is in Raft store format 1, ananke-raft 0.3.0's, which records no format version; this build reads format 2 only and refuses the store rather than read or migrate it
+test the_v0_3_0_tags_store_is_refused_before_anything_writes ... ok
+a lost mark: the order that reads lost state first refused (the store changed: false): the store is damaged: the RAFT-STORE marker says this store lost state, recorded at the refusal: the engine's recovery lost state
+test a_server_on_the_v0_3_0_store_stops_and_changes_no_byte ... ok
+test the_v0_3_0_store_fixture_holds_0_3_0_state_under_0_3_0_keys ... ok
+test a_v0_3_0_store_that_lost_state_is_refused_for_its_format_never_reseeded ... ok
+test a_v0_3_0_store_on_a_real_filesystem_is_refused_and_left_untouched ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+running 4 tests
+test echo::tests::every_single_bit_flip_is_caught ... ok
+test echo::tests::messages_round_trip_and_reject_garbage ... ok
+test echo::tests::replay_counts_valid_corrupt_and_torn_records ... ok
+test echo::tests::stats_check_catches_each_violation ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 1 tests
+test tests::a_startup_marker_requires_a_matched_pong_and_any_configured_journal_write ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 3 tests
+test echo_names_the_stale_marker_or_missing_startup_directory ... ok
+test echo_without_a_startup_directory_serves_and_exits ... ok
+test three_processes_echo_each_other ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.48s
+
+running 243 tests
+test client::tests::a_ranged_response_carries_the_range_it_was_answered_for ... ok
+test client::tests::an_eviction_forgets_the_entry_and_a_hint_is_kept_per_range ... ok
+test descriptor::tests::a_descriptor_survives_its_encoding_and_knows_its_span ... ok
+test client::tests::a_ranged_request_carries_its_range_and_the_raft_request ... ok
+test client::tests::a_lower_or_equal_generation_is_dropped_where_a_higher_one_stands ... ok
+test client::tests::a_seeded_cache_answers_a_lookup_by_span ... ok
+test client::tests::a_higher_generation_replaces_the_part_it_overlaps_and_keeps_the_rest ... ok
+test client::tests::a_torn_or_mistagged_packet_is_refused ... ok
+test frame::tests::a_builder_says_what_fits_and_an_empty_frame_is_a_frame_of_no_messages ... ok
+an empty message is one no reader of the frame can decode
+test frame::tests::a_frame_carries_several_messages_each_with_its_own_range ... ok
+test frame::tests::a_frame_whose_framing_does_not_parse_is_refused_whole ... ok
+test frame::tests::a_message_costs_its_range_and_its_length_beyond_itself ... ok
+test frame::tests::a_range_is_not_the_sender_and_a_sender_is_not_the_range ... ok
+test frame::tests::a_range_id_above_i64_max_exports_as_ananke_raft_exports_one ... ok
+test frame::tests::a_message_the_codec_refuses_is_dropped_and_the_ones_beside_it_are_kept ... ok
+test frame::tests::the_studio_labels_a_message_it_cannot_read_and_keeps_the_ones_beside_it ... ok
+test frame::tests::the_studio_sees_six_messages_of_three_ranges_and_not_one ... ok
+test ids::tests::a_node_adopts_only_its_own_runs_grant_and_each_block_once ... ok
+an entry-carrier of 92 bytes of the bound pins the 798883-byte frame it arrived in, 8683x
+test ids::tests::a_take_that_finds_the_block_empty_is_remembered_for_the_run ... ok
+test frame::tests::an_empty_message_is_refused_by_the_builder - should panic ... ok
+test ids::tests::ids_are_taken_in_order_each_once_and_the_threshold_is_met_from_below ... ok
+test ids::tests::the_variant_adopts_another_runs_block ... ok
+test frame::tests::the_smallest_message_that_pins_a_frame_is_the_smallest_carrier_and_not_a_heartbeat ... ok
+an AppendEntries carrying 65536 bytes costs 65627 against a bound of 16384
+test inbox::tests::a_full_inbox_refuses_an_arrival_that_carries_nothing_and_keeps_what_it_admitted ... ok
+test inbox::tests::a_carrier_that_no_room_can_hold_waits_for_the_queue_to_drain_rather_than_for_ever ... ok
+test inbox::tests::a_closed_inbox_refuses_what_is_offered_to_it ... ok
+test inbox::tests::a_carrier_over_the_bound_takes_every_heartbeat_and_is_admitted ... ok
+over 100 rounds: 100 carriers admitted, 0 refused, 99 heartbeats admitted, 14 dropped for a carrier
+test inbox::tests::a_drop_from_the_middle_keeps_the_order_and_the_bytes_of_everything_else ... ok
+test inbox::tests::a_frame_s_messages_are_admitted_one_by_one_under_the_node_s_bound ... ok
+test inbox::tests::a_pressured_inbox_admits_the_messages_that_carry_data_and_drops_heartbeats_for_them ... ok
+test inbox::tests::a_scan_of_the_queue_cannot_be_written_without_the_count_moving ... ok
+test inbox::tests::an_empty_inbox_parks_its_consumer_and_an_admission_wakes_it ... ok
+test inbox::tests::the_bound_is_in_bytes_and_admission_never_goes_over_it ... ok
+test inbox::tests::a_message_larger_than_the_whole_bound_is_admitted_and_not_refused_for_ever ... ok
+test inbox::tests::the_heartbeat_dropped_is_the_oldest_of_the_sender_and_range_holding_most ... ok
+test inbox::tests::a_message_no_emptying_could_hold_is_admitted_whatever_the_node_holds ... ok
+test install::tests::a_cap_wait_is_a_wait_whatever_the_stream_has_restarted ... ok
+test install::tests::a_cap_wait_is_refused_with_a_waiting_answer_and_every_other_refusal_with_a_start_over ... ok
+2667 messages admitted, 2667 queue entries examined in all
+test install::tests::a_completed_install_clears_its_own_assemblys_directory_alone ... ok
+test inbox::tests::the_entries_examined_over_a_run_are_bounded_by_the_messages_admitted ... ok
+test install::tests::a_cores_ask_for_a_stream_inside_an_overlap_refusals_wait_is_dropped ... ok
+inbox admission, with room: 1 -> 0, 2 -> 0, 4 -> 0, 8 -> 0, 16 -> 0, 32 -> 0, 64 -> 0, 128 -> 0, 256 -> 0, 512 -> 0, 1024 -> 0, 2048 -> 0, 4096 -> 0
+inbox admission, when refused: 1 -> 0, 2 -> 0, 4 -> 0, 8 -> 0, 16 -> 0, 32 -> 0, 64 -> 0, 128 -> 0, 256 -> 0, 512 -> 0, 1024 -> 0, 2048 -> 0, 4096 -> 0
+inbox admission, when making room: 1 -> 1, 2 -> 1, 4 -> 1, 8 -> 1, 16 -> 1, 32 -> 1, 64 -> 1, 128 -> 1, 256 -> 1, 512 -> 1, 1024 -> 1, 2048 -> 1, 4096 -> 1
+test install::tests::a_refused_checkpoint_is_retaken_exactly_when_its_generation_is_not_the_ranges ... ok
+test install::tests::a_late_job_that_applies_past_the_snapshot_while_the_switch_is_in_flight_is_kept ... ok
+test inbox::tests::an_admission_examines_no_more_of_the_queue_as_the_queue_grows ... ok
+test install::tests::a_chunk_of_a_stream_whose_install_is_pending_is_answered_waiting ... ok
+test install::tests::a_second_streams_copy_of_configurations_span_leaves_the_right_half_beside_it ... ok
+test install::tests::a_placeholders_install_of_a_range_made_here_meanwhile_is_refused ... ok
+test install::tests::a_stream_restarted_twice_has_its_checkpoint_counted_unusable_at_the_third_ask ... ok
+test install::tests::a_stream_waiting_for_a_slot_is_not_a_checkpoint_counted_unusable ... ok
+test install::tests::a_placeholder_admitted_before_the_host_steps_switched_still_loses_its_key_to_the_next_install ... ok
+test install::tests::a_streams_acknowledgement_answers_its_own_ranges_core_alone ... ok
+test install::tests::a_stream_whose_answer_is_queued_is_not_counted_as_unanswered ... ok
+test install::tests::a_wait_clears_the_resend_counter_and_a_restart_is_the_only_step_that_counts_one ... ok
+test install::tests::a_waits_end_retakes_a_checkpoint_from_before_the_ranges_split_and_no_other ... ok
+test install::tests::a_switch_numbered_over_a_store_past_the_snapshot_keeps_nothing_past_it ... ok
+test install::tests::an_install_is_marked_while_it_is_made_and_a_chunk_meanwhile_is_answered_waiting ... ok
+test install::tests::an_install_replaces_the_hosts_descriptors_span_and_the_snapshots_where_it_holds_none ... ok
+test install::tests::an_overlap_refusal_ends_the_stream_and_leaves_the_restart_count_unchanged ... ok
+test install::tests::the_overlap_rule_admits_an_install_only_where_its_span_overlaps_no_other_replica ... ok
+test invariants::tests::a_configuration_another_range_committed_is_not_the_splitting_ranges ... ok
+test invariants::tests::a_configuration_truncated_at_its_index_is_not_the_one_in_force_and_a_committed_one_is ... ok
+test invariants::tests::a_delayed_match_can_reach_the_readmitting_leader_before_the_new_replica_exists ... ok
+test install::tests::an_install_onto_a_replica_with_a_descriptor_replaces_that_descriptors_whole_span ... ok
+test invariants::tests::a_descriptor_meta_names_on_a_restatement_waits_for_the_split_and_agrees_with_it ... ok
+test invariants::tests::a_descriptor_meta_names_that_no_statement_holds_fails_at_the_meta_apply ... ok
+test invariants::tests::a_key_written_at_a_lower_generation_or_by_a_sibling_at_the_same_one_is_a_violation ... ok
+test invariants::tests::a_descriptor_meta_names_on_a_wrong_restatement_fails_where_check_7_fails_it ... ok
+test install::tests::an_install_onto_a_held_replica_is_refused_where_it_overlaps_another_or_names_no_span ... ok
+test invariants::tests::a_meta_apply_names_only_descriptors_check_7_traced_before_it ... ok
+test invariants::tests::a_meta_apply_of_an_index_below_one_folded_is_compared_as_the_earlier_index ... ok
+test invariants::tests::a_meta_apply_that_names_a_lower_generation_for_a_key_is_a_violation ... ok
+test invariants::tests::a_range_merged_away_leaves_the_tiling_until_a_later_value_of_it ... ok
+test invariants::tests::a_plain_configuration_committed_after_a_joint_one_is_the_one_a_later_split_reads ... ok
+test invariants::tests::a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there ... ok
+test install::tests::an_install_onto_a_replica_with_no_descriptor_replaces_the_snapshots_span_alone ... ok
+test invariants::tests::a_read_served_by_a_system_range_is_a_lookup_and_check_9_holds_it_to_nothing ... ok
+test invariants::tests::a_read_served_outside_the_descriptor_at_its_applied_index_is_a_violation ... ok
+test invariants::tests::a_recreated_replica_cannot_reuse_any_of_its_collected_incarnations ... ok
+test invariants::tests::a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation ... ok
+test invariants::tests::a_replica_that_grants_something_else_at_the_same_index_is_caught ... ok
+test invariants::tests::a_resend_below_the_generation_a_mismatch_named_is_a_violation ... ok
+test invariants::tests::a_restatement_ahead_of_the_map_waits_for_the_change_it_holds ... ok
+test invariants::tests::a_restatement_must_agree_with_the_descriptor_in_force_at_its_applied_index ... ok
+test invariants::tests::a_restatement_past_a_split_traced_before_the_split_owes_the_right_half_when_it_is ... ok
+test invariants::tests::a_right_half_from_a_block_of_the_leaders_earlier_run_is_caught ... ok
+test invariants::tests::a_replica_created_twice_on_one_node_is_caught_by_check_8_whatever_made_either ... ok
+test invariants::tests::a_right_half_outside_the_leaders_block_is_caught ... ok
+test invariants::tests::a_right_half_named_before_and_a_wrong_generation_are_caught ... ok
+test invariants::tests::a_split_in_shape_passes_check_18_on_every_replica ... ok
+test invariants::tests::a_split_no_voter_creates_the_right_half_of_is_caught_at_the_first_apply ... ok
+test invariants::tests::a_split_led_by_a_node_that_stated_no_run_is_caught ... ok
+test invariants::tests::a_split_that_leaves_a_key_in_no_range_is_caught_by_check_19_at_its_apply ... ok
+test invariants::tests::a_split_proposed_before_its_leaders_restart_and_applied_after_it_passes ... ok
+test invariants::tests::a_split_of_a_right_half_reads_the_configuration_its_creation_names ... ok
+test invariants::tests::a_statement_traced_after_the_meta_apply_does_not_let_it_wait ... ok
+test invariants::tests::a_split_that_leaves_wrong_voters_on_either_half_is_caught ... ok
+test invariants::tests::a_statement_of_a_node_refused_later_only_delays_the_verdict ... ok
+test invariants::tests::a_statement_with_no_value_under_it_waits_and_agrees_when_the_right_one_lands ... ok
+test invariants::tests::a_statement_traced_before_any_value_of_its_range_is_judged_when_one_lands ... ok
+test invariants::tests::a_value_traced_late_below_a_merge_does_not_bring_its_range_back ... ok
+test invariants::tests::a_value_traced_late_below_a_split_does_not_move_its_ranges_latest_span ... ok
+test invariants::tests::a_voter_that_applies_a_split_without_creating_its_right_half_is_caught_at_the_apply ... ok
+test invariants::tests::a_voter_that_applied_a_split_restates_its_right_half_or_check_8_says_so ... ok
+test invariants::tests::an_inactive_checker_folds_nothing ... ok
+test invariants::tests::an_applied_write_outside_the_span_and_a_refusal_inside_it_are_violations ... ok
+test invariants::tests::an_install_after_a_restatement_does_not_excuse_it_when_the_split_becomes_known ... ok
+test invariants::tests::an_install_must_agree_with_the_descriptor_in_force_at_its_index ... ok
+test invariants::tests::an_install_lets_several_descriptors_wait_and_a_waiting_one_counts_in_never_falls ... ok
+test invariants::tests::a_voter_installed_past_a_split_is_an_installed_voter_and_owes_no_right_half_at_its_restart ... ok
+test invariants::tests::an_install_that_changes_an_initialised_replica_is_a_statement_at_its_last_index ... ok
+test invariants::tests::an_installed_voter_down_when_its_split_becomes_known_owes_the_right_half_it_restates ... ok
+test invariants::tests::an_installed_voter_given_its_right_half_owes_it_across_its_restarts ... ok
+test invariants::tests::an_installs_creation_puts_no_configuration_in_force ... ok
+test invariants::tests::check_19_asks_the_keyspace_the_bootstrap_made_addressable_and_no_more ... ok
+test invariants::tests::an_installed_voter_whose_right_halfs_switch_a_crash_cut_owes_it_from_its_restatement ... ok
+test invariants::tests::an_installed_voter_whose_right_halfs_creation_a_crash_cut_owes_it_from_its_restatement ... ok
+test invariants::tests::check_20_names_a_placeholders_grant_whatever_was_restated ... ok
+test invariants::tests::check_20_names_a_refused_nodes_placeholders_grant_for_a_range_it_held_before_its_loss ... ok
+test install::tests::a_split_applied_through_the_log_before_a_switch_leaves_the_right_halfs_keys ... ok
+test invariants::tests::check_20_takes_a_range_a_restart_restated_as_held_and_no_other ... ok
+test invariants::tests::check_20_takes_what_a_refused_node_restates_or_creates_after_its_loss_as_held ... ok
+test invariants::tests::check_8s_created_twice_clause_is_asked_last_and_a_reused_id_stays_check_18s ... ok
+test invariants::tests::check_8s_overlap_clause_is_third_from_last_and_its_right_half_clause_is_not_in_it ... ok
+test invariants::tests::check_8s_install_clause_sees_a_switch_that_replaces_another_replicas_keys ... ok
+test invariants::tests::check_8s_install_clause_is_asked_after_its_overlap_clause ... ok
+test invariants::tests::disjoint_blocks_pass_and_every_replica_of_an_index_may_grant_the_same ... ok
+test invariants::tests::collection_requires_a_prior_higher_generation_excluding_the_removed_node ... ok
+test invariants::tests::election_uses_the_configuration_in_force_and_each_collection_closes_old_admissions ... ok
+test invariants::tests::each_fold_keeps_its_own_verdict_and_the_checker_names_the_first ... ok
+test invariants::tests::removal_by_merge_follows_the_merge_of_that_right_range_on_that_node ... ok
+test invariants::tests::membership_acceptance_requires_an_apply_on_this_leader_in_its_term ... ok
+test invariants::tests::the_first_voter_to_apply_a_split_without_creating_its_right_half_is_caught_at_its_apply ... ok
+test invariants::tests::two_creations_of_one_range_must_agree ... ok
+test invariants::tests::two_grants_that_share_an_id_are_caught ... ok
+test invariants::tests::two_latest_spans_that_overlap_are_caught_by_check_19_where_no_other_fold_sees_it ... ok
+test invariants::tests::the_grants_clause_keeps_folding_after_its_violation_for_the_split_clause ... ok
+test invariants::tests::two_spans_of_one_node_that_overlap_are_caught_by_check_8 ... ok
+test meta::tests::a_higher_generation_takes_the_part_it_overlaps_and_cuts_the_record_it_overwrites ... ok
+test meta::tests::a_record_of_a_higher_generation_inside_the_span_is_left_alone_and_the_rest_is_won ... ok
+test meta::tests::a_stale_update_after_a_newer_one_names_nothing_and_the_variant_regresses ... ok
+test meta::tests::an_empty_span_names_nothing ... ok
+test meta::tests::the_first_update_names_its_whole_span_and_a_resend_names_nothing ... ok
+test node::tests::a_gap_in_the_applied_stream_fails_the_node_and_an_empty_job_is_not_a_job ... ok
+test node::tests::a_resolution_hands_the_apply_task_its_deferred_job_before_its_replayed_one ... ok
+test invariants::tests::check_16_and_its_waiting_set_hold_under_the_prefix_equivalence ... ok
+test node::tests::a_cores_later_outputs_wait_on_its_own_persist_and_on_no_others ... ok
+test node::tests::a_local_input_for_a_persisting_core_is_held_and_stepped_in_order ... ok
+test node::tests::a_round_that_sends_before_its_sync_costs_that_frame_too ... ok
+test invariants::tests::deriving_the_stream_again_reuses_the_collected_incarnation_after_restart ... ok
+test node::tests::a_round_with_persists_costs_one_frame_per_peer_per_flush ... ok
+test node::tests::a_shared_sync_still_costs_one_later_flush_per_persisting_core ... ok
+test node::tests::a_live_install_holds_its_range_alone_and_replaces_that_ranges_replica ... ok
+test node::tests::a_term_change_carries_the_nets_receipt_and_not_the_rounds_drain ... ok
+test node::tests::every_output_of_a_step_goes_where_section_four_sends_it ... ok
+test node::tests::a_rounds_persists_are_submitted_together ... ok
+test node::tests::an_abandoned_install_replays_its_inbox_messages_once_in_arrival_order ... ok
+test node::tests::the_apply_task_runs_every_ranges_jobs_one_at_a_time ... ok
+test node::tests::every_tick_a_core_missed_is_stepped_when_its_persist_resolves ... ok
+test outbox::tests::a_flush_is_one_frame_a_peer_carrying_every_range_queued_for_it ... ok
+test outbox::tests::a_message_larger_than_a_frame_is_refused_and_nothing_is_queued ... ok
+test node::tests::what_the_node_holds_fills_the_nodes_bound ... ok
+test outbox::tests::a_message_that_would_overflow_a_frame_starts_the_next_one ... ok
+test node::tests::the_ticks_a_core_missed_reach_its_timer_and_not_only_its_counter ... ok
+test node::tests::the_host_is_asked_what_an_input_wants_only_after_the_hold_is_checked ... ok
+test node::tests::the_applies_reach_the_task_after_their_persists_and_partition_the_log ... ok
+test outbox::tests::a_range_s_messages_leave_in_the_order_they_were_queued ... ok
+test outbox::tests::the_message_dropped_is_the_oldest_queued_for_that_peer ... ok
+test range::tests::a_range_id_is_a_u64_that_prints_as_a_range ... ok
+test range_variant::tests::every_variant_takes_a_bit_of_its_own_and_says_whether_it_is_one_of_section_10s ... ok
+test reseed::tests::a_generation_a_reseed_took_is_never_offered_to_a_later_one ... ok
+test reseed::tests::a_generation_name_round_trips_and_nothing_else_is_one ... ok
+test reseed::tests::a_reseed_steps_over_every_generation_present_including_the_lost_ones ... ok
+test reseed::tests::a_start_opens_the_newest_directory_not_marked_lost ... ok
+test range_variant::tests::a_set_holds_what_it_was_given_and_nothing_else ... ok
+test outbox::tests::a_range_with_a_backlog_does_not_delay_every_other_range_s_messages_to_a_peer ... ok
+test reseed::tests::generation_zero_is_the_configured_directory_and_later_ones_are_beside_it ... ok
+test reseed::tests::the_reseed_never_builds_in_the_refused_directory ... ok
+test round::tests::a_core_replaced_on_a_running_node_releases_what_it_held ... ok
+test round::tests::a_core_that_persisted_steps_no_further_until_its_persist_resolves ... ok
+test round::tests::a_deferred_apply_carries_the_entries_of_the_step_that_named_it ... ok
+test round::tests::a_message_for_a_range_the_node_does_not_hold_is_counted ... ok
+test round::tests::a_node_names_the_ranges_it_holds ... ok
+test round::tests::a_record_the_replaced_core_asked_for_raises_the_watermark_with_its_compaction ... ok
+test round::tests::a_replay_stops_at_the_step_that_persists_again ... ok
+test round::tests::a_replica_put_on_the_node_brings_its_applied_index_with_it ... ok
+test round::tests::an_output_is_named_by_what_it_asks_for ... ok
+test round::tests::the_entries_an_apply_names_are_the_ones_not_handed_out_yet ... ok
+test round::tests::the_held_work_is_stepped_in_the_order_it_arrived_or_fell_due ... ok
+test round::tests::the_outputs_after_a_cores_persist_are_not_the_rounds_early_ones ... ok
+test round::tests::the_variant_collapses_the_missed_ticks_into_one ... ok
+test install::tests::a_split_applied_inside_a_switch_of_its_range_waits_for_it_or_is_waited_for ... ok
+test server::tests::a_read_a_replica_refuses_leaves_nothing_behind ... ok
+test server::tests::a_read_the_core_takes_on_keeps_its_registration ... ok
+test server::tests::a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition ... ok
+test server::tests::a_non_voters_split_that_waits_for_the_engine_leaves_an_entry_an_install_moved_past ... ok
+test server::tests::a_non_voters_split_writes_no_right_half_and_removes_only_the_right_spans_keys ... ok
+test server::tests::a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id ... ok
+test server::tests::a_voters_split_keeps_the_right_spans_keys_and_writes_the_right_half ... ok
+test server::tests::an_install_creates_only_a_replica_that_holds_no_descriptor ... ok
+test server::tests::a_voters_split_puts_both_descriptors_in_the_hosts_table_in_one_acquisition ... ok
+test server::tests::a_replica_with_no_descriptor_takes_a_split_from_the_descriptor_configuration_names ... ok
+test server::tests::an_install_creation_names_the_snapshots_generation_and_voters ... ok
+test server::tests::a_split_applied_under_a_joint_configuration_is_refused_and_writes_nothing ... ok
+a chunk of r1 routed to s2, which no stream is running to
+test node::tests::a_rounds_persists_reach_the_writer_before_the_task_takes_anything_else ... ok
+test server::tests::the_restatement_at_switched_keeps_what_was_applied_past_the_snapshot ... ok
+a chunk of r1 for s2 carries no bytes
+test snapshot::tests::a_chunk_of_a_range_the_node_does_not_host_is_refused_and_takes_no_slot ... ok
+test server::tests::each_install_answer_releases_the_held_work_on_the_right_replica ... ok
+test snapshot::tests::a_chunk_of_another_stream_never_abandons_an_assembly ... ok
+test server::tests::the_host_keeps_at_switched_what_the_task_and_the_store_applied_past_the_snapshot ... ok
+thread 'snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh' (24954739) panicked at crates/ananke-shard/src/snapshot.rs:996:9:
+assertion `left == right` failed: /n1 has taken 1 install(s): a fresh directory is adopted before any range installs into it
+ right: 0
+test snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to - should panic ... ok
+test snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one - should panic ... ok
+test snapshot::tests::a_chunk_too_large_for_a_frame_is_refused_and_not_split ... ok
+test snapshot::tests::a_freed_slot_goes_to_a_stream_still_asking_for_it ... ok
+test snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh - should panic ... ok
+test snapshot::tests::a_leader_feeds_every_designated_follower_at_once ... ok
+test snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted - should panic ... ok
+test snapshot::tests::a_range_the_task_does_not_host_is_never_streamed - should panic ... ok
+test snapshot::tests::a_resent_last_chunk_installs_once ... ok
+thread 'snapshot::tests::an_admitted_unhosted_range_still_installs_nothing' (24954749) panicked at crates/ananke-shard/src/snapshot.rs:914:17:
+r7 completed a stream from s2 but is not hosted here
+test snapshot::tests::a_ranges_sweep_leaves_every_other_ranges_versions ... ok
+test snapshot::tests::a_restarted_stream_is_never_installed ... ok
+thread 'snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted' (24954751) panicked at crates/ananke-shard/src/snapshot.rs:606:9:
+r7 has an empty span
+test snapshot::tests::a_senders_own_restart_starts_its_directory_over_and_no_others ... ok
+test snapshot::tests::a_version_directorys_name_carries_its_range_and_parses_back ... ok
+test snapshot::tests::an_admitted_unhosted_range_still_installs_nothing - should panic ... ok
+test snapshot::tests::an_assembly_whose_leader_its_range_superseded_gives_up_its_slot ... ok
+test snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted - should panic ... ok
+r7's spans are not sorted and disjoint
+test snapshot::tests::an_install_is_a_live_install_of_the_ranges_spans_with_its_repair ... ok
+test snapshot::tests::every_snapshot_variant_is_caught_by_a_check_here ... ok
+test snapshot::tests::only_a_fresh_directory_after_a_refusal_is_adopted ... ok
+test snapshot::tests::the_name_a_leader_records_is_the_name_its_followers_stage_under ... ok
+test snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted - should panic ... ok
+test snapshot::tests::the_receive_cap_holds_and_a_freed_slot_admits_the_first_waiter ... ok
+test snapshot::tests::two_ranges_assemble_into_directories_of_their_own ... ok
+test snapshot::tests::two_ranges_takes_at_one_index_do_not_collide ... ok
+test snapshot::tests::two_senders_of_one_range_assemble_into_directories_of_their_own ... ok
+test system::tests::a_lease_record_and_the_counter_survive_their_encoding ... ok
+test system::tests::a_meta_record_survives_its_encoding ... ok
+test system::tests::the_digest_reads_every_field_it_is_over ... ok
+test system::tests::the_system_spans_are_the_two_tables_of_tenant_one_in_order ... ok
+test variant::tests::a_set_holds_what_it_was_given_and_nothing_else ... ok
+test variant::tests::every_variant_takes_a_bit_of_its_own ... ok
+test outbox::tests::the_cut_holds_at_the_socket_s_own_cap ... ok
+test snapshot::tests::a_chunk_travels_in_a_frame_of_its_own ... ok
+100000 pushes with no flush: 98992 dropped, 65520 bytes queued against a bound of 65536
+test outbox::tests::a_peer_s_queue_is_bounded_in_bytes_and_drops_the_oldest_over_it ... ok
+test result: ok. 243 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 151 tests
+test folds::tests::the_coverage_fold_agrees_with_the_reading_value_for_value ... ok
+test folds::tests::the_hold_fold_in_one_pass_agrees_with_the_two_pass_reading ... ok
+test folds::tests::the_lag_fold_measures_commit_to_apply_per_range_and_agrees_with_the_reading ... ok
+test lin::tests::a_forced_window_is_undone_when_the_search_backtracks_past_it ... ok
+test lin::tests::a_compare_and_set_that_reported_no_swap_is_not_forced_where_it_would_swap ... ok
+test lin::tests::a_lost_write_is_a_violation ... ok
+test lin::tests::a_double_apply_shows_as_a_wrong_swap ... ok
+test lin::tests::a_compare_and_set_whose_compare_failed_still_closes_its_operation ... ok
+test lin::tests::a_pending_write_may_or_may_not_have_happened ... ok
+test lin::tests::a_read_is_forced_only_where_it_saw_this_value ... ok
+test lin::tests::a_resend_whose_send_names_another_operation_closes_nothing_of_this_one ... ok
+test lin::tests::a_sequential_history_is_linearizable_and_leaves_a_timeline ... ok
+test lin::tests::a_resends_proposal_closes_the_operation_its_send_names ... ok
+test lin::tests::a_stale_read_is_a_violation_with_the_shortest_prefix ... ok
+test lin::tests::a_swapping_compare_and_set_is_not_read_only ... ok
+test lin::tests::a_value_nobody_wrote_is_a_violation ... ok
+test lin::tests::a_write_is_never_forced_so_its_value_is_never_lost ... ok
+test lin::tests::a_wide_window_of_concurrent_reads_is_decided ... ok
+test lin::tests::an_abandoned_compare_and_set_is_not_read_only ... ok
+test lin::tests::an_operation_returns_at_its_first_apply_to_effect_applied_not_its_first_apply ... ok
+test lin::tests::an_operation_whose_resend_never_applied_stays_pending ... ok
+test lin::tests::an_operations_proposal_is_closed_by_its_own_ranges_apply ... ok
+test lin::tests::an_operations_proposal_is_closed_only_by_its_own_ranges_apply ... ok
+test lin::tests::an_operations_proposal_is_closed_only_by_an_apply_to_effect_applied ... ok
+test lin::tests::forcing_a_window_of_reads_hides_no_later_violation ... ok
+test lin::tests::concurrent_operations_may_take_effect_in_either_order ... ok
+test lin::tests::keys_are_independent ... ok
+test lin::tests::the_order_a_search_returns_replays_under_the_specification ... ok
+test membership::tests::only_a_joiners_install_in_its_learner_phase_is_counted ... ok
+test raft::compaction_folds::a_swallowed_configuration_is_the_one_inside_the_step ... ok
+test parallel::tests::the_verdict_names_the_first_failing_seed_and_the_rest ... ok
+test raft::compaction_folds::a_live_take_does_not_move_the_folds_prefix_and_an_install_does ... ok
+test raft::compaction_folds::any_record_of_a_server_closes_its_restatement_window ... ok
+test raft::right_half_arrival::an_installed_voter_is_late_only_past_the_bound ... ok
+test parallel::tests::results_come_back_in_seed_order ... ok
+test raft::tests::a_change_accepted_under_a_joint_configuration_opens_no_window ... ok
+test raft::tests::a_change_accepted_in_one_range_opens_no_window_in_another ... ok
+test raft::tests::a_coreless_window_longer_than_the_bound_is_removed_not_measured_from_the_completion ... ok
+test raft::tests::a_change_decided_at_the_isolations_start_and_traced_inside_it_straddles_it ... ok
+test raft::tests::a_completion_before_a_pending_writes_call_shows_nothing_of_it ... ok
+test raft::tests::a_completion_before_a_split_is_the_left_halfs_and_one_after_it_the_right_halfs ... ok
+test raft::tests::a_completion_is_the_evidence_of_the_range_serving_its_key_when_it_completed ... ok
+test raft::tests::a_creation_arms_a_replicas_timer_and_a_removal_ends_it ... ok
+test raft::tests::a_delayed_zero_opens_the_window_of_its_follower_alone ... ok
+test raft::tests::a_followers_configuration_does_not_end_the_leaders_catch_up_phase ... ok
+test raft::tests::a_followers_configuration_opens_no_window_of_the_leaders ... ok
+test raft::tests::a_half_slow_to_answer_its_first_write_fails_and_a_half_written_late_does_not ... ok
+test raft::tests::a_hold_let_go_with_no_switch_is_held_between_its_decision_and_its_release ... ok
+test raft::tests::a_keys_majority_is_the_one_of_the_range_serving_it_after_a_split ... ok
+test raft::tests::a_live_install_that_keeps_its_incarnation_is_held_between_its_decision_and_its_restatement ... ok
+test raft::tests::a_live_ranges_gap_is_flagged_though_the_range_beside_it_has_no_majority ... ok
+test raft::tests::a_majority_is_asked_of_each_range_and_a_refusal_is_the_whole_nodes ... ok
+test raft::tests::a_placeholder_is_not_measured_and_the_replica_its_install_creates_is ... ok
+test raft::tests::a_post_heal_write_is_measured_from_its_own_call_and_the_range_from_the_heal ... ok
+test raft::tests::a_range_created_under_an_isolation_starts_at_its_creations_term ... ok
+test raft::tests::a_re_add_opens_the_window_of_the_server_re_added_alone ... ok
+test raft::tests::a_recovered_replica_is_lifted_out_and_its_range_is_asked_again ... ok
+test raft::tests::a_refusal_marks_down_only_the_ranges_its_node_held ... ok
+test raft::tests::a_refused_followers_zero_delayed_past_its_install_opens_a_window ... ok
+test raft::tests::a_refused_nodes_right_half_is_refused_though_no_event_names_it ... ok
+test raft::tests::a_request_repeated_inside_one_catch_up_phase_is_one_window ... ok
+test raft::tests::a_replica_that_raises_its_own_ranges_term_while_isolated_is_caught ... ok
+test raft::tests::a_right_half_born_after_the_heal_is_not_charged_the_time_before_it ... ok
+test raft::tests::a_snapshot_a_server_took_itself_leaves_its_election_timer_running ... ok
+test raft::tests::a_span_slow_from_the_heal_still_fails_though_each_half_answers_inside_the_bound_of_its_first_write ... ok
+test raft::tests::a_right_half_that_completes_nothing_fails_though_its_key_completed_on_the_parent ... ok
+test raft::tests::a_store_held_is_read_per_range_and_per_node ... ok
+test raft::tests::a_term_record_of_the_leaders_own_ends_the_catch_up_phase ... ok
+test raft::tests::a_timer_catch_both_readings_make_has_no_removal_reason ... ok
+test raft::tests::a_timer_catch_removed_by_a_reset_decided_before_the_flag ... ok
+test raft::tests::a_timer_catch_removed_by_leadership_decided_before_the_flag ... ok
+test raft::tests::a_timer_catch_removed_by_the_flag_record_decided_within_the_bound ... ok
+test raft::tests::a_voter_re_added_inside_one_term_starts_its_match_afresh ... ok
+test raft::tests::a_wedged_half_beside_a_live_sibling_is_read_as_wedged_and_the_starting_map_reads_it_live ... ok
+test raft::tests::a_wedged_ranges_key_is_not_asked_of_while_the_range_beside_it_is_live ... ok
+test raft::tests::a_window_with_one_change_received_before_it_and_one_without_is_flagged ... ok
+test raft::tests::a_write_its_client_still_waits_for_at_the_end_is_no_evidence_on_any_range ... ok
+test raft::tests::a_write_no_leader_proposed_starts_no_halfs_clock ... ok
+test raft::tests::a_write_pending_at_the_end_is_excused_only_on_a_range_shown_live ... ok
+test raft::tests::a_write_pending_where_the_run_stopped_is_judged_against_that_instant ... ok
+test raft::tests::a_zero_from_a_refused_follower_opens_no_window ... ok
+test raft::tests::a_zero_with_no_store_traced_opens_no_window ... ok
+test raft::tests::a_zero_read_while_the_follower_holds_a_store_is_a_delayed_answer_and_opens_a_window ... ok
+test raft::tests::an_incarnation_carried_back_is_a_second_first_rise ... ok
+test raft::tests::an_install_decided_inside_an_isolation_begins_the_window_at_the_term_it_wrote ... ok
+test raft::tests::an_installs_creation_before_an_isolation_is_read_at_the_term_its_stream_carried ... ok
+test raft::tests::an_installs_pairing_and_restatement_refuse_what_is_not_the_switchs_stream ... ok
+test raft::tests::each_ranges_own_reset_keeps_its_own_timer ... ok
+test raft::tests::one_ranges_reset_does_not_stand_in_for_anothers_silence ... ok
+test raft::tests::one_servers_two_ranges_keep_their_terms_apart ... ok
+test raft::tests::the_aim_is_that_ranges_leaders_prefix_and_prefers_the_draw ... ok
+test raft::tests::the_hold_fold_counts_a_wait_across_ranges_and_nothing_across_a_crash ... ok
+test raft::tests::the_live_installs_hold_exempts_the_hold_and_nothing_else ... ok
+test raft::tests::the_payload_oracle_takes_a_right_half_its_split_has_not_been_traced_for ... ok
+test raft::tests::the_range_shown_live_is_the_range_serving_the_key_after_a_split ... ok
+test raft::tests::the_released_hold_exempts_the_hold_and_nothing_else ... ok
+test raft::tests::the_write_bound_is_asked_of_every_key_written_after_the_heal ... ok
+test raft::tests::the_write_bound_is_asked_of_the_slowest_write_to_a_key_not_the_quickest ... ok
+test raft::tests::the_write_bound_is_asked_of_the_range_serving_a_key_where_the_run_stopped ... ok
+test ranges::tests::a_leader_relative_arm_draws_its_range_from_its_own_stream ... ok
+test ranges::tests::a_schedules_gaps_are_long_enough_for_a_heal_to_be_seen ... ok
+test ranges::tests::the_map_puts_two_keys_in_each_of_four_contiguous_ranges ... ok
+test ranges::tests::two_datagrams_queued_during_start_keep_their_own_receipt_times ... ok
+test reseed::tests::a_late_job_is_read_from_the_hold_to_the_first_commit ... ok
+test shard::tests::a_dropped_table_touches_the_replicas_within_its_bounds ... ok
+test ranges::registration::the_root_retains_a_draining_nodes_address_across_restart ... ok
+test shard::tests::a_lagging_replicas_apply_of_an_index_already_folded_moves_nothing ... ok
+test shard::tests::a_placeholder_that_holds_no_parent_or_a_parent_at_the_split_by_an_install_is_stuck ... ok
+test shard::tests::a_placeholder_whose_parent_applied_the_split_is_not_excused ... ok
+test shard::tests::a_range_led_since_the_last_heal_is_not_excused ... ok
+test shard::tests::a_range_no_split_named_has_no_reading ... ok
+test shard::tests::a_range_with_a_leader_standing_at_the_end_is_not_excused ... ok
+test shard::tests::a_range_with_a_quarantined_replica_and_two_voters_able_to_vote_is_not_excused ... ok
+test shard::tests::a_range_with_two_voters_able_to_vote_is_not_excused ... ok
+test shard::tests::a_refusals_reason_is_read_for_every_loss_it_names ... ok
+test shard::tests::a_refused_voter_reads_from_what_it_has_held_since ... ok
+test shard::tests::a_replica_quarantined_otherwise_than_by_d130s_rule_keeps_the_range_asked ... ok
+test shard::tests::a_replica_whose_quarantine_ended_keeps_the_range_asked ... ok
+test shard::tests::a_resend_counts_only_where_it_repeats_a_split_meta_already_names ... ok
+test shard::tests::a_right_half_made_on_a_quarantined_parent_is_quarantined_before_its_statement ... ok
+test shard::tests::a_right_half_stated_quarantined_at_a_recovery_cannot_vote ... ok
+test shard::tests::a_right_half_wedged_by_quarantine_alone_is_not_excused ... ok
+test shard::tests::a_right_half_with_no_possible_majority_is_excused ... ok
+test membership::tests::a_refusal_that_is_not_for_lost_state_fails_the_run ... ok
+test ranges::registration::the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal ... ok
+test ranges::registration::a_joined_leader_reaches_another_learner_at_its_registered_address ... ok
+test shard::tests::a_split_counts_only_from_a_block_granted_before_its_holders_latest_restart ... ok
+test shard::tests::a_split_leaves_at_least_the_fewest_keys_on_either_side ... ok
+test shard::tests::an_askers_retries_are_asked_of_from_the_heal ... ok
+test shard::tests::an_askers_retry_has_to_take_effect_and_not_only_be_answered ... ok
+test shard::tests::an_other_voter_not_quarantined_still_keeps_the_range_asked ... ok
+test shard::tests::an_update_of_the_first_split_applied_after_one_of_the_second_is_the_reorder ... ok
+test shard::tests::an_update_that_overwrites_a_named_descriptor_ends_its_naming ... ok
+test shard::tests::meta_names_a_descriptor_from_the_apply_that_covers_its_whole_span ... ok
+test shard::tests::meta_that_names_part_of_a_span_or_an_older_generation_does_not_name_it ... ok
+test membership::tests::seed_1969_no_longer_leaves_a_range_unasked_for_a_write_after_the_heal ... ok
+test shard::tests::the_asker_never_refused_stops_after_its_count ... ok
+test shard::tests::the_asker_reads_no_queued_answer_as_the_answer_to_its_next_ask ... ok
+test shard::tests::the_asker_refused_asks_until_its_window_closes_and_not_by_a_count ... ok
+test shard::tests::the_asker_refused_on_the_last_ask_of_its_count_still_retries ... ok
+test shard::tests::the_asker_refused_waits_a_short_while_for_an_answer_and_then_asks_anew ... ok
+test shard::tests::the_asker_takes_a_done_it_finds_queued ... ok
+test shard::tests::the_shapes_are_drawn_over_the_plain_schedule_from_streams_of_their_own ... ok
+test shard::tests::the_shapes_are_read_off_the_trace ... ok
+test membership::tests::a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is ... ok
+test shard::tests::a_grant_can_precede_the_empty_block_refusal_and_the_retry_can_take_effect ... ok
+test shard::tests::a_split_at_another_key_leaves_the_asker_outside_before_its_answer ... ok
+test shard::tests::right_halves_read_the_last_faults_heal_and_not_the_liveness_windows_start ... ok
+test raft::tests::a_split_from_restarted_with_no_split_done_is_its_settle_alone ... ok
+test shard::tests::meta_naming_a_descriptor_over_the_bound_after_the_last_faults_heal_trips_the_bound ... ok
+test shard::tests::right_halves_read_the_majority_rules_impaired_voters ... ok
+test result: ok. 151 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+running 5 tests
+test a_busy_looping_task_fails_the_scenario_instead_of_hanging - should panic ... ok
+test different_seeds_give_different_traces ... ok
+test same_seed_gives_byte_identical_trace ... ok
+test trace_hash_matches_the_pinned_golden ... ok
+test every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+running 22 tests
+test a_checkpoint_that_copies_each_span_at_its_own_version_is_caught has been running for over 60 seconds
+test a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught has been running for over 60 seconds
+test a_range_delete_that_skips_the_memtables_is_caught has been running for over 60 seconds
+test a_seek_that_counts_tombstones_is_caught has been running for over 60 seconds
+test a_span_checkpoint_without_syncs_is_caught has been running for over 60 seconds
+test an_engine_that_acknowledges_before_the_log_is_caught has been running for over 60 seconds
+test an_engine_that_releases_a_memtable_before_the_manifest_is_caught has been running for over 60 seconds
+test an_install_in_two_switches_is_caught has been running for over 60 seconds
+NoWalBeforeMemtable: caught on 98 of 100 seeds, first: seed 0 NoWalBeforeMemtable epoch 0: record 254 was acknowledged with no sync attempted before the crash
+ReleaseBeforeManifest: caught on 58 of 100 seeds, first: seed 2 ReleaseBeforeManifest epoch 1: record 202 was acknowledged after a sync the simulator honoured but it is gone with the log from record 202 on, and no fault explains the stop there (records 202..=201, tables through 201, stop Some(WalStop { segment: 14, offset: 0, reason: Gap { expected: 202, found: 225 } }))
+DeleteBeforeManifest: caught on 59 of 100 seeds, first: seed 0 DeleteBeforeManifest epoch 6: CURRENT named manifest 35 and recovery used 1, but the last switch was to 35: manifest 34 was passed over as TableMissing(37) and no fault explains it
+SeekCountsTombstones: caught on 98 of 100 seeds, first: seed 0 SeekCountsTombstones epoch 0: seek of 1 of k15..k30 at version 17 saw 0 keys but the model has 1: [] against ["k23"]
+RangeDeleteSkipsMemtables: caught on 95 of 100 seeds, first: seed 0 RangeDeleteSkipsMemtables epoch 0: live read of k12 saw Some(b"G\x9f6\xc1\xc1\xc1=\t\xc7+t\xc3 ") but the model has None
+CheckpointVersionPerSpan: 25 of those caught by the span checkpoint's check
+test a_span_checkpoint_without_syncs_is_caught ... ok
+test an_engine_that_releases_a_memtable_before_the_manifest_is_caught ... ok
+test an_engine_that_acknowledges_before_the_log_is_caught ... ok
+test a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught ... ok
+test a_seek_that_counts_tombstones_is_caught ... ok
+test a_range_delete_that_skips_the_memtables_is_caught ... ok
+test a_checkpoint_that_copies_each_span_at_its_own_version_is_caught ... ok
+test an_install_in_two_switches_is_caught ... ok
+test seed_420_which_the_first_nightly_found_stays_green ... ok
+test seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment ... ok
+ANANKE_DEEP_SEEDS is not set: skipped
+test the_correct_engine_passes_every_seed_with_deep_levels ... ok
+test seed_44_never_opens_empty_in_either_mode ... ok
+test same_seed_gives_byte_identical_trace ... ok
+test the_seed_42_trace_is_written_for_the_studio ... ok
+test an_install_that_keeps_its_sources_numbers_is_caught has been running for over 60 seconds
+test an_install_that_switches_one_span_at_a_time_is_caught has been running for over 60 seconds
+test an_install_whose_repair_follows_its_switch_is_caught has been running for over 60 seconds
+test an_install_whose_repair_precedes_its_switch_is_caught has been running for over 60 seconds
+test the_correct_engine_passes_every_seed has been running for over 60 seconds
+test the_live_install_crash_test_passes_every_seed has been running for over 60 seconds
+test the_range_delete_crash_test_passes_every_seed has been running for over 60 seconds
+test the_seek_crash_test_passes_every_seed has been running for over 60 seconds
+live install, Correct: 13003 installs asked for, 8525 resolved, 257381 live reads over an install, 5632 span checkpoints verified, 236200 reads left unjudged while an install ran; after the crashes: InstallOutcomes { aimed: 7177, kept: 7329, crashed_after_switch: 477, crashed_before_record_durable: 28, crashed_between_replacement_and_switch: 604, crashed_otherwise_before_switch: 3295, lost_to_a_fault: 964, keys_written_after: 229108, spans_judged: 6202, repairs_present: 7806, repairs_absent: 604 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 984, crashed_after_switch: 392, crashed_before_record_durable: 27, crashed_between_replacement_and_switch: 459, crashed_otherwise_before_switch: 957, lost_to_a_fault: 455, keys_written_after: 984, spans_judged: 983, repairs_present: 984, repairs_absent: 459 }
+Correct: Coverage { seeds: 100, epochs: 739, ops: 82317, reads: 73402, scans: 19524, rotations: 4215, flushes: 3164, crashes_mid_flush: 624, recoveries_with_records: 619, excused: 714, lost_fsyncs: 100, bit_rot: 100, torn_writes: 100, tables_written: 7007, segments_deleted: 3880, orphans_removed: 2266, tables_dropped: 217, manifest_fallbacks: 188, head_gaps: 116, flusher_failures: 0, refusals: 17, batches: 15625, unsynced_writes: 20833, checkpoints_verified: 181, checkpoints_damaged: 875, compactions: 1484, compactions_below_level_0: 723, tables_deleted: 5760, versions_dropped: 65844, tombstones_dropped: 9099, crashes_mid_compaction: 161, installs: 544, range_deletes: 393, span_checkpoints: 787, seeks: 19364, recovery_seeks: 7714 }
+RepairAfterSwitch: caught on 61 of 100 seeds, first: seed 1 RepairAfterSwitch epoch 2: the install at record 204 is in force (manifest 17) but its repair's write of k26 at record 205 is in no table in service and no fault explains it: the installed tables without their repair
+InstallSwitchPerSpan: caught on 90 of 100 seeds, first: seed 0 InstallSwitchPerSpan epoch 1: the install at record 114 over k13..k20, k43..k46 is in force for k13..k20 and not for k43..k46 (manifest 12): a mixture across its spans
+RepairBeforeSwitch: 52 of those caught by the repair's own check
+RepairAfterSwitch: 61 of those caught by the repair's own check
+InstallSwitchPerSpan: 90 of those caught by the spans' agreement
+InstallKeepsSourceNumbers: caught on 98 of 100 seeds by the oracle and 0 by the table writer's order assertion, first: seed 0 InstallKeepsSourceNumbers epoch 0: the install at record 194 is in force (manifest 16) but its table 18 carries records 143..=166, not the install's number
+test the_seek_crash_test_passes_every_seed ... ok
+test the_range_delete_crash_test_passes_every_seed ... ok
+test the_live_install_crash_test_passes_every_seed ... ok
+test the_correct_engine_passes_every_seed ... ok
+test an_install_whose_repair_precedes_its_switch_is_caught ... ok
+test an_install_whose_repair_follows_its_switch_is_caught ... ok
+test an_install_that_switches_one_span_at_a_time_is_caught ... ok
+test an_install_that_keeps_its_sources_numbers_is_caught ... ok
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 185.39s
+
+running 5 tests
+install: start-overs by reason: {}
+test a_stream_flows_and_an_install_completes_on_every_range_and_every_follower ... ok
+install: TakeCheckpointsTheWholeNode caught on 3/3 seeds; first: seed 0: 8 of 8 installs did not complete on the node: [(4, 2), (4, 3), (4, 4), (4, 5), (5, 2), (5, 3), (5, 4), (5, 5)]. A stream that flows and an install that lands are two different claims, and this is the second
+install: TakeSkipsTheUserKeys caught on 3/3 seeds; first: seed 0: server 4's range 2 installed the snapshot server 1 took at (48, 1) and holds 0 user keys (digest 0) where the take held 1 (digest 711480243767040335): the bytes that landed are not the bytes that were taken
+install: TakeStreamsTheLogToo caught on 3/3 seeds; first: seed 0: server 4's range 3 holds 13 log keys after installing at 72, more than the 5 its kept tail can account for: the stream carried log keys the repair does not tombstone
+test every_wiring_variant_is_caught ... ok
+install: a re-seeded joiner over 200 seeds answered vote or pre-vote requests after its re-seed, per seed: [4, 7, 5, 5, 7, 3, 10, 4, 5, 7, 7, 6, 10, 6, 7, 12, 5, 4, 4, 5, 4, 16, 15, 14, 9, 6, 12, 13, 3, 5, 5, 11, 7, 6, 6, 9, 7, 10, 6, 10, 10, 8, 5, 21, 5, 9, 9, 9, 12, 11, 7, 11, 11, 10, 4, 9, 4, 14, 8, 3, 7, 11, 7, 9, 14, 9, 7, 5, 7, 5, 13, 6, 15, 6, 9, 11, 5, 7, 6, 16, 9, 5, 4, 7, 6, 6, 7, 6, 4, 10, 5, 6, 6, 3, 10, 8, 21, 19, 12, 4, 8, 12, 14, 8, 7, 10, 7, 4, 4, 12, 6, 6, 11, 8, 14, 5, 6, 8, 5, 13, 11, 4, 8, 11, 9, 18, 5, 9, 9, 7, 9, 14, 6, 4, 8, 6, 4, 11, 8, 7, 8, 4, 4, 9, 17, 7, 9, 7, 7, 9, 6, 10, 7, 12, 5, 18, 12, 11, 4, 5, 4, 10, 5, 6, 4, 4, 13, 6, 5, 12, 10, 6, 11, 8, 6, 9, 6, 14, 5, 14, 5, 5, 5, 12, 9, 6, 12, 5, 8, 4, 6, 4, 8, 8, 7, 6, 13, 8, 16, 17]
+install: SilentWhileInstalling caught on 17/32 seeds, 20 streams given up
+test the_correct_node_installs_on_every_seed ... ok
+test a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing ... ok
+test a_receiver_silent_while_it_installs_has_its_streams_given_up ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.59s
+
+running 68 tests
+test a_membership_seed_replays_to_the_same_trace_on_the_node ... ok
+node: TruncateOnEveryAppend caught on 100/100 seeds (100.0%) by ["committed entries stay"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"committed entries stay": 100}, first of its own: seed 0: committed entries stay: server 2 truncated group 5 from index 7 with commit index 8 (at Instant(2.947s))
+test a_follower_that_truncates_on_every_append_is_caught_on_the_node ... ok
+node membership: node 1 was jointly configured on ranges 3 and 4 at Instant(3.856601633s)
+test a_node_changes_two_of_its_ranges_at_once ... ok
+node: CountOlderTermForCommit caught on 30/100 seeds (30.0%) by ["commit by current term", "leader completeness"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"commit by current term": 30}, first of its own: seed 2: commit by current term: leader 3 of term 9 committed index 153 of group 4, whose entry has term Some(8) (at Instant(10.594s))
+test a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node ... ok
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node has been running for over 60 seconds
+test a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node has been running for over 60 seconds
+test a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused has been running for over 60 seconds
+test a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node has been running for over 60 seconds
+test a_leader_that_trusts_the_clock_is_caught_on_the_node has been running for over 60 seconds
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split has been running for over 60 seconds
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node has been running for over 60 seconds
+test a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario has been running for over 60 seconds
+node: RefusedReadLeft caught on 117/1000 seeds (11.7%), 117 of them by the outstanding-reads bound; the most reads a leaking replica held at once was Some(59)
+node: SharedSnapshotDir failed a check on 25/100 seeds (tier 1000) and wedged 20 of them by the liveness check's own reading, which is its catch; the read bound fired downstream of a wedge the fold reports on 5 runs, 3 of them on schedules the check does not ask liveness of, and with no wedge on 2 runs the correct node passes — the variant's load, not a catch (every violation by {"liveness": 18, "the node failed": 7}), re-took at an index already taken of one range on 100 seeds, scrambled a live stream the follower never installed after on 39 seeds (0 duplicate-chunk loops after those), the aimed re-take arm reached its stream on 5 seeds, first: seed 1: liveness: no client write to k5 completed after the last heal at Instant(12.818s)
+node: LeaseTrustsTheClock caught on 7/1000 seeds (0.7%) by the linearizability search, its own check; 0 more violations came from other checks and are not its catch, first of its own: seed 13: linearizability: key "k6": 14 of 60 operations placed; could not place [4294967302/86 get Instant(4.369228154s)..Some(Instant(4.380302667s)) -> Some(Value(Some(b"2.9.91")))]
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node ... ok
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node ... ok
+test a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node ... ok
+test a_leader_that_trusts_the_clock_is_caught_on_the_node ... ok
+test a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused ... ok
+sharded quorum, RefuseOneRangeOnly: caught on 1000 of 1000 seeds (13 by the fan-out clause, 655 by state machine safety on the meta range, 0 by leader completeness off group 0, 0 by leader completeness of group 0, 332 by check 20 off group 0, 0 by check 20 on group 0), QuorumNodeFigures { seeds: 1000, ranges_refused: 1000, ranges_reseeded: 1000, ranges_on_the_keepers_majority: 2620, ranges_on_the_cut_off_leader: 1380, commits_through_a_reseeded_replica: 478, step_downs: 2398, refused_rejections: 28, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 582820, fitted: 102066, step_downs_naming_anyone_uncounted: 5, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 740, system_commits_in_the_hold: 408, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 519, seeds_a_cut_off_meta_range_was_refused_a_vote: 27, votes_granted_by_the_victim: 1838, seeds_the_fan_out_fell_short: 1000 }, first: seed 0: placeholder grants nothing: node 2 granted range 2's pre-vote in term 2 to node 3 from a node that holds no replica of it, having traced no `RangeCreated` of range 2 and no `RangesRestated` naming it since its last `RangeRemoved` of it or its last `RaftRefused` (SHARD.md §5, §8, check 20; Q22)
+test a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario ... ok
+test a_node_under_the_raft_sweeps_arms_runs_every_range ... ok
+node: MetaOverwritesByArrival on seed 1: 107 meta applies after the bootstrap, 107 of them winning their span, against 12 of 107 on the correct node, whose 2 split is what they are
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split ... ok
+test a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node ... ok
+test a_seed_replays_to_the_same_trace_on_the_node ... ok
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split has been running for over 60 seconds
+test a_placeholder_that_grants_votes_is_caught_by_check_20 has been running for over 60 seconds
+test a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario has been running for over 60 seconds
+test a_reseeded_root_replica_that_votes_is_caught_on_the_sharded_quorum_scenario has been running for over 60 seconds
+test a_server_that_applies_before_commit_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone has been running for over 60 seconds
+test a_server_that_installs_without_current_last_is_caught_on_the_node has been running for over 60 seconds
+{ReseededRootReplicaVotes}: caught on 491 of 1000 seeds (491 by the hold's election clause on range 0); the cut left its leader on the far side on 523 seeds and the victim's replica granted a vote in the hold on 493, first: seed 0: range 0: {3} became leader of it in the hold, where the keeper 3 alone is no majority and node 2's re-seeded replica neither votes nor campaigns (D-035)
+node: SnapshotWithoutCurrentLast caught on 26/1000 seeds (2.6%) by state machine safety, its own check, on seeds [12, 17, 68, 157, 208, 223, 257, 287, 288, 445, 457, 465, 552, 584, 624, 765, 766, 813, 815, 850, 860, 865, 911, 929, 948, 983], 26 of them a recovered applied index the restated log does not hold; 0 more violations came from other checks and are not its catch; every violation by {"state machine safety": 26}; the install crash reached the final chunk of the range it aimed at and crashed there on 173/1000 seeds, 81133 snapshot actions asked for; first of its own: seed 12: state machine safety: server 2 recovered an applied index of 59 in group 22 but its log does not hold index 51 (at Instant(13.492s))
+node: IdBlockResumed: caught by check 18's range-id clause on 80/100, by any check on 84
+test a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+test a_placeholder_that_grants_votes_is_caught_by_check_20 ... ok
+test a_server_that_installs_without_current_last_is_caught_on_the_node ... ok
+test a_server_that_applies_before_commit_is_caught_on_the_node ... ok
+test a_reseeded_root_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+test a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node ... ok
+node: NoPreVote caught on 100/100 seeds (100.0%) by ["pre-vote"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"pre-vote": 100}, first of its own: seed 0: pre-vote: server 2 raised its term from 1 to 4 while isolated from Instant(2.332s) to Instant(2.847s)
+node: SendBeforePersist caught on 100/100 seeds (100.0%) by ["commit by majority", "leader completeness"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"commit by majority": 100}, first of its own: seed 0: commit majority: leader 3 committed index 1 of group 5 (term 1) in term 1 with it durable on [3] of voters [1, 2, 3] (at Instant(500ms))
+node: TrustStaleDescriptor caught on 100/100 seeds by {"serving within span": 100}, 100 of them at a read; the apply check refused a write on 72/100; a write was applied in the wrong range on 0/100; the split landed on 0/100; first: seed 0: serving within span: server 1 served a read of b"k5" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k0", end: b"\0\0\0\0\0\0\0\
+test a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet ... ok
+test a_server_that_sends_before_it_persists_is_caught_on_the_node ... ok
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node ... ok
+test a_server_without_pre_vote_is_caught_on_the_node ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node ... ok
+test a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet ... ok
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split ... ok
+test a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone ... ok
+seed 137: range 4 and its right half 30: from the starting map Some(Some(1.057354404s)); by the range serving each write Some(Recovery { first_call: Instant(10.977420741s), first_completed: None }) and Some(Recovery { first_call: Instant(11.762561908s), first_completed: Some(Instant(11.836354404s)) })
+test seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse ... ok
+test seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it ... ok
+test seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling ... ok
+test seed_1817_a_placeholders_install_straddles_an_isolation_and_keeps_its_term ... ok
+test seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation ... ok
+seed 189: range 5 and its right half 22: from the starting map {2: Some(96.001656ms), 3: Some(270.363772ms), 4: Some(158.573553ms), 5: Some(1.038407789s)}
+seed 2388: node 1's replica of range 5 installed past the split at 35 at Instant(9.984578489s), made a placeholder of 30 at Instant(8.641134576s), installed it at Instant(10.136793691s), crashed at Instant(11.331s), and restated [0, 1, 2, 3, 4, 5, 6, 30]
+test seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder ... ok
+seed 2994: server 1's empty, unmarked replica of group 4 granted the one vote that elected server 2 in term 3 with index 15 as its last, so holding index 14; the correct node refused it and it voted 14 times, granting none
+test seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry ... ok
+test seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes ... ok
+test seed_358_takes_a_term_received_before_its_isolation_and_stepped_inside_it_and_is_not_flagged ... ok
+seed 368: no stretch held by a live install (PROPOSED D-099 moved the schedule off D-098's hold); 13 live installs on the run, every one traced at one instant
+test seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+test seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone ... ok
+test seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is ... ok
+seed 493: no stretch held by a live install (PROPOSED D-100 moved the schedule off D-099's hold); 20 live installs on the run, every one traced at one instant
+test seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+seed 522: under SnapshotOverlapsReplica node 1 made a placeholder of 14 at Instant(15.777594515s), created it by the split at Instant(16.333981511s) and by the install at Instant(16.418974653s), which check 8's created-twice clause trips at and the run's verdict names; the correct node created 14 once and refused the install for overlap at Some(Instant(16.339987696s))
+test seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second ... ok
+seed 633: no stretch held by a live install (PROPOSED D-127 moved the schedule off its hold); 23 live installs on the run, every one traced at one instant
+test seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+seed 8885: last heal Instant(22.566s), stopped at Instant(25.268s), the schedule's total Instant(31.157s), 5.889s early
+test seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail ... ok
+test seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_moved ... ok
+seed 89: server 1's replica of range 3 held by its live install, the window Instant(16.007434509s) to Instant(16.407357894s), the install decided at Instant(16.119608283s) and switched at Instant(16.43178056s); the fourth arm answers for it
+test seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+test the_first_violation_print_cuts_a_verdict_on_a_character_boundary ... ok
+seed 8: range 3, serving ["k2"], last committed 6.749630754s before the end
+seed 516: no stretch held by a live install (PROPOSED D-096 moved the schedule off D-091's hold); 23 live installs on the run
+test seeds_272_and_516_are_a_live_installs_hold_and_the_fourth_arm_answers_for_them ... ok
+node: over 64 seeds the arms aimed at ranges {2, 3, 4, 5}
+test the_nodes_arms_aim_at_every_range_and_not_at_one ... ok
+test seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse ... ok
+test a_splits_right_half_draws_its_incarnation_from_its_ranges_stream_under_the_instrument has been running for over 60 seconds
+test an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node has been running for over 60 seconds
+test d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold has been running for over 60 seconds
+test every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms has been running for over 60 seconds
+test every_seed_passes_the_membership_scenario_on_the_correct_node has been running for over 60 seconds
+test the_node_folds_agree_with_their_whole_trace_readings has been running for over 60 seconds
+test the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival has been running for over 60 seconds
+node membership: NodeMembershipCoverage { seeds: 1000, uniform_seeds: 500, grows_completed: 1000, shrinks_completednode: the pair caught on 25/100 seeds {1, 4, 5, 6, 12, 16, 25, 32, 33, 37, 41, 44, 48, 58, 60, 64, 71, 72, 74, 76, 77, 87, 92, 93, 96}, `SharedSnapshotDir` alone on 23 {1, 4, 5, 8, 12, 16, 25, 32, 33, 37, 41, 44, 48, 58, 60, 64, 72, 74, 77, 87, 92, 93, 96}, `IgnoreIncarnation` alone on 0 {}, and on 3 seeds {6, 71, 76} the pair is caught where neither half alone is — which is the wedge D-045 pinned; the wedge is read from the liveness fold, and on 13 runs the read bound fired downstream of it first; on 2 seeds {76, 91} the read bound fired under a variant with no wedge, where the correct node passes — the variant's load on a bound that counts retries, not a catch and not the node's failure; a store was refused on 0 seeds {}, the only ones the incarnation half had a re-seed to ignore on; and on 20 seeds {2, 6, 8, 15, 24, 40, 49, 55, 65, 68, 70, 71, 73, 76, 79, 82, 85, 86, 92, 99} the stream half's leader reset a follower's progress past its placeholder, which the incarnation half ignores (PROPOSED D-111)
+: 1000, overlapped: 1000node folds: 100 seeds compared at 8 prefixes each; the apply-lag verdict in violation, per variant as (seeds, at some prefix, over the whole run): {"ApplyWaitsForEveryRange": (25, 25, 25), "ChunksToTheInbox": (25, 21, 21), "Correct": (25, 21, 19), "PersistsOneAtATime": (25, 22, 19)}
+, highest_index: 63, joiners_installed_on_every_range: 1000, leaders: range folds: MetaOverwritesByArrival: check 16 tripped on seeds [12, 20, 30] of the 100 compared
+{0: 1708, 1: 1681, 2: 2888, 3: 2930, 4: 2886, 5: 2883}, applies: {0: 20124, 1: 62949, 2: 151598, 3: 149095, 4: 150674, 5: 150051}, worst_range_gap: 1.393346029s, worst_write_after_heal: 1.949613767s, worst_cluster_gap: 616.813903ms, worst_cluster_write_after_heal: 616.319452ms, ranges_not_asked_after_heal: [], aimed_ranges: {2, 3, 4, 5}, transfer_ranges: {2, 3, 4, 5}, transfers_landed: 1785, transfers_made: 2048, joint_configs_taken: 40312, new_configs_taken: 38735, learners_promoted: 8284, learner_rounds_caught_up: 8534, config_reverts: 380, elections_while_joint: 68, step_downs_outside_new: 1792, changes_accepted: 13103, match_starts: 42538, learner_rounds: 15549, seeds_with_a_match_start: 1000, seeds_with_a_learner_round: 1000, seeds_with_a_change_accepted: 1000, partitions: 2000, completed: 247502, records: test the_node_folds_agree_with_their_whole_trace_readings ... ok
+, longest_run: 10.129 }; about 1813 records per range per virtual second against a TRACE_CAP of 600000
+test the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset ... ok
+ranges_on_the_keepers_majority: 2615, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, refused_rejections: 353, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 6539, fitted: 331340, step_downs_naming_anyone_uncounted: 0, streams: 0, seeds_carrying_both_outcomes: test every_seed_passes_the_membership_scenario_on_the_correct_node ... 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, ok
+0 }
+node: 1000 seeds, leaders by range {0: 4928, 1: 4960, 2: 8696, 3: 8510, 4: 8492, 5: 8444, 6: 787, 14: 802, 22: 511, 30: 635, 38: 616, 46: 454, 54: 275, 62: 142, 70: 42, 78: 3}, applies by range {0: 35262, 1: 136974, 2: 370591, 3: 394645, 4: 399179, 5: 376641, 6: 18506, 14: 19975, 22: 13421, 30: 17287, 38: 17105, 46: 13327, 54: 8930, 62: 4665, 70: 1406, 78: 156}, 170773009 records in all; at most 1606 trace records per virtual second per range and 239 of the busiest range's own, against TRACE_CAP of 400000; 7067638 peer frames carried messages of more than one range
+node: the inbox dropped {} under its byte bound
+node: apply lag, median over every range Some(4.460997ms), per range {0: 2.745763ms, 1: 5.973982ms, 2: 4.339036ms, 3: 4.664566ms, 4: 4.895911ms, 5: 4.509491ms, 6: 3.489528ms, 14: 3.49694ms, 22: 3.468926ms, 30: 3.455632ms, 38: 3.460956ms, 46: 3.38412ms, 54: 3.398895ms, 62: 3.353024ms, 70: 3.239075ms, 78: 3.471456ms}, worst range Some(5.973982ms), against SHARD.md §4's threshold of 20ms; 1828070 applies measured
+node: one range's applies held another's for a median of Some(3.06177ms) and at most Some(524.482901ms), over 139508 waits that crossed a range, with 71 windows dropped for holding a crash or a restart of their node
+node: the largest follower log was 338 entries, distribution by multiple of 12 {1: 214, 2: 15, 3: 33, 4: 27, 5: 24, 6: 9, 7: 13, 8: 22, 9: 74, 10: 135, 11: 140, 12: 121, 13: 79, 14: 18, 15: 5, 16: 4, 17: 9, 18: 2, 19: 5, 20: 9, 21: 10, 22: 13, 23: 3, 24: 5, 25: 2, 26: 3, 27: 5, 28: 1} — printed, not asserted: this node has no follower compaction to bound it
+node: 2816/2816 leader-relative arms (100.0%) hit the leader of the range they drew
+node: the correct node refused 67 keys at a read's serving and 96 at apply over 1000 seeds, under the split arm
+node: the most registered reads one replica held at once over 1000 seeds was Some((673, 2, 5, 21)) as (seed, server, range, reads)
+node: 6906 restatements and 44192 descriptors stated at an applied index an apply did not reach, over 1000 seeds
+node: check 8's right-half clause under reading R (PROPOSED D-141), asserted, tripped on 0/1000 seeds: []; it excused 0 restatements past a split by a voter that had not applied it, on 0/1000 seeds [], 0 of them without the right half, on 0/1000 seeds []; installs read off a restatement, their switch cut by a crash: 30 on 30/1000 seeds
+node: installed voters (PROPOSED D-141), measured and not asserted: 13 on 13/1000 seeds, 13 given their right half by its creation, median Some(294.105212ms), worst Some(2.333200815s); 0 at a restatement holding it, the longest None; 0 refused first; 0 still waiting at the run's end, the longest None; late against the candidate bound of 5.632s on 0/1000 seeds, first: none
+node: placeholders made on 905/1000 seeds, 2145 in all: 2127 ended by their node's apply of the split, 13 by an install into them on 13/1000 seeds, 5 forgotten by a crash, 0 open when the run ended; 8 installs refused as overlapping a replica, on 7/1000 seeds; 13 voters of a parent installed past its split without the right half waited at most Some(2.2701937s) for it, and 0 never got it (#170)
+node: 82445 snapshot actions over 1000 seeds, 82.4 a seed, fewest on any one seed 33
+test every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms ... ok
+range folds: InstallReplacesHostedSpan on the re-seed after a split: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 22/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {InstallSpan: "one owner per key: an install of range 2 on node 2 replaced [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\"), which overlaps i"}
+: 5, streams: 0range folds: MetaOverwritesByArrival, sharded: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 33/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {MetaNeverGoesBack: "meta never goes back: node Some(2)'s meta apply of 8 names [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k12\") for range 2 at gen"}
+range folds: AnyFreshNodeBootstraps: check 18's grants clause compared in violation on the pinned seeds [41, 74, 81, 82], each the agreement branch at index 2 of range 0
+, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, system_commits_in_the_hold: 396, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 521, seeds_a_cut_off_meta_range_was_refused_a_vote: 497, votes_granted_by_the_victim: 0, seeds_the_fan_out_fell_short: 0 }
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder ... ok
+range folds: ClientIgnoresMismatch: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 100/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ClientRefreshes: "client refreshes: client 4294967296 sent operation 1 again as 2 to range 2 at generation 0, after a mismatch named its key's owner at generation 1 (SHARD.md §3)"}
+range folds: UninitialisedReplicaVotes: check 20 tripped on 93/100 compared seeds
+test d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_19_trips_under_split_leaves_gap ... ok
+test a_splits_right_half_draws_its_incarnation_from_its_ranges_stream_under_the_instrument ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignores_mismatch ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes ... ok
+range folds: IdBlockResumed: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 1/100, check 9 (serving within span) 2/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 84/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 43/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 37/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {DescriptorAgreement: "descriptor agreement: node Some(2)'s replica of range 6 was created at index 60 with Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", end: b\"\\0\\0\\0\\0\\0\\0\\", ServingWithinSpan: "serving within span: server 3 refused index 97 of range 14 for key b\"k5\" as out of span, which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02", SplitLineage: "descriptor lineage: range 2's split at index 69 names right half 14, which a creation or a split had named before it (SHARD.md §5, Q17: the right half's id is f", CreatedTwice: "one owner per key: node 2 traced a `RangeCreated { cause: split }` of range 14 at floor index 69 while it holds range 14 initialised, stated at applied index 36", Tiling: "ranges tile the keyspace: after node Some(3)'s apply of range 2's index 69, a range command that applied as took, no range's latest span holds b\"\\0\\0\\0\\0\\0\\0\\0\\"}
+range folds: ApplyIgnoresSpan on the sharded sweep: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 83/100, check 10 (owners' generations) 78/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {ServingWithinSpan: "serving within span: server 1 applied index 67 of range 35 for key b\"k14\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0", GenerationsRise: "owners' generations: range 37 wrote b\"k14\" at index 68 at generation 3, after range 35 wrote it at generation 3: along the ownership of a key generations strict"}
+range folds: {TrustStaleDescriptor, ApplyIgnoresSpan}: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 100/100, check 10 (owners' generations) 25/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ServingWithinSpan: "serving within span: server 1 served a read of b\"k5\" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\", GenerationsRise: "owners' generations: range 4 wrote b\"k4\" at index 2 at generation 1, after range 2 wrote it at generation 1: along the ownership of a key generations strictly r"}
+range folds: ReadCheckAtReceiptOnly: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 66/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {ServingWithinSpan: "serving within span: server 2 served a read of b\"k07\" from range 2 at applied index 73, whose descriptor there (Some(Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\"}
+range folds: SnapshotOverlapsReplica on split (i): 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 100/100, check 8 (one owner per key, the install clause) 100/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {Overlap: "one owner per key: node 3's replica of range 22 over [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\") overlaps its replica of ", InstallSpan: "one owner per key: an install of range 22 on node 3 replaced [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\"), which overlaps "}
+range folds: the correct membership node: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {}
+range folds: TrustStaleDescriptor: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 100/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ServingWithinSpan: "serving within span: server 1 served a read of b\"k5\" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\"}
+range folds: {TrustStaleDescriptor, ApplyIgnoresSpan}: check 9 at an apply on 9/100
+range folds: ApplyIgnoresSpan on the sharded sweep: check 9 at an apply on 83/100, check 10 on 78/100
+range folds: IdBlockResumed: check 18's split clause by the run compared on 41/100, by an id taken twice on 43
+test the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at_receipt_only ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_descriptor ... ok
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep ... ok
+test the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed ... ok
+0 of 1000 seeds failed, QuorumNodeFigures { seeds: 1000, ranges_refused: 6000, ranges_reseeded: 6000, ranges_on_the_keepers_majority: 2615range folds: the correct node: check 8's right half's clause under reading R (PROPOSED D-141), asserted absent, in violation on seeds [] of the 100 compared
+, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, range folds: ApplyIgnoresSpan: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 12/100, check 10 (owners' generations) 5/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {ServingWithinSpan: "serving within span: server 2 applied index 209 of range 5 for key b\"k7\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\", GenerationsRise: "owners' generations: range 54 wrote b\"k7\" at index 210 at generation 2, after range 5 wrote it at generation 2: along the ownership of a key generations strictl"}
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span ... ok
+test the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node ... ok
+test the_range_layers_folds_agree_one_by_one_on_the_correct_node ... ok
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 815.42s
+
+running 2 tests
+test a_seed_inside_the_driver_gives_the_sequential_trace ... ok
+test a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.62s
+
+running 39 tests
+FollowerNeverCompacts: seed 512 held 878 entries on server 1, past the bound's 768
+Correct: seed 512 held 74 entries on server 1, inside the 768 of the bound
+test a_replica_that_never_compacts_outgrows_the_follower_log_bound ... ok
+{TruncateOnEveryAppend}: caught on 100 of 100 seeds, first: seed 0: committed entries stay: server 2 truncated group 2 from index 28 with commit index 28 (at Instant(1.5s))
+test a_follower_that_truncates_on_every_append_is_caught ... ok
+test a_server_that_applies_before_commit_is_caught ... ok
+ApplyBeforeCommit: the compaction fold caught it on 100 of 100 seeds, first: seed 0: compaction: server 2 compacted through 13, past the 12 it knew committed
+SingleMajorityInJointConsensus: caught on 19 of 100 seeds, a joining server fed a snapshot on 100, first: seed 1: commit majority: leader 3 committed index 44 of group 2 (term 1) in term 1 with it durable on [3, 4, 5] of voters [1, 2, 3] joint with [1, 2, 3, 4, 5] (at Instant(1.465s))
+test a_server_that_applies_before_commit_compacts_past_its_commit_index ... ok
+test a_leader_that_counts_nothing_from_a_refused_follower_is_caught ... ok
+{SendBeforePersist}: decision time (D-047) removed 0 catches and added 0
+test a_server_that_sends_before_it_persists_is_caught ... ok
+test a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught ... ok
+IgnoreIncarnation: caught on 0 of 100 seeds, 0 progress resets, a refused follower re-seeded and applying again on 52 seeds, first: 
+: caught on 56 of 100 seeds, first: seed 0: commit by current term: leader 3 of term 8 committed index 230 of group 2, whose entry has term Some(7) (at Instant(9.217s))
+{SnapshotWithoutCurrentLast}: caught on 33 of 100 seeds, first: seed 3: state machine safety: server 1 recovered an applied index of 253 in group 2 but its log does not hold index 229 (at Instant(12.281s))
+{SnapshotWithoutCurrentLast}: decision time (D-047) removed 1 catches and added 0
+test a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes ... ok
+test a_server_that_installs_without_current_last_is_caught ... ok
+test seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing ... ok
+test seed_102_no_longer_reaches_a_lost_state_refusal ... ok
+test seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing ... ok
+test seed_164_which_a_local_ten_thousand_seed_run_found_stays_green ... ok
+test seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test same_seed_gives_byte_identical_trace ... ok
+seed 1 under Correct: server 2 term 1 -> 2 (follower) decided 9.447µs before the isolation at Instant(1.24716s), traced 1.286748ms after it
+test seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time ... ok
+test seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge ... ok
+test seed_21_a_refused_followers_zero_opens_no_window ... ok
+test seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation ... ok
+test seed_385_which_a_local_ten_thousand_seed_run_found_stays_green ... ok
+test seed_5909_which_the_nightly_found_stays_green ... ok
+test seed_5909_passes_under_both_bugs_together_which_is_the_finding ... ok
+test seed_6325_which_the_nightly_found_stays_green ... ok
+test seed_687_which_the_premerge_found_stays_green ... ok
+test seed_7381_which_the_first_nightly_found_stays_green ... ok
+test seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant ... ok
+test seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget ... ok
+test seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges ... ok
+Membership: MembershipCoverage { seeds: 100, uniform_seeds: 50, grows_completed: 100, shrinks_completed: 100, joint_configs_taken: 1039, new_configs_taken: 2426, learners_promoted: 230, config_reverts: 4, elections_while_joint: 1, step_downs_outside_new: 41, partitions: 200, completed: 36060, abandoned: 3907, redirected: 11573, worst_completion_gap: 366.830875ms, slowest_write_after_heal: 372.970284ms, snapshot_fed_joiners: 481, seeds_with_a_snapshot_fed_joiner: 100, match_starts: 1169, learner_rounds: 506, learner_rounds_caught_up: 244, changes_accepted: 317, seeds_with_a_match_start: 100, seeds_with_a_learner_round: 100, seeds_with_a_change_accepted: 100, compactions: 4780, seeds_with_a_compaction_fallback: 0, longest_compaction_wait: 350ms, adoptions: 727, refusals: {}, reverts_to_a_prefix: 4, truncation_reverts_to_a_prefix: 0, installs_keeping_a_tail: 0, installs_whose_tail_carries_a_configuration: 0, follower_compactions: 3290, follower_compactions_swallowing_the_config: 546, seeds_with_a_swallowed_config: 100 }
+Correct: Coverage { seeds: 100, uniform_seeds: 50, partitions: 550, one_way_blocks: 51, crashes: 1219, leader_crashes: 57, stale_sender_faults: 45, figure_eight_faults: 119, burst_puts: 16910, drift_exceeded_seeds: 52, lease_reads: 15803, read_index_reads: 34400, lease_revokes: 2388, quorum_losses: 517, refusals: 306, duplicates: 43650, drops: 47485, queue_drops: 0, leaders: 1014, terms_above_one: 100, truncations: 1605, commits: 100884, applies: 137083, match_starts: 1911, seeds_with_a_match_start: 100, inbox_drops: 0, snapshots_taken: 3854, takes_paired: 3645, snapshots_installed: 921, snapshot_prefixes_restated: 1056, snapshot_resumes: 6938, snapshot_versions_deleted: 3518, snapshot_takes_reused: 0, snapshot_streams_at_once: 114, compactionstest the_correct_server_passes_the_membership_scenario_on_every_seed ... ok: 9484, follower_compactions: 6060, seeds_with_a_follower_compaction: 100, follower_compactions_swallowing_the_config: 0, largest_follower_log: 250, largest_follower_log_seed: 79, follower_log_multiples: {1: 14, 2: 1, 3: 2, 4: 11, 5: 12, 6: 11, 7: 16, 8: 13, 9: 5, 10: 7, 11: 2, 12: 1, 14: 1, 15: 2, 16: 1, 20: 1
+Correct: decision time (D-047) removed 0 catches and added 0
+{test the_correct_server_passes_every_seed ... ok
+RefusedCountsForQuorum} Open on the sweep's disk: failed on 94 of 100 seeds, 93 by a step-down with nothing uncounted, 0 by one naming the refused follower, 1 with no step-down [60]
+{NoPreVote}: caught on 100 of 100 seeds, 100 by the pre-vote check, first: seed 0: pre-vote: server 2 raised its term from 2 to 5 while isolated from Instant(2.332s) to Instant(2.847s)
+NoPreVote: decision time (D-047) removed 0 catches and added 0
+RefusalNotDurable: decision time (D-047) removed 1 catches and added 0
+term raised behind a step (D-050): the shape on 32 of 100 seeds, 39 changes in 704 isolations; 626 rises decided before an isolation and traced inside it (D-047)
+  seed 2: server 3 7->8 (follower) received Instant(5.284911089s), isolated from Instant(5.28492s) to Instant(5.58492s), decided 3.570302ms into it, traced at Instant(5.289561296s), at the receipt [(2, "request-vote", 8)]
+  seed 4: server 2 1->2 (follower) received Instant(1.22460251s), isolated from Instant(1.22461s) to Instant(1.52461s), decided 1.017305ms into it, traced at Instant(1.228358402s), at the receipt [(1, "request-vote", 2)]
+  seed 21: server 2 1->2 (follower) received Instant(1.216194543s), isolated from Instant(1.2162s) to Instant(1.5162s), decided 1.794331ms into it, traced at Instant(1.220722395s), at the receipt [(1, "request-vote", 2)]
+  removed: seed 0: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.22517s) to Instant(1.52517s) [server 3 1->2 (follower) decided 8.832µs before, traced 2.569649ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 1: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.24716s) to Instant(1.54716s) [server 2 1->2 (follower) decided 9.447µs before, traced 1.286748ms after, 0 in-window deliveries, at the decision [(1, "append-entries", 2)]]
+  removed: seed 2: pre-vote: server 1 raised its term from 3 to 4 while isolated from Instant(2.04475s) to Instant(2.34475s) [server 1 3->4 (follower) decided 7.241µs before, traced 2.746024ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 4)]]
+  removed: seed 3: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(2.02683s) to Instant(2.32683s) [server 1 1->2 (follower) decided 9.601µs before, traced 1.959428ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 4: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22461s) to Instant(1.52461s) [server 2 1->2 (follower) received 7.49µs before, decided 1.017305ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 6: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22408s) to Instant(1.52408s) [server 2 1->2 (follower) received 4.676µs before, decided 1.997782ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 7: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22935s) to Instant(1.52935s) [server 2 1->2 (follower) decided 9.251µs before, traced 1.949389ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 8: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.23669s) to Instant(1.53669s) [server 2 1->2 (follower) decided 3.666µs before, traced 2.70615ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 9: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.28379s) to Instant(1.58379s) [server 1 1->2 (follower) decided 3.063µs before, traced 3.17088ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 10: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21496s) to Instant(1.51496s) [server 3 1->2 (follower) decided 5.383µs before, traced 3.298877ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 11: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21616s) to Instant(1.51616s) [server 2 1->2 (follower) decided 658ns before, traced 2.955267ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 15: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(2.02467s) to Instant(2.32467s) [server 1 1->2 (follower) decided 2.852µs before, traced 2.863492ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 16: pre-vote: server 1 raised its term from 3 to 4 while isolated from Instant(2.04227s) to Instant(2.34227s) [server 1 3->4 (follower) decided 8.596µs before, traced 2.433526ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 4)]]
+  removed: seed 17: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22621s) to Instant(1.52621s) [server 2 1->2 (follower) decided 5.562µs before, traced 3.118567ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 21: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.2162s) to Instant(1.5162s) [server 2 1->2 (follower) received 5.457µs before, decided 1.794331ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 22: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21802s) to Instant(1.51802s) [server 3 1->2 (follower) decided 9.461µs before, traced 3.49156ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 23: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21238s) to Instant(1.51238s) [server 3 1->2 (follower) decided 6.89µs before, traced 1.750805ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 26: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22114s) to Instant(1.52114s) [server 2 1->2 (follower) decided 2.144µs before, traced 1.856664ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 30: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(2.02497s) to Instant(2.32497s) [server 2 1->2 (follower) decided 2.515µs before, traced 1.887664ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 31: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.23852s) to Instant(1.53852s) [server 3 1->2 (follower) decided 2.412µs before, traced 1.218645ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 35: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21997s) to Instant(1.51997s) [server 2 1->2 (follower) received 2.338µs before, decided 131.815µs after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 37: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.21564s) to Instant(1.51564s) [server 1 1->2 (follower) decided 9.784µs before, traced 3.742788ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 38: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(2.03026s) to Instant(2.33026s) [server 3 1->2 (follower) decided 6.046µs before, traced 2.299305ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 40: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22644s) to Instant(1.52644s) [server 2 1->2 (follower) decided 8.302µs before, traced 2.284525ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 41: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.22842s) to Instant(1.52842s) [server 1 1->2 (follower) decided 7.617µs before, traced 2.018818ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 42: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.2183s) to Instant(1.5183s) [server 2 1->2 (follower) decided 3.922µs before, traced 1.626025ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 45: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21418s) to Instant(1.51418s) [server 2 1->2 (follower) decided 5.891µs before, traced 2.677897ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+test a_server_without_pre_vote_is_caught ... ok
+test a_server_whose_refusal_is_not_durable_is_caught ... ok
+test a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused ... ok
+NoPreVote on the term-raise schedule: caught by the pre-vote check on 100 of 100 seeds; 21 windows mixed a change received before the isolation with one that was not, each flagged
+test a_server_without_pre_vote_is_caught_on_the_term_raise_schedule ... ok
+test the_membership_scenario_has_byte_identical_traces_for_one_seed ... ok
+test the_seed_42_trace_is_written_for_the_studio ... ok
+Correct Open on the sweep's disk: failed on 94 of 100 seeds, 91 by a step-down with nothing uncounted, 2 by one naming the refused follower, 1 with no step-down [60]
+seed 2509 under IgnoreIncarnation: None
+seed 3087 under IgnoreIncarnation: None
+test on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count ... ok
+seed 2407 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+seed 4426 under ResetTimerOnAnyRpc: None
+seed 5153 under ResetTimerOnAnyRpc: Some("seed 5153: timers: server 3's replica of range 2 heard from no leader of its term and granted no vote since Instant(2.184906554s) and had not campaigned by Instant(2.585015833s)")
+seed 5879 under ResetTimerOnAnyRpc: None
+seed 5918 under ResetTimerOnAnyRpc: None
+seed 6717 under ResetTimerOnAnyRpc: Some("seed 6717: timers: server 1's replica of range 2 heard from no leader of its term and granted no vote since Instant(1.992451251s) and had not campaigned by Instant(2.392781988s)")
+seed 1929 under AdoptionAsBuilt: None
+seed 2578 under AdoptionAsBuilt: None
+seed 9557 under AdoptionAsBuilt: None
+seed 6366 under ApplyBeforeCommit: Some("seed 6366: state machine safety: index 60 of group 2 was applied as term 2 payload 0x7eed89c74e606ebf on one server and term 3 payload 0xaf63bd4c8601b7df on server 1 (at Instant(2.457s))")
+Incremental checker: 100 seeds compared at 8 prefixes each, 65 of them with a violation to agree on
+test the_nightlies_removed_catches_meet_the_sweeps_assertions ... ok
+seed 3087 under IgnoreIncarnation: None
+seed 2407 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+test the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one ... ok
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.42s
+
+running 13 tests
+test a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again ... ok
+test a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it ... ok
+ranges: seed 1 under OneSeedForEveryCore {0: 19, 1: 21, 2: 18, 3: 21, 4: 20, 5: 21} then {0: 19, 1: 21, 3: 18, 4: 21, 5: 20}
+ranges: seed 2 campaign ticks with four ranges {0: 19, 1: 16, 2: 17, 3: 21, 4: 22, 5: 17}, with three {0: 18, 1: 15, 3: 20, 4: 21, 5: 16}
+ranges: seed 2 under OneSeedForEveryCore {0: 22, 1: 14, 2: 18, 3: 16, 4: 16, 5: 23} then {0: 21, 1: 13, 3: 17, 4: 15, 5: 15}
+ranges: seed 3 campaign ticks with four ranges {0: 23, 1: 23, 2: 16, 3: 15, 4: 16, 5: 18}, with three {0: 23, 1: 23, 3: 15, 4: 16, 5: 18}
+ranges: seed 4 under OneSeedForEveryCore {0: 15, 1: 22, 2: 15, 3: 22, 4: 20, 5: 14} then {0: 15, 1: 22, 3: 15, 4: 22, 5: 20}
+test each_range_draws_its_election_timer_from_its_own_stream ... ok
+test a_ranges_replicas_are_created_with_one_descriptor_and_created_once ... ok
+ranges: seed 3 sent 4010 peer frames, messages per frame {1: 2391, 2: 820, 3: 724, 4: 75}, ranges per frame {1: 2488, 2: 726, 3: 722, 4: 74}
+test no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server ... ok
+ranges: seed 1 first campaigned per range at {0: Instant(146.023859ms), 1: Instant(196.023859ms), 2: Instant(206.023859ms), 3: Instant(226.023859ms), 4: Instant(216.023859ms), 5: Instant(146.023859ms)} — 5 distinct instants
+ranges: seed 3 first campaigned per range at {0: Instant(233.024397ms), 1: Instant(233.024397ms), 2: Instant(163.024397ms), 3: Instant(153.024397ms), 4: Instant(163.024397ms), 5: Instant(183.024397ms)} — 4 distinct instants
+test the_ranges_of_one_node_draw_their_own_election_timeouts ... ok
+test every_frame_between_two_nodes_may_carry_several_ranges ... ok
+test a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs ... ok
+test a_core_that_asks_for_a_snapshot_action_fails_the_run ... ok
+test a_seed_replays_to_the_same_trace ... ok
+ranges: RefusedReadLeft caught on 0/1000 seeds (0.0%), 0 of them by the outstanding-reads bound; the leaking node held at most 17 reads at once against the correct node's 4, and held more than it on 1000 seeds
+ranges: 1000 seeds, 18000 bootstrap creations, leaders by range {0: 2556, 1: 2562, 2: 2709, 3: 2737, 4: 2688, 5: 2765}, applies by range {0: 20450, 1: 40737, 2: 121505, 3: 122249, 4: 122599, 5: 121280}, 43586605 records in all, at most 2165 trace records per virtual second per range and 136 of the busiest range's own; 1888980 peer frames carried messages of more than one range; the slowest post-heal write to a key of a live range took 104.280672ms from its own call of the 2s bound on a run the bound is asked of, a margin of 1.895719328s, and 104.280672ms on any run; the worst live range took 1.027083814s after the heal to complete a write, a margin of 972.916186ms
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught ... ok
+test a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught ... ok
+test every_seed_passes_on_the_correct_node ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 50.18s
+
+running 19 tests
+reseed shape, a leader that can confirm no read: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, a leader that keeps the reads it can never confirm: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, the split after a re-seed, SplitLeavesQuarantineBehind: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+ServeBeforeRefusedMark: caught by (c) on 20/20 seeds
+ReseedMarkNotSynced: caught on 11 of 20 seeds (55.0 %); first catch Some((0, "seed 0: (d) range 5 of a node refused whole restated as Neither: every replica of such a node restates refused or quarantined until its node"))
+RecordNeverQueued: caught on 18 of 20 seeds (90.0 %); first catch Some((0, "seed 0: (a) 3 of 4 ranges never traced `RangeCreated { cause: snapshot }` on node 3: [3, 4, 5]. A replica the re-seed left empty and marked "))
+reseed shape, the split after a re-seed, TasksOnTheRefusedDir: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+test a_refused_mark_written_unsynced_is_caught ... ok
+test a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing ... ok
+test a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm ... ok
+test a_node_that_serves_before_its_refused_mark_is_caught_by_the_order ... ok
+reseed shape, the re-seed after a split: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-115)
+test a_node_that_queues_no_compaction_record_is_caught ... ok
+test a_node_whose_tasks_stay_on_the_refused_directory_is_caught ... ok
+test a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound ... ok
+reseed shape, the re-seed after a split, InstallReplacesHostedSpan: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+test an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer ... ok
+test seed_1_pins_the_cap_holding_a_re_seed_back ... ok
+test seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape ... ok
+reseed shape, the correct system: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+test a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs has been running for over 60 seconds
+test the_reseed_shape_holds_on_every_seed ... ok
+reseed: InstallReplacesHostedSpan lost the right half's keys and tripped check 8's install clause on 54 of 200 seeds, and on the others neither
+reseed: the right half's install landed before P's on 54 of 200 seeds: [2, 5, 25, 29, 37, 39, 40, 42, 46, 47, 58, 59, 61, 63, 64, 70, 71, 72, 75, 83, 96, 99, 101, 102, 104, 107, 111, 116, 126, 127, 130, 131, 132, 133, 134, 135, 139, 143, 146, 148, 151, 156, 158, 160, 161, 167, 170, 172, 177, 180, 185, 189, 194, 198]
+test a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes ... ok
+test a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined ... ok
+test a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so ... ok
+test a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first ... ok
+test a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught ... ok
+test a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back ... ok
+test a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs ... ok
+test the_shape_reaches_its_situation_and_says_what_it_saw ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.36s
+
+running 46 tests
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_sharded_sweep ... ok
+test a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep has been running for over 60 seconds
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep has been running for over 60 seconds
+test a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered has been running for over 60 seconds
+test a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep has been running for over 60 seconds
+test a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect has been running for over 60 seconds
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep has been running for over 60 seconds
+test a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep has been running for over 60 seconds
+test a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep has been running for over 60 seconds
+shard: MetaOverwritesByArrival, each run to its end: a split's update stored over a key meta named at its generation or a newer one on 995/1000 seeds, check 16 on 357/1000, the meta convergence bound on 27/1000; `Fault::MetaReorder` reordered meta's updates on 298/1000, and of those check 16 tripped on 298 and the bound on 19
+shard: RefusedAfterRefill over 1000: an asker refused `NoRangeId` and then `NotLive` on 45, one D-092's check asks of on 7; failed 7, 7 by the retry taking no effect, 7 of them where the reading as first written passes; that reading trips 0
+shard: ClientIgnoresMismatch, each run to its end: the write bound on 23/500 uniform seeds of 1000, 17 with no write completed after the heal and 6 with the first completion later than the bound from the heal
+shard: IdBlockResumed failed 52/100 seeds, by {"commit by current term": 4, "descriptor lineage": 38, "leader completeness": 1, "log matching": 3, "state machine safety": 6}; the folds on their own {DescriptorAgreement: 11, ServingWithinSpan: 7, SplitLineage: 52, CreatedTwice: 35, Tiling: 33}; a split took effect on 100
+shard: RefillNotResent failed 46/100 seeds, by {"NoRangeId": 46}; the folds on their own {}; a split took effect on 8
+shard: RefuseOneRangeOnly failed 35/100 seeds, by {"leader completeness": 1, "liveness": 1, "placeholder grants nothing": 20, "state machine safety": 13}; the folds on their own {PlaceholderGrants: 30}; a split took effect on 95
+shard: UninitialisedReplicaVotes failed 100/100 seeds, by {"placeholder grants nothing": 100}; the folds on their own {PlaceholderGrants: 100}; a split took effect on 100
+shard: IdBlockResumed: a split took an id from a block of an earlier run of its node on 53/100 seeds
+shard: RefillNotResent: 403 askers refused `NoRangeId` stopped with no answer, 0 of them before their window closed (D-143)
+shard: IdBlockResumed: check 18's split clause by the run compared on 17/100, by an id taken twice on 35
+test a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect ... ok
+test a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep ... ok
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep ... ok
+test a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep ... ok
+test a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep ... ok
+test a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered ... ok
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep ... ok
+test a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep ... ok
+test a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20 has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replaced has been running for over 60 seconds
+test a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep has been running for over 60 seconds
+shard: ApplyIgnoresSpan, each run to its end over 100: check 9 on 83, check 10 on 78, linearizability on 0 (measured, not asserted: PROPOSED D-131)
+shard: TrustStaleDescriptor, each run to its end over 1000: the stale reader served by the parent on 384, linearizability on 65
+shard: TrustStaleDescriptor failed 100/100 seeds, by {"serving within span": 100}; the folds on their own {ServingWithinSpan: 100}; a split took effect on 100
+shard: ResetTimerOnAnyRpc failed 34/100 seeds, by {"liveness": 4, "timers": 30}; the folds on their own {}; a split took effect on 97
+shard: ApplyIgnoresSpan failed 83/100 seeds, by {"serving within span": 83}; the folds on their own {ServingWithinSpan: 83, GenerationsRise: 9}; a split took effect on 100
+shard: SendBeforePersist failed 100/100 seeds, by {"commit majority": 100}; the folds on their own {}; a split took effect on 0
+test a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replaced ... ok
+test a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep ... ok
+test a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep ... ok
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep ... ok
+test a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep ... ok
+test a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20 ... ok
+test a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep ... ok
+test seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound ... ok
+test seed_1068_a_leader_refuses_the_reads_it_can_never_confirm ... ok
+test seed_1248_a_retry_answered_done_is_read_on_the_askers_clock ... ok
+test seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly ... ok
+test seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote ... ok
+test seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound ... ok
+test seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken ... ok
+test seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first_no_range_id ... ok
+test seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands ... ok
+test seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split ... ok
+test seed_13283_a_split_inside_an_install_waits_for_switched_and_nothing_is_applied_twice ... ok
+test seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split ... ok
+test seed_16725_a_hold_let_go_with_no_switch_is_held_to_its_release_by_the_timer_check ... ok
+test seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it ... ok
+test seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound ... ok
+test seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge ... ok
+test seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too ... ok
+test seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh ... ok
+test seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice ... ok
+test seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_the_log_view ... ok
+test seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant ... ok
+test seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_entries ... ok
+test seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so ... ok
+test seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_half_its_keys ... ok
+test seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read ... ok
+test a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep has been running for over 60 seconds
+test a_split_that_leaves_its_key_in_no_range_is_caught_by_check_19_on_the_sharded_sweep has been running for over 60 seconds
+test clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal has been running for over 60 seconds
+test every_seed_passes_on_the_correct_sharded_sweep has been running for over 60 seconds
+shard: 2231 partitions, 1572 one-way blocks, 2999 crashes, 95260 lease reads, 1909 of them on seeds past the drift bound, 8553 placeholders made
+shard: SplitLeavesGap: a split took effect on 100/100 seeds, check 19 tripped on 100
+shard: `NoRangeId` 64 times on 45/1000 seeds at a block of 8 and a threshold of 2 (PROPOSED D-092): 54 on a node with no block granted since its restart, 33 with a grant within a minimum election timeout, at most 0 ids taken from the block in force; the most ids any one block gave splits was 7
+shard: meta convergence excused 6 descriptors, a right half with no possible majority (#220; PROPOSED D-113 §6), 0 of them never named; as (seed, range, generation): [(208, 28, 3), (429, 35, 2), (628, 35, 3), (640, 21, 3), (828, 35, 3), (941, 43, 4)]
+shard: of those, 0 descriptors on 0 seeds excused only because a voter's replica quarantined under D-130 counts as one that cannot vote (D-142), 0 of them never named; as (seed, range, generation): []
+shard: the correct node: 133 holds an install let go with no replica restored, on 108/1000 seeds (PROPOSED D-134), 133 of them abandoned and 0 at a switch that rebuilt no replica; the timer check's gaps differ in number with D-134's arm and without it on seeds []
+shard: `Fault::MetaReorder` over 1000 seeds: drew it 861 -> fired 478 -> the left half handed on 412 -> the second split asked 388 -> meta applied the second split's update 380 -> and an update of the first split after it on 299 seeds
+test a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep ... ok
+test a_split_that_leaves_its_key_in_no_range_is_caught_by_check_19_on_the_sharded_sweep ... ok
+test clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal ... ok
+test every_seed_passes_on_the_correct_sharded_sweep ... ok
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 285.43s
+
+running 11 tests
+test a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why ... ok
+test a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed has been running for over 60 seconds
+test a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once has been running for over 60 seconds
+test a_late_copy_where_the_apply_ignores_span_takes_effect_again has been running for over 60 seconds
+test a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half has been running for over 60 seconds
+test a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape has been running for over 60 seconds
+test a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape has been running for over 60 seconds
+test a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice has been running for over 60 seconds
+test every_seed_of_the_overlap_shape_passes_on_the_correct_node has been running for over 60 seconds
+split (i): 1000 seeds under a limit of 8192 bytes toward x: R's largest chunk frame 731 to 732 bytes, P's 16469 to 16469 bytes; across the limit R's chunks delivered 24 to 29 and P's dropped as oversized 17 to 20; x's refusals for overlap 6 to 8; R's leader's waits 6 to 8; x made R 181 to 408 ms after the lift
+split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 9 to 13; proposals of W's (client, seq) 3 to 3; entries W's operation took effect at 3 to 3; node 4 answered copy (iv) on 0 seeds; the run's checks tripped on 1000 seeds, first Some("seed 0: serving within span: server 1 applied index 3 of range 2 for key b\"k1-q10\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", end: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", generation: 2, voters: [1, 2, 3], state: Live }) does not serve (SHARD.md §3, at apply)"); the history on 1000, first Some("seed 0: linearizability: key \"k1-q10\": 2 of 3 operations placed; could not place [4294967296/14 get Instant(3.118s)..Some(Instant(3.168598854s)) -> Some(Value(Some(b\"v1\")))]")
+test a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once ... ok
+test every_seed_of_the_overlap_shape_passes_on_the_correct_node ... ok
+test a_late_copy_where_the_apply_ignores_span_takes_effect_again ... ok
+test a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape ... ok
+split: a follower cut off from its first start: installed and not created again on 1000 seeds
+test under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log ... ok
+test a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice ... ok
+split (i) under SnapshotOverlapsReplica: 1000 seeds, check 8 caught 1000 of them at the install's RangeCreated
+split (i) with R split again under RetakeNeverAfterOverlap: 1000 seeds; x never made R on 595 of them: [1, 2, 5, 6, 7, 9, 12, 14, 17, 19, 20, 21, 23, 24, 25, 26, 29, 30, 33, 34, 35, 40, 41, 42, 43, 48, 49, 52, 53, 55, 57, 58, 61, 62, 63, 64, 65, 66, 68, 69]
+split (i) with R split again: 1000 seeds; waits before the split 1 to 1; waits ending in a fresh take 1 to 1; waits ending in none after it 5 to 6; x made R over [k1, k15) 194 to 525 ms after the lift
+test a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape ... ok
+test every_seed_of_the_vote_shape_passes_on_the_correct_node ... ok
+test a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half ... ok
+test a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 273.62s
+
+running 4 tests
+test the_seed_42_trace_is_written_for_the_studio ... ok
+test same_seed_gives_byte_identical_trace ... ok
+Correct: Coverage { seeds: 100, epochs: 800, test a_log_that_skips_the_checksum_is_caught ... records: 201347, torn_writes: 100, lost_fsyncs: 100, bit_rot: 100, lost_entries: 0, stops_torn: 296, stops_bad_checksum: 403, stops_gap: 2, discarded: 681, excused_lost_fsync: 371, excused_bit_rot: 326, excused_betrayed_cut: 4, betrayed_cuts: 79, betrayed_cuts_to_nothing: ok
+4, superseded: 0test a_log_that_skips_sync_dir_on_rotation_is_caught ... ok
+test the_correct_log_passes_every_seed ... ok
+test a_log_that_acknowledges_before_syncing_is_caught ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+running 13 tests
+test crc32c::tests::every_single_bit_flip_changes_it ... ok
+test crc32c::tests::incremental_equals_one_shot ... ok
+test crc32c::tests::matches_the_standard_check_value ... ok
+test ikey::tests::order_is_user_key_then_newest_first ... ok
+thread 'sst::tests::keys_must_increase' (25019928) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+test ikey::tests::keys_round_trip_and_garbage_is_refused ... ok
+test manifest::tests::names_parse ... ok
+thread 'sst::tests::versions_of_one_key_must_come_newest_first' (25019930) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+test memtable::tests::entries_come_in_key_order_newest_first_and_bytes_add_up ... ok
+test manifest::tests::a_manifest_round_trips_and_a_flipped_bit_is_caught ... ok
+test memtable::tests::every_version_is_kept_and_a_snapshot_sees_the_newest_at_or_below_it ... ok
+test sst::tests::keys_must_increase - should panic ... ok
+test sst::tests::versions_of_one_key_must_come_newest_first - should panic ... ok
+test sst::tests::a_bloom_filter_has_no_false_negatives_and_few_false_positives ... ok
+test sst::tests::the_writer_seals_blocks_near_the_target_size ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 31 tests
+test a_fallback_onto_the_first_manifest_replays_the_log ... ok
+test a_flush_lands_in_a_table_under_a_manifest_and_frees_the_log ... ok
+test a_missing_log_head_is_refused_unless_allowed_and_then_the_tables_are_the_state ... ok
+test a_batch_is_applied_and_replayed_as_one ... ok
+test a_checkpoint_opens_fresh_at_its_version ... ok
+test a_rewritten_level_0_table_does_not_hide_a_newer_write ... ok
+test a_range_delete_of_two_spans_takes_them_out_in_one_switch ... ok
+test a_dropped_install_or_range_delete_still_runs_to_its_switch ... ok
+test a_snapshot_pins_what_a_read_or_scan_sees ... ok
+test a_bounded_seek_returns_the_first_live_keys_from_its_start ... ok
+test an_engine_whose_recovery_lost_writes_starts_quiesced_and_launders_nothing ... ok
+test an_install_is_refused_when_it_cannot_be_made ... ok
+test an_install_of_several_spans_is_refused_when_it_cannot_be_made ... ok
+test an_install_from_a_store_further_along_carries_the_install_s_number ... ok
+test an_install_whose_cleanup_fails_after_the_switch_resolves_as_made ... ok
+test a_range_delete_takes_a_span_out_in_one_switch ... ok
+test an_install_of_two_adjacent_spans_reads_right_at_their_boundary ... ok
+test an_install_of_two_spans_carries_its_repair_in_one_switch ... ok
+test a_span_checkpoint_installs_over_its_span_in_one_switch ... ok
+test a_snapshot_keeps_its_versions_through_compaction ... ok
+test an_unsynced_write_is_durable_once_a_later_sync_or_the_close_covers_it ... ok
+test orphans_are_removed_at_open ... ok
+test an_install_whose_task_ends_without_an_outcome_resolves_with_an_error ... ok
+test an_install_whose_switch_fails_quiesces_the_engine ... ok
+test records_round_trip_through_the_op_encoding ... ok
+test the_buggy_variant_acknowledges_before_the_log_syncs ... ok
+test an_unreadable_current_refuses_the_store_or_falls_back_only_to_an_intact_manifest ... ok
+test reopening_replays_the_log_into_the_same_state ... ok
+test puts_are_visible_once_acknowledged_and_deletes_shadow_older_memtables ... ok
+test compaction_merges_level_0_into_level_1_and_deletes_its_inputs ... ok
+test tombstones_survive_until_no_older_write_lies_below ... ok
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+running 1 tests
+test appends_and_recovers_on_a_real_disk ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+running 5 tests
+test an_empty_table_opens_and_holds_nothing ... ok
+test a_lookup_at_a_snapshot_sees_the_newest_write_at_or_below_it ... ok
+test a_torn_tail_or_a_flipped_footer_bit_does_not_open ... ok
+test a_flipped_bit_in_a_data_block_fails_verify_and_the_read_that_hits_it ... ok
+test every_key_comes_back_and_absent_keys_do_not ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+running 11 tests
+test an_empty_directory_recovers_nothing_and_starts_segment_one ... ok
+test a_hole_in_the_segment_numbers_is_not_a_stop_while_the_records_are_contiguous ... ok
+test a_backwards_jump_inside_a_segment_is_still_a_stop_and_keeps_the_live_records ... ok
+test a_betrayed_cut_to_a_shorter_length_is_superseded_below_the_expected_head_too ... ok
+test a_segment_a_betrayed_cut_brought_back_whole_is_superseded_by_the_live_one ... ok
+test recovery_stops_at_a_gap_in_the_numbering ... ok
+test a_missing_head_is_refused_or_discards_the_log ... ok
+test recovery_stops_at_a_torn_record_cuts_it_and_discards_later_segments ... ok
+test recovery_stops_at_a_bad_checksum_unless_the_variant_skips_it ... ok
+test records_come_back_in_order_after_reopen_across_segments ... ok
+test concurrent_appenders_share_syncs ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+premerge: after, load 118.07/105.21/71.07, AC Power, no thermal warning recorded
+premerge: green at 1000 seeds, the released phases' sweeps at 100, in 1870 s

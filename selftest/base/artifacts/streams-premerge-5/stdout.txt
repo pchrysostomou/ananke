@@ -1,0 +1,56 @@
+
+running 2 tests
+test seed_420_which_the_first_nightly_found_stays_green ... ok
+test the_live_install_crash_test_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.00s
+
+
+running 1 test
+test every_wiring_variant_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.00s
+
+
+running 4 tests
+test a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node ... ok
+test seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse ... ok
+test seed_358_takes_a_term_received_before_its_isolation_and_stepped_inside_it_and_is_not_flagged ... ok
+test seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 64 filtered out; finished in 1.00s
+
+
+running 3 tests
+test a_leader_that_counts_nothing_from_a_refused_follower_is_caught ... ok
+test seed_687_which_the_premerge_found_stays_green ... ok
+test the_membership_scenario_has_byte_identical_traces_for_one_seed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 1.00s
+
+
+running 1 test
+test every_frame_between_two_nodes_may_carry_several_ranges ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep ... ok
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape ... ok
+split (i): 1000 seeds under a limit of 8192 bytes toward x: R's largest chunk frame 731 to 732 bytes, P's 16469 to 16469 bytes; across the limit R's chunks delivered 24 to 29 and P's dropped as oversized 17 to 20; x's refusals for overlap 6 to 8; R's leader's waits 6 to 8; x made R 181 to 408 ms after the lift
+split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 9 to 13; proposals of W's (client, seq) 3 to 3; entries W's operation took effect at 3 to 3; node 4 answered copy (iv) on 0 seeds; the run's checks tripped on 1000 seeds, first Some("seed 0: serving within span: server 1 applied index 3 of range 2 for key b\"k1-q10\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", end: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", generation: 2, voters: [1, 2, 3], state: Live }) does not serve (SHARD.md §3, at apply)"); the history on 1000, first Some("seed 0: linearizability: key \"k1-q10\": 2 of 3 operations placed; could not place [4294967296/14 get Instant(3.118s)..Some(Instant(3.168598854s)) -> Some(Value(Some(b\"v1\")))]")
+split: a follower cut off from its first start: installed and not created again on 1000 seeds
+split (i) under SnapshotOverlapsReplica: 1000 seeds, check 8 caught 1000 of them at the install's RangeCreated
+split (i) with R split again under RetakeNeverAfterOverlap: 1000 seeds; x never made R on 595 of them: [1, 2, 5, 6, 7, 9, 12, 14, 17, 19, 20, 21, 23, 24, 25, 26, 29, 30, 33, 34, 35, 40, 41, 42, 43, 48, 49, 52, 53, 55, 57, 58, 61, 62, 63, 64, 65, 66, 68, 69]
+split (i) with R split again: 1000 seeds; waits before the split 1 to 1; waits ending in a fresh take 1 to 1; waits ending in none after it 5 to 6; x made R over [k1, k15) 194 to 525 ms after the lift
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 5 green at 1000 seeds

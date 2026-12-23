@@ -1,0 +1,51 @@
+
+running 2 tests
+test an_engine_that_acknowledges_before_the_log_is_caught ... ok
+test a_seek_that_counts_tombstones_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.00s
+
+
+running 4 tests
+test a_reseeded_root_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+test seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder ... ok
+test a_splits_right_half_draws_its_incarnation_from_its_ranges_stream_under_the_instrument ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 64 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_server_that_applies_before_commit_is_caught ... ok
+test seed_102_no_longer_reaches_a_lost_state_refusal ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out; finished in 1.00s
+
+
+running 1 test
+test seed_1_pins_the_cap_holding_a_re_seed_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 1.00s
+
+
+running 4 tests
+test a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered ... ok
+test seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken ... ok
+test seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound ... ok
+test seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_half_its_keys ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+
+running 1 test
+test the_seed_42_trace_is_written_for_the_studio ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.00s
+
+nightly: shard 10 green at 1000 seeds

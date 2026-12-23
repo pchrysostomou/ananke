@@ -1,0 +1,67 @@
+   Compiling ananke-env v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-env)
+    Finished `release` profile [optimized] target(s) in 4m 02s
+     Running unittests src/lib.rs (target/release/deps/ananke-c5ea5569c5cfc41d)
+     Running unittests src/lib.rs (target/release/deps/ananke_env-bc39237cccb27cbb)
+thread 'rng::tests::below_zero_panics' (24953793) panicked at crates/ananke-env/src/rng.rs:30:9:
+Rng::below called with bound 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+task#1 (spinner) on n1 was polled 501 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 500)
+     Running tests/real_env.rs (target/release/deps/real_env-ec0aab76e2be2c4a)
+     Running tests/sim_env.rs (target/release/deps/sim_env-432d725a03768a74)
+     Running unittests src/lib.rs (target/release/deps/ananke_raft-1dadaab393828a24)
+     Running tests/campaign.rs (target/release/deps/campaign-68bbb7cb1ae96b32)
+     Running tests/format.rs (target/release/deps/format-274e63bd783d9473)
+the record: 616e616e6b6520726166742073746f726520666f726d61740a0200000000000000425ea8f2616e616e6b6520726166742073746f726520666f726d61740a0200000000000000425ea8f2
+crashes across the adoption of a damaged record over 24 seeds: (adopted CURRENT, record whole) {(Some(1), false), (Some(2), false), (Some(2), true)}
+Correct, spread crashes: 102 healed, 58 still half, 0 unreadable over 160 seeds
+HealByRename, spread crashes: 79 healed, 74 still half, 7 unreadable over 160 seeds
+     Running tests/invariants.rs (target/release/deps/invariants-eb82fc0023aa44b8)
+     Running tests/membership.rs (target/release/deps/membership-60e8d1361ee168a7)
+     Running tests/node.rs (target/release/deps/node-9d99f378328d3112)
+     Running tests/paper.rs (target/release/deps/paper-205839f91a1a47bb)
+     Running tests/snapshot.rs (target/release/deps/snapshot-bb8e54ba502591ad)
+     Running tests/store.rs (target/release/deps/store-d2b90c803d3de8e0)
+a non-voter's split: one step left the split whole on 13 seeds and none of it on 47, 0 refused at the open; the batch then the delete left the split applied over the right span's keys on 37 of 60, the first Some((1, (9, true, 4, true)))
+     Running tests/v030_store.rs (target/release/deps/v030_store-3cdc03bb22333c70)
+a rotted table: the order that reads lost state first refused (the store changed: true): the engine's recovery lost state: dropped tables [2]
+a rotted log record: the order that reads lost state first refused (the store changed: false): the log is damaged: a record at segment 1 offset 0 (bad-checksum) was skipped and the rest of the segment with it
+a completed staged install: the order that reads lost state first failed (the store changed: true): the store in /raft holds a Raft store's files and no RAFT-FORMAT record: it is in Raft store format 1, ananke-raft 0.3.0's, which records no format version; this build reads format 2 only and refuses the store rather than read or migrate it
+nothing but the marker: the order that reads lost state first refused (the store changed: false): the store is damaged: the directory carries the RAFT-STORE marker but no CURRENT
+     Running unittests src/lib.rs (target/release/deps/ananke_server-3c9cc79e688ad3df)
+     Running unittests src/main.rs (target/release/deps/ananke_server-b705cf1bb1c3f921)
+     Running tests/echo_cluster.rs (target/release/deps/echo_cluster-787d7f8ca3ed676e)
+     Running unittests src/lib.rs (target/release/deps/ananke_shard-1fd4621c8329c2f3)
+thread 'frame::tests::an_empty_message_is_refused_by_the_builder' (24954539) panicked at crates/ananke-shard/src/frame.rs:135:9:
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+the smallest entry-carrier costs 86 bytes of the bound
+the bound on the ratio is MAX_FRAME_LEN / 86 = 195083x
+63 heartbeats of 65 bytes fill an inbox of 4096 bytes
+8 in-flight AppendEntries for one range against 299 other ranges: 3 flushes in all, and the last heartbeat left on flush 1
+thread 'snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to' (24954733) panicked at crates/ananke-shard/src/snapshot.rs:779:9:
+thread 'snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one' (24954736) panicked at crates/ananke-shard/src/snapshot.rs:783:9:
+  left: 1
+thread 'snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted' (24954742) panicked at crates/ananke-shard/src/snapshot.rs:598:9:
+r7 is hosted with no spans: every install of it would be refused
+thread 'snapshot::tests::a_range_the_task_does_not_host_is_never_streamed' (24954743) panicked at crates/ananke-shard/src/snapshot.rs:708:9:
+r7 is streamed to s2 but is not hosted here
+thread 'snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted' (24954755) panicked at crates/ananke-shard/src/snapshot.rs:602:9:
+     Running unittests examples/step-cost.rs (target/release/examples/step_cost-a80c7c97ee845e91)
+     Running unittests lib.rs (target/release/deps/ananke_sim-1f2e8f3ef9f3ec09)
+     Running tests/echo.rs (target/release/deps/echo-9723214400624dea)
+     Running tests/engine.rs (target/release/deps/engine-4dddc04cbaeebfef)
+     Running tests/install.rs (target/release/deps/install-05157061abf123bc)
+     Running tests/node.rs (target/release/deps/node-fc53eb6deb8f54d8)
+     Running tests/parallel.rs (target/release/deps/parallel-1e4545fcb0412392)
+     Running tests/raft.rs (target/release/deps/raft-54215c9870994dd4)
+     Running tests/ranges.rs (target/release/deps/ranges-72964346be1c84f5)
+     Running tests/reseed.rs (target/release/deps/reseed-bf7106edadc8f3b6)
+     Running tests/shard.rs (target/release/deps/shard-d0d8c2c72ae35822)
+     Running tests/split.rs (target/release/deps/split-f1269b9e80e614ed)
+     Running tests/wal.rs (target/release/deps/wal-a3b5d674300cd5ca)
+     Running unittests src/lib.rs (target/release/deps/ananke_storage-55071047a1110540)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+     Running tests/engine.rs (target/release/deps/engine-2b2ce09fc1f5827d)
+     Running tests/real_wal.rs (target/release/deps/real_wal-f5816496bd307089)
+     Running tests/sst.rs (target/release/deps/sst-a897d7c9a9de4a48)
+     Running tests/wal.rs (target/release/deps/wal-a40b9812a6e71522)
+     Running unittests examples/bench.rs (target/release/examples/bench-109857f364974aaa)

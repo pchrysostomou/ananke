@@ -1,0 +1,45 @@
+
+running 1 test
+test a_range_delete_that_skips_the_memtables_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at_receipt_only ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 1.00s
+
+
+running 3 tests
+test seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing ... ok
+test seed_164_which_a_local_ten_thousand_seed_run_found_stays_green ... ok
+test a_server_whose_refusal_is_not_durable_is_caught ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 1.00s
+
+
+running 6 tests
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_sharded_sweep ... ok
+test a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep ... ok
+test a_server_that_sends_before_it_persists_is_caught_on_the_sharded_sweep ... ok
+test a_refused_nodes_placeholder_of_a_range_it_restated_before_its_loss_is_caught_by_check_20 ... ok
+test seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands ... ok
+test seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 11 green at 1000 seeds

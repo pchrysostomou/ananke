@@ -1,0 +1,18 @@
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-fedcba9876543210)
+split's late copy: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 10 to 14; proposals of W's (client, seq) 1 to 1; entries W's operation took effect at 1 to 1; node 4 answered copy (iv) on 0 seeds
+split (ii) under UninitialisedReplicaVotes: 1000 seeds, 3039 grants by x's placeholder in all
+split's late copy under TrustStaleDescriptor: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 10 to 14; proposals of W's (client, seq) 3 to 3; entries W's operation took effect at 1 to 1; node 4 answered copy (iv) on 0 seeds
+split (ii): 1000 seeds, x created the right half on 969 of them, 2159 to 2437 ms after the heal

@@ -1,0 +1,44 @@
+
+running 2 tests
+test seed_44_never_opens_empty_in_either_mode ... ok
+test the_seek_crash_test_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.00s
+
+
+running 3 tests
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split ... ok
+test seed_1817_a_placeholders_install_straddles_an_isolation_and_keeps_its_term ... ok
+test the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_follower_that_truncates_on_every_append_is_caught ... ok
+test a_server_that_installs_without_current_last_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out; finished in 1.00s
+
+
+running 2 tests
+test the_ranges_of_one_node_draw_their_own_election_timeouts ... ok
+test a_core_that_asks_for_a_snapshot_action_fails_the_run ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so ... ok
+test a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.00s
+
+
+running 2 tests
+test seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice ... ok
+test seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_entries ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+nightly: shard 7 green at 1000 seeds

@@ -1,0 +1,81 @@
+   Compiling libc v0.2.189
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling getrandom v0.4.3
+   Compiling once_cell v1.21.4
+   Compiling pin-project-lite v0.2.17
+   Compiling cfg-if v1.0.4
+   Compiling crossbeam-utils v0.8.22
+   Compiling crossbeam-epoch v0.9.20
+   Compiling bytes v1.12.1
+   Compiling tracing-core v0.1.36
+   Compiling moirae-trace v0.0.2
+   Compiling moirae-sched v0.0.2
+   Compiling siphasher v1.0.3
+   Compiling rustix v1.1.4
+   Compiling bitflags v2.13.1
+   Compiling fastrand v2.5.0
+   Compiling crossbeam-skiplist v0.1.3
+   Compiling syn v3.0.5
+   Compiling syn v2.0.119
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.3
+   Compiling errno v0.3.14
+   Compiling tempfile v3.27.0
+   Compiling tokio-macros v2.7.2
+   Compiling tokio v1.53.1
+   Compiling tracing-attributes v0.1.31
+   Compiling tracing v0.1.44
+   Compiling ananke-env v0.3.0 (/path/to/ananke/crates/ananke-env)
+   Compiling ananke-storage v0.3.0 (/path/to/ananke/crates/ananke-storage)
+   Compiling ananke-raft v0.3.0 (/path/to/ananke/crates/ananke-raft)
+   Compiling ananke-shard v0.3.0 (/path/to/ananke/crates/ananke-shard)
+    Finished `release` profile [optimized] target(s) in 26.17s
+     Running unittests src/lib.rs (target/release/deps/ananke_env-15e2e1c251b33abb)
+
+thread 'rng::tests::below_zero_panics' (25403969) panicked at crates/ananke-env/src/rng.rs:30:9:
+Rng::below called with bound 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sim::tests::a_busy_loop_fails_the_run_instead_of_hanging' (25403971) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 501 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 500)
+     Running unittests src/lib.rs (target/release/deps/ananke_shard-a98577099811d79e)
+
+thread 'frame::tests::an_empty_message_is_refused_by_the_builder' (25404039) panicked at crates/ananke-shard/src/frame.rs:135:9:
+an empty message is one no reader of the frame can decode
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to' (25404233) panicked at crates/ananke-shard/src/snapshot.rs:779:9:
+a chunk of r1 routed to s2, which no stream is running to
+
+thread 'snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one' (25404236) panicked at crates/ananke-shard/src/snapshot.rs:783:9:
+a chunk of r1 for s2 carries no bytes
+
+thread 'snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh' (25404239) panicked at crates/ananke-shard/src/snapshot.rs:996:9:
+assertion `left == right` failed: /n1 has taken 1 install(s): a fresh directory is adopted before any range installs into it
+  left: 1
+ right: 0
+
+thread 'snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted' (25404242) panicked at crates/ananke-shard/src/snapshot.rs:598:9:
+r7 is hosted with no spans: every install of it would be refused
+
+thread 'snapshot::tests::a_range_the_task_does_not_host_is_never_streamed' (25404243) panicked at crates/ananke-shard/src/snapshot.rs:708:9:
+r7 is streamed to s2 but is not hosted here
+
+thread 'snapshot::tests::an_admitted_unhosted_range_still_installs_nothing' (25404249) panicked at crates/ananke-shard/src/snapshot.rs:914:17:
+r7 completed a stream from s2 but is not hosted here
+
+thread 'snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted' (25404251) panicked at crates/ananke-shard/src/snapshot.rs:606:9:
+r7 has an empty span
+
+thread 'snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted' (25404255) panicked at crates/ananke-shard/src/snapshot.rs:602:9:
+r7's spans are not sorted and disjoint
+     Running unittests src/lib.rs (target/release/deps/ananke_storage-4d0766c224cbef50)
+
+thread 'sst::tests::keys_must_increase' (25404291) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sst::tests::versions_of_one_key_must_come_newest_first' (25404293) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order

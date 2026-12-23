@@ -1,0 +1,41 @@
+
+running 1 test
+test a_busy_looping_task_fails_the_scenario_instead_of_hanging - should panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.00s
+
+
+running 2 tests
+test the_range_delete_crash_test_passes_every_seed ... ok
+test an_install_whose_repair_precedes_its_switch_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.00s
+
+
+running 7 tests
+test a_membership_seed_replays_to_the_same_trace_on_the_node ... ok
+test a_follower_that_truncates_on_every_append_is_caught_on_the_node ... ok
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node ... ok
+test a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone ... ok
+test seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes ... ok
+test the_nodes_arms_aim_at_every_range_and_not_at_one ... ok
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 61 filtered out; finished in 1.00s
+
+
+running 4 tests
+test seed_1248_a_retry_answered_done_is_read_on_the_askers_clock ... ok
+test seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split ... ok
+test a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep ... ok
+test every_seed_passes_on_the_correct_sharded_sweep ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 1.00s
+
+
+running 1 test
+test every_seed_of_the_vote_shape_passes_on_the_correct_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 15 green at 1000 seeds

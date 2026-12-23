@@ -1,0 +1,145 @@
+D-154: the premerge tier on GitHub against scripts/premerge.sh run locally
+  tier:  A
+  local: local/stdout (stdout), local/stderr (stderr)
+
+1. Every job's head, settings and exit status
+   shard rest: 'shard rest', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 1: 'shard 1', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 2: 'shard 2', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 3: 'shard 3', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 4: 'shard 4', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 5: 'shard 5', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 6: 'shard 6', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 7: 'shard 7', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 8: 'shard 8', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 9: 'shard 9', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 10: 'shard 10', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 11: 'shard 11', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 12: 'shard 12', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 13: 'shard 13', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 14: 'shard 14', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 15: 'shard 15', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   shard 16: 'shard 16', commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0
+      ANANKE_SEEDS=1000 ANANKE_RELEASED_SEEDS=100 ANANKE_DEEP_SEEDS=unset RUSTFLAGS='-D warnings'
+   local: commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c, tree b31d3ff6a6881fea77da896a76e230b66f5ddc75, exit 0 (local/status)
+   -> every job names commit 6c06b0b26f725b0535171cdc7763e85b4946cf7c and tree b31d3ff6a6881fea77da896a76e230b66f5ddc75
+   -> the local run's head and tree are the jobs'
+
+2. Settings
+   shard rest stdout: nightly: the rest green at 1000 seeds
+   shard 1 stdout: nightly: shard 1 green at 1000 seeds
+   shard 2 stdout: nightly: shard 2 green at 1000 seeds
+   shard 3 stdout: nightly: shard 3 green at 1000 seeds
+   shard 4 stdout: nightly: shard 4 green at 1000 seeds
+   shard 5 stdout: nightly: shard 5 green at 1000 seeds
+   shard 6 stdout: nightly: shard 6 green at 1000 seeds
+   shard 7 stdout: nightly: shard 7 green at 1000 seeds
+   shard 8 stdout: nightly: shard 8 green at 1000 seeds
+   shard 9 stdout: nightly: shard 9 green at 1000 seeds
+   shard 10 stdout: nightly: shard 10 green at 1000 seeds
+   shard 11 stdout: nightly: shard 11 green at 1000 seeds
+   shard 12 stdout: nightly: shard 12 green at 1000 seeds
+   shard 13 stdout: nightly: shard 13 green at 1000 seeds
+   shard 14 stdout: nightly: shard 14 green at 1000 seeds
+   shard 15 stdout: nightly: shard 15 green at 1000 seeds
+   shard 16 stdout: nightly: shard 16 green at 1000 seeds
+   the local run stdout: premerge: Darwin 27.0.0 arm64, Apple M2, 8 cores
+   the local run stdout: premerge: before, load 18.49/36.10/43.56, AC Power, no thermal warning recorded
+   the local run stdout: premerge: after, load 107.26/107.62/92.59, AC Power, no thermal warning recorded
+   the local run stdout: premerge: green at 1000 seeds, the released phases' sweeps at 100, in 1928 s
+   'ANANKE_DEEP_SEEDS is not set: skipped': printed 1 time(s) in the tier, 1 locally
+   profile: the tier: `release` [optimized] (110), from 110 `Finished` line(s); 146 `Running` path(s) under target/release (146)
+   profile: the local run: `release` [optimized] (1), from 1 `Finished` line(s); 37 `Running` path(s) under target/release (37)
+   -> one profile on each side, the same: `release` [optimized]
+   environment: the listed settings cargo ran with on each side, as each side's environment record gives them
+     the tier, in 17 jobs' env.txt alike: ANANKE_RELEASED_SEEDS=100 ANANKE_SEEDS=1000 CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=always RUSTFLAGS='-D warnings'
+     the local run (--local-env): ANANKE_RELEASED_SEEDS=100 ANANKE_SEEDS=1000 RUSTFLAGS='-D warnings'
+     tolerated: CARGO_INCREMENTAL: the tier '0', the local run unset (the workflow's rust-cache@v2 exports 0, for incremental builds)
+     tolerated: CARGO_TERM_COLOR: the tier 'always', the local run unset (nightly.yml's env sets it to always, for colour)
+     -> the same, but for the variables set for colour and incremental builds
+
+3. Exit statuses
+   the tier: rest 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0, 9 0, 10 0, 11 0, 12 0, 13 0, 14 0, 15 0, 16 0
+   local: 0
+
+4. Test cases: the multiset of (binary, test, verdict)
+   the tier: 942 cases in 34 binaries with a case, 146 binary runs; verdicts {'ok': 942}
+   the local run: 942 cases in 34 binaries with a case, 37 binary runs; verdicts {'ok': 942}
+   cases: equal
+   per binary (cases in the tier / in the local run):
+            7 /     7  ananke_env tests/real_env.rs
+            2 /     2  ananke_env tests/sim_env.rs
+           69 /    69  ananke_env unittests src/lib.rs
+            2 /     2  ananke_raft tests/campaign.rs
+           10 /    10  ananke_raft tests/format.rs
+           29 /    29  ananke_raft tests/invariants.rs
+           18 /    18  ananke_raft tests/membership.rs
+            5 /     5  ananke_raft tests/node.rs
+           28 /    28  ananke_raft tests/paper.rs
+           22 /    22  ananke_raft tests/snapshot.rs
+            8 /     8  ananke_raft tests/store.rs
+            5 /     5  ananke_raft tests/v030_store.rs
+           22 /    22  ananke_raft unittests src/lib.rs
+            3 /     3  ananke_server tests/echo_cluster.rs
+            4 /     4  ananke_server unittests src/lib.rs
+            1 /     1  ananke_server unittests src/main.rs
+          243 /   243  ananke_shard unittests src/lib.rs
+            5 /     5  ananke_sim tests/echo.rs
+           22 /    22  ananke_sim tests/engine.rs
+            5 /     5  ananke_sim tests/install.rs
+           74 /    74  ananke_sim tests/node.rs
+            2 /     2  ananke_sim tests/parallel.rs
+           49 /    49  ananke_sim tests/raft.rs
+           13 /    13  ananke_sim tests/ranges.rs
+           19 /    19  ananke_sim tests/reseed.rs
+           46 /    46  ananke_sim tests/shard.rs
+           11 /    11  ananke_sim tests/split.rs
+            6 /     6  ananke_sim tests/wal.rs
+          151 /   151  ananke_sim unittests lib.rs
+           31 /    31  ananke_storage tests/engine.rs
+            1 /     1  ananke_storage tests/real_wal.rs
+            5 /     5  ananke_storage tests/sst.rs
+           11 /    11  ananke_storage tests/wal.rs
+           13 /    13  ananke_storage unittests src/lib.rs
+
+5. Rate records: every whole line a test printed, by stream and binary, with multiplicity
+   the tier: {'stdout': 250, 'stderr': 209}, 447 distinct
+   the local run: {'stdout': 250, 'stderr': 209}, 447 distinct
+   normalised first: the thread id in a panic's first line (rewritten to <tid>): 14 in the tier, 14 in the local run
+   records: equal
+
+6. Set aside, not compared (lines on each side)
+   lines in the tier / in the local run
+       453 /     125  blank lines
+       146 /      37  cargo `Running` lines
+        25 /      54  cargo's build output before the first binary
+        93 /       0  cargo's status and test-failure lines
+        42 /      81  libtest `has been running for over 60 seconds` lines
+       146 /      37  libtest `running N tests` lines
+       146 /      37  libtest `test result:` lines
+       264 /       0  lines that carried colour codes (stripped)
+         4 /       4  the panic hook's `RUST_BACKTRACE=1` note, once per process
+        17 /       4  the scripts' own status lines
+   normalised, and compared once rewritten:
+        14 /      14  the thread id in a panic's first line (rewritten to <tid>)
+   reassembled a verdict that a printed line split: shard 14: 'test a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep ... shard: RefuseOneRangeOnly failed 35/100 seeds, by {"leader completeness": 1, "liveness": 1, "placeholder grants nothing": 20, "state machine safety": 13}; the folds on their own {PlaceholderGrants: 30}; a split took effect on 95'
+   reassembled a verdict that a printed line split: shard 14: 'ok'
+   reassembled a verdict that a printed line split: shard 16: 'test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node ... oknode: NoPreVote caught on 100/100 seeds (100.0%) by ["pre-vote"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"pre-vote": 100}, first of its own: seed 0: pre-vote: server 2 raised its term from 1 to 4 while isolated from Instant(2.332s) to Instant(2.847s)'
+
+Verdict: EQUAL. Same cases and verdicts, same rate records, the premerge's settings, one profile, the same environment but for colour and incremental builds, one head, every exit 0.

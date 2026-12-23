@@ -1,0 +1,352 @@
+
+running 69 tests
+test collections::tests::debug_hides_the_keys ... ok
+test collections::tests::different_keys_give_different_iteration_order ... ok
+test collections::tests::same_keys_give_same_iteration_order ... ok
+test future::tests::the_only_ready_side_wins_whatever_the_draw ... ok
+test future::tests::the_stream_decides_who_wins_when_both_are_ready ... ok
+test collections::tests::set_works_the_same_way ... ok
+test future::tests::pending_when_neither_is_ready ... ok
+test rng::tests::below_one_is_always_zero ... ok
+test rng::tests::below_rejects_the_partial_top_bucket ... ok
+test moirae::tests::a_decided_record_carries_its_decision_time_and_exports_it_only_when_it_differs ... ok
+test moirae::tests::exports_every_kind_in_moirae_v2 ... ok
+test rng::tests::next_u64_is_little_endian_over_fill_bytes ... ok
+test moirae::tests::a_term_record_carries_when_its_message_was_received_and_exports_it_only_when_it_differs ... ok
+test rng::tests::below_zero_panics - should panic ... ok
+test moirae::tests::same_seed_same_bytes ... ok
+test sim::tests::a_frame_takes_time_on_a_link_faster_than_a_byte_a_nanosecond ... ok
+test sim::tests::a_frame_length_limit_loses_long_frames_only_until_the_heal ... ok
+test moirae::tests::verify_accepts_its_own_export_and_names_the_first_divergent_line ... ok
+test sim::tests::a_duplicate_can_arrive_before_the_original ... ok
+test moirae::tests::polls_can_be_left_out_and_the_decoder_is_used ... ok
+test sim::tests::a_frame_waits_only_behind_the_frames_to_its_own_destination ... ok
+test sim::tests::a_busy_loop_fails_the_run_instead_of_hanging - should panic ... ok
+test sim::tests::a_frame_waits_only_for_the_frames_ahead_of_it_on_its_sockets_link ... ok
+test sim::tests::a_frame_written_at_this_instant_has_already_left_the_queue ... ok
+test sim::tests::a_full_queue_drops_its_oldest_waiting_frame_and_the_frames_behind_it_move_up ... ok
+test sim::tests::a_race_never_moves_a_protocol_draw ... ok
+test sim::tests::a_range_stream_is_derived_from_the_seed_and_its_name ... ok
+test sim::tests::a_written_frame_leaves_the_queue_so_the_bound_counts_what_is_outstanding ... ok
+test sim::tests::abort_drops_a_task_without_a_completion_event ... ok
+test sim::tests::bind_rejects_duplicate_addresses_and_assigns_ports ... ok
+test sim::tests::bit_rot_flips_one_bit_per_block_at_crash_and_is_traced ... ok
+test sim::tests::crash_kills_tasks_and_unbinds_sockets ... ok
+test sim::tests::equal_delivery_times_keep_send_order ... ok
+test sim::tests::equal_timestamps_fire_in_registration_order ... ok
+test sim::tests::duplicates_arrive_twice_at_probability_one_and_never_at_zero ... ok
+test sim::tests::every_env_handle_shares_the_node_stream ... ok
+test sim::tests::every_env_handle_continues_a_nodes_range_stream ... ok
+test sim::tests::filesystem_operations_take_time_and_one_in_flight_at_a_crash_is_lost ... ok
+test sim::tests::fault_draws_do_not_move_when_the_policy_changes ... ok
+test sim::tests::filesystem_semantics ... ok
+test sim::tests::lost_fsync_returns_ok_but_persists_nothing ... ok
+test sim::tests::a_rename_without_sync_dir_may_be_lost_at_crash_but_never_both_or_neither ... ok
+test sim::tests::injected_drops_lose_everything_at_probability_one ... ok
+test sim::tests::message_ids_correlate_send_delivery_and_drop ... ok
+test sim::tests::messages_are_delivered_after_the_configured_delay ... ok
+test sim::tests::no_bit_rot_by_default_and_none_on_empty_files ... ok
+test sim::tests::node_rng_is_seeded_and_independent_of_scheduling ... ok
+test sim::tests::partition_heal_block_and_restart_are_traced ... ok
+test sim::tests::partitions_drop_with_reason_and_heal ... ok
+test sim::tests::random_delays_reorder_messages ... ok
+test sim::tests::skewed_clocks_disagree_with_global_time ... ok
+test sim::tests::run_steps_takes_one_poll_at_a_time_and_advances_time_only_when_idle ... ok
+test sim::tests::synced_data_survives_a_crash_in_strict_mode ... ok
+test sim::tests::the_policy_comes_from_the_seed_unless_fixed ... ok
+test sim::tests::scheduler_records_every_poll_and_interleaves_deterministically ... ok
+test sim::tests::timers_advance_virtual_time_in_order ... ok
+test sim::tests::unbound_destinations_are_unreachable ... ok
+test sim::tests::sleep_honours_the_clock_contract_under_skew_and_drift ... ok
+test sim::tests::sync_dir_makes_entries_durable_and_an_unsynced_create_may_vanish ... ok
+test time::std_conversions::tests::rejects_times_before_the_epoch ... ok
+test time::std_conversions::tests::round_trips_through_system_time ... ok
+test time::tests::debug_formats_are_stable ... ok
+test time::tests::durations_beyond_u64_nanos_do_not_fit ... ok
+test time::tests::instant_arithmetic_mirrors_std ... ok
+test time::tests::wall_time_arithmetic ... ok
+test sim::tests::unsynced_writes_survive_a_crash_only_as_a_prefix ... ok
+test sim::tests::taking_a_range_stream_perturbs_no_other_stream ... ok
+test sim::tests::the_poll_budget_restarts_when_time_moves ... ok
+test sim::tests::race_lets_a_timer_fire_under_a_flood_of_ready_messages ... ok
+
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 243 tests
+test client::tests::a_ranged_request_carries_its_range_and_the_raft_request ... ok
+test client::tests::a_higher_generation_replaces_the_part_it_overlaps_and_keeps_the_rest ... ok
+test client::tests::a_lower_or_equal_generation_is_dropped_where_a_higher_one_stands ... ok
+test client::tests::an_eviction_forgets_the_entry_and_a_hint_is_kept_per_range ... ok
+test descriptor::tests::a_descriptor_survives_its_encoding_and_knows_its_span ... ok
+test client::tests::a_seeded_cache_answers_a_lookup_by_span ... ok
+test client::tests::a_ranged_response_carries_the_range_it_was_answered_for ... ok
+test client::tests::a_torn_or_mistagged_packet_is_refused ... ok
+test frame::tests::a_builder_says_what_fits_and_an_empty_frame_is_a_frame_of_no_messages ... ok
+test frame::tests::a_frame_carries_several_messages_each_with_its_own_range ... ok
+the smallest entry-carrier costs 86 bytes of the bound
+test frame::tests::a_message_costs_its_range_and_its_length_beyond_itself ... ok
+test frame::tests::a_frame_whose_framing_does_not_parse_is_refused_whole ... ok
+test frame::tests::a_range_id_above_i64_max_exports_as_ananke_raft_exports_one ... ok
+test frame::tests::a_range_is_not_the_sender_and_a_sender_is_not_the_range ... ok
+test frame::tests::a_message_the_codec_refuses_is_dropped_and_the_ones_beside_it_are_kept ... ok
+test frame::tests::the_studio_labels_a_message_it_cannot_read_and_keeps_the_ones_beside_it ... ok
+test frame::tests::an_empty_message_is_refused_by_the_builder - should panic ... ok
+test ids::tests::a_node_adopts_only_its_own_runs_grant_and_each_block_once ... ok
+test frame::tests::the_studio_sees_six_messages_of_three_ranges_and_not_one ... ok
+test ids::tests::a_take_that_finds_the_block_empty_is_remembered_for_the_run ... ok
+test ids::tests::ids_are_taken_in_order_each_once_and_the_threshold_is_met_from_below ... ok
+an entry-carrier of 92 bytes of the bound pins the 798883-byte frame it arrived in, 8683x
+the bound on the ratio is MAX_FRAME_LEN / 86 = 195083x
+test ids::tests::the_variant_adopts_another_runs_block ... ok
+test inbox::tests::a_carrier_that_no_room_can_hold_waits_for_the_queue_to_drain_rather_than_for_ever ... ok
+an AppendEntries carrying 65536 bytes costs 65627 against a bound of 16384
+test inbox::tests::a_carrier_over_the_bound_takes_every_heartbeat_and_is_admitted ... ok
+test inbox::tests::a_closed_inbox_refuses_what_is_offered_to_it ... ok
+test inbox::tests::a_drop_from_the_middle_keeps_the_order_and_the_bytes_of_everything_else ... ok
+63 heartbeats of 65 bytes fill an inbox of 4096 bytes
+test inbox::tests::a_frame_s_messages_are_admitted_one_by_one_under_the_node_s_bound ... ok
+test frame::tests::the_smallest_message_that_pins_a_frame_is_the_smallest_carrier_and_not_a_heartbeat ... ok
+over 100 rounds: 100 carriers admitted, 0 refused, 99 heartbeats admitted, 14 dropped for a carrier
+test inbox::tests::a_full_inbox_refuses_an_arrival_that_carries_nothing_and_keeps_what_it_admitted ... ok
+test inbox::tests::an_empty_inbox_parks_its_consumer_and_an_admission_wakes_it ... ok
+test inbox::tests::a_pressured_inbox_admits_the_messages_that_carry_data_and_drops_heartbeats_for_them ... ok
+test inbox::tests::the_bound_is_in_bytes_and_admission_never_goes_over_it ... ok
+test inbox::tests::a_scan_of_the_queue_cannot_be_written_without_the_count_moving ... ok
+test inbox::tests::the_heartbeat_dropped_is_the_oldest_of_the_sender_and_range_holding_most ... ok
+test install::tests::a_cap_wait_is_a_wait_whatever_the_stream_has_restarted ... ok
+test install::tests::a_cap_wait_is_refused_with_a_waiting_answer_and_every_other_refusal_with_a_start_over ... ok
+test install::tests::a_completed_install_clears_its_own_assemblys_directory_alone ... ok
+test inbox::tests::a_message_larger_than_the_whole_bound_is_admitted_and_not_refused_for_ever ... ok
+test inbox::tests::a_message_no_emptying_could_hold_is_admitted_whatever_the_node_holds ... ok
+test install::tests::a_refused_checkpoint_is_retaken_exactly_when_its_generation_is_not_the_ranges ... ok
+test install::tests::a_cores_ask_for_a_stream_inside_an_overlap_refusals_wait_is_dropped ... ok
+test install::tests::a_chunk_of_a_stream_whose_install_is_pending_is_answered_waiting ... ok
+2667 messages admitted, 2667 queue entries examined in all
+test inbox::tests::the_entries_examined_over_a_run_are_bounded_by_the_messages_admitted ... ok
+test install::tests::a_stream_restarted_twice_has_its_checkpoint_counted_unusable_at_the_third_ask ... ok
+test install::tests::a_stream_waiting_for_a_slot_is_not_a_checkpoint_counted_unusable ... ok
+test install::tests::a_stream_whose_answer_is_queued_is_not_counted_as_unanswered ... ok
+test install::tests::a_streams_acknowledgement_answers_its_own_ranges_core_alone ... ok
+inbox admission, with room: 1 -> 0, 2 -> 0, 4 -> 0, 8 -> 0, 16 -> 0, 32 -> 0, 64 -> 0, 128 -> 0, 256 -> 0, 512 -> 0, 1024 -> 0, 2048 -> 0, 4096 -> 0
+inbox admission, when refused: 1 -> 0, 2 -> 0, 4 -> 0, 8 -> 0, 16 -> 0, 32 -> 0, 64 -> 0, 128 -> 0, 256 -> 0, 512 -> 0, 1024 -> 0, 2048 -> 0, 4096 -> 0
+inbox admission, when making room: 1 -> 1, 2 -> 1, 4 -> 1, 8 -> 1, 16 -> 1, 32 -> 1, 64 -> 1, 128 -> 1, 256 -> 1, 512 -> 1, 1024 -> 1, 2048 -> 1, 4096 -> 1
+test inbox::tests::an_admission_examines_no_more_of_the_queue_as_the_queue_grows ... ok
+test install::tests::a_wait_clears_the_resend_counter_and_a_restart_is_the_only_step_that_counts_one ... ok
+test install::tests::a_placeholders_install_of_a_range_made_here_meanwhile_is_refused ... ok
+test install::tests::a_switch_numbered_over_a_store_past_the_snapshot_keeps_nothing_past_it ... ok
+test install::tests::a_waits_end_retakes_a_checkpoint_from_before_the_ranges_split_and_no_other ... ok
+test install::tests::a_placeholder_admitted_before_the_host_steps_switched_still_loses_its_key_to_the_next_install ... ok
+test install::tests::an_install_onto_a_replica_with_a_descriptor_replaces_that_descriptors_whole_span ... ok
+test install::tests::an_install_replaces_the_hosts_descriptors_span_and_the_snapshots_where_it_holds_none ... ok
+test install::tests::an_install_onto_a_held_replica_is_refused_where_it_overlaps_another_or_names_no_span ... ok
+test install::tests::an_overlap_refusal_ends_the_stream_and_leaves_the_restart_count_unchanged ... ok
+test install::tests::a_second_streams_copy_of_configurations_span_leaves_the_right_half_beside_it ... ok
+test install::tests::the_overlap_rule_admits_an_install_only_where_its_span_overlaps_no_other_replica ... ok
+test install::tests::an_install_is_marked_while_it_is_made_and_a_chunk_meanwhile_is_answered_waiting ... ok
+test install::tests::a_late_job_that_applies_past_the_snapshot_while_the_switch_is_in_flight_is_kept ... ok
+test invariants::tests::a_configuration_truncated_at_its_index_is_not_the_one_in_force_and_a_committed_one_is ... ok
+test invariants::tests::a_configuration_another_range_committed_is_not_the_splitting_ranges ... ok
+test invariants::tests::a_delayed_match_can_reach_the_readmitting_leader_before_the_new_replica_exists ... ok
+test invariants::tests::a_descriptor_meta_names_on_a_restatement_waits_for_the_split_and_agrees_with_it ... ok
+test invariants::tests::a_descriptor_meta_names_on_a_wrong_restatement_fails_where_check_7_fails_it ... ok
+test invariants::tests::a_meta_apply_names_only_descriptors_check_7_traced_before_it ... ok
+test invariants::tests::a_descriptor_meta_names_that_no_statement_holds_fails_at_the_meta_apply ... ok
+test invariants::tests::a_key_written_at_a_lower_generation_or_by_a_sibling_at_the_same_one_is_a_violation ... ok
+test invariants::tests::a_meta_apply_of_an_index_below_one_folded_is_compared_as_the_earlier_index ... ok
+test invariants::tests::a_meta_apply_that_names_a_lower_generation_for_a_key_is_a_violation ... ok
+test invariants::tests::a_read_served_by_a_system_range_is_a_lookup_and_check_9_holds_it_to_nothing ... ok
+test invariants::tests::a_read_served_outside_the_descriptor_at_its_applied_index_is_a_violation ... ok
+test invariants::tests::a_recreated_replica_cannot_reuse_any_of_its_collected_incarnations ... ok
+test invariants::tests::a_range_merged_away_leaves_the_tiling_until_a_later_value_of_it ... ok
+test invariants::tests::a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation ... ok
+test invariants::tests::a_replica_that_grants_something_else_at_the_same_index_is_caught ... ok
+test invariants::tests::a_plain_configuration_committed_after_a_joint_one_is_the_one_a_later_split_reads ... ok
+test invariants::tests::a_resend_below_the_generation_a_mismatch_named_is_a_violation ... ok
+test invariants::tests::a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there ... ok
+test invariants::tests::a_restatement_ahead_of_the_map_waits_for_the_change_it_holds ... ok
+test invariants::tests::a_restatement_must_agree_with_the_descriptor_in_force_at_its_applied_index ... ok
+test invariants::tests::a_right_half_from_a_block_of_the_leaders_earlier_run_is_caught ... ok
+test invariants::tests::a_restatement_past_a_split_traced_before_the_split_owes_the_right_half_when_it_is ... ok
+test invariants::tests::a_right_half_named_before_and_a_wrong_generation_are_caught ... ok
+test invariants::tests::a_right_half_outside_the_leaders_block_is_caught ... ok
+test invariants::tests::a_split_led_by_a_node_that_stated_no_run_is_caught ... ok
+test invariants::tests::a_split_in_shape_passes_check_18_on_every_replica ... ok
+test invariants::tests::a_replica_created_twice_on_one_node_is_caught_by_check_8_whatever_made_either ... ok
+test invariants::tests::a_split_of_a_right_half_reads_the_configuration_its_creation_names ... ok
+test invariants::tests::a_split_proposed_before_its_leaders_restart_and_applied_after_it_passes ... ok
+test invariants::tests::a_split_no_voter_creates_the_right_half_of_is_caught_at_the_first_apply ... ok
+test invariants::tests::a_split_that_leaves_wrong_voters_on_either_half_is_caught ... ok
+test invariants::tests::a_statement_of_a_node_refused_later_only_delays_the_verdict ... ok
+test invariants::tests::a_statement_traced_before_any_value_of_its_range_is_judged_when_one_lands ... ok
+test invariants::tests::a_statement_with_no_value_under_it_waits_and_agrees_when_the_right_one_lands ... ok
+test invariants::tests::a_split_that_leaves_a_key_in_no_range_is_caught_by_check_19_at_its_apply ... ok
+test invariants::tests::a_value_traced_late_below_a_merge_does_not_bring_its_range_back ... ok
+test invariants::tests::a_statement_traced_after_the_meta_apply_does_not_let_it_wait ... ok
+test invariants::tests::a_value_traced_late_below_a_split_does_not_move_its_ranges_latest_span ... ok
+test invariants::tests::a_voter_that_applies_a_split_without_creating_its_right_half_is_caught_at_the_apply ... ok
+test install::tests::an_install_onto_a_replica_with_no_descriptor_replaces_the_snapshots_span_alone ... ok
+test invariants::tests::an_inactive_checker_folds_nothing ... ok
+test invariants::tests::an_applied_write_outside_the_span_and_a_refusal_inside_it_are_violations ... ok
+test invariants::tests::a_voter_that_applied_a_split_restates_its_right_half_or_check_8_says_so ... ok
+test invariants::tests::an_install_lets_several_descriptors_wait_and_a_waiting_one_counts_in_never_falls ... ok
+test install::tests::a_split_applied_through_the_log_before_a_switch_leaves_the_right_halfs_keys ... ok
+test invariants::tests::an_install_after_a_restatement_does_not_excuse_it_when_the_split_becomes_known ... ok
+test invariants::tests::an_install_must_agree_with_the_descriptor_in_force_at_its_index ... ok
+test invariants::tests::an_install_that_changes_an_initialised_replica_is_a_statement_at_its_last_index ... ok
+test invariants::tests::an_installed_voter_down_when_its_split_becomes_known_owes_the_right_half_it_restates ... ok
+test invariants::tests::an_installed_voter_whose_right_halfs_switch_a_crash_cut_owes_it_from_its_restatement ... ok
+test invariants::tests::check_19_asks_the_keyspace_the_bootstrap_made_addressable_and_no_more ... ok
+test invariants::tests::an_installs_creation_puts_no_configuration_in_force ... ok
+test invariants::tests::an_installed_voter_given_its_right_half_owes_it_across_its_restarts ... ok
+test invariants::tests::check_20_names_a_placeholders_grant_whatever_was_restated ... ok
+test invariants::tests::a_voter_installed_past_a_split_is_an_installed_voter_and_owes_no_right_half_at_its_restart ... ok
+test invariants::tests::check_20_names_a_refused_nodes_placeholders_grant_for_a_range_it_held_before_its_loss ... ok
+test invariants::tests::check_20_takes_a_range_a_restart_restated_as_held_and_no_other ... ok
+test invariants::tests::check_20_takes_what_a_refused_node_restates_or_creates_after_its_loss_as_held ... ok
+test invariants::tests::an_installed_voter_whose_right_halfs_creation_a_crash_cut_owes_it_from_its_restatement ... ok
+test invariants::tests::check_8s_created_twice_clause_is_asked_last_and_a_reused_id_stays_check_18s ... ok
+test invariants::tests::check_8s_install_clause_is_asked_after_its_overlap_clause ... ok
+test invariants::tests::check_8s_install_clause_sees_a_switch_that_replaces_another_replicas_keys ... ok
+test invariants::tests::check_8s_overlap_clause_is_third_from_last_and_its_right_half_clause_is_not_in_it ... ok
+test invariants::tests::disjoint_blocks_pass_and_every_replica_of_an_index_may_grant_the_same ... ok
+test invariants::tests::collection_requires_a_prior_higher_generation_excluding_the_removed_node ... ok
+test invariants::tests::election_uses_the_configuration_in_force_and_each_collection_closes_old_admissions ... ok
+test invariants::tests::each_fold_keeps_its_own_verdict_and_the_checker_names_the_first ... ok
+test invariants::tests::removal_by_merge_follows_the_merge_of_that_right_range_on_that_node ... ok
+test invariants::tests::membership_acceptance_requires_an_apply_on_this_leader_in_its_term ... ok
+test invariants::tests::the_first_voter_to_apply_a_split_without_creating_its_right_half_is_caught_at_its_apply ... ok
+test invariants::tests::two_grants_that_share_an_id_are_caught ... ok
+test invariants::tests::two_creations_of_one_range_must_agree ... ok
+test invariants::tests::two_latest_spans_that_overlap_are_caught_by_check_19_where_no_other_fold_sees_it ... ok
+test invariants::tests::two_spans_of_one_node_that_overlap_are_caught_by_check_8 ... ok
+test meta::tests::a_higher_generation_takes_the_part_it_overlaps_and_cuts_the_record_it_overwrites ... ok
+test invariants::tests::the_grants_clause_keeps_folding_after_its_violation_for_the_split_clause ... ok
+test meta::tests::a_record_of_a_higher_generation_inside_the_span_is_left_alone_and_the_rest_is_won ... ok
+test meta::tests::an_empty_span_names_nothing ... ok
+test meta::tests::a_stale_update_after_a_newer_one_names_nothing_and_the_variant_regresses ... ok
+test meta::tests::the_first_update_names_its_whole_span_and_a_resend_names_nothing ... ok
+test node::tests::a_gap_in_the_applied_stream_fails_the_node_and_an_empty_job_is_not_a_job ... ok
+test node::tests::a_resolution_hands_the_apply_task_its_deferred_job_before_its_replayed_one ... ok
+test invariants::tests::check_16_and_its_waiting_set_hold_under_the_prefix_equivalence ... ok
+test invariants::tests::deriving_the_stream_again_reuses_the_collected_incarnation_after_restart ... ok
+test node::tests::a_cores_later_outputs_wait_on_its_own_persist_and_on_no_others ... ok
+test node::tests::a_round_that_sends_before_its_sync_costs_that_frame_too ... ok
+test node::tests::a_shared_sync_still_costs_one_later_flush_per_persisting_core ... ok
+test node::tests::a_rounds_persists_are_submitted_together ... ok
+test node::tests::a_term_change_carries_the_nets_receipt_and_not_the_rounds_drain ... ok
+test node::tests::a_local_input_for_a_persisting_core_is_held_and_stepped_in_order ... ok
+test node::tests::a_round_with_persists_costs_one_frame_per_peer_per_flush ... ok
+test node::tests::every_output_of_a_step_goes_where_section_four_sends_it ... ok
+test node::tests::an_abandoned_install_replays_its_inbox_messages_once_in_arrival_order ... ok
+test node::tests::the_apply_task_runs_every_ranges_jobs_one_at_a_time ... ok
+test node::tests::every_tick_a_core_missed_is_stepped_when_its_persist_resolves ... ok
+test node::tests::the_applies_reach_the_task_after_their_persists_and_partition_the_log ... ok
+test node::tests::the_host_is_asked_what_an_input_wants_only_after_the_hold_is_checked ... ok
+test outbox::tests::a_flush_is_one_frame_a_peer_carrying_every_range_queued_for_it ... ok
+test node::tests::a_live_install_holds_its_range_alone_and_replaces_that_ranges_replica ... ok
+test node::tests::the_ticks_a_core_missed_reach_its_timer_and_not_only_its_counter ... ok
+test outbox::tests::a_message_larger_than_a_frame_is_refused_and_nothing_is_queued ... ok
+test outbox::tests::a_message_that_would_overflow_a_frame_starts_the_next_one ... ok
+test outbox::tests::a_range_s_messages_leave_in_the_order_they_were_queued ... ok
+test outbox::tests::the_message_dropped_is_the_oldest_queued_for_that_peer ... ok
+test range::tests::a_range_id_is_a_u64_that_prints_as_a_range ... ok
+test node::tests::what_the_node_holds_fills_the_nodes_bound ... ok
+test range_variant::tests::a_set_holds_what_it_was_given_and_nothing_else ... ok
+test range_variant::tests::every_variant_takes_a_bit_of_its_own_and_says_whether_it_is_one_of_section_10s ... ok
+test reseed::tests::a_generation_a_reseed_took_is_never_offered_to_a_later_one ... ok
+test reseed::tests::a_generation_name_round_trips_and_nothing_else_is_one ... ok
+test reseed::tests::a_reseed_steps_over_every_generation_present_including_the_lost_ones ... ok
+test reseed::tests::a_start_opens_the_newest_directory_not_marked_lost ... ok
+test reseed::tests::generation_zero_is_the_configured_directory_and_later_ones_are_beside_it ... ok
+test reseed::tests::the_reseed_never_builds_in_the_refused_directory ... ok
+test round::tests::a_core_replaced_on_a_running_node_releases_what_it_held ... ok
+test round::tests::a_core_that_persisted_steps_no_further_until_its_persist_resolves ... ok
+test round::tests::a_deferred_apply_carries_the_entries_of_the_step_that_named_it ... ok
+8 in-flight AppendEntries for one range against 299 other ranges: 3 flushes in all, and the last heartbeat left on flush 1
+test round::tests::a_message_for_a_range_the_node_does_not_hold_is_counted ... ok
+test round::tests::a_node_names_the_ranges_it_holds ... ok
+test outbox::tests::a_range_with_a_backlog_does_not_delay_every_other_range_s_messages_to_a_peer ... ok
+test round::tests::a_record_the_replaced_core_asked_for_raises_the_watermark_with_its_compaction ... ok
+test round::tests::a_replay_stops_at_the_step_that_persists_again ... ok
+test round::tests::a_replica_put_on_the_node_brings_its_applied_index_with_it ... ok
+test round::tests::an_output_is_named_by_what_it_asks_for ... ok
+test round::tests::the_entries_an_apply_names_are_the_ones_not_handed_out_yet ... ok
+test round::tests::the_held_work_is_stepped_in_the_order_it_arrived_or_fell_due ... ok
+test round::tests::the_outputs_after_a_cores_persist_are_not_the_rounds_early_ones ... ok
+test round::tests::the_variant_collapses_the_missed_ticks_into_one ... ok
+test server::tests::a_read_a_replica_refuses_leaves_nothing_behind ... ok
+test server::tests::a_read_the_core_takes_on_keeps_its_registration ... ok
+test server::tests::a_non_voters_split_that_waits_for_the_engine_leaves_an_entry_an_install_moved_past ... ok
+test server::tests::a_replica_with_no_descriptor_takes_a_split_from_the_descriptor_configuration_names ... ok
+test server::tests::a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id ... ok
+test server::tests::a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition ... ok
+test server::tests::a_split_applied_under_a_joint_configuration_is_refused_and_writes_nothing ... ok
+test server::tests::a_non_voters_split_writes_no_right_half_and_removes_only_the_right_spans_keys ... ok
+test server::tests::a_voters_split_keeps_the_right_spans_keys_and_writes_the_right_half ... ok
+test server::tests::a_voters_split_puts_both_descriptors_in_the_hosts_table_in_one_acquisition ... ok
+test server::tests::an_install_creates_only_a_replica_that_holds_no_descriptor ... ok
+test install::tests::a_split_applied_inside_a_switch_of_its_range_waits_for_it_or_is_waited_for ... ok
+test server::tests::an_install_creation_names_the_snapshots_generation_and_voters ... ok
+test server::tests::each_install_answer_releases_the_held_work_on_the_right_replica ... ok
+test server::tests::the_restatement_at_switched_keeps_what_was_applied_past_the_snapshot ... ok
+test server::tests::the_host_keeps_at_switched_what_the_task_and_the_store_applied_past_the_snapshot ... ok
+test snapshot::tests::a_chunk_of_a_range_the_node_does_not_host_is_refused_and_takes_no_slot ... ok
+test snapshot::tests::a_chunk_of_another_stream_never_abandons_an_assembly ... ok
+test snapshot::tests::a_chunk_too_large_for_a_frame_is_refused_and_not_split ... ok
+test snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to - should panic ... ok
+test snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one - should panic ... ok
+test node::tests::a_rounds_persists_reach_the_writer_before_the_task_takes_anything_else ... ok
+test snapshot::tests::a_freed_slot_goes_to_a_stream_still_asking_for_it ... ok
+test snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh - should panic ... ok
+test snapshot::tests::a_leader_feeds_every_designated_follower_at_once ... ok
+test snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted - should panic ... ok
+test snapshot::tests::a_range_the_task_does_not_host_is_never_streamed - should panic ... ok
+test snapshot::tests::a_ranges_sweep_leaves_every_other_ranges_versions ... ok
+test snapshot::tests::a_resent_last_chunk_installs_once ... ok
+test snapshot::tests::a_restarted_stream_is_never_installed ... ok
+test snapshot::tests::a_senders_own_restart_starts_its_directory_over_and_no_others ... ok
+test snapshot::tests::a_version_directorys_name_carries_its_range_and_parses_back ... ok
+test snapshot::tests::an_assembly_whose_leader_its_range_superseded_gives_up_its_slot ... ok
+test snapshot::tests::an_install_is_a_live_install_of_the_ranges_spans_with_its_repair ... ok
+test snapshot::tests::an_admitted_unhosted_range_still_installs_nothing - should panic ... ok
+test snapshot::tests::every_snapshot_variant_is_caught_by_a_check_here ... ok
+test snapshot::tests::only_a_fresh_directory_after_a_refusal_is_adopted ... ok
+test snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted - should panic ... ok
+test snapshot::tests::the_receive_cap_holds_and_a_freed_slot_admits_the_first_waiter ... ok
+test snapshot::tests::the_name_a_leader_records_is_the_name_its_followers_stage_under ... ok
+test snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted - should panic ... ok
+test snapshot::tests::two_ranges_assemble_into_directories_of_their_own ... ok
+test snapshot::tests::two_ranges_takes_at_one_index_do_not_collide ... ok
+test snapshot::tests::two_senders_of_one_range_assemble_into_directories_of_their_own ... ok
+test system::tests::a_lease_record_and_the_counter_survive_their_encoding ... ok
+test system::tests::a_meta_record_survives_its_encoding ... ok
+test system::tests::the_digest_reads_every_field_it_is_over ... ok
+test system::tests::the_system_spans_are_the_two_tables_of_tenant_one_in_order ... ok
+test variant::tests::a_set_holds_what_it_was_given_and_nothing_else ... ok
+test variant::tests::every_variant_takes_a_bit_of_its_own ... ok
+test outbox::tests::the_cut_holds_at_the_socket_s_own_cap ... ok
+test snapshot::tests::a_chunk_travels_in_a_frame_of_its_own ... ok
+100000 pushes with no flush: 98992 dropped, 65520 bytes queued against a bound of 65536
+test outbox::tests::a_peer_s_queue_is_bounded_in_bytes_and_drops_the_oldest_over_it ... ok
+
+test result: ok. 243 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 13 tests
+test crc32c::tests::incremental_equals_one_shot ... ok
+test crc32c::tests::matches_the_standard_check_value ... ok
+test ikey::tests::order_is_user_key_then_newest_first ... ok
+test crc32c::tests::every_single_bit_flip_changes_it ... ok
+test memtable::tests::entries_come_in_key_order_newest_first_and_bytes_add_up ... ok
+test manifest::tests::names_parse ... ok
+test ikey::tests::keys_round_trip_and_garbage_is_refused ... ok
+test manifest::tests::a_manifest_round_trips_and_a_flipped_bit_is_caught ... ok
+test memtable::tests::every_version_is_kept_and_a_snapshot_sees_the_newest_at_or_below_it ... ok
+test sst::tests::keys_must_increase - should panic ... ok
+test sst::tests::versions_of_one_key_must_come_newest_first - should panic ... ok
+test sst::tests::a_bloom_filter_has_no_false_negatives_and_few_false_positives ... ok
+test sst::tests::the_writer_seals_blocks_near_the_target_size ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

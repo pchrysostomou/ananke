@@ -1,0 +1,18 @@
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-fedcba9876543210)
+install: the joiner's re-seed: ANANKE_SEEDS=1000 ran 200 seeds (JOINER_TIER_CAP=200, PROPOSED D-109)
+install: 8 streams opened, 8 installs completed, 8 replicas created by their install, 33 states read back, 323 writes committed before the late nodes joined, 6 streams at once on one leader; 8 owed
+install: CapStreamsSent caught on 3/3 seeds; first: seed 0: no leader ever had two streams running at once, so a leader that fed its designated followers one at a time would have looked exactly like this one (Q14, D-043)
+install: ChunksToTheInbox caught on 3/3 seeds; first: seed 0: 8 of 8 installs did not complete on the node: [(4, 2), (4, 3), (4, 4), (4, 5), (5, 2), (5, 3), (5, 4), (5, 5)]. A stream that flows and an install that lands are two different claims, and this is the second
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-fedcba9876543210)

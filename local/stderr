@@ -1,0 +1,318 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.189
+   Compiling getrandom v0.4.3
+   Compiling once_cell v1.21.4
+   Compiling cfg-if v1.0.4
+   Compiling pin-project-lite v0.2.17
+   Compiling moirae-trace v0.0.2
+   Compiling bytes v1.12.1
+   Compiling siphasher v1.0.3
+   Compiling tracing-core v0.1.36
+   Compiling moirae-sched v0.0.2
+   Compiling crossbeam-utils v0.8.22
+   Compiling crossbeam-epoch v0.9.20
+   Compiling rustix v1.1.4
+   Compiling bitflags v2.13.1
+   Compiling fastrand v2.5.0
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.0
+   Compiling colorchoice v1.0.5
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle v1.0.14
+   Compiling mio v1.2.3
+   Compiling socket2 v0.6.5
+   Compiling errno v0.3.14
+   Compiling syn v3.0.5
+   Compiling syn v2.0.119
+   Compiling anstyle-query v1.1.5
+   Compiling anstream v1.0.0
+   Compiling clap_lex v1.1.0
+   Compiling crossbeam-skiplist v0.1.3
+   Compiling heck v0.5.0
+   Compiling strsim v0.11.1
+   Compiling clap_builder v4.6.6
+   Compiling crossbeam-deque v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling either v1.18.0
+   Compiling ananke v0.3.0 (/path/to/ananke/crates/ananke)
+   Compiling tempfile v3.27.0
+   Compiling rayon v1.12.0
+   Compiling tokio-macros v2.7.2
+   Compiling clap_derive v4.6.4
+   Compiling tracing-attributes v0.1.31
+   Compiling tokio v1.53.1
+   Compiling tracing v0.1.44
+   Compiling clap v4.6.6
+   Compiling ananke-env v0.3.0 (/path/to/ananke/crates/ananke-env)
+   Compiling ananke-storage v0.3.0 (/path/to/ananke/crates/ananke-storage)
+   Compiling ananke-server v0.3.0 (/path/to/ananke/crates/ananke-server)
+   Compiling ananke-raft v0.3.0 (/path/to/ananke/crates/ananke-raft)
+   Compiling ananke-shard v0.3.0 (/path/to/ananke/crates/ananke-shard)
+   Compiling ananke-sim v0.3.0 (/path/to/ananke/sim)
+    Finished `release` profile [optimized] target(s) in 3m 26s
+     Running unittests src/lib.rs (target/release/deps/ananke-c5ea5569c5cfc41d)
+     Running unittests src/lib.rs (target/release/deps/ananke_env-bc39237cccb27cbb)
+
+thread 'rng::tests::below_zero_panics' (31480379) panicked at crates/ananke-env/src/rng.rs:30:9:
+Rng::below called with bound 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sim::tests::a_busy_loop_fails_the_run_instead_of_hanging' (31480382) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 501 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 500)
+     Running tests/real_env.rs (target/release/deps/real_env-ec0aab76e2be2c4a)
+     Running tests/sim_env.rs (target/release/deps/sim_env-432d725a03768a74)
+     Running unittests src/lib.rs (target/release/deps/ananke_raft-1dadaab393828a24)
+     Running tests/campaign.rs (target/release/deps/campaign-68bbb7cb1ae96b32)
+     Running tests/format.rs (target/release/deps/format-274e63bd783d9473)
+     Running tests/invariants.rs (target/release/deps/invariants-eb82fc0023aa44b8)
+     Running tests/membership.rs (target/release/deps/membership-60e8d1361ee168a7)
+     Running tests/node.rs (target/release/deps/node-9d99f378328d3112)
+     Running tests/paper.rs (target/release/deps/paper-205839f91a1a47bb)
+     Running tests/snapshot.rs (target/release/deps/snapshot-bb8e54ba502591ad)
+     Running tests/store.rs (target/release/deps/store-d2b90c803d3de8e0)
+     Running tests/v030_store.rs (target/release/deps/v030_store-3cdc03bb22333c70)
+     Running unittests src/lib.rs (target/release/deps/ananke_server-3c9cc79e688ad3df)
+     Running unittests src/main.rs (target/release/deps/ananke_server-b705cf1bb1c3f921)
+     Running tests/echo_cluster.rs (target/release/deps/echo_cluster-787d7f8ca3ed676e)
+     Running unittests src/lib.rs (target/release/deps/ananke_shard-1fd4621c8329c2f3)
+
+thread 'frame::tests::an_empty_message_is_refused_by_the_builder' (31487771) panicked at crates/ananke-shard/src/frame.rs:135:9:
+an empty message is one no reader of the frame can decode
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to' (31487970) panicked at crates/ananke-shard/src/snapshot.rs:779:9:
+a chunk of r1 routed to s2, which no stream is running to
+
+thread 'snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one' (31487973) panicked at crates/ananke-shard/src/snapshot.rs:783:9:
+a chunk of r1 for s2 carries no bytes
+
+thread 'snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh' (31487976) panicked at crates/ananke-shard/src/snapshot.rs:996:9:
+assertion `left == right` failed: /n1 has taken 1 install(s): a fresh directory is adopted before any range installs into it
+  left: 1
+ right: 0
+
+thread 'snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted' (31487979) panicked at crates/ananke-shard/src/snapshot.rs:598:9:
+r7 is hosted with no spans: every install of it would be refused
+
+thread 'snapshot::tests::a_range_the_task_does_not_host_is_never_streamed' (31487980) panicked at crates/ananke-shard/src/snapshot.rs:708:9:
+r7 is streamed to s2 but is not hosted here
+
+thread 'snapshot::tests::an_admitted_unhosted_range_still_installs_nothing' (31487986) panicked at crates/ananke-shard/src/snapshot.rs:914:17:
+r7 completed a stream from s2 but is not hosted here
+
+thread 'snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted' (31487988) panicked at crates/ananke-shard/src/snapshot.rs:606:9:
+r7 has an empty span
+
+thread 'snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted' (31487993) panicked at crates/ananke-shard/src/snapshot.rs:602:9:
+r7's spans are not sorted and disjoint
+     Running unittests examples/step-cost.rs (target/release/examples/step_cost-a80c7c97ee845e91)
+     Running unittests lib.rs (target/release/deps/ananke_sim-1f2e8f3ef9f3ec09)
+     Running tests/echo.rs (target/release/deps/echo-9723214400624dea)
+
+thread 'a_busy_looping_task_fails_the_scenario_instead_of_hanging' (31488748) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 1001 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 1000)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+NoSyncDir: Coverage { seeds_with_bit_rot: 74, seeds_with_corrupt_records: 38, seeds_with_torn_writes: 38, seeds_with_torn_files: 3, seeds_with_lost_entries: 84, seeds_with_missing_journal: 41, seeds_with_missing_previous: 19 }
+Correct: Coverage { seeds_with_bit_rot: 74, seeds_with_corrupt_records: 42, seeds_with_torn_writes: 38, seeds_with_torn_files: 38, seeds_with_lost_entries: 0, seeds_with_missing_journal: 0, seeds_with_missing_previous: 0 }
+     Running tests/engine.rs (target/release/deps/engine-4dddc04cbaeebfef)
+CheckpointVersionPerSpan: caught on 47 of 100 seeds, first: seed 2 CheckpointVersionPerSpan epoch 0: checkpoint /stage/0001 at version 260: key k02 holds Some(b"n\x90\x17wX") but the model has None
+NoWalBeforeMemtable: caught on 98 of 100 seeds, first: seed 0 NoWalBeforeMemtable epoch 0: record 254 was acknowledged with no sync attempted before the crash
+ReleaseBeforeManifest: caught on 58 of 100 seeds, first: seed 2 ReleaseBeforeManifest epoch 1: record 202 was acknowledged after a sync the simulator honoured but it is gone with the log from record 202 on, and no fault explains the stop there (records 202..=201, tables through 201, stop Some(WalStop { segment: 14, offset: 0, reason: Gap { expected: 202, found: 225 } }))
+SpanCheckpointUnsynced: caught on 77 of 100 seeds, first: seed 1 SpanCheckpointUnsynced epoch 0: checkpoint /stage/0002 at version 354 opened with 1 tables dropped and 0 records replayed
+SeekCountsTombstones: caught on 98 of 100 seeds, first: seed 0 SeekCountsTombstones epoch 0: seek of 1 of k15..k30 at version 17 saw 0 keys but the model has 1: [] against ["k23"]
+InstallInTwoSwitches: caught on 580 of 1000 seeds, first: seed 1 InstallInTwoSwitches epoch 3: the write of k11 at record 536 is in no table manifest 54 lists, no compaction dropped it, and no fault explains it
+RangeDeleteSkipsMemtables: caught on 95 of 100 seeds, first: seed 0 RangeDeleteSkipsMemtables epoch 0: live read of k12 saw Some(b"G\x9f6\xc1\xc1\xc1=\t\xc7+t\xc3 ") but the model has None
+DeleteBeforeManifest: caught on 59 of 100 seeds, first: seed 0 DeleteBeforeManifest epoch 6: CURRENT named manifest 35 and recovery used 1, but the last switch was to 35: manifest 34 was passed over as TableMissing(37) and no fault explains it
+CheckpointVersionPerSpan: 25 of those caught by the span checkpoint's check
+ANANKE_DEEP_SEEDS is not set: skipped
+seek, Correct: 196904 live seeks, 132680 of them stopped at their limit, 80402 seeks walking a recovered engine
+range delete, Correct: 19746 deletes asked for, 14923 resolved, 322592 reads left unjudged while a delete ran; after the crashes: InstallOutcomes { aimed: 7425, kept: 13042, crashed_after_switch: 487, crashed_before_record_durable: 142, crashed_between_replacement_and_switch: 621, crashed_otherwise_before_switch: 3477, lost_to_a_fault: 1511, keys_written_after: 388264, spans_judged: 3599, repairs_present: 0, repairs_absent: 0 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 983, crashed_after_switch: 396, crashed_before_record_durable: 131, crashed_between_replacement_and_switch: 468, crashed_otherwise_before_switch: 966, lost_to_a_fault: 489, keys_written_after: 983, spans_judged: 965, repairs_present: 0, repairs_absent: 0 }
+live install, Correct: 13003 installs asked for, 8525 resolved, 257381 live reads over an install, 5632 span checkpoints verified, 236200 reads left unjudged while an install ran; after the crashes: InstallOutcomes { aimed: 7177, kept: 7329, crashed_after_switch: 477, crashed_before_record_durable: 28, crashed_between_replacement_and_switch: 604, crashed_otherwise_before_switch: 3295, lost_to_a_fault: 964, keys_written_after: 229108, spans_judged: 6202, repairs_present: 7806, repairs_absent: 604 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 984, crashed_after_switch: 392, crashed_before_record_durable: 27, crashed_between_replacement_and_switch: 459, crashed_otherwise_before_switch: 957, lost_to_a_fault: 455, keys_written_after: 984, spans_judged: 983, repairs_present: 984, repairs_absent: 459 }
+Correct: Coverage { seeds: 100, epochs: 739, ops: 82317, reads: 73402, scans: 19524, rotations: 4215, flushes: 3164, crashes_mid_flush: 624, recoveries_with_records: 619, excused: 714, lost_fsyncs: 100, bit_rot: 100, torn_writes: 100, tables_written: 7007, segments_deleted: 3880, orphans_removed: 2266, tables_dropped: 217, manifest_fallbacks: 188, head_gaps: 116, flusher_failures: 0, refusals: 17, batches: 15625, unsynced_writes: 20833, checkpoints_verified: 181, checkpoints_damaged: 875, compactions: 1484, compactions_below_level_0: 723, tables_deleted: 5760, versions_dropped: 65844, tombstones_dropped: 9099, crashes_mid_compaction: 161, installs: 544, range_deletes: 393, span_checkpoints: 787, seeks: 19364, recovery_seeks: 7714 }
+RepairBeforeSwitch: caught on 52 of 100 seeds, first: seed 1 RepairBeforeSwitch epoch 2: the install at record 204 is not in force (manifest 17) but a table in service holds its repair's write of k26 at record 205: a repair without its tables
+RepairAfterSwitch: caught on 61 of 100 seeds, first: seed 1 RepairAfterSwitch epoch 2: the install at record 204 is in force (manifest 17) but its repair's write of k26 at record 205 is in no table in service and no fault explains it: the installed tables without their repair
+RepairAfterSwitch: 61 of those caught by the repair's own check
+InstallKeepsSourceNumbers: caught on 98 of 100 seeds by the oracle and 0 by the table writer's order assertion, first: seed 0 InstallKeepsSourceNumbers epoch 0: the install at record 194 is in force (manifest 16) but its table 18 carries records 143..=166, not the install's number
+RepairBeforeSwitch: 52 of those caught by the repair's own check
+InstallSwitchPerSpan: caught on 90 of 100 seeds, first: seed 0 InstallSwitchPerSpan epoch 1: the install at record 114 over k13..k20, k43..k46 is in force for k13..k20 and not for k43..k46 (manifest 12): a mixture across its spans
+InstallSwitchPerSpan: 90 of those caught by the spans' agreement
+     Running tests/install.rs (target/release/deps/install-05157061abf123bc)
+     Running tests/node.rs (target/release/deps/node-fc53eb6deb8f54d8)
+SingleMajorityInJointConsensus on the node: caught on 214 of 1000 seeds, the changes overlapped on 856, first: seed 5: state machine safety: index 6 of group 3 was applied as term 2 payload 0xaf63bd4c8601b7df on one server and term 1 payload 0x94d71065d528aac5 on server 3 (at Instant(1.392s))
+sharded quorum, {ReseededMetaReplicaVotes}: caught on 466 of 1000 seeds (466 by the hold's election clause on range 1); the cut left its leader on the far side on 495 seeds and the victim's replica granted a vote in the hold on 466, first: seed 1: range 1: {2} became leader of it in the hold, where the keeper 2 alone is no majority and node 1's re-seeded replica neither votes nor campaigns (D-035)
+sharded quorum, {ReseededRootReplicaVotes}: caught on 491 of 1000 seeds (491 by the hold's election clause on range 0); the cut left its leader on the far side on 523 seeds and the victim's replica granted a vote in the hold on 493, first: seed 0: range 0: {3} became leader of it in the hold, where the keeper 3 alone is no majority and node 2's re-seeded replica neither votes nor campaigns (D-035)
+sharded quorum, RefuseOneRangeOnly: caught on 1000 of 1000 seeds (13 by the fan-out clause, 655 by state machine safety on the meta range, 0 by leader completeness off group 0, 0 by leader completeness of group 0, 332 by check 20 off group 0, 0 by check 20 on group 0), QuorumNodeFigures { seeds: 1000, ranges_refused: 1000, ranges_reseeded: 1000, ranges_on_the_keepers_majority: 2620, ranges_on_the_cut_off_leader: 1380, commits_through_a_reseeded_replica: 478, step_downs: 2398, refused_rejections: 28, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 582820, fitted: 102066, step_downs_naming_anyone_uncounted: 5, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 740, system_commits_in_the_hold: 408, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 519, seeds_a_cut_off_meta_range_was_refused_a_vote: 27, votes_granted_by_the_victim: 1838, seeds_the_fan_out_fell_short: 1000 }, first: seed 0: placeholder grants nothing: node 2 granted range 2's pre-vote in term 2 to node 3 from a node that holds no replica of it, having traced no `RangeCreated` of range 2 and no `RangesRestated` naming it since its last `RangeRemoved` of it or its last `RaftRefused` (SHARD.md §5, §8, check 20; Q22)
+sharded quorum, {RefusedCountsForQuorum}: caught on 0 of 1000 seeds, QuorumNodeFigures { seeds: 1000, ranges_refused: 6000, ranges_reseeded: 6000, ranges_on_the_keepers_majority: 2615, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, refused_rejections: 353, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 6539, fitted: 331340, step_downs_naming_anyone_uncounted: 0, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, system_commits_in_the_hold: 396, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 521, seeds_a_cut_off_meta_range_was_refused_a_vote: 497, votes_granted_by_the_victim: 0, seeds_the_fan_out_fell_short: 0 }
+node membership: NodeMembershipCoverage { seeds: 1000, uniform_seeds: 500, grows_completed: 1000, shrinks_completed: 1000, overlapped: 1000, joiners_on_every_range: 1000, partitions_hit: 2000, partitions_made: 2000, snapshot_actions: 12522, highest_index: 67, joiners_installed_on_every_range: 1000, leaders: {0: 1727, 1: 1703, 2: 2888, 3: 2911, 4: 2876, 5: 2905}, applies: {0: 20181, 1: 63201, 2: 156485, 3: 156207, 4: 155546, 5: 156322}, worst_range_gap: 1.581851833s, worst_write_after_heal: 1.824234776s, worst_cluster_gap: 482.207659ms, worst_cluster_write_after_heal: 619.545886ms, ranges_not_asked_after_heal: [], aimed_ranges: {2, 3, 4, 5}, transfer_ranges: {2, 3, 4, 5}, transfers_landed: 1786, transfers_made: 2048, joint_configs_taken: 40329, new_configs_taken: 38809, learners_promoted: 8282, learner_rounds_caught_up: 8522, config_reverts: 379, elections_while_joint: 76, step_downs_outside_new: 1785, changes_accepted: 13208, match_starts: 42514, learner_rounds: 15861, seeds_with_a_match_start: 1000, seeds_with_a_learner_round: 1000, seeds_with_a_change_accepted: 1000, partitions: 2000, completed: 248396, records: 74251386, longest_run: 9.424 }; about 1970 records per range per virtual second against a TRACE_CAP of 600000
+sharded quorum, {RefusedNeverCounts}: caught on 0 of 1000 seeds, QuorumNodeFigures { seeds: 1000, ranges_refused: 6000, ranges_reseeded: 6000, ranges_on_the_keepers_majority: 2615, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, refused_rejections: 353, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 6539, fitted: 331340, step_downs_naming_anyone_uncounted: 5, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, system_commits_in_the_hold: 396, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 521, seeds_a_cut_off_meta_range_was_refused_a_vote: 497, votes_granted_by_the_victim: 0, seeds_the_fan_out_fell_short: 0 }
+sharded quorum, correct: 0 of 1000 seeds failed, QuorumNodeFigures { seeds: 1000, ranges_refused: 6000, ranges_reseeded: 6000, ranges_on_the_keepers_majority: 2615, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, refused_rejections: 353, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 6539, fitted: 331340, step_downs_naming_anyone_uncounted: 5, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, system_commits_in_the_hold: 396, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 521, seeds_a_cut_off_meta_range_was_refused_a_vote: 497, votes_granted_by_the_victim: 0, seeds_the_fan_out_fell_short: 0 }, first: 
+     Running tests/parallel.rs (target/release/deps/parallel-1e4545fcb0412392)
+     Running tests/raft.rs (target/release/deps/raft-54215c9870994dd4)
+FollowerNeverCompacts: seed 512 held 878 entries on server 1, past the bound's 768
+Correct: seed 512 held 74 entries on server 1, inside the 768 of the bound
+{TruncateOnEveryAppend}: caught on 100 of 100 seeds, first: seed 0: committed entries stay: server 2 truncated group 2 from index 28 with commit index 28 (at Instant(1.5s))
+{TruncateOnEveryAppend}: decision time (D-047) removed 0 catches and added 0
+{RefusedNeverCounts} Open: caught on 100 of 100 seeds, QuorumFigures { seeds: 100, step_downs: 100, step_downs_naming_the_refused: 100, slowest_step_down_windows: 1.9978146258333316, reseeded: 100, slowest_reseed_windows: 6.903709970391399, commits_after_install: 0, slowest_commit_windows: 0.0, chunk_acks: 82544, refused_rejections: 1076, oversized: 0 }, first: seed 0 Open: check quorum: leader 1 of term 1 stepped down at Instant(2.41048933s), 170.48933ms after the cut, with the re-seed stream to refused follower 2 open and the follower re-seeded at Instant(2.668805236s) (uncounted: [2]; 515 chunk acknowledgements delivered)
+SingleMajorityInJointConsensus: caught on 14 of 100 seeds, a joining server fed a snapshot on 100, first: seed 1: leader completeness: index 43 of group 2 (term 1) was committed in term 1 but server 2, leader of term 2, does not hold it (at Instant(1.965s))
+{ApplyBeforeCommit}: caught on 100 of 100 seeds, first: seed 0: state machine safety: index 79 of group 2 was applied as term 3 payload 0x95a4aa4d92d8b22e on one server and term 4 payload 0xaf63bd4c8601b7df on server 3 (at Instant(2.482s))
+{ApplyBeforeCommit}: decision time (D-047) removed 0 catches and added 0
+SharedSnapshotDir: caught on 0 of 100 seeds, 0 by the liveness check, by check {}, re-took at an index already taken on 38 seeds, scrambled a live stream the follower never installed after on 7 seeds (0 duplicate-chunk loops after those), the aimed re-take arm reached its stream on 18 seeds, first: 
+SharedSnapshotDir: decision time (D-047) removed 0 catches and added 0
+IgnoreIncarnation: caught on 0 of 100 seeds, 0 progress resets, a refused follower re-seeded and applying again on 52 seeds, first: 
+IgnoreIncarnation: decision time (D-047) removed 0 catches and added 0
+{CountOlderTermForCommit}: caught on 56 of 100 seeds, first: seed 0: commit by current term: leader 3 of term 8 committed index 230 of group 2, whose entry has term Some(7) (at Instant(9.217s))
+{CountOlderTermForCommit}: decision time (D-047) removed 0 catches and added 0
+{RefusedCountsForQuorum} Blocked: caught on 100 of 100 seeds, QuorumFigures { seeds: 100, step_downs: 0, step_downs_naming_the_refused: 0, slowest_step_down_windows: 0.0, reseeded: 0, slowest_reseed_windows: 0.0, commits_after_install: 0, slowest_commit_windows: 0.0, chunk_acks: 446, refused_rejections: 10095, oversized: 2953 }, first: seed 0 Blocked: check quorum: leader 1 of term 1 kept its office through the 1.5s after the cut at Instant(2.24s), with server 3 cut off and the re-seed stream to refused follower 2 blocked (101 of its rejections and 4 chunk acknowledgements delivered)
+lease safety: drift beyond 1000 ppm on 52 of 100 seeds; of those, the guard revoked on 52, a stale read was caught without the guard on 8, neither on 0; the slowest clock led 153 of the trials; 15215 lease reads on the seeds within the bound; first stale: seed 7: linearizability: key "k1": 70 of 515 operations placed; could not place [4294967299/89 get Instant(2.531752754s)..Some(Instant(2.540791828s)) -> Some(Value(Some(b"2.7.67")))]
+ApplyBeforeCommit: the compaction fold caught it on 100 of 100 seeds, first: seed 0: compaction: server 2 compacted through 13, past the 12 it knew committed
+term raised behind a step (D-050): the shape on 32 of 100 seeds, 39 changes in 704 isolations; 626 rises decided before an isolation and traced inside it (D-047)
+  seed 2: server 3 7->8 (follower) received Instant(5.284911089s), isolated from Instant(5.28492s) to Instant(5.58492s), decided 3.570302ms into it, traced at Instant(5.289561296s), at the receipt [(2, "request-vote", 8)]
+  seed 4: server 2 1->2 (follower) received Instant(1.22460251s), isolated from Instant(1.22461s) to Instant(1.52461s), decided 1.017305ms into it, traced at Instant(1.228358402s), at the receipt [(1, "request-vote", 2)]
+  seed 5: server 3 5->6 (follower) received Instant(3.665700031s), isolated from Instant(3.66571s) to Instant(3.96571s), decided 1.924483ms into it, traced at Instant(3.670574781s), at the receipt [(2, "request-vote", 6)]
+  seed 6: server 2 1->2 (follower) received Instant(1.224075324s), isolated from Instant(1.22408s) to Instant(1.52408s), decided 1.997782ms into it, traced at Instant(1.228624828s), at the receipt [(1, "request-vote", 2)]
+  seed 8: server 1 3->4 (follower) received Instant(2.886161799s), isolated from Instant(2.88617s) to Instant(3.18617s), decided 923.8µs into it, traced at Instant(2.889005243s), at the receipt [(3, "request-vote", 4)]
+  seed 12: server 2 1->2 (follower) received Instant(1.244296543s), isolated from Instant(1.2443s) to Instant(1.5443s), decided 172.747µs into it, traced at Instant(1.247459493s), at the receipt [(1, "request-vote", 2)]
+  seed 13: server 1 6->7 (follower) received Instant(4.481340039s), isolated from Instant(4.48135s) to Instant(4.78135s), decided 1.362499ms into it, traced at Instant(4.48490617s), at the receipt [(3, "request-vote", 7)]
+  seed 14: server 3 6->7 (follower) received Instant(6.094507619s), isolated from Instant(6.09451s) to Instant(6.39451s), decided 2.453986ms into it, traced at Instant(6.099997284s), at the receipt [(2, "request-vote", 7)]
+  seed 21: server 2 1->2 (follower) received Instant(1.216194543s), isolated from Instant(1.2162s) to Instant(1.5162s), decided 1.794331ms into it, traced at Instant(1.220722395s), at the receipt [(1, "request-vote", 2)]
+  seed 23: server 3 3->4 (follower) received Instant(2.828313292s), isolated from Instant(2.82832s) to Instant(3.12832s), decided 1.546124ms into it, traced at Instant(2.832409812s), at the receipt [(2, "request-vote", 4)]
+Correct on the term-raise schedule: decision time (D-047) removed 100 catches and added 0
+  removed: seed 0: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.22517s) to Instant(1.52517s) [server 3 1->2 (follower) decided 8.832µs before, traced 2.569649ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 1: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.24716s) to Instant(1.54716s) [server 2 1->2 (follower) decided 9.447µs before, traced 1.286748ms after, 0 in-window deliveries, at the decision [(1, "append-entries", 2)]]
+  removed: seed 2: pre-vote: server 1 raised its term from 3 to 4 while isolated from Instant(2.04475s) to Instant(2.34475s) [server 1 3->4 (follower) decided 7.241µs before, traced 2.746024ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 4)]]
+  removed: seed 3: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(2.02683s) to Instant(2.32683s) [server 1 1->2 (follower) decided 9.601µs before, traced 1.959428ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 4: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22461s) to Instant(1.52461s) [server 2 1->2 (follower) received 7.49µs before, decided 1.017305ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 5: pre-vote: server 2 raised its term from 2 to 3 while isolated from Instant(1.22543s) to Instant(1.52543s) [server 2 2->3 (follower) decided 6.74µs before, traced 2.990891ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 3)]]
+  removed: seed 6: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22408s) to Instant(1.52408s) [server 2 1->2 (follower) received 4.676µs before, decided 1.997782ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 7: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22935s) to Instant(1.52935s) [server 2 1->2 (follower) decided 9.251µs before, traced 1.949389ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 8: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.23669s) to Instant(1.53669s) [server 2 1->2 (follower) decided 3.666µs before, traced 2.70615ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 9: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.28379s) to Instant(1.58379s) [server 1 1->2 (follower) decided 3.063µs before, traced 3.17088ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 10: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21496s) to Instant(1.51496s) [server 3 1->2 (follower) decided 5.383µs before, traced 3.298877ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 11: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21616s) to Instant(1.51616s) [server 2 1->2 (follower) decided 658ns before, traced 2.955267ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 12: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.2443s) to Instant(1.5443s) [server 2 1->2 (follower) received 3.457µs before, decided 172.747µs after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 13: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.21571s) to Instant(1.51571s) [server 1 1->2 (follower) decided 8.966µs before, traced 3.864071ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 14: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(2.02664s) to Instant(2.32664s) [server 3 1->2 (follower) decided 7.827µs before, traced 1.663219ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 15: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(2.02467s) to Instant(2.32467s) [server 1 1->2 (follower) decided 2.852µs before, traced 2.863492ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 16: pre-vote: server 1 raised its term from 3 to 4 while isolated from Instant(2.04227s) to Instant(2.34227s) [server 1 3->4 (follower) decided 8.596µs before, traced 2.433526ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 4)]]
+  removed: seed 17: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22621s) to Instant(1.52621s) [server 2 1->2 (follower) decided 5.562µs before, traced 3.118567ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 18: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.21772s) to Instant(1.51772s) [server 1 1->2 (follower) decided 2.702µs before, traced 507.938µs after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 19: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.22359s) to Instant(1.52359s) [server 1 1->2 (follower) decided 3.547µs before, traced 1.879363ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 20: pre-vote: server 3 raised its term from 3 to 4 while isolated from Instant(2.05016s) to Instant(2.35016s) [server 3 3->4 (follower) decided 4.055µs before, traced 811.059µs after, 0 in-window deliveries, at the decision [(2, "request-vote", 4)]]
+  removed: seed 21: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.2162s) to Instant(1.5162s) [server 2 1->2 (follower) received 5.457µs before, decided 1.794331ms after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 22: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21802s) to Instant(1.51802s) [server 3 1->2 (follower) decided 9.461µs before, traced 3.49156ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 23: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21238s) to Instant(1.51238s) [server 3 1->2 (follower) decided 6.89µs before, traced 1.750805ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 24: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.24651s) to Instant(1.54651s) [server 1 1->2 (follower) decided 6.637µs before, traced 835.769µs after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 25: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(2.01637s) to Instant(2.31637s) [server 3 1->2 (follower) decided 6.108µs before, traced 1.506235ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 26: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22114s) to Instant(1.52114s) [server 2 1->2 (follower) decided 2.144µs before, traced 1.856664ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 27: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(2.02195s) to Instant(2.32195s) [server 3 1->2 (follower) decided 1.521µs before, traced 2.863161ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 28: pre-vote: server 1 raised its term from 3 to 4 while isolated from Instant(2.17303s) to Instant(2.47303s) [server 1 3->4 (follower) received 5.561µs before, decided 1.752782ms after, 0 in-window deliveries, at the receipt [(3, "request-vote", 4)]]
+  removed: seed 29: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22094s) to Instant(1.52094s) [server 2 1->2 (follower) decided 4.375µs before, traced 902.875µs after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 30: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(2.02497s) to Instant(2.32497s) [server 2 1->2 (follower) decided 2.515µs before, traced 1.887664ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 31: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.23852s) to Instant(1.53852s) [server 3 1->2 (follower) decided 2.412µs before, traced 1.218645ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 32: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.21391s) to Instant(1.51391s) [server 3 1->2 (follower) decided 3.825µs before, traced 982.257µs after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 33: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.22179s) to Instant(1.52179s) [server 1 1->2 (follower) decided 2.868µs before, traced 1.435041ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 34: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22452s) to Instant(1.52452s) [server 2 1->2 (follower) decided 5.977µs before, traced 1.132852ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 35: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21997s) to Instant(1.51997s) [server 2 1->2 (follower) received 2.338µs before, decided 131.815µs after, 0 in-window deliveries, at the receipt [(1, "request-vote", 2)]]
+  removed: seed 36: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.23894s) to Instant(1.53894s) [server 1 1->2 (follower) decided 1.96µs before, traced 3.428365ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 37: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.21564s) to Instant(1.51564s) [server 1 1->2 (follower) decided 9.784µs before, traced 3.742788ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 38: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(2.03026s) to Instant(2.33026s) [server 3 1->2 (follower) decided 6.046µs before, traced 2.299305ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 39: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.22701s) to Instant(1.52701s) [server 3 1->2 (follower) decided 5.36µs before, traced 2.350061ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 40: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22644s) to Instant(1.52644s) [server 2 1->2 (follower) decided 8.302µs before, traced 2.284525ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 41: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.22842s) to Instant(1.52842s) [server 1 1->2 (follower) decided 7.617µs before, traced 2.018818ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 42: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.2183s) to Instant(1.5183s) [server 2 1->2 (follower) decided 3.922µs before, traced 1.626025ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 43: pre-vote: server 3 raised its term from 1 to 2 while isolated from Instant(1.22242s) to Instant(1.52242s) [server 3 1->2 (follower) decided 6.536µs before, traced 2.349508ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 2)]]
+  removed: seed 44: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22447s) to Instant(1.52447s) [server 2 1->2 (follower) decided 1.485µs before, traced 3.493659ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 45: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.21418s) to Instant(1.51418s) [server 2 1->2 (follower) decided 5.891µs before, traced 2.677897ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 46: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.21735s) to Instant(1.51735s) [server 1 1->2 (follower) decided 1.362µs before, traced 1.028241ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+  removed: seed 47: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22001s) to Instant(1.52001s) [server 2 1->2 (follower) decided 3.875µs before, traced 2.564641ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 48: pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.22792s) to Instant(1.52792s) [server 2 1->2 (follower) decided 2.943µs before, traced 1.852367ms after, 0 in-window deliveries, at the decision [(1, "request-vote", 2)]]
+  removed: seed 49: pre-vote: server 1 raised its term from 1 to 2 while isolated from Instant(1.23173s) to Instant(1.53173s) [server 1 1->2 (follower) decided 5.07µs before, traced 3.517078ms after, 0 in-window deliveries, at the decision [(3, "request-vote", 2)]]
+NoPreVote on the term-raise schedule: caught by the pre-vote check on 100 of 100 seeds; 21 windows mixed a change received before the isolation with one that was not, each flagged
+{SendBeforePersist}: caught on 100 of 100 seeds, first: seed 0: commit majority: leader 1 committed index 7 of group 2 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3] (at Instant(500ms))
+{SendBeforePersist}: decision time (D-047) removed 0 catches and added 0
+{ResetTimerOnAnyRpc}: caught on 31 of 100 seeds, first: seed 1: timers: server 1's replica of range 2 heard from no leader of its term and granted no vote since Instant(1.914642037s) and had not campaigned by Instant(2.315s)
+{ResetTimerOnAnyRpc}: decision time (D-047) removed 0 catches and added 0
+{NoPreVote}: caught on 100 of 100 seeds, 100 by the pre-vote check, first: seed 0: pre-vote: server 2 raised its term from 2 to 5 while isolated from Instant(2.332s) to Instant(2.847s)
+NoPreVote: decision time (D-047) removed 0 catches and added 0
+{SnapshotWithoutCurrentLast}: caught on 33 of 100 seeds, first: seed 3: state machine safety: server 1 recovered an applied index of 253 in group 2 but its log does not hold index 229 (at Instant(12.281s))
+{SnapshotWithoutCurrentLast}: decision time (D-047) removed 1 catches and added 0
+  removed: seed 7: pre-vote: server 3 raised its term from 10 to 11 while isolated from Instant(20.7s) to Instant(22.645s) [server 3 10->11 (follower) decided 297.775µs before, traced 3.359312ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 11)]]
+AdoptionAsBuilt: caught on 5 of 100 seeds, the adoption storm drawn on 26 seeds with 862 adoptions under it, first: seed 1: committed entries stay: server 1 truncated group 2 from index 1 with commit index 294 (at Instant(13.9685s))
+AdoptionAsBuilt: decision time (D-047) removed 0 catches and added 0
+NoPreVote on the term-raise schedule: decision time (D-047) removed 0 catches and added 0
+RefusalNotDurable: caught on 6 of 100 seeds, crashed a refused server on 34 seeds, first: seed 20: match starts: leader 1 of term 13 of group 2 traced a second first rise of 2's match under incarnation 5835915248404129707 (at 339), with nothing between them that began the tracking afresh
+RefusalNotDurable: decision time (D-047) removed 1 catches and added 0
+  removed: seed 65: pre-vote: server 3 raised its term from 11 to 12 while isolated from Instant(14.575s) to Instant(15.563s) [server 3 11->12 (follower) decided 2.395672ms before, traced 835.842µs after, 0 in-window deliveries, at the decision [(2, "request-vote", 12)]]
+seed 1 under Correct: server 2 term 1 -> 2 (follower) decided 9.447µs before the isolation at Instant(1.24716s), traced 1.286748ms after it
+{RefusedCountsForQuorum} Open on the sweep's disk: failed on 94 of 100 seeds, 93 by a step-down with nothing uncounted, 0 by one naming the refused follower, 1 with no step-down [60]
+seed 1252 under IgnoreIncarnation: None
+seed 2509 under IgnoreIncarnation: None
+seed 3087 under IgnoreIncarnation: None
+seed 5990 under IgnoreIncarnation: None
+seed 1176 under SharedSnapshotDir: None
+seed 2407 under SharedSnapshotDir: None
+seed 3863 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 5203 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+seed 9670 under SharedSnapshotDir: None
+seed 1885 under Correct: None
+seed 2023 under Correct: None
+seed 1252 under IgnoreIncarnation: None
+seed 2509 under IgnoreIncarnation: None
+seed 3087 under IgnoreIncarnation: None
+seed 5990 under IgnoreIncarnation: None
+seed 1176 under SharedSnapshotDir: None
+seed 2407 under SharedSnapshotDir: None
+seed 3863 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 5203 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+seed 9670 under SharedSnapshotDir: None
+seed 2627 under ResetTimerOnAnyRpc: None
+seed 4426 under ResetTimerOnAnyRpc: None
+seed 4814 under ResetTimerOnAnyRpc: None
+seed 5051 under ResetTimerOnAnyRpc: None
+seed 5153 under ResetTimerOnAnyRpc: Some("seed 5153: timers: server 3's replica of range 2 heard from no leader of its term and granted no vote since Instant(2.184906554s) and had not campaigned by Instant(2.585015833s)")
+seed 5879 under ResetTimerOnAnyRpc: None
+seed 5918 under ResetTimerOnAnyRpc: None
+seed 6717 under ResetTimerOnAnyRpc: Some("seed 6717: timers: server 1's replica of range 2 heard from no leader of its term and granted no vote since Instant(1.992451251s) and had not campaigned by Instant(2.392781988s)")
+seed 1929 under AdoptionAsBuilt: None
+seed 2578 under AdoptionAsBuilt: None
+seed 2698 under AdoptionAsBuilt: None
+seed 5859 under AdoptionAsBuilt: None
+seed 9557 under AdoptionAsBuilt: None
+seed 2305 under SnapshotWithoutCurrentLast: Some("seed 2305: state machine safety: server 3 recovered an applied index of 327 in group 2 but its log does not hold index 322 (at Instant(13.203s))")
+seed 6366 under ApplyBeforeCommit: Some("seed 6366: state machine safety: index 60 of group 2 was applied as term 2 payload 0x7eed89c74e606ebf on one server and term 3 payload 0xaf63bd4c8601b7df on server 1 (at Instant(2.457s))")
+Incremental checker: 100 seeds compared at 8 prefixes each, 65 of them with a violation to agree on
+Membership: MembershipCoverage { seeds: 100, uniform_seeds: 50, grows_completed: 100, shrinks_completed: 100, joint_configs_taken: 1034, new_configs_taken: 2626, learners_promoted: 230, config_reverts: 8, elections_while_joint: 0, step_downs_outside_new: 40, partitions: 200, completed: 37621, abandoned: 4052, redirected: 11958, worst_completion_gap: 402.070499ms, slowest_write_after_heal: 439.66631ms, snapshot_fed_joiners: 578, seeds_with_a_snapshot_fed_joiner: 100, match_starts: 1162, learner_rounds: 511, learner_rounds_caught_up: 243, changes_accepted: 320, seeds_with_a_match_start: 100, seeds_with_a_learner_round: 100, seeds_with_a_change_accepted: 100, compactions: 4954, seeds_with_a_compaction_fallback: 0, longest_compaction_wait: 350ms, adoptions: 825, refusals: {}, reverts_to_a_prefix: 4, truncation_reverts_to_a_prefix: 0, installs_keeping_a_tail: 0, installs_whose_tail_carries_a_configuration: 0, follower_compactions: 3403, follower_compactions_swallowing_the_config: 537, seeds_with_a_swallowed_config: 100 }
+Correct: Coverage { seeds: 100, uniform_seeds: 50, partitions: 550, one_way_blocks: 51, crashes: 1219, leader_crashes: 57, stale_sender_faults: 45, figure_eight_faults: 119, burst_puts: 16910, drift_exceeded_seeds: 52, lease_reads: 15803, read_index_reads: 34400, lease_revokes: 2388, quorum_losses: 517, refusals: 306, duplicates: 43650, drops: 47485, queue_drops: 0, leaders: 1014, terms_above_one: 100, truncations: 1605, commits: 100884, applies: 137083, match_starts: 1911, seeds_with_a_match_start: 100, inbox_drops: 0, snapshots_taken: 3854, takes_paired: 3645, snapshots_installed: 921, snapshot_prefixes_restated: 1056, snapshot_resumes: 6938, snapshot_versions_deleted: 3518, snapshot_takes_reused: 0, snapshot_streams_at_once: 114, compactions: 9484, follower_compactions: 6060, seeds_with_a_follower_compaction: 100, follower_compactions_swallowing_the_config: 0, largest_follower_log: 250, largest_follower_log_seed: 79, follower_log_multiples: {1: 14, 2: 1, 3: 2, 4: 11, 5: 12, 6: 11, 7: 16, 8: 13, 9: 5, 10: 7, 11: 2, 12: 1, 14: 1, 15: 2, 16: 1, 20: 1}, reseeded: 364, reseed_completions: 74, progress_resets: 220, install_crash_faults: 49, adoption_crash_faults: 26, retake_stream_faults: 25, aimed_streams: 18, adoptions: 907, marker_refusals: 53, refusal_crash_faults: 100, refused_crashes: 208, quiesced_engines: 52, lost_mark_refusals: 43, bit_rot: 4238, torn_writes: 86, step_downs_uncounting_refused: 0, puts: 30905, gets: 43407, deletes: 8189, cas: 12097, completed: 79838, abandoned: 13253, redirected: 37150, slowest_write_after_heal: 81.005994ms }
+Correct: re-seed episodes (D-049): ReseedEpisodes { episodes: 127, completed: 122, to_installed: RuleCounts { expected_counting_nothing: 115.25000000000001, certain_counting_nothing: 105, expected_correct: 100.94999999999999, certain_correct: 82, expected_as_built: 8.15, certain_as_built: 3 }, answered_from_store: 107, through_adoption: RuleCounts { expected_counting_nothing: 120.3, certain_counting_nothing: 120, expected_correct: 117.15, certain_correct: 107, expected_as_built: 114.15000000000002, certain_as_built: 96 }, only_contact_over_two_windows: 1, median_length_windows: 2.8269197270248, longest_length_windows: 33.727150951145376, median_adoption_windows: 1.57858154287741, longest_adoption_windows: 30.586311840687294 }
+Correct: decision time (D-047) removed 0 catches and added 0
+Correct Blocked: 0 of 100 seeds failed, QuorumFigures { seeds: 100, step_downs: 100, step_downs_naming_the_refused: 100, slowest_step_down_windows: 2.1553416655748445, reseeded: 0, slowest_reseed_windows: 0.0, commits_after_install: 0, slowest_commit_windows: 0.0, chunk_acks: 105, refused_rejections: 1213, oversized: 909 }, first: 
+Correct Open on the sweep's disk: failed on 94 of 100 seeds, 91 by a step-down with nothing uncounted, 2 by one naming the refused follower, 1 with no step-down [60]
+Correct Open: 0 of 100 seeds failed, QuorumFigures { seeds: 100, step_downs: 0, step_downs_naming_the_refused: 0, slowest_step_down_windows: 0.0, reseeded: 100, slowest_reseed_windows: 6.420948284396022, commits_after_install: 100, slowest_commit_windows: 12.206212715591969, chunk_acks: 95778, refused_rejections: 3319, oversized: 0 }, first: 
+     Running tests/ranges.rs (target/release/deps/ranges-72964346be1c84f5)
+     Running tests/reseed.rs (target/release/deps/reseed-bf7106edadc8f3b6)
+     Running tests/shard.rs (target/release/deps/shard-d0d8c2c72ae35822)
+     Running tests/split.rs (target/release/deps/split-f1269b9e80e614ed)
+     Running tests/wal.rs (target/release/deps/wal-a3b5d674300cd5ca)
+NoSyncDir: caught on 93 of 100 seeds, first: seed 0 NoSyncDir epoch 0: record 84 is gone although the log stopped at nothing near it (records 1..=83, tables through 0)
+NoChecksum: caught on 98 of 100 seeds, first: seed 0 NoChecksum epoch 2: record 68 came back changed: 47 bytes recovered, 47 appended
+Correct: Coverage { seeds: 100, epochs: 800, records: 201347, torn_writes: 100, lost_fsyncs: 100, bit_rot: 100, lost_entries: 0, stops_torn: 296, stops_bad_checksum: 403, stops_gap: 2, discarded: 681, excused_lost_fsync: 371, excused_bit_rot: 326, excused_betrayed_cut: 4, betrayed_cuts: 79, betrayed_cuts_to_nothing: 4, superseded: 0 }
+AckBeforeSync { interval: 2ms }: caught on 100 of 100 seeds, first: seed 0 AckBeforeSync { interval: 2ms } epoch 0: record 241 was acknowledged with no sync attempted before the crash
+     Running unittests src/lib.rs (target/release/deps/ananke_storage-55071047a1110540)
+
+thread 'sst::tests::keys_must_increase' (31680846) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sst::tests::versions_of_one_key_must_come_newest_first' (31680848) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+     Running tests/engine.rs (target/release/deps/engine-2b2ce09fc1f5827d)
+     Running tests/real_wal.rs (target/release/deps/real_wal-f5816496bd307089)
+     Running tests/sst.rs (target/release/deps/sst-a897d7c9a9de4a48)
+     Running tests/wal.rs (target/release/deps/wal-a40b9812a6e71522)
+     Running unittests examples/bench.rs (target/release/examples/bench-109857f364974aaa)

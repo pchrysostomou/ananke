@@ -1,0 +1,45 @@
+
+running 5 tests
+test a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet ... ok
+test seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation ... ok
+test seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+test seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse ... ok
+test d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 1.00s
+
+
+running 3 tests
+test seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time ... ok
+test seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget ... ok
+test seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_refused_mark_written_unsynced_is_caught ... ok
+test a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep ... ok
+test seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 13 green at 1000 seeds

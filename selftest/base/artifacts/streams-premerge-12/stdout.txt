@@ -1,0 +1,46 @@
+
+running 1 test
+test the_correct_node_installs_on_every_seed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.00s
+
+
+running 5 tests
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split ... ok
+test seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder ... ok
+test the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 1.00s
+
+
+running 4 tests
+test seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test seed_5909_passes_under_both_bugs_together_which_is_the_finding ... ok
+test a_server_without_pre_vote_is_caught ... ok
+test a_server_without_pre_vote_is_caught_on_the_term_raise_schedule ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 3 tests
+test seed_16725_a_hold_let_go_with_no_switch_is_held_to_its_release_by_the_timer_check ... ok
+test seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge ... ok
+test seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_the_log_view ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 1.00s
+
+
+running 1 test
+test under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 1.00s
+
+nightly: shard 12 green at 1000 seeds

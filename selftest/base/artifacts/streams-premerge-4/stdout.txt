@@ -1,0 +1,47 @@
+
+running 2 tests
+test seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment ... ok
+test the_correct_engine_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.00s
+
+
+running 5 tests
+test a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node ... ok
+test a_node_under_the_raft_sweeps_arms_runs_every_range ... ok
+test a_server_that_installs_without_current_last_is_caught_on_the_node ... ok
+test a_server_that_sends_before_it_persists_is_caught_on_the_node ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 1.00s
+
+
+running 5 tests
+test a_server_that_applies_before_commit_compacts_past_its_commit_index ... ok
+test a_server_that_sends_before_it_persists_is_caught ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught ... ok
+test seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge ... ok
+test seed_7381_which_the_first_nightly_found_stays_green ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 1.00s
+
+
+running 1 test
+test each_range_draws_its_election_timer_from_its_own_stream ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.00s
+
+
+running 1 test
+test a_node_that_queues_no_compaction_record_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 1.00s
+
+
+running 2 tests
+test a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep ... ok
+test seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 1.00s
+
+nightly: shard 4 green at 1000 seeds

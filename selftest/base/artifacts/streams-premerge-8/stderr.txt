@@ -1,0 +1,20 @@
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-fedcba9876543210)
+    Finished `release` profile [optimized] target(s) in 0.40s
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-fedcba9876543210)
+NoChecksum: caught on 98 of 100 seeds, first: seed 0 NoChecksum epoch 2: record 68 came back changed: 47 bytes recovered, 47 appended
+NoSyncDir: caught on 93 of 100 seeds, first: seed 0 NoSyncDir epoch 0: record 84 is gone although the log stopped at nothing near it (records 1..=83, tables through 0)
+ }
+AckBeforeSync { interval: 2ms }: caught on 100 of 100 seeds, first: seed 0 AckBeforeSync { interval: 2ms } epoch 0: record 241 was acknowledged with no sync attempted before the crash

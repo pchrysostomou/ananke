@@ -1,0 +1,48 @@
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running unittests src/lib.rs (target/release/deps/ananke_env-15e2e1c251b33abb)
+
+thread 'rng::tests::below_zero_panics' (25404337) panicked at crates/ananke-env/src/rng.rs:30:9:
+Rng::below called with bound 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sim::tests::a_busy_loop_fails_the_run_instead_of_hanging' (25404339) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 501 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 500)
+     Running unittests src/lib.rs (target/release/deps/ananke_shard-a98577099811d79e)
+
+thread 'frame::tests::an_empty_message_is_refused_by_the_builder' (25404407) panicked at crates/ananke-shard/src/frame.rs:135:9:
+an empty message is one no reader of the frame can decode
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to' (25404601) panicked at crates/ananke-shard/src/snapshot.rs:779:9:
+a chunk of r1 routed to s2, which no stream is running to
+
+thread 'snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one' (25404604) panicked at crates/ananke-shard/src/snapshot.rs:783:9:
+a chunk of r1 for s2 carries no bytes
+
+thread 'snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh' (25404607) panicked at crates/ananke-shard/src/snapshot.rs:996:9:
+assertion `left == right` failed: /n1 has taken 1 install(s): a fresh directory is adopted before any range installs into it
+  left: 1
+ right: 0
+
+thread 'snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted' (25404610) panicked at crates/ananke-shard/src/snapshot.rs:598:9:
+r7 is hosted with no spans: every install of it would be refused
+
+thread 'snapshot::tests::a_range_the_task_does_not_host_is_never_streamed' (25404611) panicked at crates/ananke-shard/src/snapshot.rs:708:9:
+r7 is streamed to s2 but is not hosted here
+
+thread 'snapshot::tests::an_admitted_unhosted_range_still_installs_nothing' (25404617) panicked at crates/ananke-shard/src/snapshot.rs:914:17:
+r7 completed a stream from s2 but is not hosted here
+
+thread 'snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted' (25404619) panicked at crates/ananke-shard/src/snapshot.rs:606:9:
+r7 has an empty span
+
+thread 'snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted' (25404623) panicked at crates/ananke-shard/src/snapshot.rs:602:9:
+r7's spans are not sorted and disjoint
+     Running unittests src/lib.rs (target/release/deps/ananke_storage-4d0766c224cbef50)
+
+thread 'sst::tests::keys_must_increase' (25404646) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sst::tests::versions_of_one_key_must_come_newest_first' (25404648) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
