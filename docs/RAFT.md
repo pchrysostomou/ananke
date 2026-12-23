@@ -590,7 +590,10 @@ PROPOSED D-083). A held core has no election timer to fire, so the bound is not 
 that replica across the hold either, fenced at both ends by named events — it opens on the
 install's decision and closes on the restored replica's restatement — and of that replica
 alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). One check is
+seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+(SHARD.md §7, step 5), and the bound is not asked of that one from its
+`RangeCollectionHeld` on. Where nothing was deleted, its `RangeCollectionReleased` ends the
+hold and its clock starts there (D-166). One check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
 (PROPOSED D-071): a replica on a server the schedule isolated has, at the heal,
 the term it had when the isolation began — a term is a range's, and one range's

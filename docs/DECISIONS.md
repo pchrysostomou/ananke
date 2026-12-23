@@ -35356,6 +35356,88 @@ to 3 alone. The probe widened it to five.
 A node that collected its replica answers as one that never held the range.
 So D-195's proposer that has lost the range exists in ordinary running now.
 
+### SHARD.md and RAFT.md
+
+SHARD.md is the owner's text. It is edited under the same delegation, quoted verbatim: "re to afino pano s
+thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". D-211 edited some of these
+passages first. Each edit of this entry since:
+
+- **§5, the split's apply.** It was: "otherwise it would hold an R outside R's configuration, which no rule of §7
+  ever collects, since its descriptor was never a member's." It is: "otherwise it would hold an R outside R's
+  configuration, of which no leader of R knows, until its own collector asks about it (§7, step 5; D-166)."
+- **§5, the placeholder, and §7, step 1.** After "a learner at `next = last + 1` (core.rs:1930-1937)" now
+  follows, once each: "where the no-op of its change then stands (D-196)", and "where the no-op that the leader
+  appends for the change then stands (D-196)".
+- **§7, step 5, what is proof.** It was: "one at a higher generation than `s`'s own, or `s`'s own where it applied
+  its removal itself (D-166)." It is: "one at a higher generation than `s`'s own, or `s`'s own where that already
+  excludes it, because it applied its removal itself or was a learner whose change was given up after its install
+  (D-166)."
+- **§7, step 5, whom it asks.** It was: "`s`'s replica asks the leader meta names for X for X's descriptor". It is:
+  "`s`'s replica asks the voters that meta names for X for X's descriptor". And after "CockroachDB's replica GC
+  consults a newer descriptor the same way." now follows: "Meta names no leader, and only X's leader answers. It
+  refuses `s` while its configuration in force, on either side of a joint one, or its change in flight names `s`:
+  its own applied descriptor still leaves out a node that it is adding. A change asked of it first takes back
+  every such question that waits there (D-166). Otherwise the leader answers once a majority has acknowledged a
+  round that it sent at or after the question."
+- **§8, the events.** `RangeCollectionAnswered` has its `index`. New rows: `RangeCollectionRefused`, "a leader
+  refused such a question or took back one that waited at it, or a replica got one that does not carry its asker's
+  client (§7, step 5; D-166). A replica that does not lead refuses it as any read, and traces nothing";
+  `RangeDescriptorRead`, "a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it
+  refuses for no change"; `RangeCollectionHeld`, "a node holds the core of its own replica, which it is about to
+  delete on such an answer (§7, step 5; D-166)"; and `RangeCollectionReleased`, "the node let that hold go with
+  nothing deleted (D-166); a deletion's `RangeRemoved` ends it otherwise, or the node's crash".
+- **§8, check 8.** After "unless it says that the node has left R since." now follows: "A statement of P at or past
+  `s` counts as the apply only where it is the first that the trace says of that replica at or past `s`. A voter
+  of the split that holds R owes it from the moment it holds it, whatever the trace says of its replica of P
+  (D-107, D-141). One that gets R again after a `RangeRemoved` owes it again (D-218)."
+- **§8, check 14.** After "the fixed order above." now follows: "An answer's voters are not held against check 7's
+  map, its `seq` names the run of `n` that asked and not the question, and what `n` heard of a leader is not
+  traced, so a collector that skipped its silence passes here (D-166)."
+- **§8, the re-add window.** After the sentence that names D-042 now follows: "The success that it names ends no
+  catch-up round of the returned replica. Its match lies below the no-op of the change that took `n` back, and a
+  round ends only on an answer that is itself at or past that no-op (D-196)."
+- **§8, the timer check.** Among the replicas it leaves out now stands: "one whose node holds its core to delete
+  it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to its
+  `RangeCollectionReleased`, where its clock starts again (D-166)". And after them: "The membership scenario on the
+  node, whose servers delete the replicas of the ranges they left, is asked the check too (D-166)."
+- **§10, the row of `GcBeforeRemovalCommitted`.** It was: "a removed replica is collected only once a descriptor
+  that excludes it at a higher generation is applied". It is: "a removed replica is collected only once a
+  descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166)".
+- **§12, Stage D's builds.** It was: "or on its own where it applied its removal itself (D-166), asking the leader
+  meta names after ten maximum election timeouts without a message from a leader of its range;". It is: "or on its
+  own where that already excludes it (D-166), asking the voters that meta names after ten maximum election timeouts
+  without a message from a leader of its range; only that leader answers, and it refuses a node that its
+  configuration in force or its change in flight names (D-166);".
+- **§12, Stage D's folds.** It was: "the timer check's skips for a non-voter and a removed replica (§8)." It is:
+  "the timer check's skips for a non-voter, for a replica that its node holds to delete it (D-166) and for a
+  removed one (§8)."
+- **§12, the comparison of the folds.** After "check 14 against `GcBeforeRemovalCommitted`" now follows: "and its
+  clause on a leader's answer against `CollectionAnswersNamedAsker` (D-166)".
+- **§12, Stage D's variants.** `GcBeforeRemovalCommitted` "breaks §7's rule, D-033's, that a removed replica is
+  collected only on an applied descriptor that excludes it", and it was: "at a higher generation". It is: "one at
+  a higher generation than its own or its own (D-166)".
+- **§12, Stage D's entries.** It was: "and the note that the trigger asks the leader meta names, which coincides in
+  practice with "its range's leader"." It is: "and the note that the trigger asks every voter that meta names, of
+  whom only the range's leader answers (D-166)."
+- **Q27.** It was: "or on its own where it applied its removal itself (D-166)". It is: "or on its own where that
+  already excludes it (D-166)". Of the trigger it was: "the replica asks the leader meta names for the range
+  (unmeasured, open to change); "its range's leader" and "the leader meta names" coincide in practice, since a
+  replica silent that long finds its range's leader only through meta." It is: "the replica asks the voters that
+  meta names for the range (unmeasured, open to change). Meta names no leader, and of those voters only the
+  range's leader answers (D-166); a replica silent that long finds its range's leader only through meta."
+- **"Decided after the approvals", on Q27's trigger.** After "The implementing entry (Stage D) says so." now
+  follows: "As built, meta names a range's voters and no leader. The replica asks each of them, and only the leader
+  answers (D-166)."
+- **RAFT.md §2, the timer check.** After its sentence on an install's hold now follows: "A node also holds a
+  replica of its own that it is about to delete (SHARD.md §7, step 5), and the bound is not asked of that one from
+  its `RangeCollectionHeld` on. Where nothing was deleted, its `RangeCollectionReleased` ends the hold and its
+  clock starts there (D-166)."
+
+Read and left as they are: the rule by which meta takes a descriptor of a higher generation for a part of a span
+(§1); what §5 says of a node that is given R only after its stale P is collected, and §6 of a replica of R on a
+node with none of L, which nobody collects; item 7 of §11; and the counts of the variants, the folds and the
+checks, which D-211 had brought up to date.
+
 **Corrected on 2026-12-23 for D-211**, before this entry reached main. It said
 that any read of the leader's is an answer, that an equal generation never is,
 that the old leader waits for a higher one, that the name beside the engine says
