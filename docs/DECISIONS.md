@@ -33163,9 +33163,9 @@ seed and another run's trace. All three now check first. Whatever else a sweep r
 earlier report after that only counts or compares records, or looks for random draws among
 them, and cannot fail. No test holds a new sweep to this rule.
 
-Nested sweeps print in the order in which they end, and that depends on the workers. If a
-closure handles a simulator's panic and later panics itself, the trace is still the handled
-simulator's, unless another one has started since. No sweep does that today.
+If a closure handles a simulator's panic and later panics itself, the trace is still the
+handled simulator's, unless another one has started or finished since. No sweep does that
+today.
 
 A destructor that panics during unwinding still aborts the process. A panic at the record
 of a task's poll hangs the sweep (D-205). Nothing is named in either case. Two runs of one
@@ -33297,16 +33297,16 @@ input has a list of its own, and the one that waited gets its list back.
 
 *A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
 the claim rests on. If some were undecided it fails and names them: "this test rests on
-every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Twenty-one tests
-make such a claim: thirteen in `sim/tests/node.rs`, four in `shard.rs`, three in `raft.rs`
+every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Twenty-two tests
+make such a claim: fourteen in `sim/tests/node.rs`, four in `shard.rs`, three in `raft.rs`
 and one in `ranges.rs`. They say that a variant is caught on no seed, that one check and
 no other catches it, that a pair of bugs is caught on the seeds of one of its halves, or
-that the runs of pinned seeds pass, or do not fail in one certain way. Sixteen of them
+that the runs of pinned seeds pass, or do not fail in one certain way. Seventeen of them
 passed on an undecided run. The other five failed on one already, in words of their own.
 
-Three tests of a pinned seed look for the words of one check. For seed 248 that check
-comes after the history, so an undecided run never asked it. For seeds 5620 and 9535 it
-comes before the history, so an undecided run has passed it. These two call the helper all
+Four tests of a pinned seed look for the words of one check. For seed 248 that check
+comes after the history, so an undecided run never asked it. For seeds 12, 5620 and 9535 it
+comes before the history, so an undecided run has passed it. These three call the helper all
 the same, so that the claim does not depend on the order of the checks.
 
 *A positive control names every undecided run.* `verdict` gave the message of the first
@@ -33344,19 +33344,22 @@ outside this decision, so `sim/lin.rs` stays as it is.
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322484036)). 35 of them
   pass with an undecided run. None of the 35 claims an absence, and none is a pin of a
   seed.
-- *Each of the twenty-one claims, on an undecided run.* With a budget of 1 thirteen of
-  them fail in `assert_decided`. The other eight do not get that far. In three every run
+- *Each of the claims, on an undecided run.* With a budget of 1 thirteen of the twenty-two
+  fail in `assert_decided`. Eight do not get that far. In three every run
   at 20 seeds is caught before the search, and in two the floor fails first. So a plant
   read every violation of an even seed as undecided
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
   and name those seeds. In the pins of seeds 57, 5620 and 9535 the run that must pass is
   undecided first. So a plant left one search of a test undecided, each in its turn
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321909061)). The three
-  fail and name the seed. With `assert_decided` planted out as well all eight pass.
+  fail and name the seed. With `assert_decided` planted out as well all eight pass. The last
+  claim, that of seed 12, came with D-195. It passed with its first search undecided. With the
+  call it fails and names the seed
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51349647144)).
 - *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
   With `ANANKE_SEEDS` at 1,000 the sixteen tests that called `assert_decided` by then
   pass. With 10,000 three of them were run, and they pass. No run was undecided. This was
-  before the change to `verdict`, which none of the sixteen uses. The other five run
+  before the change to `verdict`, which none of the sixteen uses. The other six run
   pinned seeds, which `ANANKE_SEEDS` does not change.
 - *Sixteen mistakes planted in the driver, one at a time*
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321496891)). Each one makes
@@ -33422,8 +33425,8 @@ entry does not rest on it.
    The seed count is 1 to 1000, with no leading zero. With 0 a test can pass and have run
    nothing, as `a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice`
    would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
-   alone (CLAUDE.md). A count too large to parse would stand in the log while the tests ran
-   their default of 20.
+   alone (CLAUDE.md). A count too large to parse would stop every test (D-198), and the case
+   would fail for that and not for its plant.
 
    The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
    `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
@@ -33443,7 +33446,7 @@ entry does not rest on it.
 
    The list of failures is the one that ends the output of a test binary that failed. Two
    other lists look the same and do not count. With `--show-output` libtest lists the tests
-   that passed. And two tests of the simulator run their own binary again, and print what
+   that passed. And some tests of the simulator run their own binary again, and print what
    it said if it failed. A test that ends its process leaves no list, so `says` has to ask
    for what cargo prints of it, for example `signal: 6, SIGABRT`.
 
@@ -33492,7 +33495,7 @@ binary file, because the patch of such a file is compressed.
 
 **Not chosen.**
 - **A pushed branch for each plant, under the nightly's tiers.** Each would run every
-  sweep in 17 jobs to show one test, and leave a branch behind.
+  sweep in all of the tier's jobs to show one test, and leave a branch behind.
 - **All the plants of a change in one job.** One that hangs or aborts would end the rest.
 - **A cache of the build.** A cold release build of the simulator took 42 to 59 seconds on
   four runners, so a cache would save less than its upkeep costs, and a stale one could
@@ -33624,8 +33627,9 @@ with D-152's change of CI.
    record of its own, and holds the lock only to add the counts. `Coverage::merge` names every
    field, so a field that someone adds and forgets there does not compile. The test that compares
    one worker with four now goes through `merge` too. It holds the merged record against one that
-   reads the same runs one after another. One count the sweep asserts to be zero. Correct runs
-   cannot show that `merge` lost it, so the test also merges a record in which it is one.
+   reads the same runs one after another. Two counts the sweep asserts to be zero. Correct runs
+   cannot show that `merge` lost one of them, so the test also merges a record in which each is
+   one. D-195's seven counts are zero on the test's two seeds, so it gives each a value of its own.
 7. **Once a day the gate's tests also run without optimization.**
    `.github/workflows/nightly-dev.yml` runs them on main at 20 seeds, in the dev profile. Since
    D-205 no other job runs a sweep in that build. D-205 named this as the way back, and the review
@@ -33744,7 +33748,7 @@ they stand here.
   last shard, one under a test's old name, and one with no CI shard.
 
 **What is not lost.** Every test runs whole in one job, at the seeds it ran at, with the same
-assertions. The check finds all 252 simulation tests, none missing and none twice. The limits of 60,
+assertions. The check finds all 262 simulation tests, none missing and none twice. The limits of 60,
 150 and 210 minutes stay. D-154 left the 210 to the first runs of both tiers. On the heads of #347
 and #351, with the old table, the longest job took 61.5 and 58.6 minutes, and the longest premerge
 step 362 and 386 seconds. On the slowest machine that the nights had, the longest job should now

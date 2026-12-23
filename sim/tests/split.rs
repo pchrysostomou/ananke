@@ -1722,6 +1722,12 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
                 )),
             }
         });
+        if late_caught.is_err() {
+            write_trace(
+                &format!("split-late-copy-unheld-dropped-{seed}"),
+                &late.jsonl(),
+            );
+        }
         let client = split::run_unheld_client(
             seed,
             (RangeVariants::correct(), dropped()),
@@ -1744,12 +1750,6 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
             }
             Ok(())
         });
-        if late_caught.is_err() {
-            write_trace(
-                &format!("split-late-copy-unheld-dropped-{seed}"),
-                &late.jsonl(),
-            );
-        }
         late_caught.and(client_caught)
     });
     println!(
