@@ -9203,8 +9203,8 @@ impl Refusers {
     /// Whether a node with no replica of the range refused every send of the current
     /// number so far: what K3 asks at each such refusal, and nowhere else. If so, the write
     /// goes on as a new write would. A send answered otherwise, or not at all, makes this
-    /// false: a `NotLeader` came from a replica, which proposes a late copy of that send
-    /// once it leads, knowing no proposal of another server's.
+    /// false: a `NotLeader` came from a replica, or from a node creating one, which proposes
+    /// a late copy of that send once it leads, knowing no proposal of another server's.
     ///
     /// It does not say that no replica has had the write, or that nothing can be pending. A
     /// refusal is definite for the delivery refused and not for the send, which the network

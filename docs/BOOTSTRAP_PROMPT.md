@@ -104,9 +104,10 @@ _Update this section at the end of every session._
 **2026-12-23, Stage D, a node without the range answers a client (D-195, #276).** A node
 that holds no replica of a range now answers a client's request for it at receipt, and
 the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
-only at such a refusal. The network's late copy of a send can still have a write applied
-twice, on three schedules the entry records. They wait for client sessions (#21), and the
-directed test of the first goes red the day sessions close it.
+only at such a refusal. A late copy that the network brings can still have a write applied
+twice, on some schedules where the client before this change applied it once. The entry
+gives the schedules. They wait for client sessions (#21), and the directed test of one goes
+red the day sessions close it.
 
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
