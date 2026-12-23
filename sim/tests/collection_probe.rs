@@ -4,27 +4,15 @@
 use std::collections::BTreeMap;
 
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
-use ananke_sim::collection::{self, Abandoned, Mark, Shape, SplitBorn};
+use ananke_sim::collection::{self, Mark, Shape};
 use ananke_sim::{seeds, sweep};
 
-const SHAPES: [Shape; 12] = Shape::ALL;
-const _OLD: [Shape; 12] = [
-    Shape::Blocked,
-    Shape::Replayed,
-    Shape::Restarted,
-    Shape::Installed,
-    Shape::Abandoned(Abandoned::NewLeader),
-    Shape::Abandoned(Abandoned::JointSurvives),
-    Shape::Abandoned(Abandoned::OldLeaderAgain),
-    Shape::Voided,
-    Shape::SplitBorn(SplitBorn::LedOut),
-    Shape::SplitBorn(SplitBorn::CreatedLate),
-    Shape::Unheld,
-    Shape::HeldSuccess,
-];
+const SHAPES: [Shape; 16] = Shape::ALL;
 
 /// What `dumps` prints.
-const DUMPS: &str = "collection-replayed:0:Created:120:260 collection-new-leader:15:Retried:3600:400";
+const DUMPS: &str = "";
+/// The same, of who leads and of the changes alone.
+const OFFICES: &str = "collection-new-leader:15:Retried:4000:400";
 
 fn wanted(shape: Shape) -> bool {
     std::env::var("PROBE_SHAPES").map_or(true, |names| {
@@ -168,6 +156,36 @@ fn dump(report: &collection::Report, from: usize, span_ms: u128, limit: usize) {
         if let Some(line) = line {
             println!("  #{at} +{since}us n{node} {line}");
             printed += 1;
+        }
+    }
+}
+
+#[test]
+fn offices() {
+    use ananke_env::TraceEvent;
+    for one in OFFICES.split_whitespace() {
+        let parts: Vec<&str> = one.split(':').collect();
+        let shape = SHAPES.into_iter().find(|s| s.name() == parts[0]).unwrap();
+        let seed = parts[1].parse().unwrap();
+        let report = collection::run(seed, shape, RangeVariants::correct());
+        println!("== offices {} seed {seed}: leader {} asker {} marks {:?} unbuilt {:?} moves {:?}", shape.name(), report.leader, report.asker, report.marks, report.unbuilt, report.moves);
+        let from = report.marks.iter().find(|(m, _)| format!("{m:?}") == parts[2]).map(|(_, at)| *at).unwrap_or(0);
+        for (at, record) in report.records.iter().enumerate().skip(from) {
+            let node = record.node.map(|n| n.get()).unwrap_or(0);
+            let ms = record.at.as_nanos() as f64 / 1e6;
+            let text = format!("{:?}", record.event);
+            let of_x = text.contains(&format!("range: {},", report.range));
+            let kind = matches!(record.event, TraceEvent::RaftTerm { .. } | TraceEvent::RaftLeader { .. } | TraceEvent::RaftConfig { .. } | TraceEvent::RaftChangeAccepted { .. } | TraceEvent::RangeDescriptor { .. } | TraceEvent::RaftQuorumLost { .. } | TraceEvent::RaftTransfer { .. });
+            if of_x && kind {
+                println!("  #{at} {ms:.3} n{node} {text}");
+            }
+            if let TraceEvent::MessageSent { from, to, payload, .. } = &record.event
+                && ananke_shard::is_ranged(payload)
+                && let Ok(request) = ananke_shard::client::RangedRequest::decode(payload.clone())
+                && matches!(request.request.command, ananke_raft::apply::Command::Transfer { .. })
+            {
+                println!("  #{at} {ms:.3} n{node} {from}->{to} {request:?}");
+            }
         }
     }
 }

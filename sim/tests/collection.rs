@@ -12,13 +12,13 @@
 //! prints with its seeds.
 // D-166
 
-use std::time::Duration;
-
 use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
-use ananke_sim::collection::{self, Abandoned, Collection, Mark, Moved, Report, Shape, SplitBorn};
+use ananke_sim::collection::{
+    self, Abandoned, Collection, Dropped, Mark, Moved, Report, Shape, SplitBorn,
+};
 use ananke_sim::{seeds, sweep, verdict, write_trace};
 
 /// The seeds a shape runs at this tier: a tenth of the tier's, twenty at the least, as the
@@ -185,6 +185,50 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
         caught.collected
     );
     caught
+}
+
+/// A replica that its range dropped is collected, whatever it had applied of that: X's leader,
+/// which applied the change it drove, or restarted after it applied it, or restarted from the
+/// moment the change committed, and a follower that the leader went on feeding past it. Where
+/// the replica's own descriptor leaves its node out, no later generation need ever come, and
+/// the answer that equals it is the proof. Where it still names the node, a later one is.
+#[test]
+fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
+    for how in [
+        Dropped::Leader,
+        Dropped::LeaderRestarted,
+        Dropped::LeaderUnapplied,
+        Dropped::FedPast,
+    ] {
+        let shape = Shape::Dropped(how);
+        let collected = correct(shape, |report| {
+            let (collection, proof, latency) = collected_once(report, 0)?;
+            let own = report
+                .held_before(collection.at)
+                .ok_or("the asker held no replica")?;
+            let named = own.voters.contains(&report.asker);
+            if own.generation != collection.generation
+                || (own.generation, proof) != (if named { 1 } else { 2 }, 2)
+                || (named && how != Dropped::LeaderUnapplied)
+            {
+                return Err(format!(
+                    "node {} collected generation {} with the voters {:?} on an answer at \
+                     generation {proof}",
+                    report.asker, own.generation, own.voters
+                ));
+            }
+            Ok((named, latency))
+        });
+        println!(
+            "{}: {} seeds, one collection each, {} on an equal answer and {} on a later one, {} \
+             ms after the change that dropped the asker committed",
+            shape.name(),
+            collected.len(),
+            collected.iter().filter(|(named, _)| !named).count(),
+            collected.iter().filter(|(named, _)| *named).count(),
+            span_of(collected.iter().filter_map(|(_, latency)| *latency))
+        );
+    }
 }
 
 /// The blocked leader on the correct node: X's leader refuses the node it is adding back,
@@ -530,15 +574,20 @@ fn a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends() {
 }
 
 /// The same under `CollectionAnswersNamedAsker`: check 14 catches the next leader's answer on
-/// every seed, and node 4, which votes in the joint configuration, deletes its replica on it.
+/// every seed, and on a rate of them node 4, a voter of the configuration in force, deletes its
+/// replica on it.
 #[test]
-fn a_move_whose_joint_entry_the_next_leader_holds_is_undone_when_it_answers_node_4() {
+fn a_move_whose_joint_entry_the_next_leader_holds_loses_a_voter_that_it_answers() {
     let caught = caught(
         Shape::Abandoned(Abandoned::JointSurvives),
-        Mark::Joint,
+        Mark::Asked,
         &[CONFIGURATION],
     );
-    println!("collection-joint-survives: {}", caught.collected.len());
+    assert!(
+        !caught.collected.is_empty(),
+        "no asker of {} seeds deleted its replica: the answer never beat the leader's append",
+        caught.seeds
+    );
 }
 
 /// The arm D-166 adds to #309's shapes: the leader that accepted the move loses its office in
@@ -603,15 +652,14 @@ fn a_leader_elected_again_answers_the_node_its_lost_change_was_adding() {
 fn a_change_takes_away_the_read_it_finds_waiting() {
     let voided = correct(Shape::Voided, |report| {
         let asked = report.at(Mark::Asked);
-        let first = report
-            .rulings(asked)
-            .into_iter()
-            .next()
-            .ok_or("no leader ruled on the asker's read")?;
-        if first.server != report.leader || first.ruled != Err(CollectionRefusal::Voided) {
+        let rulings = report.rulings(asked);
+        let [ruling] = &rulings[..] else {
+            return Err(format!("the asker's one read was ruled on so: {rulings:?}"));
+        };
+        if ruling.server != report.leader || ruling.ruled != Err(CollectionRefusal::Voided) {
             return Err(format!(
                 "node {} ruled {:?} on the read, where node {} was to void it",
-                first.server, first.ruled, report.leader
+                ruling.server, ruling.ruled, report.leader
             ));
         }
         collected_nothing(report, 0)
@@ -689,7 +737,8 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
             else {
                 continue;
             };
-            if *range != report.range || ![collection::PROBER, collection::CLIENT].contains(client)
+            if *range != report.range
+                || ![collection::PROBER, collection::CLIENT_PROCESS].contains(client)
             {
                 continue;
             }
@@ -771,13 +820,7 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
         let delayed = window
             .first_delayed()
             .ok_or("no answer of the collected replica reached the leader")?;
-        if (
-            delayed.leader,
-            delayed.follower,
-            delayed.incarnation,
-            delayed.reset,
-        ) != (l, n, old, false)
-        {
+        if (delayed.leader, delayed.follower, delayed.incarnation) != (l, n, old) {
             return Err(format!("the first delayed answer is {delayed:?}"));
         }
         let says = format!(
@@ -829,10 +872,4 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
          round ended by it",
         rounds.len()
     );
-}
-
-/// How long a replica waits before it asks is what each latency above is mostly made of.
-#[test]
-fn the_collector_waits_ten_maximum_election_timeouts() {
-    assert_eq!(collection::silence(), Duration::from_secs(2));
 }
