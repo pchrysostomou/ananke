@@ -968,13 +968,15 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
     };
     bench.pump();
     bench.report.unbuilt = driven.err();
+    // The header says whose each address is, so it is taken once the last one is bound.
+    bench.report.run = bench.sim.run_header();
     bench.report
 }
 
 /// The fixture: the cluster, the operator and what the driver waits for.
 impl Bench {
     fn new(seed: u64, shape: Shape, range_variants: RangeVariants) -> Self {
-        let mut sim = Sim::new(config(seed));
+        let mut sim = Sim::with_panic_decoder(config(seed), &message::studio);
         let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
         let operator = sim.add_node();
         let run = sim.run_header();

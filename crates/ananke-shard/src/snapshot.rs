@@ -441,6 +441,11 @@ pub struct Streams {
     /// Chunks refused because the node does not host the range they name. Nothing was
     /// written and no slot was taken for any of them.
     pub unhosted: usize,
+    /// Frames the task dropped because the node holds no route to the peer at their other
+    /// end (D-159): a chunk it could not have answered, for which nothing was written and
+    /// no slot was taken (SHARD.md §5; D-180), or a chunk of a stream of its own.
+    // D-180
+    pub unrouted: usize,
     /// Assemblies displaced by a chunk of the same range from a sender at a higher
     /// term: the slot of a leader that range's own Raft has superseded.
     pub displaced: usize,
@@ -623,6 +628,12 @@ impl Snapshots {
         self.sending.retain(|&(r, _), _| r != range);
         self.receiving.retain(|&(r, _), _| r != range);
         self.waiting.retain(|&(r, _)| r != range);
+    }
+
+    /// Counts a frame the task dropped for want of a route ([`Streams::unrouted`]).
+    // D-180
+    pub fn count_unrouted(&mut self) {
+        self.meters.unrouted += 1;
     }
 
     /// What the task is carrying.

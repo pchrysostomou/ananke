@@ -263,11 +263,12 @@ impl Cached {
 ///
 /// Descriptors are learned from meta lookups and from `RangeMismatch` (§3). A
 /// `RangeMismatch` from a node with no replica of the range, which carries no
-/// descriptor of it and often nothing, keeps the entry: the client tries another of
-/// the range's servers, and when every one has refused it marks the range for a lookup
-/// at its next route ([`Cache::mark_stale`]; D-195, K4 and K5). The cache is advisory:
-/// with the server's three checks a stale cache costs a round trip and never a wrong
-/// answer, which is the rule `TrustStaleDescriptor` breaks on the server (§10, Q38).
+/// descriptor of it and often nothing, keeps the entry: the client tries the cached
+/// voters, then every other server, and when every one has refused it marks the range
+/// for a lookup at its next route ([`Cache::mark_stale`]; D-195, K4 and K5). The cache
+/// is advisory: with the server's three checks a stale cache costs a round trip and never
+/// a wrong answer, which is the rule `TrustStaleDescriptor` breaks on the server (§10,
+/// Q38).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cache {
     /// The entries, keyed by end key: no two overlap.
