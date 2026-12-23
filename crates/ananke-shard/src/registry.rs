@@ -16,14 +16,50 @@ use bytes::Bytes;
 use crate::server::MetaJob;
 use crate::{meta, system};
 
+/// The address a frame to `to` goes to: the one configuration names, and otherwise the
+/// one range 0 registered, once this node has looked it up (SHARD.md §2, Q8; D-159).
+/// `None` is a node with no route to `to`, and that miss asks for the lookup.
+///
+/// The four senders that need a route ask here, so none can disagree with another about
+/// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
+/// back to its sender only where there is none (§5; D-180), the `snapshot` task, which
+/// also takes no receive slot for a stream it has no route to answer, and the `meta`
+/// task, which asks a range's voters whether the range dropped a replica of this node
+/// (§7; D-166).
+// D-180
+// D-166: the `meta` task's reads.
+pub(crate) fn route(
+    configured: &BTreeMap<ServerId, SocketAddr>,
+    lookup: Option<&PeerLookup>,
+    to: ServerId,
+    now: Instant,
+) -> Option<SocketAddr> {
+    configured
+        .get(&to)
+        .copied()
+        .or_else(|| lookup?.address(to, now))
+}
+
 /// Raft frames and snapshot chunks share discoveries. A missing address
 /// drops that send, as a lost packet would. The next replication attempt
 /// uses the address learned from the root leader.
+///
+/// This half reads the cache and asks for what it misses. What writes it is
+/// [`RootAnswers`].
 #[derive(Clone)]
 pub(crate) struct PeerLookup {
     cache: Arc<Mutex<Addresses>>,
     jobs: Queue<MetaJob>,
     retry: Duration,
+}
+
+/// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
+/// answers to its lookups. There is one, and it is not `Clone`, so nothing else on the
+/// node can teach it an address. The sender of an append teaches it none, although a
+/// placeholder's rejection may go back to that sender's address (SHARD.md §5; D-180).
+// D-180
+pub(crate) struct RootAnswers {
+    cache: Arc<Mutex<Addresses>>,
 }
 
 #[derive(Default)]
@@ -33,12 +69,12 @@ struct Addresses {
 }
 
 impl PeerLookup {
-    pub(crate) fn new(jobs: Queue<MetaJob>, retry: Duration) -> Self {
-        Self {
-            cache: Arc::default(),
-            jobs,
-            retry,
-        }
+    pub(crate) fn new(jobs: Queue<MetaJob>, retry: Duration) -> (Self, RootAnswers) {
+        let cache: Arc<Mutex<Addresses>> = Arc::default();
+        let answers = RootAnswers {
+            cache: cache.clone(),
+        };
+        (Self { cache, jobs, retry }, answers)
     }
 
     pub(crate) fn address(&self, node: ServerId, now: Instant) -> Option<SocketAddr> {
@@ -61,7 +97,9 @@ impl PeerLookup {
         self.jobs.push(MetaJob::LookupNode(node));
         None
     }
+}
 
+impl RootAnswers {
     pub(crate) fn learn(&self, node: ServerId, address: SocketAddr) {
         let mut cache = crate::server::lock(&self.cache);
         // An answer may arrive after the next lookup interval. The root
@@ -188,4 +226,63 @@ pub(crate) async fn apply<E: Environment>(
     };
     store.apply(index, batch).await?;
     Ok((effect, reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::Clock;
+    use ananke_env::sim::{Sim, SimConfig};
+
+    use super::*;
+
+    const LEADER: ServerId = ServerId(4);
+    const RETRY: Duration = Duration::from_millis(50);
+
+    fn address(host: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, host], 7000))
+    }
+
+    /// The configured address first, then the one range 0 registered. A node with neither
+    /// has no route, and that miss asks range 0, once an interval however many senders ask
+    /// (SHARD.md §2, Q8; D-159).
+    // D-180: one rule for every send that needs a route.
+    #[test]
+    fn a_route_is_the_configured_address_then_the_registered_one() {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let now = || env.clock().now();
+        let jobs = Queue::new();
+        let asked =
+            || jobs.count(|job| matches!(job, MetaJob::LookupNode(node) if *node == LEADER));
+        let (lookup, answers) = PeerLookup::new(jobs.clone(), RETRY);
+        let nothing = BTreeMap::new();
+        let configured = BTreeMap::from([(LEADER, address(4))]);
+
+        assert_eq!(
+            route(&configured, Some(&lookup), LEADER, now()),
+            Some(address(4))
+        );
+        assert_eq!(asked(), 0, "a configured address asks range 0 nothing");
+
+        assert_eq!(route(&nothing, Some(&lookup), LEADER, now()), None);
+        assert_eq!(route(&nothing, Some(&lookup), LEADER, now()), None);
+        assert_eq!(asked(), 1, "one lookup an interval");
+        sim.run_for(RETRY);
+        assert_eq!(route(&nothing, Some(&lookup), LEADER, now()), None);
+        assert_eq!(asked(), 2, "and another once it has passed");
+
+        answers.learn(LEADER, address(9));
+        assert_eq!(
+            route(&nothing, Some(&lookup), LEADER, now()),
+            Some(address(9))
+        );
+        assert_eq!(
+            route(&configured, Some(&lookup), LEADER, now()),
+            Some(address(4)),
+            "configuration comes first"
+        );
+        assert_eq!(asked(), 2, "a node with a route asks nothing");
+        assert_eq!(route(&nothing, None, LEADER, now()), None);
+    }
 }
