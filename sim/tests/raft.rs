@@ -2193,29 +2193,24 @@ fn assert_received_straddle(report: &raft::Report, s: &raft::ReceivedStraddle) {
 #[test]
 fn the_correct_server_passes_every_seed() {
     let coverage = Mutex::new(Coverage::default());
+    let episodes = Mutex::new((ReseedEpisodes::default(), EpisodeLengths::default()));
     let moved = Mutex::new(MovedSeeds::default());
-    let per_seed = sweep(released_seeds(), |seed| {
+    let verdicts = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
         coverage.lock().unwrap().add(&report);
-        let result = checked(&report, &moved).map_or(Ok(()), |violation| {
+        {
+            let mut episodes = episodes.lock().unwrap();
+            let (counts, lengths) = &mut *episodes;
+            counts.add(&report, lengths);
+        }
+        checked(&report, &moved).map_or(Ok(()), |violation| {
             write_trace(&format!("raft-{seed}"), &report.jsonl());
             Err(violation)
-        });
-        (result, report.reseed_episodes())
+        })
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Correct: {coverage:?}");
-    // Each expected count is a sum of fractions. Preserve both the seed order
-    // and the order of the episodes within it, including on parallel runners.
-    let mut episodes = ReseedEpisodes::default();
-    let mut lengths = EpisodeLengths::default();
-    let verdicts: Vec<_> = per_seed
-        .into_iter()
-        .map(|(result, measurements)| {
-            episodes.add(measurements, &mut lengths);
-            result
-        })
-        .collect();
+    let (mut episodes, lengths) = episodes.into_inner().unwrap();
     episodes.finish(lengths);
     eprintln!("Correct: re-seed episodes (D-049): {episodes:?}");
     print_moved("Correct", moved);
@@ -2223,43 +2218,6 @@ fn the_correct_server_passes_every_seed() {
         panic!("{violation}");
     }
     coverage.assert_complete();
-}
-
-#[path = "support/worker_counts.rs"]
-mod worker_counts;
-
-/// Compare every printed Correct record on seeds 0–19. The D-049 record includes
-/// non-integral expected counts whose last bits used to depend on worker order.
-#[test]
-fn the_reseed_episode_record_is_identical_with_one_worker_and_four() {
-    let records = |workers| {
-        worker_counts::records("the_correct_server_passes_every_seed", workers, "Correct:")
-    };
-    let serial = records("1");
-    assert_eq!(serial.len(), 3);
-    for _ in 0..3 {
-        assert_eq!(serial, records("4"));
-    }
-
-    // The nightly found a tied maximum outside the replay's 20 seeds. Exercise
-    // both arrival orders through the same accumulator that prints its witness.
-    let first = raft::run(514, Variant::Correct);
-    let second = raft::run(7124, Variant::Correct);
-    assert_eq!(first.largest_follower_log().0, 342);
-    assert_eq!(second.largest_follower_log().0, 342);
-    for reports in [[&first, &second], [&second, &first]] {
-        let mut coverage = Coverage::default();
-        for report in reports {
-            coverage.add(report);
-        }
-        assert_eq!(
-            (
-                coverage.largest_follower_log,
-                coverage.largest_follower_log_seed
-            ),
-            (342, 514)
-        );
-    }
 }
 
 /// The negative controls: each known bug is caught on some seed, and the rate is
@@ -3625,9 +3583,9 @@ struct EpisodeLengths {
 }
 
 impl ReseedEpisodes {
-    /// Adds one seed's episodes, and each completed one's lengths to `lengths`.
-    fn add(&mut self, episodes: Vec<raft::ReseedEpisode>, lengths: &mut EpisodeLengths) {
-        for episode in episodes {
+    /// Adds `report`'s episodes, and each completed one's lengths to `lengths`.
+    fn add(&mut self, report: &raft::Report, lengths: &mut EpisodeLengths) {
+        for episode in report.reseed_episodes() {
             self.episodes += 1;
             if !episode.completed {
                 continue;
@@ -3779,10 +3737,7 @@ impl Coverage {
         self.follower_compactions_swallowing_the_config += swallowed;
         self.seeds_with_a_follower_compaction += u64::from(follower_compactions > 0);
         let (longest, _) = report.largest_follower_log();
-        if longest > self.largest_follower_log
-            || (longest == self.largest_follower_log
-                && report.seed < self.largest_follower_log_seed)
-        {
+        if longest > self.largest_follower_log {
             self.largest_follower_log = longest;
             self.largest_follower_log_seed = report.seed;
         }

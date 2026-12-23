@@ -61,6 +61,9 @@ pub type Boxed<'h, T> = Pin<Box<dyn Future<Output = T> + Send + 'h>>;
 /// futures it hands back are held side by side while the round's persists share one
 /// group commit.
 pub trait Host {
+    /// The existing Raft ticker also advances replica collection.
+    fn ticked(&self, _cores: &Cores) {}
+
     /// What the node's own tasks and its clients hand the `raft` task besides the
     /// peer messages on its inbox: a client's request (a range is on every client
     /// message, SHARD.md §4), an index the `apply` task made durable. A host with no
@@ -213,6 +216,10 @@ pub trait Host {
 /// bookkeeping inside the Raft core, which knows nothing about a node's engine.
 // PROPOSED(D-083): a live install holds one range and replaces its replica.
 pub enum CoreWork {
+    /// A storage switch left the shared engine quiesced. Recovery must reopen it.
+    Failed(io::Error),
+    /// A proved collection completed its durable switch. Retire this incarnation.
+    Remove,
     /// An ordinary local input: step it into the core ([`Host::local_input`]).
     Step,
     /// Hold the range: its messages and its node-local inputs queue where a persisting
@@ -248,6 +255,8 @@ pub trait Applier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyWork {
+    /// After earlier entries and takes finish, hand collection to the snapshot task.
+    Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
@@ -443,7 +452,10 @@ impl<E: Environment, H: Host> Node<E, H> {
             };
             let round = match event {
                 // A round is a tick's steps, ...
-                Event::Tick => self.cores.tick(&self.env),
+                Event::Tick => {
+                    self.host.ticked(&self.cores);
+                    self.cores.tick(&self.env)
+                }
                 // ... or the messages drained since the last round: the one that woke
                 // the task and everything queued behind it now.
                 Event::Messages(first) => {
@@ -587,6 +599,15 @@ impl<E: Environment, H: Host> Node<E, H> {
             None => CoreWork::Step,
         };
         match work {
+            CoreWork::Failed(error) => {
+                self.host.failed(error.to_string());
+                return Err(error);
+            }
+            CoreWork::Remove => {
+                self.cores.remove(range);
+                self.deferred.remove(&range);
+                return Ok(());
+            }
             CoreWork::Restore(core) => return self.restore(range, Some(*core), persists).await,
             CoreWork::Release => return self.restore(range, None, persists).await,
             CoreWork::Hold => {
@@ -1314,6 +1335,7 @@ mod tests {
     /// What one [`Note::Applied`] carries.
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Job {
+        Collect,
         /// The indices of the entries, in the order the job carries them.
         Entries(Vec<Index>),
         /// A checkpoint, between two applies.
@@ -1326,6 +1348,7 @@ mod tests {
     impl Job {
         fn of(work: &ApplyWork) -> Self {
             match work {
+                ApplyWork::Collect(_) => Job::Collect,
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
