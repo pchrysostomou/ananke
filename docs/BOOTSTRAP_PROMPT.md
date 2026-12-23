@@ -101,6 +101,14 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
+Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
+premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
+(`nightly.yml`, `tier=both`, D-154). Every sweep builds in the `sweep` profile, release with
+debug assertions and overflow checks on (D-197, D-205). CI's test groups run at once, and one
+CI run is 6 to 10 minutes of work instead of 33 to 45 (D-205). The linearizability checker
+verifies each order that its search finds (D-199).
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.

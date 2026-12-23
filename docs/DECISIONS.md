@@ -32050,7 +32050,8 @@ lets no agent change CI except as an entry names.
    the premerge and the nightly run them in `sweep`. They also fail under
    `cargo test --release`, which has neither check. No script runs that.
 
-README.md, CONTRIBUTING.md, `sim/lib.rs` and the scripts' headers say which build each tier uses.
+README.md, CLAUDE.md, CONTRIBUTING.md, `sim/lib.rs` and the scripts' headers say which build each
+tier uses.
 
 **What this amends.**
 
