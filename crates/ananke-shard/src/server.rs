@@ -6695,6 +6695,140 @@ mod tests {
         );
     }
 
+    /// A node that holds a placeholder of a range answers the range's leader (SHARD.md §5,
+    /// Q22), and the placeholder changes nothing of what the node tells anybody else. A client
+    /// and an operator ask the node for the range before the append that makes the placeholder,
+    /// and again after it. The client is refused both times, as on any node with no replica
+    /// (§3; D-195). It is not left in silence, and it is not told `NotLeader`, which would mean
+    /// that the range is being created here. The operator's probe gets one answer each time,
+    /// that there is no replica (D-163), and no client's refusal beside it. The append after
+    /// all this is rejected as the first one was.
+    // D-180: beside D-195, on one node.
+    #[test]
+    fn a_placeholder_changes_no_answer_to_a_client_or_to_a_probe() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const UNHELD: RangeId = RangeId(9);
+        const STEP: Duration = Duration::from_millis(10);
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node_id = sim.add_node();
+        let env = sim.env(node_id);
+        let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, answers) = (env.clone(), answers.clone());
+            async move {
+                let host = install_host(&env, 0, NodeVariants::correct()).await;
+                let queued = host.answers.clone();
+                let task = TaskConfig {
+                    id: host.id,
+                    tick: Duration::from_secs(2),
+                    variants: host.node,
+                };
+                let cores = Cores::new(host.node);
+                let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                let (inbox, local) = (Inbox::new(1024), Queue::new());
+                env.clone().spawn("asks", {
+                    let (env, inbox, local) = (env.clone(), inbox.clone(), local.clone());
+                    async move {
+                        for first in [1, 3] {
+                            let read = Command::Get {
+                                key: Bytes::from_static(b"z"),
+                            };
+                            for (seq, command) in
+                                [(first, read), (first + 1, Command::ProbeReplica)]
+                            {
+                                local.push(Local::Request {
+                                    range: UNHELD,
+                                    from: client_addr(),
+                                    request: Request {
+                                        client: 1,
+                                        seq,
+                                        command,
+                                    },
+                                });
+                            }
+                            env.clock().sleep(STEP).await;
+                            let append = Received {
+                                range: UNHELD,
+                                from: ServerId(4),
+                                sender: SocketAddr::from(([10, 0, 0, 1], 7404)),
+                                message: Message::AppendEntries {
+                                    term: 3,
+                                    prev_index: first,
+                                    prev_term: 2,
+                                    entries: Vec::new(),
+                                    commit: first,
+                                    sent: 0,
+                                },
+                                bytes: 64,
+                                received: env.decision(),
+                            };
+                            assert!(inbox.admit(append).is_admitted());
+                            env.clock().sleep(STEP).await;
+                        }
+                        local.close();
+                    }
+                });
+                node.raft(&inbox, &local)
+                    .await
+                    .expect("the raft task finished");
+                while let Some((to, bytes)) = queued.remove_first(|_| true) {
+                    assert_eq!(to, client_addr(), "the answer goes to the asker");
+                    let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+                    lock(&answers).push(answer);
+                }
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+
+        let refused = |seq| RangedResponse {
+            range: UNHELD,
+            response: Response {
+                client: 1,
+                seq,
+                reply: Reply::RangeMismatch {
+                    descriptors: Vec::new(),
+                },
+            },
+        };
+        let no_replica = |seq| RangedResponse {
+            range: UNHELD,
+            response: Response {
+                client: 1,
+                seq,
+                reply: Reply::Outcome(Outcome::Value(None)),
+            },
+        };
+        assert_eq!(
+            *lock(&answers),
+            [refused(1), no_replica(2), refused(3), no_replica(4)],
+            "a read and a probe before the placeholder, and a read and a probe after it"
+        );
+        let did: Vec<&str> = sim
+            .trace()
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeUnheldAnswered {
+                    creating: false, ..
+                } => Some("the client refused"),
+                TraceEvent::RangeReplicaCreated { .. } => Some("the placeholder made"),
+                TraceEvent::PlaceholderRefusalReturned { .. } => Some("the append rejected"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            did,
+            [
+                "the client refused",
+                "the placeholder made",
+                "the append rejected",
+                "the client refused",
+                "the append rejected",
+            ]
+        );
+    }
+
     fn client_addr() -> SocketAddr {
         "10.0.0.9:7000".parse().expect("an address")
     }

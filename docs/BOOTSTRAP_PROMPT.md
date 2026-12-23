@@ -139,8 +139,9 @@ the sharded sweep.
 moment node 3 is out, and on every seed the range still takes a write through
 node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
 write unanswered on every seed. The sharded sweep folds check 15 too, but it
-draws no move yet, so shape (a) is where the check is exercised. D-168, D-169
-and D-170 land before #312 is rebuilt.
+draws no move yet. The directed runs that place replicas ask it as well, D-180's
+and the install scenario's among them. D-168, D-169 and D-170 land before #312
+is rebuilt.
 
 **2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
 a range and no address for its leader sends its rejection back to the sender of the
@@ -165,9 +166,9 @@ share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
 that holds no replica of a range now answers a client's request for it at receipt, and
 the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
 only at such a refusal. A late copy that the network brings can still have a write applied
-twice, on some schedules where the client before this change applied it once. The entry
-gives the schedules. They wait for client sessions (#21), and the directed test of one goes
-red the day sessions close it.
+twice, on some schedules where the client before this change applied it at most once. The
+entry gives the schedules. They wait for client sessions (#21), and the directed test of one
+goes red the day sessions close it.
 
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The

@@ -3374,8 +3374,8 @@ fn range_folds_under(
     range_folds_with(system, seeds, invariants::folded, run)
 }
 
-/// [`range_folds_under`] with check 15 asked too, for a scenario whose driver places or
-/// moves replicas: the sharded sweep.
+/// [`range_folds_under`] with check 15 asked too, as the sharded sweep asks it for the moves
+/// it will draw. It draws none yet, so the check has nothing there that it could catch.
 // D-168
 fn range_folds_for_moves(
     system: &str,
