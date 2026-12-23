@@ -1233,9 +1233,14 @@ impl Walk {
                 self.tick(*other);
             }
         }
-        for _ in 0..20 {
-            if self.core(id).is_some_and(|core| core.role() == Role::Follower) {
-                self.tick(id);
+        for _ in 0..40 {
+            let before = self.wire.len();
+            self.tick(id);
+            let stands = |(from, _, wire): &(ServerId, ServerId, Wire)| {
+                *from == id && matches!(wire, Wire::Core(Message::PreVote { .. }))
+            };
+            if self.wire[before..].iter().any(stands) {
+                break;
             }
         }
         self.run(|from, to, _| among.contains(&from) && among.contains(&to));
