@@ -363,6 +363,14 @@ struct Coverage {
     /// takes the pinned seed off the hold (D-099, after seed 368).
     live_install_holds: usize,
     live_install_holds_first: Option<u64>,
+    /// Replicas the timer check asked no election of, since they may hold none: non-voters
+    /// of their own configuration in force, and replicas their node removed (D-174). This
+    /// scenario moves no range, so it has none of either.
+    timer_skipped_non_voters: usize,
+    timer_skipped_removed: usize,
+    /// Ranges the majority rule excused with a majority of voters able on each side (D-186,
+    /// #349). This scenario moves no range, so it has none.
+    dead_ends: usize,
     /// The split arm (SHARD.md §5; D-100): splits the admins asked, answered
     /// done, refused by reason and unanswered; and, read off the trace, splits that
     /// took effect, right halves' replicas created, terms a right half led in and
@@ -520,6 +528,9 @@ impl std::fmt::Debug for Coverage {
             .field("ids_granted_fewest", &self.ids_granted_fewest)
             .field("live_install_holds", &self.live_install_holds)
             .field("live_install_holds_first", &self.live_install_holds_first)
+            .field("timer_skipped_non_voters", &self.timer_skipped_non_voters)
+            .field("timer_skipped_removed", &self.timer_skipped_removed)
+            .field("dead_ends", &self.dead_ends)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
             .field("live_half_install_seeds", &self.live_half_install_seeds)
@@ -801,6 +812,10 @@ impl Coverage {
                     .map_or(report.seed, |first| first.min(report.seed)),
             );
         }
+        let skips = report.timer_skips();
+        self.timer_skipped_non_voters += skips.non_voters.len();
+        self.timer_skipped_removed += skips.removed.len();
+        self.dead_ends += report.dead_ends().len();
         self.multi_range_frames += report.frames_of_several_ranges();
         let (hit, fired) = report.arms_hit_their_ranges();
         self.arms_hit += hit;
@@ -1369,8 +1384,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         "node: installed voters (PROPOSED D-141), measured and not asserted: {} on {}/{seeds} \
          seeds, {} given their right half by its creation, median {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{seeds} \
-         seeds, first: {}",
+         run's end, counting each whose right half moved off before it held it, the longest \
+         {:?}; late against the candidate bound of {:?} on {}/{seeds} seeds, first: {}",
         waits.len()
             + coverage.installed_restated.len()
             + coverage.installed_refused
