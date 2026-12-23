@@ -187,6 +187,57 @@ impl Said {
     }
 }
 
+/// Whether a wait of node 1 for `right`, since `since`, ended at `ended`, ran on while the
+/// trace shows node 1 to have that right half: it had it when the split was known and the
+/// install had switched, or was given it after that and the wait did not end there. A split
+/// first known after node 1 was given its right half is left out: main documents that wait.
+fn runs_on(
+    records: &[TraceRecord],
+    parent: u64,
+    index: u64,
+    right: u64,
+    since: Instant,
+    ended: Option<Instant>,
+) -> bool {
+    let one = Some(NodeId::new(1));
+    let known = records.iter().find_map(|record| match &record.event {
+        TraceEvent::RangeDescriptor { range, index: at, .. }
+            if (*range, *at) == (parent, index) && record.node != one =>
+        {
+            Some(record.at)
+        }
+        TraceEvent::RangeCreated { range, cause: RangeCause::Split, .. } if *range == right => {
+            Some(record.at)
+        }
+        _ => None,
+    });
+    let Some(known) = known else { return false };
+    let from = known.max(since);
+    let mut has = false;
+    for record in records.iter().filter(|record| record.node == one) {
+        if record.at > from && ended.is_some_and(|ended| record.at >= ended) {
+            return has;
+        }
+        if record.at > from && has {
+            return true;
+        }
+        match &record.event {
+            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. }
+                if *range == right =>
+            {
+                if !has && record.at < known {
+                    return false;
+                }
+                has = true;
+            }
+            TraceEvent::RangeRemoved { range, .. } if *range == right => has = false,
+            TraceEvent::RaftRefused { .. } => has = false,
+            _ => {}
+        }
+    }
+    has
+}
+
 #[derive(Clone, Copy, Default)]
 struct Shape {
     broken: bool,
@@ -682,6 +733,9 @@ struct Tally {
     regressed: usize,
     /// Worlds with no removal where waits or excuses differ from main's.
     waits_differ: usize,
+    /// Correct worlds in which a fold's wait ran on though node 1 had the right half.
+    ran_on: [usize; 3],
+    waits_fixed_differ: usize,
     excused_differ: usize,
     cut_installs_differ: usize,
     others_differ: usize,
@@ -821,7 +875,23 @@ fn judge(seed: u64, shape: Shape, tally: &mut Tally) {
         tally.others_differ += 1;
         example(tally, "another clause differs", seed, &world.records, &format!("{others:?}"));
     }
+    if !shape.broken {
+        let of = [
+            new.installed_voters().iter().map(|w| (w.parent, w.index, w.right, w.since, w.ended.map(|e| e.0))).collect::<Vec<_>>(),
+            fixed.installed_voters().iter().map(|w| (w.parent, w.index, w.right, w.since, w.ended.map(|e| e.0))).collect(),
+            main.installed_voters().iter().map(|w| (w.parent, w.index, w.right, w.since, w.ended.map(|e| e.0))).collect(),
+        ];
+        for (i, name) in ["new", "fixed", "main"].into_iter().enumerate() {
+            let on = of[i].iter().find(|w| runs_on(&world.records, w.0, w.1, w.2, w.3, w.4));
+            if let Some(wait) = on {
+                tally.ran_on[i] += 1;
+                example(tally, &format!("{name}: a wait runs on, removals {}", world.removals > 0), seed, &world.records, &format!("{wait:?} of {:?}", of[i]));
+            }
+        }
+    }
     if world.removals == 0 && !shape.broken {
+        let after = (format!("{:?}", fixed.installed_voters()), format!("{:?}", main.installed_voters()));
+        tally.waits_fixed_differ += usize::from(after.0 != after.1);
         let waits = (format!("{:?}", new.installed_voters()), format!("{:?}", main.installed_voters()));
         if waits.0 != waits.1 {
             tally.waits_differ += 1;
@@ -870,9 +940,11 @@ fn swept(name: &str, shape: Shape, worlds: u64) -> Tally {
             all.alarms[i] += part.alarms[i];
             all.alarms_sound[i] += part.alarms_sound[i];
             all.misses[i] += part.misses[i];
+            all.ran_on[i] += part.ran_on[i];
         }
         all.regressed += part.regressed;
         all.waits_differ += part.waits_differ;
+        all.waits_fixed_differ += part.waits_fixed_differ;
         all.excused_differ += part.excused_differ;
         all.cut_installs_differ += part.cut_installs_differ;
         all.others_differ += part.others_differ;
@@ -898,6 +970,11 @@ fn swept(name: &str, shape: Shape, worlds: u64) -> Tally {
         "fuzz {name}: with no removal, waits differ from main's in {}, excused in {}, cut installs in {}; \
          another clause differs in {}",
         all.waits_differ, all.excused_differ, all.cut_installs_differ, all.others_differ
+    );
+    println!(
+        "fuzz {name}: worlds where a wait runs on though the node has the right half, by new, fixed, main: \
+         {:?}; with no removal, the fixed fold's waits differ from main's in {}",
+        all.ran_on, all.waits_fixed_differ
     );
     for (class, text) in &all.examples {
         println!("fuzz {name}: EXAMPLE [{class}] {text}");
@@ -973,6 +1050,51 @@ fn cut_start_examples() {
             println!("      {}", told(&world.records));
             println!("      main says {main:?}");
         }
+    }
+}
+
+/// Node 1 is installed past the split at 9 and is given its right half, which ends its wait.
+/// It crashes. While it is down another node traces the parent's next split, at 19.
+#[test]
+fn later_split_examples() {
+    let mut world = World::new(1, Shape::default());
+    world.voter = [true; 6];
+    world.records.clear();
+    world.creates(2, 0, RangeCause::Bootstrap);
+    world.states(2, 0);
+    world.disk = BTreeMap::from([(2, 0)]);
+    world.restates();
+    world.split_on(10, 0, true);
+    world.switches(2, span(2, 0));
+    world.read_back(2, 12);
+    world.states(2, 12);
+    world.switches(6, span(6, 12));
+    world.creates(6, 12, RangeCause::Snapshot);
+    world.read_back(6, 12);
+    world.states(6, 12);
+    world.disk = BTreeMap::from([(2, 12), (6, 12)]);
+    world.trace(TraceEvent::NodeCrashed { node: NodeId::new(1) });
+    world.split_on(10, 1, true);
+    let down = world.records.clone();
+    world.states(2, 12);
+    world.states(6, 12);
+    world.restates();
+    for (name, records) in [("still down", &down), ("back, with both", &world.records)] {
+        let mut new = invariants::OneOwnerPerKey::default();
+        let mut fixed = rev_fix::OneOwnerPerKey::default();
+        let mut main = rev_main::OneOwnerPerKey::default();
+        for record in records {
+            new.push(record);
+            fixed.push(record);
+            main.push(record);
+        }
+        println!("later split, node 1 {name}: {}", told(records));
+        println!("later split, node 1 {name}: new {} waits {:?}", new.installed_voters().len(), new.installed_voters());
+        println!("later split, node 1 {name}: fixed {} waits {:?}", fixed.installed_voters().len(), fixed.installed_voters());
+        println!("later split, node 1 {name}: main {} waits {:?}", main.installed_voters().len(), main.installed_voters());
+        assert_eq!(main.installed_voters().len(), 1);
+        assert_eq!(fixed.installed_voters().len(), 1);
+        assert_eq!(new.installed_voters().len(), 2, "the branch's fold is right here");
     }
 }
 

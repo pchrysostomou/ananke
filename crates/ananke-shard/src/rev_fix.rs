@@ -889,7 +889,7 @@ impl OneOwnerPerKey {
             .map(|(node, _)| *node)
             .collect();
         for node in nodes {
-            self.open_installed_voters(node, parent);
+            self.open_installed_voters(node, parent, Some(index));
         }
     }
 
@@ -951,14 +951,14 @@ impl OneOwnerPerKey {
     /// unless it holds that right half or removed it, or a wait is already open for it
     /// (PROPOSED D-141).
     // PROPOSED(D-141)
-    fn open_installed_voters(&mut self, node: u64, range: u64) {
+    fn open_installed_voters(&mut self, node: u64, range: u64, only: Option<u64>) {
         let server = self.server_of(node);
         let held = self.spans.get(&node);
         let Some(account) = self.accounts.get(&(node, range)) else {
             return;
         };
         let mut opened = Vec::new();
-        for ((_, index), (right, voters)) in self.splits.range((range, 0)..=(range, u64::MAX)) {
+        for ((_, index), (right, voters)) in self.splits.range((range, only.unwrap_or(0))..=(range, only.unwrap_or(u64::MAX))) {
             if let Some(Passed::Installed(at, since)) = account.passed(*index)
                 && voters.contains(&server)
                 && !held.is_some_and(|held| held.contains_key(right))
@@ -1213,7 +1213,7 @@ impl OneOwnerPerKey {
                 let since = self.switching.remove(&(node, *range)).unwrap_or(record.at);
                 let account = self.accounts.entry((node, *range)).or_default();
                 account.reach(*last_index, Some(since));
-                self.open_installed_voters(node, *range);
+                self.open_installed_voters(node, *range, None);
             }
             TraceEvent::RaftApply {
                 range,
@@ -1307,7 +1307,7 @@ impl OneOwnerPerKey {
                     .collect();
                 self.restated_installs.retain(|(of, ..)| *of != node);
                 for range in installs {
-                    self.open_installed_voters(node, range);
+                    self.open_installed_voters(node, range, None);
                 }
                 self.switched_unread.retain(|(of, _), _| *of != node);
                 // PROPOSED(D-141), round 3: a wait whose right half this restatement holds
