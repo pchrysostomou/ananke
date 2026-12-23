@@ -31318,14 +31318,19 @@ its parent `5bf60d3`, in turn.
 | Peak memory, MB | 1,946 / 1,877 / 1,758 | 1,768 / 1,815 / 1,673 |
 
 All six runs printed the same coverage, episodes and catches. The change took 0.3 % fewer
-instructions on average, and two runs of one side differ by more than that. So the normal
-path costs no time that this can measure. Other work kept the laptop busy, so the wall
-times (53 to 89 s) say nothing. The peak memory is 6 % higher on average, but it depends on
-which seeds overlap, and two runs of one side differ by more than that too. With one
-worker the order of the seeds is fixed, so the figure repeats. Over seeds 0 to 19 the peak
-was 653 MB in each of three runs with the change, and 621 to 625 MB in three without it.
-The extra 30 MB per worker is the state of a finished simulation, which now lives until
-its input returns.
+instructions on average, and two runs of one side differ by more than that. With one
+worker, one run a side, it took 0.3 % more. So the normal path costs no time that this can
+measure. Other work kept the laptop busy, so the wall times (53 to 89 s) say nothing.
+
+It does cost memory. A scenario's simulation used to be freed before the checks on its
+report began. Its state now lives until the input returns, beside the report's own copy
+of the records. How much that is depends on the seed. With one worker the seeds run one
+after the other, so the peak is the heaviest seed's. Over the 1,000 seeds it was 1,624 MB
+with the change and 1,210 MB without it, which is 34 % more. Over seeds 0 to 19 it was
+653 MB and 622 MB. With eight workers the heaviest seeds rarely run together: the peak in
+the table is 6 % higher on average, and two runs of one side differ by more than that. The
+10,000-seed nightly passed on GitHub's runners with the same retention (run 50657714962,
+on `0fa10ad`).
 
 **Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` holds the order,
 the payload, the text, the bound of five, the traces, the shared tally and the paths.
