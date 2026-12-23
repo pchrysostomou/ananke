@@ -19,6 +19,11 @@
 //! the other inputs finish, names every input that panicked, with the panic's text, and
 //! writes the traces of the first five. What it prints does not depend on the workers.
 //!
+//! A closure that has a line to print gives it to [`say`] and does not print it itself
+//! (D-204). The workers finish in no fixed order, and libtest gives what a worker prints
+//! to the test that started the pool. So [`sweep`] keeps the lines and prints them after
+//! its last input, in input order, from the thread that called it.
+//!
 //! This is the one place outside `crates/ananke-env` that puts work on host
 //! threads. The scheduler's ban on spawning (clippy.toml) is about the code under
 //! test, which must not escape the simulator; the driver only decides which
@@ -26,7 +31,7 @@
 //! file alone.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
@@ -41,6 +46,8 @@ const TRACE_LIMIT: usize = 5;
 thread_local! {
     // Includes the outer sweep and its current input when a closure starts another sweep.
     static PARENT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    // The lines of the input that this thread is running. `None` outside a sweep.
+    static SAID: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
 struct CallSite {
@@ -177,12 +184,13 @@ impl Failures {
             )
             .unwrap();
         }
-        eprint!("{lines}");
+        say(lines.trim_end());
         resume_unwind(payload)
     }
 }
 
-/// Runs `run` for every input in `0..count` and returns results in input order.
+/// Runs `run` for every input in `0..count` and returns results in input order. When the
+/// last input has finished, it hands on what the inputs gave to [`say`], in input order.
 ///
 /// # Panics
 ///
@@ -192,12 +200,22 @@ impl Failures {
 pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T> {
     let site = CallSite::new(Location::caller());
     let failures = Mutex::new(Failures::default());
+    let said = Mutex::new(BTreeMap::new());
     let results: Vec<_> = (0..count)
         .into_par_iter()
         .filter_map(|input| {
             let parent = PARENT.replace(Some((site.invocation, input)));
+            // If `run` starts another sweep, this thread can run a second input of ours
+            // while the first one waits. So each input gets a list of its own, and the
+            // list that was here before it comes back when it ends. An input that says
+            // nothing allocates nothing and takes no lock.
+            let before = SAID.replace(Some(Vec::new()));
             let result = catch_sim_panic(AssertUnwindSafe(|| run(input)));
+            let lines = SAID.replace(before).unwrap_or_default();
             PARENT.set(parent);
+            if !lines.is_empty() {
+                tally(&said).insert(input, lines);
+            }
             match result {
                 Ok(value) => Some(value),
                 Err(panic) => {
@@ -207,11 +225,37 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
             }
         })
         .collect();
+    // Said again by the thread that called the sweep: printed, or, if that thread is
+    // running an input of an outer sweep, added to that input's lines.
+    let said = said.into_inner().expect("said line collection");
+    said.into_values().flatten().for_each(say);
     let mut failures = failures.into_inner().expect("seed panic collection");
     if let Some((_, payload)) = failures.first.take() {
         failures.report(&site, payload);
     }
     results
+}
+
+/// Prints a line on stderr for a [`sweep`]'s closure (D-204).
+///
+/// The sweep keeps the line until its last input has finished. Then the thread that
+/// called the sweep prints the lines of every input, the inputs in order, and the panics
+/// after them. If the sweep runs inside another sweep's closure, its lines count as lines
+/// of the outer sweep's input. Outside a sweep the line is printed at once.
+///
+/// A sweep that never ends prints none of its lines.
+pub fn say(line: impl Into<String>) {
+    let line = line.into();
+    let unkept = SAID.with_borrow_mut(|said| match said {
+        Some(lines) => {
+            lines.push(line);
+            None
+        }
+        None => Some(line),
+    });
+    if let Some(line) = unkept {
+        eprintln!("{line}");
+    }
 }
 
 /// Locks a tally that the inputs of one [`sweep`] share. Every lock they share is taken
@@ -241,8 +285,8 @@ pub enum VariantOutcome {
 }
 
 impl VariantOutcome {
-    /// Classifies a seeded check and reports its diagnostic if the search could
-    /// not decide the history.
+    /// Classifies a seeded check and reports its diagnostic through [`say`] if the
+    /// search could not decide the history.
     #[must_use]
     pub fn reported(result: Result<(), String>) -> Self {
         let Err(message) = result else {
@@ -255,7 +299,7 @@ impl VariantOutcome {
             .and_then(|seeded| seeded.split_once(": "))
             .map_or(message.as_str(), |(_, check)| check);
         if check.starts_with(crate::lin::UNDECIDED) {
-            eprintln!("{message}");
+            say(message.as_str());
             Self::Undecided(message)
         } else {
             Self::Violation(message)
@@ -309,6 +353,7 @@ pub fn verdict(results: &[Result<(), String>]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn results_come_back_in_seed_order() {
@@ -667,5 +712,216 @@ mod tests {
         );
         // The case is the one described above: the hook's copy is nowhere in the output.
         assert_eq!(out.matches("went wrong").count(), 1, "{out}");
+    }
+
+    /// Set in a process that one of the tests below starts to run itself again.
+    const SAYING: &str = "ANANKE_TEST_SWEEP_SAYING";
+
+    /// What `test` writes on stderr about seeds and sweeps, line by line, when it runs in a
+    /// process of its own with `workers` workers. The place of a sweep is left out, since it
+    /// moves with every edit of this file.
+    fn said_by(test: &str, workers: &str) -> Vec<String> {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("parallel::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(SAYING, "1")
+            .env("RAYON_NUM_THREADS", workers)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{err}");
+        err.lines()
+            .filter_map(|line| match line.split_once(" input ") {
+                Some((place, input)) if place.starts_with("sweep ") => {
+                    Some(format!("sweep input {input}"))
+                }
+                _ => line.starts_with("seed ").then(|| line.to_owned()),
+            })
+            .collect()
+    }
+
+    /// Lets other inputs run until `done`. This worker runs them too, in the middle of the
+    /// input that waits. If it is the only worker, it runs all of them.
+    fn wait_for(done: &AtomicBool) {
+        while !done.load(Ordering::SeqCst) {
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn undecided_runs_are_printed_in_seed_order() {
+        if std::env::var_os(SAYING).is_some() {
+            // Seed 0 finishes last.
+            let one_is_done = AtomicBool::new(false);
+            let caught = sweep(2, |seed| {
+                if seed == 0 {
+                    wait_for(&one_is_done);
+                }
+                let caught = variant_violation(Err(format!("seed {seed}: undecided: key 7")));
+                if seed == 1 {
+                    one_is_done.store(true, Ordering::SeqCst);
+                }
+                caught
+            });
+            assert_eq!(caught, [None, None]);
+            return;
+        }
+        for workers in ["1", "4"] {
+            assert_eq!(
+                said_by("undecided_runs_are_printed_in_seed_order", workers),
+                ["seed 0: undecided: key 7", "seed 1: undecided: key 7"],
+                "{workers} workers"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_nested_sweep_says_stays_with_the_input_that_started_it() {
+        if std::env::var_os(SAYING).is_some() {
+            // Seed 0's nested sweep goes on only after the whole of seed 1.
+            let one_is_done = AtomicBool::new(false);
+            let spoken = Mutex::new(Vec::new());
+            let speak = |line: String| {
+                tally(&spoken).push(line.clone());
+                say(line);
+            };
+            sweep(2, |seed| {
+                speak(format!("seed {seed} begins"));
+                sweep(2, |nested| {
+                    if seed == 0 {
+                        wait_for(&one_is_done);
+                    }
+                    speak(format!("seed {seed} nested {nested}"));
+                });
+                speak(format!("seed {seed} ends"));
+                if seed == 1 {
+                    one_is_done.store(true, Ordering::SeqCst);
+                }
+            });
+            // The only worker ran seed 1 while seed 0 waited in its nested sweep.
+            if rayon::current_num_threads() == 1 {
+                let spoken = tally(&spoken);
+                assert_eq!(spoken[0], "seed 0 begins");
+                assert!(spoken[1..5].iter().all(|line| line.starts_with("seed 1 ")));
+            }
+            return;
+        }
+        for workers in ["1", "4"] {
+            assert_eq!(
+                said_by(
+                    "what_a_nested_sweep_says_stays_with_the_input_that_started_it",
+                    workers
+                ),
+                [
+                    "seed 0 begins",
+                    "seed 0 nested 0",
+                    "seed 0 nested 1",
+                    "seed 0 ends",
+                    "seed 1 begins",
+                    "seed 1 nested 0",
+                    "seed 1 nested 1",
+                    "seed 1 ends",
+                ],
+                "{workers} workers"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_panicking_input_said_comes_before_the_report() {
+        if std::env::var_os(SAYING).is_some() {
+            let panicked = catch_unwind(|| {
+                sweep(3, |seed| {
+                    say(format!("seed {seed} begins"));
+                    sweep(2, |nested| {
+                        say(format!("seed {seed} nested {nested}"));
+                        assert!((seed, nested) != (1, 0), "it broke");
+                    });
+                    say(format!("seed {seed} ends"));
+                });
+            });
+            assert!(panicked.is_err());
+            return;
+        }
+        for workers in ["1", "4"] {
+            assert_eq!(
+                said_by(
+                    "what_a_panicking_input_said_comes_before_the_report",
+                    workers
+                ),
+                [
+                    "seed 0 begins",
+                    "seed 0 nested 0",
+                    "seed 0 nested 1",
+                    "seed 0 ends",
+                    "seed 1 begins",
+                    "seed 1 nested 0",
+                    "seed 1 nested 1",
+                    // The nested sweep's own report is a line of seed 1.
+                    r#"sweep input 0: no simulator started: panicked with "it broke""#,
+                    "seed 2 begins",
+                    "seed 2 nested 0",
+                    "seed 2 nested 1",
+                    "seed 2 ends",
+                    r#"sweep input 1: no simulator started: panicked with "it broke""#,
+                ],
+                "{workers} workers"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_said_outside_a_sweep_is_printed_at_once() {
+        if std::env::var_os(SAYING).is_some() {
+            say("seed 0 said before the sweep");
+            eprintln!("seed 0 printed");
+            sweep(1, |_| say("seed 1 said in the sweep"));
+            say("seed 2 said after it");
+            eprintln!("seed 2 printed");
+            return;
+        }
+        assert_eq!(
+            said_by("a_line_said_outside_a_sweep_is_printed_at_once", "4"),
+            [
+                "seed 0 said before the sweep",
+                "seed 0 printed",
+                "seed 1 said in the sweep",
+                "seed 2 said after it",
+                "seed 2 printed",
+            ]
+        );
+    }
+
+    /// The pool belongs to another test here, as in
+    /// `the_panic_text_is_in_the_failing_tests_captured_output`. The test that ran the
+    /// sweep must have its lines all the same.
+    #[test]
+    fn what_a_sweep_says_is_in_the_output_of_the_test_that_ran_it() {
+        if std::env::var_os(SAYING).is_some() {
+            sweep(2, |seed| say(format!("seed {seed} said this")));
+            panic!("libtest prints the output of a test that fails");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "parallel::tests::results_come_back_in_seed_order",
+                "parallel::tests::what_a_sweep_says_is_in_the_output_of_the_test_that_ran_it",
+            ])
+            .env(SAYING, "1")
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(out.contains("1 passed; 1 failed"), "{out}");
+        assert!(
+            out.contains("seed 0 said this\nseed 1 said this\n"),
+            "{out}"
+        );
     }
 }
