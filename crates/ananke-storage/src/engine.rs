@@ -1718,10 +1718,8 @@ impl<E: Environment> Engine<E> {
     ///   is traced as `InstallCleanupFailed`; the tables left are orphans the next
     ///   open removes, and the segments go with the next flush's.
     ///
-    /// If the install's task ends without an outcome, aborted or dropped with its
-    /// runtime, the future resolves with an error saying so. A panic in the task stops
-    /// the process in the real environment, and in the simulator it reaches the
-    /// scenario's caller (D-200).
+    /// If the install's task ends without an outcome, panicking or dropped with its
+    /// runtime, the future resolves with an error saying so.
     // PROPOSED(D-054): the live install of a span, in one manifest switch.
     pub fn install_span(&self, range: Range<Bytes>, source: SpanSource<E>) -> SpanInstall {
         self.install_spans(vec![range], source, WriteBatch::new())
@@ -2874,10 +2872,9 @@ struct InstallSlot {
 }
 
 /// What an install's task owns for as long as it runs: the hold on the flusher and
-/// its caller's outcome. However the task ends — its work done, or the task aborted
-/// or dropped with its runtime — the hold is let go first, and then the caller gets an
-/// outcome and is woken, an error if the work left none. A panic unwinds through here
-/// too, and then stops the process in the real environment (D-200).
+/// its caller's outcome. However the task ends — its work done, or the task
+/// panicking, aborted or dropped with its runtime — the hold is let go first, and
+/// then the caller gets an outcome and is woken, an error if the work left none.
 // PROPOSED(D-054): the caller always learns how the install ended.
 struct InstallTask<E: Environment> {
     hold: Option<InstallHold<E>>,

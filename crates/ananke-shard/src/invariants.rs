@@ -1679,10 +1679,7 @@ struct Candidate {
 /// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
 /// such append adds nothing. It can restate the configuration at startup, after
 /// truncation, or after an install. An install replaces the replica's log and
-/// ends any pairing with its previous append. On the correct node the install hold
-/// prevents the old core from appending between snapshot read-back and recovery.
-/// A snapshot take replaces no entry, so the pairing survives it. The configurations
-/// no entry carries are a creation's: a
+/// ends any pairing with its previous append. A snapshot take leaves the log intact. The configurations no entry carries are a creation's: a
 /// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
 /// P's configuration and traces none (`restore_compacted`), so a split of a right half
 /// reads the configuration its creation names (issue #138).
