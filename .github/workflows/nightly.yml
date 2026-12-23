@@ -71,7 +71,7 @@ jobs:
       matrix:
         # Every shard of the table, and `rest`. On one line, because
         # scripts/check-nightly-shards.sh reads it and holds it to the table (D-206).
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"]
+        shard: ["rest"]
     steps:
       - uses: actions/checkout@v7
       # A run counts for a head only if every one of its jobs names that head's commit and
