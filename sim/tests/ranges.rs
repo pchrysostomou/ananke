@@ -629,6 +629,14 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
     let (records, dirs) =
         ranges::refused_whole_dirs(1, for_, NodeVariants::correct(), RangeVariants::correct());
     let read = ranges::refusal(&records);
+    ananke_sim::raft_checks(&records, 3, ananke_raft::core::Variants::default())
+        .expect("VERIFY the commit check and the word");
+    ananke_raft::invariants::no_vote_after_a_loss(ananke_sim::traced(&records))
+        .expect("VERIFY no vote after a loss");
+    println!(
+        "VERIFY ranges: the three checks hold over {} records",
+        records.len()
+    );
 
     // The node is refused once, as a node, and every replica it holds is refused with
     // it — all four, not the one whose store open failed.
@@ -918,9 +926,9 @@ fn each_range_draws_its_election_timer_from_its_own_stream() {
 ///
 /// The re-seed's own choice is made in the run above. This one is made in
 /// `server::run`, before any store opens, over the listing beside the node, and until
-/// this test nothing in the simulator asked it — `newest_not_lost` was driven only by
-/// `reseed::tests` calling it directly, so a `run` that ignored it and opened the
-/// directory configuration names every time passed the whole tree. That is the defect
+/// this test nothing in the simulator asked it — the choice (`start_dir` since D-212) was
+/// driven only by `reseed::tests` calling it directly, so a `run` that ignored it and opened
+/// the directory configuration names every time passed the whole tree. That is the defect
 /// a check that drives the helper instead of the thing under test leaves behind.
 ///
 /// The evidence is what a wrong answer would cost: the configured directory is marked
@@ -940,6 +948,14 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
     let (records, dirs) =
         ranges::refused_whole_restarted(1, for_, NodeVariants::correct(), RangeVariants::correct());
     let read = ranges::refusal(&records);
+    ananke_sim::raft_checks(&records, 3, ananke_raft::core::Variants::default())
+        .expect("VERIFY the commit check and the word");
+    ananke_raft::invariants::no_vote_after_a_loss(ananke_sim::traced(&records))
+        .expect("VERIFY no vote after a loss");
+    println!(
+        "VERIFY ranges: the three checks hold over {} records",
+        records.len()
+    );
 
     assert_eq!(
         read.refusals, 1,
