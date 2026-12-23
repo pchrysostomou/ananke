@@ -73,6 +73,7 @@ use ananke_raft::store::{KeyPrefix, PURPOSE_LOG, RaftStore};
 use ananke_raft::types::{Configuration, Index, ServerId, Term};
 use bytes::Bytes;
 
+use crate::collection::{Mark, Marks};
 use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -82,6 +83,10 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
+    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
+    SweepRetired(RangeId),
+    /// Delete this incarnation after its Raft core is held and earlier applies finish.
+    Collect(crate::collection::RemovalProof),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -447,6 +452,10 @@ enum Step {
     /// core is let stream again only after a minimum election timeout, from a fresh
     /// take where the checkpoint predates the range's last split or merge.
     ///
+    /// A receiver that has left the range answers the same to a checkpoint from before that
+    /// (SHARD.md §7, D-211). Its removal raised the range's generation, so the checkpoint
+    /// predates that too, and a fresh take is what the receiver can install.
+    ///
     /// Until D-110 this answer was a [`Step::Restart`], which spent RAFT.md:210-212's
     /// bound on a checkpoint nothing was wrong with: at the third refusal the leader
     /// counted it unusable and retook (#177).
@@ -554,9 +563,11 @@ fn answered_in(snaps: &Queue<SnapJob>, range: RangeId, to: ServerId) -> bool {
 /// receiver's to clear".
 ///
 /// `streamed` is the descriptor the refused checkpoint carries, read out of its version
-/// directory, and `now` the descriptor the range holds now. The checkpoint lies below
-/// the range's last split or merge exactly when its generation is below the range's:
-/// the generation rises at every split and merge (Q6), and only there on Stage C's tree.
+/// directory, and `now` the descriptor the range holds now. The generation rises at every
+/// split and merge, and at the end of every change of voters (Q6). So a checkpoint that lies
+/// below the last split or merge has a generation below the range's, and so has one that lies
+/// below the removal of a node which refused it for that (SHARD.md §7, D-211). One that lies
+/// below another change of voters alone is retaken without need, at the cost of one take.
 /// Any other answer retakes: a generation above the range's own is no checkpoint this
 /// replica took, and a checkpoint or a descriptor that cannot be read says nothing of
 /// when the checkpoint was taken. A wrong "no" is the costly mistake — the leader
@@ -568,6 +579,7 @@ fn answered_in(snaps: &Queue<SnapJob>, range: RangeId, to: ServerId) -> bool {
 /// review is why: inside the task's loop the decision was one expression that no test
 /// could fail, since no run of the tree computed anything but "no".
 // D-110: the fresh take, read by the checkpoint's generation.
+// D-211: the same for a checkpoint from before the receiver's removal.
 fn retake_after_overlap(streamed: Option<&RangeDescriptor>, now: Option<&RangeDescriptor>) -> bool {
     match (streamed, now) {
         (Some(streamed), Some(now)) => streamed.generation != now.generation,
@@ -590,13 +602,36 @@ pub(crate) enum Admission {
     /// Refuse it with a start-over (`Unusable`): its staged bytes name no span, so the
     /// rule has nothing to check. No take of this tree makes such a snapshot.
     NoSpan,
+    /// Refuse it with `Overlaps`, traced `Outdated`: the node has left the range, at a later
+    /// generation than the snapshot's (SHARD.md §7).
+    // D-211
+    Outdated,
+}
+
+impl Admission {
+    /// Why a placeholder's install is refused, as its start over is traced, or `None` where it
+    /// is let in.
+    fn refused(self) -> Option<StartOver> {
+        match self {
+            Admission::Install => None,
+            Admission::Overlaps => Some(StartOver::Overlaps),
+            Admission::NoSpan => Some(StartOver::Unusable),
+            Admission::Outdated => Some(StartOver::Outdated),
+        }
+    }
 }
 
 /// The overlap rule's decision for a completed stream of `range` whose staged bytes
 /// carry the descriptor `streamed`, on a node holding `held` (SHARD.md §5, Q27): "a
 /// snapshot is installed on a node only if its span overlaps no other initialised
 /// replica there". One decision for both paths, an install into a placeholder
-/// (`into_placeholder`, D-109 §2) and an install onto a replica the node holds.
+/// (`into_placeholder`, D-109 §2) and an install onto a replica the node holds. The install
+/// into a placeholder asks it twice, the second time under the range's hold (D-214).
+///
+/// **An install into a placeholder makes a replica**, so it asks the node's marks too, which is
+/// why it hands them in (SHARD.md §7). A snapshot from before the node left the range is
+/// refused, whatever its span. A node that holds the range asks no mark, and that is looked
+/// at first: the replica that is here is the later word.
 ///
 /// **It fails closed.** A snapshot whose descriptor cannot be found, or whose span is
 /// empty or inverted, is refused, on both
@@ -609,11 +644,12 @@ pub(crate) enum Admission {
 // D-110: one decision for both install paths, failing closed.
 // D-114: read by the split's test in `server.rs`, which holds what a reader of
 // the host's table sees at a split against this rule.
+// D-211: the marks, at an install that makes a replica.
 pub(crate) fn admission(
     range: RangeId,
     streamed: Option<&RangeDescriptor>,
     held: &BTreeMap<RangeId, RangeDescriptor>,
-    into_placeholder: bool,
+    into_placeholder: Option<&Marks>,
     variants: RangeVariants,
 ) -> Admission {
     // A span that is empty or inverted names no key either, on either path: the filter
@@ -621,8 +657,13 @@ pub(crate) fn admission(
     let Some(streamed) = streamed.filter(|streamed| streamed.start < streamed.end) else {
         return Admission::NoSpan;
     };
-    if into_placeholder && held.contains_key(&range) {
-        return Admission::Overlaps;
+    if let Some(marks) = into_placeholder {
+        if held.contains_key(&range) {
+            return Admission::Overlaps;
+        }
+        if marks.refuse(range, streamed.generation, variants) {
+            return Admission::Outdated;
+        }
     }
     if variants.contains(RangeVariant::SnapshotOverlapsReplica) {
         return Admission::Install;
@@ -688,6 +729,18 @@ fn switched_spans(
 /// split's read of its descriptor to both halves' descriptors in the host's table, and the
 /// host, which lets go of a switched range's hold when it steps `Switched`.
 ///
+/// **So do the two that can make a right half R on a node** (D-214): its parent's split, and
+/// the install into its placeholder. The split holds R as well, from its look at the host's
+/// table for R to both descriptors in it. The install holds R from its last look at the
+/// table to R's descriptor in it (`Task::install_placeholder`). So the later of the two finds
+/// what the earlier one made. This hold ends in the table and not at `Switched`, since the
+/// split writes nothing of an R that it finds.
+///
+/// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
+/// and then R. The `snapshot` task holds nothing while it waits for a range, and once it holds
+/// one it waits only for the engine and the disk. The host waits for no hold. The engine runs
+/// one install at a time, and an install that runs has every hold it needs.
+///
 /// The node's hold stops a range's core and not the `apply` task, so an apply job queued
 /// before the hold still lands while the switch runs (`Task::finish`, the re-checks).
 /// `Engine::install_spans` numbers an install at the call and switches tens of milliseconds
@@ -711,8 +764,10 @@ fn switched_spans(
 /// (`apply_removing_unless_installed`). Nothing awaits where the range is free, so a run in
 /// which the two never meet is the run it was. The `apply` task takes one job at a time and
 /// the `snapshot` task one switch, so a range is never held twice by one side.
-/// [`NodeVariant::SplitAppliesInsideTheSwitch`] holds nothing.
+/// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the parent, and
+/// [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right half.
 // PROPOSED(D-133)
+// D-214: the right half, held by its parent's split and by its placeholder's install.
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
@@ -727,15 +782,18 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+        lock(&self.state).held.insert(range).then(|| Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if lock(&self.state).held.insert(range) {
-                return Inside {
-                    owner: Some(self.clone()),
-                    range,
-                };
+            if let Some(inside) = self.try_enter(range) {
+                return inside;
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
@@ -796,8 +854,9 @@ fn cap_status(variants: NodeVariants) -> SnapshotStatus {
     SnapshotStatus::Waiting
 }
 
-/// A stream its receiver refused under the overlap rule (SHARD.md §5, Q27), ended and
-/// waiting out a minimum election timeout before its range's core may stream again.
+/// A stream its receiver refused under the overlap rule (SHARD.md §5, Q27), or for a
+/// checkpoint from before the receiver left the range (§7, D-211), ended and waiting out a
+/// minimum election timeout before its range's core may stream again.
 // D-110: the leader's wait.
 struct Overlapped {
     /// When the wait is over.
@@ -836,10 +895,17 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
+    pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
+    /// What this node keeps of the ranges it has left. This task raises a mark before it
+    /// deletes a replica, and asks it before an install makes one. Shared with the `apply`
+    /// task, whose splits ask it.
+    // D-211
+    pub(crate) marks: Marks,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
     engine_dir: PathBuf,
+    pub(crate) base_dir: PathBuf,
     /// The host's descriptors: a switched range's span is read here (SHARD.md §3;
     /// D-100, where the node's ranges stopped being configuration's).
     descriptors: Arc<std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
@@ -881,19 +947,23 @@ pub struct Task<E: Environment> {
     installing: Installing,
     /// What a directed test lands at the switch, after the last await of the task's own
     /// and before what the switch reads: where an apply job queued before the hold lands.
-    /// Timing it by the simulator's disk would move with every read on the path.
+    /// Timing it by the simulator's disk would move with every read on the path. An install
+    /// into a placeholder has the same place, before its second ask of the overlap rule.
     // D-132
+    // D-214: the placeholder's install.
     #[cfg(test)]
     at_the_switch:
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
     /// Shared with the `apply` task: a range's switch and its split's apply exclude each
-    /// other (PROPOSED D-133).
+    /// other (PROPOSED D-133), and so do a right half's install into its placeholder and its
+    /// parent's split (D-214).
     switching: Arc<SwitchOrSplit>,
     /// What a directed test spawns once the switch is numbered, at `Engine::install_spans`'s
     /// call, and before it is awaited: where a split's apply that begins inside the switch
     /// lands. Spawned and not awaited, since on the correct node that apply waits out the
-    /// switch.
+    /// switch. An install into a placeholder has the same place.
     // PROPOSED(D-133)
+    // D-214: the placeholder's install.
     #[cfg(test)]
     at_the_numbering:
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
@@ -942,9 +1012,12 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
+            quiet: None,
+            marks: Marks::default(),
             stores,
             config,
             variants,
+            base_dir: engine_dir.clone(),
             engine_dir,
             descriptors,
             applied,
@@ -1013,6 +1086,17 @@ impl<E: Environment> Task<E> {
     /// One job.
     async fn job(&mut self, job: SnapJob) {
         match job {
+            SnapJob::SweepRetired(range) => {
+                if !lock(&self.stores).contains_key(&range) {
+                    self.sweep_versions(range, &BTreeSet::new()).await;
+                }
+            }
+            SnapJob::Collect(proof) => {
+                let range = proof.candidate.descriptor.range;
+                let result = self.collect(proof).await;
+                self.local
+                    .push(crate::server::Local::CollectionFinished { range, result });
+            }
             SnapJob::Stream {
                 range,
                 to,
@@ -1038,6 +1122,125 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range } => self.sweep(range).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
+    }
+
+    /// The apply queue drained before this job and the Raft core remains held.
+    /// Serialize the switch with split applies and with this task's installs.
+    ///
+    /// The range's mark is written first, and is durable before anything goes ([`Mark`]): the
+    /// answer's generation, and the replica's last term and vote. Its core is held and its last
+    /// persist is over, so the store has the last of both. A replica that turns out to be
+    /// wanted after all, because its leader was heard while the mark was written, stays with
+    /// the mark beside it. While it is here nothing asks the mark, and its next removal raises
+    /// it.
+    ///
+    /// The replica goes in this order: its keys and its Raft state, durably and in one
+    /// switch; then its store and its descriptor, out of the host's tables; then its core,
+    /// once the host steps the `CollectionFinished` this ends in. A request for the range
+    /// that arrives in between waits behind the hold, and is answered as one that arrives
+    /// later is, by what the tables hold for a range with no core
+    /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
+    /// replica being created here, and the client would hear `NotLeader` for as long as it
+    /// stayed.
+    // D-166, D-195
+    // D-211: the mark, and all that it keeps.
+    async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
+        let candidate = &proof.candidate;
+        let descriptor = &candidate.descriptor;
+        let range = descriptor.range;
+        let Some(_hold) = self.switching.try_enter(range) else {
+            return Ok(false);
+        };
+        // What the collector asked of the leader's answer, asked again where the deletion
+        // starts: an answer of a generation below the replica's own is behind what it applied,
+        // and one of the same generation proves nothing for a replica whose own descriptor
+        // still names this node.
+        // D-166
+        if self.id != candidate.node
+            || proof.excluded_at < descriptor.generation
+            || (proof.excluded_at == descriptor.generation && descriptor.voters.contains(&self.id))
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let Some(store) = lock(&self.stores).get(&range).cloned() else {
+            return Ok(false);
+        };
+        if store.incarnation() != candidate.incarnation {
+            return Ok(false);
+        }
+        let mark = Mark {
+            excluded_at: proof.excluded_at,
+            term: store.term(),
+            vote: store.vote(),
+        };
+        if self
+            .marks
+            .raise(&self.env, &self.base_dir, range, mark, self.range_variants)
+            .await
+            .is_err()
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let spans = vec![
+            store.prefix().span(),
+            descriptor.start.clone()..descriptor.end.clone(),
+        ];
+        if let Err(error) = store.engine().delete_ranges(spans).await {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
+        self.env.trace(TraceEvent::RangeRemoved {
+            range: range.get(),
+            generation: descriptor.generation,
+            incarnation: candidate.incarnation,
+            cause: ananke_env::RangeRemovedCause::Collected,
+            kept: Some(ananke_env::RemovalKept {
+                seq: proof.seq,
+                excluded_at: mark.excluded_at,
+                term: mark.term,
+                vote: mark.vote.map(|vote| vote.0),
+            }),
+        });
+        let staged: Vec<_> = self
+            .receiving
+            .keys()
+            .filter(|(r, _)| *r == range)
+            .map(|&(_, peer)| self.plan.staging(range, peer))
+            .collect();
+        self.plan.forget(range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.overlapped.retain(|&(r, _), _| r != range);
+        for dir in staged {
+            self.clear(&dir).await;
+        }
+        self.sweep_versions(range, &BTreeSet::new()).await;
+        Ok(true)
+    }
+
+    fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
+        let inventory = lock(&self.descriptors);
+        inventory.get(&local.range) == Some(local)
+            && !inventory.values().any(|other| {
+                other.range != local.range && other.start < local.end && local.start < other.end
+            })
     }
 
     /// Every stream whose chunk is past its deadline: resent from where its receiver
@@ -1243,8 +1446,8 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        match self.plan.route(range, to, &encoded) {
-            Ok(Route::OwnFrame(frame)) => self.ship(to, frame).await,
+        let frame = match self.plan.route(range, to, &encoded) {
+            Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
                 // no outbox handle here, so what the variant costs is measured where it
@@ -1253,8 +1456,7 @@ impl<E: Environment> Task<E> {
                 // stream still runs and the check reads a count, not a hang.
                 let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
                 builder.push(range, &encoded);
-                let frame = builder.finish();
-                self.ship(to, frame).await;
+                builder.finish()
             }
             Err(_) => {
                 // A chunk that does not fit a frame at all: nothing splits a message
@@ -1264,6 +1466,9 @@ impl<E: Environment> Task<E> {
                 self.plan.sent(range, to);
                 return self.give_up(range, to);
             }
+        };
+        if !self.ship(to, frame).await {
+            self.plan.count_unrouted();
         }
         let timeout = self.chunk_timeout();
         if let Some(out) = self.sending.get_mut(&(range, to)) {
@@ -1309,6 +1514,25 @@ impl<E: Environment> Task<E> {
         let incarnation = || store.as_ref().map_or(0, |store| store.incarnation());
         if term < held_term() {
             // A stale leader's stream: let it time out.
+            return;
+        }
+        if !self
+            .variants
+            .contains(NodeVariant::UnanswerableStreamTakesASlot)
+            && self.route(from).is_none()
+        {
+            // A stream this node has no route to answer (SHARD.md §5, D-180). The
+            // rejection a placeholder sent back starts one, and its leader hears no answer
+            // to it until range 0's record names that leader here. It takes no slot,
+            // because nothing would free the slot while its leader led: the receiver alone
+            // ends an assembly, at the stream's install or its restart, and has no clock
+            // to end one by. A collection ends one too (D-166), but not of a range whose
+            // leader still sends here. Two such streams would keep every routable stream to
+            // this node out of a receive cap of two. The sender gives the stream up as it
+            // does toward a crashed receiver, and what it sends once the lookup is answered
+            // is taken as any stream is.
+            // D-180
+            self.plan.count_unrouted();
             return;
         }
         if store
@@ -1664,7 +1888,7 @@ impl<E: Environment> Task<E> {
             range,
             streamed.as_ref(),
             &lock(&self.descriptors),
-            false,
+            None,
             self.range_variants,
         );
         if admitted == Admission::NoSpan {
@@ -2038,13 +2262,32 @@ impl<E: Environment> Task<E> {
     /// applied the split, which creates the right half and ends the placeholder, or
     /// installed a snapshot past it, which moves its span off the right half's.
     ///
+    /// **A node that has left the range refuses a snapshot from before that**, whatever its span
+    /// (SHARD.md §7, D-211). The mark that its removal left says at which generation it was out.
+    /// Strictly below that the replica would stand in a configuration that still names the
+    /// node. The refusal is answered `Overlaps` as well, since the leader has the same to do,
+    /// and traced `StartOver::Outdated`.
+    ///
+    /// **The rule is asked twice**, the second time under the range's hold and right before the
+    /// engine numbers the switch (D-214). A parent that holds no descriptor is not in the
+    /// host's table, so the rule lets the right half in beside it, and that parent's split can
+    /// apply at any moment. The hold keeps such a split out from the second ask until the
+    /// range's descriptor is in the table: it waits, finds the range here and leaves it as it
+    /// is. And this install waits for a split that is in flight. If that split made the range,
+    /// the second ask refuses the install. If it removed the range's span, on a node that was
+    /// no voter, the install goes in after it. `SplitIgnoresHeldRightHalf` asks once and holds
+    /// nothing.
+    ///
     /// Otherwise the repair is a placeholder's: the stream's term, no vote, no kept
-    /// tail and an incarnation drawn fresh from the node's generator (Q26, D-042). It
+    /// tail and an incarnation drawn fresh from the node's generator (Q26, D-042). **A node
+    /// that has left the range goes on from there**: the term is the mark's where that is
+    /// not lower, and the vote is the one given in it (`Marks::hard_state`). It
     /// writes **the quarantine on a node that runs on an engine a re-seed built**, and
     /// none elsewhere. Q26's reason for none — R is a new group, none of whose votes a
     /// re-seed of P *before the split* can have lost — holds on a node that has lost no
     /// engine, where every replica of the range it ever held is in the engine it runs
-    /// on. A re-seeded node may have held the range before its loss, a right half its
+    /// on, or left its term and its vote in the range's mark when it was collected. A
+    /// re-seeded node may have held the range before its loss, a right half its
     /// own split made, and voted in it; configuration never names a right half and the
     /// fresh engine holds no key of one, so it cannot tell such a range from one it
     /// never held, and quarantines both (D-035). The switch writes the replica's whole
@@ -2052,6 +2295,8 @@ impl<E: Environment> Task<E> {
     /// (D-066), and the store is opened on what it wrote.
     // D-109: a placeholder's install creates the replica, quarantined on a
     // re-seeded node, and is refused where it would overlap.
+    // D-211: and where the node has left the range since, whose term and vote go on.
+    // D-214: held against the split that makes the same range.
     async fn install_placeholder(&mut self, range: RangeId, from: ServerId, install: Install) {
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
@@ -2086,19 +2331,15 @@ impl<E: Environment> Task<E> {
             range,
             descriptor.as_ref(),
             &lock(&self.descriptors),
-            true,
+            Some(&self.marks),
             self.range_variants,
         );
-        let descriptor = match (admitted, descriptor) {
-            (Admission::Install, Some(descriptor)) => descriptor,
-            (Admission::Overlaps, _) => {
+        let descriptor = match (admitted.refused(), descriptor) {
+            (None, Some(descriptor)) => descriptor,
+            (reason, _) => {
+                let reason = reason.unwrap_or(StartOver::Unusable);
                 return self
-                    .placeholder_refused(range, from, &install, StartOver::Overlaps)
-                    .await;
-            }
-            _ => {
-                return self
-                    .placeholder_refused(range, from, &install, StartOver::Unusable)
+                    .placeholder_refused(range, from, &install, reason)
                     .await;
             }
         };
@@ -2110,11 +2351,47 @@ impl<E: Environment> Task<E> {
                 .placeholder_refused(range, from, &install, StartOver::Unusable)
                 .await;
         };
+        #[cfg(test)]
+        {
+            let landing = lock(&self.at_the_switch).take();
+            if let Some(landing) = landing {
+                landing.await;
+            }
+        }
+        // The rule again, under the range's hold: nothing awaits between it and the engine's
+        // numbering of the switch below.
+        // D-214
+        let inside = if self
+            .range_variants
+            .contains(RangeVariant::SplitIgnoresHeldRightHalf)
+        {
+            None
+        } else {
+            let inside = self.switching.enter(&self.env, range).await;
+            let admitted = admission(
+                range,
+                Some(&descriptor),
+                &lock(&self.descriptors),
+                Some(&self.marks),
+                self.range_variants,
+            );
+            if let Some(reason) = admitted.refused() {
+                drop(inside);
+                drop(source);
+                return self
+                    .placeholder_refused(range, from, &install, reason)
+                    .await;
+            }
+            Some(inside)
+        };
         // The incarnation belongs to the new local replica (Q26).
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
+        // The term and the vote go on from the replica that this node collected, if it did.
+        // D-211
+        let (term, vote) = self.marks.hard_state(range, at.term, self.range_variants);
         let repair = Repair {
-            term: at.term,
-            vote: None,
+            term,
+            vote,
             tail: Vec::new(),
             quarantined: self.on_a_reseed,
             incarnation,
@@ -2131,12 +2408,16 @@ impl<E: Environment> Task<E> {
             prefix.span(),
             descriptor.start.clone()..descriptor.end.clone(),
         ];
-        if beside
-            .engine()
-            .install_spans(spans.clone(), source, batch)
-            .await
-            .is_err()
+        let numbered = beside.engine().install_spans(spans.clone(), source, batch);
+        #[cfg(test)]
         {
+            let landing = lock(&self.at_the_numbering).take();
+            if let Some(landing) = landing {
+                self.env.spawn("landing", landing);
+            }
+        }
+        if numbered.await.is_err() {
+            drop(inside);
             return self
                 .placeholder_refused(range, from, &install, StartOver::Unusable)
                 .await;
@@ -2171,6 +2452,8 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
+        // A split of the range's parent that waited finds the range here now (D-214).
+        drop(inside);
         // What landed, read back out of the engine before the store is opened on it
         // (`read_back`): counting events says a stream flowed, and nothing about what is
         // in the store (D-083). It is traced once the store is open, with the applied
@@ -2245,9 +2528,12 @@ impl<E: Environment> Task<E> {
     /// A placeholder's install refused: its staged bytes go, and the sender is asked
     /// for the stream again, saying why. A refusal under the overlap rule is answered
     /// `Overlaps`, which the sender counts against no bound and streams again after a
-    /// minimum election timeout (D-110); every other is a start-over.
+    /// minimum election timeout (D-110). So is one of a snapshot from before this node left
+    /// the range (D-211), since the sender does the same with it, and the reason that is
+    /// traced says which it was. Every other is a start-over.
     // D-109
     // D-110: the overlap rule's refusal answered as itself.
+    // D-211: the outdated snapshot's answered as that one.
     async fn placeholder_refused(
         &mut self,
         range: RangeId,
@@ -2258,10 +2544,9 @@ impl<E: Environment> Task<E> {
         self.clear(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
-        let status = if reason == StartOver::Overlaps {
-            SnapshotStatus::Overlaps
-        } else {
-            SnapshotStatus::Restart
+        let status = match reason {
+            StartOver::Overlaps | StartOver::Outdated => SnapshotStatus::Overlaps,
+            _ => SnapshotStatus::Restart,
         };
         self.refuse(
             range,
@@ -2354,6 +2639,10 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
+        self.sweep_versions(range, &keep).await;
+    }
+
+    async fn sweep_versions(&self, range: RangeId, keep: &BTreeSet<(Index, u64)>) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
             return;
         };
@@ -2361,7 +2650,7 @@ impl<E: Environment> Task<E> {
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
-        for name in self.plan.sweep(&names, range, &keep) {
+        for name in self.plan.sweep(&names, range, keep) {
             self.clear(&self.engine_dir.join(&name)).await;
         }
     }
@@ -2605,19 +2894,27 @@ impl<E: Environment> Task<E> {
             return;
         }
         builder.push(range, &encoded);
+        // An answer always has a route: `chunk` drops a chunk with none before anything is
+        // made of it (D-180), and a node forgets no address while it runs.
         self.ship(to, builder.finish()).await;
     }
 
-    /// Puts one frame on this task's handle of the node's socket.
-    async fn ship(&self, to: ServerId, frame: Bytes) {
-        let addr = self.addrs.get(&to).copied().or_else(|| {
-            self.peer_lookup
-                .as_ref()?
-                .address(to, self.env.clock().now())
-        });
-        if let Some(addr) = addr {
-            let _ = self.sock.send(addr, frame).await;
-        }
+    /// The address this task's frames to `to` go to, and a lookup asked for where the
+    /// node has none ([`crate::registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
+    /// Puts one frame on this task's handle of the node's socket. `false` is a frame
+    /// dropped for want of a route, as [`crate::node::Host::ship`] drops one.
+    async fn ship(&self, to: ServerId, frame: Bytes) -> bool {
+        let Some(addr) = self.route(to) else {
+            return false;
+        };
+        let _ = self.sock.send(addr, frame).await;
+        true
     }
 
     /// Gives a stream up without asking for a fresh take.
@@ -2651,7 +2948,8 @@ impl<E: Environment> Task<E> {
     /// Every overlap refusal's wait that is over at `now`: the range's core is let
     /// stream to that follower again (`SnapAnswer::Failed`, which clears the ask it
     /// had outstanding), from a fresh take where the refused checkpoint predates the
-    /// range's last split or merge (SHARD.md §5, Q27).
+    /// range's last split or merge (SHARD.md §5, Q27), or the follower's removal from the
+    /// range (§7, D-211).
     ///
     /// "Predates" is read off the checkpoint itself: its descriptor, out of the version
     /// directory the refused stream read, is at a generation below the one the range's
@@ -2839,7 +3137,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R2: RangeId = RangeId(2);
@@ -3509,14 +3807,17 @@ mod tests {
         .into_iter()
         .collect();
         let before = described(R2, "k0", "k2", 1);
+        // An install that makes a replica, on a node that has left no range.
+        let none = Marks::default();
+        let made = Some(&none);
         // Onto a held replica: P's pre-split snapshot where R is initialised overlaps R;
         // P's post-split snapshot overlaps nothing but P itself, which it replaces.
         assert_eq!(
-            admission(R2, Some(&before), &split, false, correct),
+            admission(R2, Some(&before), &split, None, correct),
             Admission::Overlaps
         );
         assert_eq!(
-            admission(R2, Some(&split[&R2]), &split, false, correct),
+            admission(R2, Some(&split[&R2]), &split, None, correct),
             Admission::Install
         );
         // Into a placeholder: R's snapshot where P still covers R's span, and R's where R
@@ -3524,15 +3825,15 @@ mod tests {
         let lagging: BTreeMap<RangeId, RangeDescriptor> =
             [(R2, before.clone())].into_iter().collect();
         assert_eq!(
-            admission(R9, Some(&split[&R9]), &lagging, true, correct),
+            admission(R9, Some(&split[&R9]), &lagging, made, correct),
             Admission::Overlaps
         );
         assert_eq!(
-            admission(R9, Some(&split[&R9]), &split, true, correct),
+            admission(R9, Some(&split[&R9]), &split, made, correct),
             Admission::Overlaps
         );
         assert_eq!(
-            admission(R9, Some(&split[&R9]), &BTreeMap::new(), true, correct),
+            admission(R9, Some(&split[&R9]), &BTreeMap::new(), made, correct),
             Admission::Install
         );
         // No span named, or an empty or inverted one: refused on both paths, whatever the
@@ -3541,40 +3842,82 @@ mod tests {
         let empty = described(R9, "k1", "k1", 3);
         for variants in [correct, every] {
             assert_eq!(
-                admission(R2, Some(&inverted), &split, false, variants),
+                admission(R2, Some(&inverted), &split, None, variants),
                 Admission::NoSpan
             );
             assert_eq!(
-                admission(R9, Some(&empty), &lagging, true, variants),
+                admission(R9, Some(&empty), &lagging, made, variants),
                 Admission::NoSpan
             );
             assert_eq!(
-                admission(R2, None, &split, false, variants),
+                admission(R2, None, &split, None, variants),
                 Admission::NoSpan
             );
             assert_eq!(
-                admission(R9, None, &lagging, true, variants),
+                admission(R9, None, &lagging, made, variants),
                 Admission::NoSpan
             );
         }
         // The variant installs over an overlap, and still refuses the same replica made
         // twice.
         assert_eq!(
-            admission(R2, Some(&before), &split, false, every),
+            admission(R2, Some(&before), &split, None, every),
             Admission::Install
         );
         assert_eq!(
-            admission(R9, Some(&split[&R9]), &lagging, true, every),
+            admission(R9, Some(&split[&R9]), &lagging, made, every),
             Admission::Install
         );
         assert_eq!(
-            admission(R9, Some(&split[&R9]), &split, true, every),
+            admission(R9, Some(&split[&R9]), &split, made, every),
             Admission::Overlaps
         );
     }
 
+    /// An install that makes a replica asks whether its node has left the range since
+    /// (SHARD.md §7). A snapshot from below that generation is refused and one from it is not. A
+    /// node that holds the range asks no mark, so the replica that is here is what the refusal
+    /// names, and an install onto it is no question of the mark's. An outdated snapshot is called
+    /// that where it overlaps another replica too, since no wait would make it one to install.
+    // D-211
+    #[test]
+    fn an_install_that_makes_a_replica_asks_the_mark_and_one_onto_a_replica_does_not() {
+        let correct = RangeVariants::correct();
+        let below = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        let left = Mark {
+            excluded_at: 4,
+            term: 7,
+            vote: None,
+        };
+        let marks = Marks::as_left(&[(R9, left)]);
+        let at = |generation| described(R9, "k1", "k2", generation);
+        let nothing = BTreeMap::new();
+        let itself: BTreeMap<_, _> = [(R9, at(5))].into_iter().collect();
+        let over = [(R2, described(R2, "k0", "k2", 1))].into_iter().collect();
+        for (generation, held, into, variants, admitted) in [
+            (3, &nothing, Some(&marks), correct, Admission::Outdated),
+            (4, &nothing, Some(&marks), correct, Admission::Install),
+            (5, &nothing, Some(&marks), correct, Admission::Install),
+            (3, &nothing, Some(&marks), below, Admission::Install),
+            (3, &itself, Some(&marks), correct, Admission::Overlaps),
+            (3, &itself, None, correct, Admission::Install),
+            (3, &over, Some(&marks), correct, Admission::Outdated),
+            (4, &over, Some(&marks), correct, Admission::Overlaps),
+        ] {
+            assert_eq!(
+                admission(R9, Some(&at(generation)), held, into, variants),
+                admitted,
+                "generation {generation}, holding {held:?}, under {variants}"
+            );
+        }
+        assert_eq!(
+            admission(R9, None, &nothing, Some(&marks), correct),
+            Admission::NoSpan
+        );
+    }
+
     /// Runs `body` on one simulated node, and hands back its result and the trace.
-    fn on_a_node<T, F>(
+    pub(crate) fn on_a_node<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3587,7 +3930,7 @@ mod tests {
     /// [`on_a_node`] on a disk whose every operation takes a millisecond or two, so that a
     /// switch takes tens of them and a task spawned beside it runs inside it.
     // PROPOSED(D-133)
-    fn on_a_node_with_a_disk<T, F>(
+    pub(crate) fn on_a_node_with_a_disk<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3715,6 +4058,312 @@ mod tests {
                 Message::InstallSnapshotResponse { status, .. } => Some(status),
                 _ => None,
             })
+    }
+
+    /// The switch asks the collector's question of a proof again before it deletes anything. It
+    /// takes one of a later generation than the replica's descriptor, and one of the same
+    /// generation for a replica whose own descriptor leaves this node out. It refuses one of an
+    /// earlier generation, and one of the same generation for a replica whose own descriptor
+    /// names this node, and then what the replica holds stays as it was.
+    // D-166
+    #[test]
+    fn a_collection_refuses_a_proof_behind_its_replica_or_that_its_replica_contradicts() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let (named, left_out) = ([1, 2, 3], [2, 3, 4]);
+        for (voters, excluded_at, collects) in [
+            (named, 3, true),
+            (named, 2, false),
+            (named, 1, false),
+            (left_out, 3, true),
+            (left_out, 2, true),
+            (left_out, 1, false),
+        ] {
+            let what = format!("voters {voters:?} at generation 2, a proof at {excluded_at}");
+            let (_, trace) = on_a_node({
+                let what = what.clone();
+                move |env| async move {
+                    let held = RangeDescriptor {
+                        voters: voters.map(ServerId).to_vec(),
+                        ..described(R2, "k0", "k9", 2)
+                    };
+                    let (mut task, store, _, _follower) =
+                        task_on(&env, R2, std::slice::from_ref(&held)).await;
+                    let mut writes = ananke_storage::WriteBatch::new();
+                    writes.put(store.prefix().descriptor_key(), held.encode());
+                    store.apply(1, writes).await.expect("an apply");
+                    let last_contact = env.clock().now();
+                    let quiet = QuietRanges::silent_since(R2, last_contact);
+                    task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                    let proof = RemovalProof {
+                        excluded_at,
+                        seq: 18,
+                        candidate: Candidate {
+                            descriptor: held.clone(),
+                            node: ServerId(1),
+                            incarnation: store.incarnation(),
+                            last_contact,
+                        },
+                    };
+                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    assert_eq!(collected, collects, "{what}");
+                    let kept = (!collects).then_some(held);
+                    assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
+                    assert_eq!(lock(&task.stores).contains_key(&R2), !collects, "{what}");
+                    let key = store.prefix().descriptor_key();
+                    let stored = store.engine().get(&key).await.expect("a read");
+                    assert_eq!(stored, kept.map(|held| held.encode()), "{what}");
+                }
+            });
+            let removed = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .count();
+            assert_eq!(removed, usize::from(collects), "{what}");
+        }
+    }
+
+    /// A node with a replica of R2 at generation 2, whose core stood in `promised` last, and
+    /// the proof that the group left the node out at generation 4: what the tests of a removal
+    /// and of what comes after it begin with.
+    // D-211
+    async fn out_at_four<E: Environment>(
+        env: &E,
+        promised: (Term, Option<ServerId>),
+    ) -> (
+        Task<E>,
+        Follower<E>,
+        crate::collection::RemovalProof,
+        RangeDescriptor,
+    ) {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let held = described(R2, "k0", "k9", 2);
+        let (mut task, store, _, follower) = task_on(env, R2, std::slice::from_ref(&held)).await;
+        let mut writes = ananke_storage::WriteBatch::new();
+        writes.put(store.prefix().descriptor_key(), held.encode());
+        store.apply(1, writes).await.expect("an apply");
+        let hard = ananke_raft::core::Persist {
+            term: promised.0,
+            vote: promised.1,
+            truncate_from: None,
+            append: Vec::new(),
+            config: None,
+            compact_to: None,
+        };
+        store.persist(&hard).await.expect("a persist");
+        let last_contact = env.clock().now();
+        let quiet = QuietRanges::silent_since(R2, last_contact);
+        task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+        let proof = RemovalProof {
+            excluded_at: 4,
+            seq: 18,
+            candidate: Candidate {
+                descriptor: held.clone(),
+                node: ServerId(1),
+                incarnation: store.incarnation(),
+                last_contact,
+            },
+        };
+        (task, follower, proof, held)
+    }
+
+    /// A node that collected its replica of R2 on an answer of generation 4 makes one again from
+    /// a state of generation 4 or later, and from none before it. The replica that it deleted had
+    /// applied generation 2, and that is not what counts. The new one goes on in the old one's
+    /// term with its vote, unless the stream's term, 2 here, is later.
+    ///
+    /// The refusal is answered as an overlap, which the leader waits out and takes a new
+    /// checkpoint after. The trace says which of the two it was. Each variant leaves out its own
+    /// half of the rule and keeps the other.
+    // D-211
+    #[test]
+    fn a_range_comes_back_to_a_node_only_at_or_above_its_removal() {
+        let correct = RangeVariants::correct();
+        let below = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        let streams = RangeVariants::of(&[RangeVariant::ReturnsInTheStreamsTerm]);
+        let voted = |term| (term, Some(ServerId(3)));
+        let outdated = (SnapshotStatus::Overlaps, None);
+        let back = |term, vote| (SnapshotStatus::Installed, Some((term, vote)));
+        let vote = Some(ServerId(3));
+        for (streamed, variants, promised, answer) in [
+            (2, correct, (1, None), outdated),
+            (3, correct, (1, None), outdated),
+            (4, correct, (1, None), back(2, None)),
+            (5, correct, (1, None), back(2, None)),
+            (4, correct, voted(1), back(2, None)),
+            (4, correct, voted(2), back(2, vote)),
+            (4, correct, (5, None), back(5, None)),
+            (4, correct, voted(5), back(5, vote)),
+            (2, below, voted(5), back(5, vote)),
+            (4, streams, voted(5), back(2, None)),
+            (2, streams, voted(5), outdated),
+        ] {
+            let what = format!(
+                "a checkpoint of generation {streamed} under {variants}, after {promised:?}"
+            );
+            let ((answered, stands, left, staged), trace) = on_a_node(move |env| async move {
+                let (mut task, follower, proof, held) = out_at_four(&env, promised).await;
+                task.range_variants = variants;
+                assert!(task.collect(proof).await.expect("the engine stays up"));
+                let left: Vec<PathBuf> = env
+                    .fs()
+                    .read_dir(Path::new("/"))
+                    .await
+                    .expect("the engine's parent")
+                    .into_iter()
+                    .filter(|name| name.to_string_lossy().contains("dynamic"))
+                    .collect();
+                // A message of the range makes a placeholder of it.
+                lock(&task.placeholders).insert(R2);
+                task.host_as(R2, true);
+                let source = PathBuf::from("/n1/staging-r2-s3");
+                let at_streamed = RangeDescriptor {
+                    generation: streamed,
+                    ..held
+                };
+                checkpoint_of(&env, R2, 40, Some(&at_streamed), &source).await;
+                let install = Install {
+                    range: R2,
+                    from: FOLLOWER,
+                    at: Identity {
+                        term: 2,
+                        last_index: 40,
+                        last_term: 2,
+                    },
+                    source: source.clone(),
+                    spans: vec![KeyPrefix::group(R2.get()).span()],
+                    repair_in_switch: true,
+                    reopens_engine: false,
+                    adopted: false,
+                };
+                task.install_placeholder(R2, FOLLOWER, install).await;
+                let stands = lock(&task.stores)
+                    .get(&R2)
+                    .map(|store| (store.term(), store.vote()));
+                let staged = env
+                    .fs()
+                    .read_dir(&source)
+                    .await
+                    .is_ok_and(|l| !l.is_empty());
+                (answered(&env, &follower).await, stands, left, staged)
+            });
+            assert_eq!((answered, stands), (Some(answer.0), answer.1), "{what}");
+            assert!(!staged, "{what}: the staged bytes are gone");
+            let (term, vote) = promised;
+            let name = vote.map_or("none".to_owned(), |vote| vote.0.to_string());
+            assert_eq!(
+                left,
+                [PathBuf::from(format!("n1-dynamic-r2-g4-t{term}-v{name}"))],
+                "{what}: the mark"
+            );
+            let kept: Vec<_> = trace
+                .iter()
+                .filter_map(|record| match &record.event {
+                    TraceEvent::RangeRemoved { kept, .. } => *kept,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                kept,
+                [ananke_env::RemovalKept {
+                    seq: 18,
+                    excluded_at: 4,
+                    term,
+                    vote: vote.map(|vote| vote.0),
+                }],
+                "{what}: what the removal's event says is kept"
+            );
+            let refused: Vec<StartOver> = trace
+                .iter()
+                .filter_map(|record| match record.event {
+                    TraceEvent::RaftSnapshotStartOver { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            let made = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeCreated { .. }))
+                .count();
+            let expected = match answer.1 {
+                None => (vec![StartOver::Outdated], 0),
+                Some(_) => (Vec::new(), 1),
+            };
+            assert_eq!((refused, made), expected, "{what}");
+        }
+    }
+
+    /// A replica never goes without its mark. A node that crashes inside a collection has the
+    /// replica or the mark when it starts again, and mostly both or the mark alone: the mark is
+    /// durable before the engine drops anything. On sixty seeds the crash lands before the mark,
+    /// between the two and after the deletion.
+    // D-211
+    #[test]
+    fn a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark() {
+        let mut seen: BTreeMap<(bool, bool), u64> = BTreeMap::new();
+        for seed in 0..60 {
+            let mut config = ananke_env::sim::SimConfig::new(seed);
+            config.fs.latency_min = Duration::from_millis(1);
+            config.fs.latency_max = Duration::from_millis(2);
+            let mut sim = ananke_env::sim::Sim::new(config);
+            let node = sim.add_node();
+            let ready: Arc<std::sync::Mutex<bool>> = Arc::default();
+            sim.env(node).spawn("collects", {
+                let (env, ready) = (sim.env(node), ready.clone());
+                async move {
+                    let (mut task, _, proof, _) = out_at_four(&env, (5, Some(ServerId(3)))).await;
+                    *lock(&ready) = true;
+                    env.clock().sleep(Duration::from_millis(5)).await;
+                    let _ = task.collect(proof).await;
+                    std::future::pending::<()>().await;
+                }
+            });
+            while !*lock(&ready) {
+                sim.run_for(Duration::from_millis(1));
+            }
+            sim.run_for(Duration::from_millis(4 + seed * 2));
+            sim.crash(node);
+            sim.restart(node);
+            let found: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
+            sim.env(node).spawn("starts again", {
+                let (env, found) = (sim.env(node), found.clone());
+                async move {
+                    let names = env
+                        .fs()
+                        .read_dir(Path::new("/"))
+                        .await
+                        .expect("a directory");
+                    let marked = names
+                        .iter()
+                        .any(|name| name.as_path() == Path::new("n1-dynamic-r2-g4-t5-v3"));
+                    let prefix = KeyPrefix::group(R2.get());
+                    let (store, _) = RaftStore::open_dir(
+                        env.clone(),
+                        ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
+                        prefix.clone(),
+                    )
+                    .await
+                    .expect("the store opens");
+                    let descriptor = store.engine().get(&prefix.descriptor_key()).await;
+                    let held = descriptor.expect("a read").is_some();
+                    *lock(&found) = Some((held, marked));
+                }
+            });
+            sim.run_for(Duration::from_secs(5));
+            let (held, marked) = lock(&found).expect("the node started again");
+            assert!(
+                held || marked,
+                "seed {seed}: the replica is gone and nothing says that it was here"
+            );
+            *seen.entry((held, marked)).or_default() += 1;
+        }
+        println!("collected: (the replica is there, the mark is there) {seen:?}");
+        for crash in [(true, false), (true, true), (false, true)] {
+            assert!(
+                seen.contains_key(&crash),
+                "no crash landed at {crash:?}: {seen:?}"
+            );
+        }
     }
 
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it
@@ -3905,6 +4554,91 @@ mod tests {
             queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2))).is_none(),
             "an answer is not a chunk, and is not answered"
         );
+    }
+
+    /// A chunk whose sender this node holds no route to takes no slot under the receive
+    /// cap (SHARD.md §5; D-180), whatever the node has of the range it names. At a cap of
+    /// two, the first chunks of two such streams leave both slots free: neither is staged,
+    /// both are counted, and range 0 is asked for each leader's address. The stream that has
+    /// a route is then taken and answered.
+    ///
+    /// The two are streams to placeholders, which this node's own rejections draw, and then
+    /// streams to replicas it holds, as after a restart: it kept them and forgot its routes.
+    ///
+    /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
+    /// it has no route to answer by, and tells the stream it could answer to wait for a
+    /// slot nothing here frees.
+    // D-180
+    #[test]
+    fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
+        /// The two streams this node cannot answer: the range of each, and its leader.
+        const UNROUTED: [(RangeId, ServerId); 2] =
+            [(RangeId(8), ServerId(4)), (RangeId(9), ServerId(5))];
+        /// The slots the two unanswerable streams hold, the slots once the routable one
+        /// has asked, what it was answered, the chunks dropped, and the lookups made.
+        type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
+        let run = |variants: NodeVariants, replicas: bool| -> Seen {
+            let (seen, _) = on_a_node(move |env| async move {
+                let (mut task, store, _local, follower) = task_on(&env, R2, &[]).await;
+                let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
+                task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
+                task.plan.host(R2, spans);
+                task.variants = variants;
+                let lookups = Queue::new();
+                let (lookup, _answers) =
+                    crate::registry::PeerLookup::new(lookups.clone(), Duration::from_secs(1));
+                task.peer_lookup = Some(lookup);
+                let first_chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset: 0,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                for (range, leader) in UNROUTED {
+                    if replicas {
+                        let prefix = KeyPrefix::group(range.get());
+                        let (replica, _) = store
+                            .open_sibling(prefix.clone())
+                            .await
+                            .expect("the replica's store opens");
+                        lock(&task.stores).insert(range, Arc::new(replica));
+                        task.plan.host(range, vec![prefix.span()]);
+                    } else {
+                        lock(&task.placeholders).insert(range);
+                    }
+                    task.chunk(range, leader, first_chunk.clone()).await;
+                }
+                let held = task.plan.meters().receiving;
+                task.chunk(R2, FOLLOWER, first_chunk).await;
+                let reply = answered(&env, &follower).await;
+                let meters = task.plan.meters();
+                let asked = lookups.count(|job| {
+                    matches!(job, crate::server::MetaJob::LookupNode(node)
+                        if UNROUTED.iter().any(|(_, leader)| leader == node))
+                });
+                (held, meters.receiving, reply, meters.unrouted, asked)
+            });
+            seen
+        };
+        for replicas in [false, true] {
+            assert_eq!(
+                run(NodeVariants::correct(), replicas),
+                (0, 1, Some(SnapshotStatus::More), 2, 2),
+                "streams to replicas the node holds: {replicas}"
+            );
+            assert_eq!(
+                run(
+                    NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]),
+                    replicas
+                ),
+                (2, 2, Some(SnapshotStatus::Waiting), 0, 2),
+                "the pair, streams to replicas the node holds: {replicas}"
+            );
+        }
     }
 
     /// The bound's reading (#120's third finding): a stream whose answer has reached the
@@ -4574,7 +5308,8 @@ mod tests {
         }
     }
 
-    /// Where a split's apply meets a switch of its range inside the switch (#225).
+    /// Where a split's apply meets a switch of its range inside the switch (#225), or the
+    /// switch that makes its right half (D-214).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Meets {
         /// The apply begins once the switch is numbered, at `Engine::install_spans`'s call,
@@ -4896,6 +5631,378 @@ mod tests {
                 assert!(free, "{name}: nothing holds R2 once the job is done");
             }
         }
+    }
+
+    /// Whether the engine numbered a switch at `event`: it spawns the task that makes it.
+    // D-214
+    fn numbers_a_switch(event: &TraceEvent) -> bool {
+        matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install")
+    }
+
+    /// R9's install into its placeholder and the split of R2 that makes R9 meet on one node
+    /// (D-214). The node lost its store, and R2 came back by its log. It holds no descriptor,
+    /// so the host's table does not name it, and the overlap rule lets R9 in beside it. The
+    /// split at 9, through the real [`ServerApplier::split`](crate::server::split_applied_by),
+    /// cuts configuration's `[k0, k9)` at `k5`. R9's snapshot is at 40 in term 2, with a
+    /// descriptor of generation 4 and the key `k7x`. On a disk of a millisecond or two an
+    /// operation, so a switch takes tens of them.
+    ///
+    /// On the correct node each waits for the other, whichever is first, and R9 is made once. A
+    /// split that begins once the install is numbered waits until R9 is in the table, and
+    /// leaves it as the snapshot made it. An install that finds the split in flight waits for
+    /// it. On node 1, a voter, the split has made R9, and the install is refused as an overlap.
+    /// On node 4, which is no voter, the split has removed R9's span, and the install goes in.
+    ///
+    /// Under `SplitIgnoresHeldRightHalf` neither waits. On node 1 R9 is made twice, and check
+    /// 8's created-twice clause names it. If the split came second, its state of R9 lies over
+    /// the installed one. On node 4 a split that begins after the numbering waits for the
+    /// engine alone, and then deletes the installed key. Check 8's install clause names it. An
+    /// install that finds node 4's split in flight does not get the engine and starts over.
+    // D-214
+    #[test]
+    fn a_right_halfs_install_and_its_parents_split_make_it_once() {
+        use ananke_env::RangeCause;
+
+        const SPLIT: Index = 9;
+        /// R9 as the node's engine holds it: its descriptor's generation, and the applied
+        /// index and term its store opens at.
+        type Stored = Option<(u64, Index, Term)>;
+        struct Case {
+            meets: Meets,
+            id: ServerId,
+            buggy: bool,
+            sent: SnapshotStatus,
+            /// What made R9, in order.
+            created: &'static [RangeCause],
+            /// Whether `k7x` is there at the end.
+            key: bool,
+            stored: Stored,
+            /// The generation of R9's descriptor in the host's table.
+            in_table: Option<u64>,
+        }
+        let installed: Stored = Some((4, 40, 2));
+        let split: Stored = Some((2, SPLIT, 1));
+        let case = |meets, id, buggy, sent, created, key, stored, in_table| Case {
+            meets,
+            id: ServerId(id),
+            buggy,
+            sent,
+            created,
+            key,
+            stored,
+            in_table,
+        };
+        let (after, in_flight) = (Meets::AfterTheNumbering, Meets::InFlightAtTheSwitch);
+        let (once, by_split): (&[RangeCause], &[RangeCause]) =
+            (&[RangeCause::Snapshot], &[RangeCause::Split]);
+        let twice: &[RangeCause] = &[RangeCause::Split, RangeCause::Snapshot];
+        let (done, overlaps) = (SnapshotStatus::Installed, SnapshotStatus::Overlaps);
+        let restart = SnapshotStatus::Restart;
+        let cases = [
+            case(after, 1, false, done, once, true, installed, Some(4)),
+            case(after, 4, false, done, once, true, installed, Some(4)),
+            case(
+                in_flight,
+                1,
+                false,
+                overlaps,
+                by_split,
+                false,
+                split,
+                Some(2),
+            ),
+            case(in_flight, 4, false, done, once, true, installed, Some(4)),
+            case(after, 1, true, done, twice, true, split, Some(4)),
+            case(after, 4, true, done, once, false, installed, Some(4)),
+            case(in_flight, 1, true, done, twice, true, installed, Some(4)),
+            case(in_flight, 4, true, restart, &[], false, None, None),
+        ];
+        for case in cases {
+            let (meets, id, buggy) = (case.meets, case.id, case.buggy);
+            let range_variants = if buggy {
+                RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf])
+            } else {
+                RangeVariants::correct()
+            };
+            let ((sent, held_in_flight, key_there, stored, in_table, free), trace) =
+                on_a_node_with_a_disk(move |env| async move {
+                    let (mut task, store, _local, follower) = task_on(&env, R2, &[]).await;
+                    task.range_variants = range_variants;
+                    for index in 1..SPLIT {
+                        store
+                            .apply(index, ananke_storage::WriteBatch::new())
+                            .await
+                            .expect("an apply");
+                    }
+                    let source = PathBuf::from("/n1/staging-r9-s3");
+                    let streamed = described(R9, "k5", "k9", 4);
+                    checkpoint_with(&env, R9, 40, Some(&streamed), &["k7x"], &source).await;
+                    let placeholder = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                        },
+                        source,
+                        spans: vec![KeyPrefix::group(R9.get()).span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    let took: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+                    let split = {
+                        let wired = (
+                            task.descriptors.clone(),
+                            task.snaps.clone(),
+                            task.switching.clone(),
+                            NodeVariants::correct(),
+                        );
+                        let by = crate::server::SplitBy {
+                            id,
+                            range_variants,
+                            configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        };
+                        let (env, store, took) = (env.clone(), store.clone(), took.clone());
+                        async move {
+                            let applied = crate::server::split_applied_by(
+                                &env,
+                                &store,
+                                wired,
+                                by,
+                                (R2, R9),
+                                (SPLIT, b"k5"),
+                            )
+                            .await;
+                            *lock(&took) = Some(applied);
+                        }
+                    };
+                    let held_in_flight: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+                    match meets {
+                        Meets::AfterTheNumbering => {
+                            *lock(&task.at_the_numbering) = Some(Box::pin(split));
+                        }
+                        Meets::InFlightAtTheSwitch => {
+                            let (env, switching, held_in_flight) =
+                                (env.clone(), task.switching.clone(), held_in_flight.clone());
+                            *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                                env.spawn("landing", split);
+                                // Inside the split's write, a disk operation of a millisecond
+                                // or more.
+                                env.clock().sleep(Duration::from_micros(100)).await;
+                                *lock(&held_in_flight) = Some(switching.holds(R9));
+                            }));
+                        }
+                    }
+                    task.install_placeholder(R9, FOLLOWER, placeholder).await;
+                    while lock(&took).is_none() {
+                        env.clock().sleep(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(*lock(&took), Some(true), "the split takes");
+                    let sent = answered(&env, &follower).await;
+                    let prefix = KeyPrefix::group(R9.get());
+                    let engine = store.engine();
+                    let key_there = engine.get(&key("k7x")).await.expect("a read").is_some();
+                    let descriptor = engine
+                        .get(&prefix.descriptor_key())
+                        .await
+                        .expect("a read")
+                        .map(|bytes| RangeDescriptor::decode(bytes).expect("a descriptor"));
+                    let stored: Stored = match descriptor {
+                        Some(descriptor) => {
+                            let (right, _) = store.open_sibling(prefix).await.expect("R9's store");
+                            Some((descriptor.generation, right.applied(), right.term()))
+                        }
+                        None => None,
+                    };
+                    let in_table = lock(&task.descriptors)
+                        .get(&R9)
+                        .map(|right| right.generation);
+                    let free = !task.switching.holds(R2) && !task.switching.holds(R9);
+                    let held_in_flight = lock(&held_in_flight).take();
+                    (sent, held_in_flight, key_there, stored, in_table, free)
+                });
+            let name = format!("{meets:?}, node {}, buggy: {buggy}", id.0);
+            let created: Vec<RangeCause> = trace
+                .iter()
+                .filter_map(|record| match &record.event {
+                    TraceEvent::RangeCreated { range, cause, .. } if *range == R9.get() => {
+                        Some(*cause)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let first = |want: &dyn Fn(&TraceEvent) -> bool| {
+                trace.iter().position(|record| want(&record.event))
+            };
+            let last = |want: &dyn Fn(&TraceEvent) -> bool| {
+                trace.iter().rposition(|record| want(&record.event))
+            };
+            let switches = |event: &TraceEvent| matches!(event, TraceEvent::SpanInstalled { .. });
+            let makes = |event: &TraceEvent| matches!(event, TraceEvent::RangeCreated { .. });
+            let splits = |event: &TraceEvent| matches!(event, TraceEvent::RangeSplit { .. });
+            let split = first(&splits);
+            assert!(split.is_some(), "{name}: the split is traced");
+            // The meeting itself, before what it left.
+            match (meets, buggy) {
+                (Meets::AfterTheNumbering, false) => assert!(
+                    first(&makes) < split,
+                    "{name}: the split waits until R9 is made"
+                ),
+                (Meets::AfterTheNumbering, true) if id == ServerId(1) => assert!(
+                    first(&numbers_a_switch) < split && split < first(&switches),
+                    "{name}: the split lands between the numbering and the switch"
+                ),
+                (Meets::AfterTheNumbering, true) => {}
+                (Meets::InFlightAtTheSwitch, _) => assert_eq!(
+                    held_in_flight,
+                    Some(!buggy),
+                    "{name}: whether the split in flight holds R9"
+                ),
+            }
+            if meets == Meets::InFlightAtTheSwitch && created.contains(&RangeCause::Snapshot) {
+                assert_eq!(
+                    split < last(&numbers_a_switch),
+                    !buggy,
+                    "{name}: whether the install waits for the split"
+                );
+            }
+            assert_eq!(sent, Some(case.sent), "{name}: what the sender is told");
+            assert_eq!(created, case.created, "{name}: what made R9");
+            assert_eq!(key_there, case.key, "{name}: R9's key");
+            assert_eq!(stored, case.stored, "{name}: R9 in the engine");
+            assert_eq!(in_table, case.in_table, "{name}: R9 in the host's table");
+            assert!(free, "{name}: nothing is held at the end");
+            // Check 8, over the same trace.
+            let mut checker = crate::invariants::Checker::new(true);
+            checker.extend(&trace);
+            let verdict = |fold| checker.verdict_of(fold);
+            let twice = verdict(crate::invariants::Fold::CreatedTwice);
+            let removed = verdict(crate::invariants::Fold::InstallSpan);
+            assert_eq!(
+                twice.is_err(),
+                case.created.len() == 2,
+                "{name}: check 8's created-twice clause: {twice:?}"
+            );
+            assert_eq!(
+                removed.is_err(),
+                buggy && meets == Meets::AfterTheNumbering && id == ServerId(4),
+                "{name}: check 8's install clause: {removed:?}"
+            );
+        }
+    }
+
+    /// A split's two holds make no circle with a switch of its range (D-214). R9 is here, its
+    /// switch is made, and the host has not stepped it, so R9 is held until then. The split of
+    /// R2 holds R2 and waits for R9. An install of R2's snapshot, from after the split, waits
+    /// for R2. Once the host steps R9's `Switched` the split applies, finds R9 and leaves it,
+    /// and then R2's switch replaces the left half that the split left.
+    // D-214
+    #[test]
+    fn a_split_that_waits_for_its_right_half_and_its_ranges_switch_both_end() {
+        const SPLIT: Index = 9;
+        let ((waiting, sent, key_there, free), trace) = on_a_node_with_a_disk(|env| async move {
+            let right = described(R9, "k5", "k9", 4);
+            let (mut task, store, _local, follower) =
+                task_on(&env, R2, std::slice::from_ref(&right)).await;
+            for index in 1..SPLIT {
+                store
+                    .apply(index, ananke_storage::WriteBatch::new())
+                    .await
+                    .expect("an apply");
+            }
+            one_key(&store, "k7x").await;
+            task.switching.enter(&env, R9).await.until_switched();
+            let at = Identity {
+                term: 2,
+                last_index: 30,
+                last_term: 2,
+            };
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+                panic!("the stream completes");
+            };
+            let left = described(R2, "k0", "k5", 2);
+            checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &install.source).await;
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+            let took: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+            env.spawn("split", {
+                let wired = (
+                    task.descriptors.clone(),
+                    task.snaps.clone(),
+                    task.switching.clone(),
+                    NodeVariants::correct(),
+                );
+                let by = crate::server::SplitBy {
+                    id: ServerId(1),
+                    range_variants: RangeVariants::correct(),
+                    configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                };
+                let (env, store, took) = (env.clone(), store.clone(), took.clone());
+                async move {
+                    let applied = crate::server::split_applied_by(
+                        &env,
+                        &store,
+                        wired,
+                        by,
+                        (R2, R9),
+                        (SPLIT, b"k5"),
+                    )
+                    .await;
+                    *lock(&took) = Some(applied);
+                }
+            });
+            // The host steps R9's `Switched` long after both began to wait.
+            let waiting: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
+            env.spawn("host", {
+                let (env, switching) = (env.clone(), task.switching.clone());
+                let (took, waiting) = (took.clone(), waiting.clone());
+                let installing = task.installing.clone();
+                async move {
+                    env.clock().sleep(Duration::from_millis(200)).await;
+                    let split_waits = switching.holds(R2) && lock(&took).is_none();
+                    *lock(&waiting) = Some((split_waits, installing.now()));
+                    switching.switched(R9);
+                }
+            });
+            task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+            assert_eq!(
+                *lock(&took),
+                Some(true),
+                "the split takes, before R2's switch"
+            );
+            // What the host does at R2's own `Switched`.
+            task.switching.switched(R2);
+            let sent = answered(&env, &follower).await;
+            let key_there = store
+                .engine()
+                .get(&key("k7x"))
+                .await
+                .expect("a read")
+                .is_some();
+            let free = !task.switching.holds(R2) && !task.switching.holds(R9);
+            let waiting = lock(&waiting).take();
+            (waiting, sent, key_there, free)
+        });
+        assert_eq!(
+            waiting,
+            Some((true, true)),
+            "200 ms on, the split holds R2 and waits for R9, and R2's install is still being made"
+        );
+        assert_eq!(sent, Some(SnapshotStatus::Installed));
+        assert_eq!(
+            switches(&trace),
+            vec![r2_replaced("k5")],
+            "R2's switch replaces the left half"
+        );
+        assert!(key_there, "R9's key stays");
+        assert!(
+            !trace
+                .iter()
+                .any(|record| matches!(record.event, TraceEvent::RangeCreated { .. })),
+            "R9 is not made again"
+        );
+        assert!(free, "nothing is held at the end");
     }
 
     /// Route 2 of #225, **which D-133 does not close, asserted open**: #215's related window.

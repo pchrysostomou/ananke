@@ -119,6 +119,7 @@ fn removed(range: u64) -> TraceEvent {
         generation: 1,
         incarnation: 2,
         cause: RangeRemovedCause::Collected,
+        kept: None,
     }
 }
 
@@ -717,7 +718,10 @@ fn learner_round(range: u64, learner: u64, ticks: u64, caught_up: bool) -> Trace
 fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
     checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
-    checker.verdict()
+    let whole = checker.verdict();
+    // D-169: nothing else is wrong in these traces, so check 13's own verdict is the same.
+    assert_eq!(checker.incoming_voters(), whole);
+    whole
 }
 
 #[test]
