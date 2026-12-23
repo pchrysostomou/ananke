@@ -5,7 +5,7 @@
 //!
 //! What it asserts, at every tier: the correct system passes every seed under every
 //! check `sim/shard.rs`'s `Report::check` makes — checks 1 to 4 keyed by range, the range
-//! layer's folds (7 to 10 and 14 to 22), linearizability of every key across every
+//! layer's folds (7 to 10 and 14 to 23), linearizability of every key across every
 //! split, pre-vote's property, on uniform seeds the timer check, the write bound per key
 //! and per range the run ended with and the meta convergence bound — and, beside them, check
 //! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that nodes 4
@@ -30,6 +30,7 @@ use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
@@ -126,6 +127,8 @@ struct Seen {
     /// The operations that went back once to a server that had refused them the range with no
     /// replica, on a hint, read off the trace (D-195, K4).
     went_back: usize,
+    /// The ranges that nodes left and came back to (D-211).
+    returns: Returns,
 }
 
 /// What PROPOSED D-134's record did on one run: the holds an install let go with no replica
@@ -421,6 +424,7 @@ fn seen_of(seed: u64) -> Seen {
         unheld: raft::unheld_answers_of(&checked.records),
         clients: checked.clients.clone(),
         went_back: back.unwrap_or_default(),
+        returns: Returns::of(&checked.records),
         seed,
         verdict,
     }
@@ -505,6 +509,9 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         clients.waited_out,
         clients.returned_waiting,
     );
+    let mut returns = Returns::default();
+    seen.iter().for_each(|s| returns.add(s.returns));
+    println!("shard: {returns} (D-211)");
 
     // #45: the refusals by the loss that made them, and what a dropped table touches.
     let mut losses: BTreeMap<Loss, usize> = BTreeMap::new();

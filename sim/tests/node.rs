@@ -530,6 +530,8 @@ struct Coverage {
     placeholder_seeds: usize,
     placeholder_install_seeds: usize,
     overlap_refusal_seeds: usize,
+    /// The ranges that nodes left and came back to (D-211).
+    returns: collection::Returns,
 }
 
 /// Everything but the two sample vectors, which are summarised.
@@ -675,6 +677,7 @@ impl std::fmt::Debug for Coverage {
             .field("placeholder_seeds", &self.placeholder_seeds)
             .field("placeholder_install_seeds", &self.placeholder_install_seeds)
             .field("overlap_refusal_seeds", &self.overlap_refusal_seeds)
+            .field("returns", &self.returns)
             .finish()
     }
 }
@@ -766,6 +769,7 @@ impl Coverage {
             .extend(placeholders.installed_voters_waited);
         self.placeholders.installed_voters_never += placeholders.installed_voters_never;
         self.placeholders.answered_for_a_replica += placeholders.answered_for_a_replica;
+        self.returns.add(collection::Returns::of(&report.records));
         self.uniform_seeds += u64::from(report.uniform());
         self.partitions += report.count(|e| matches!(e, TraceEvent::PartitionStarted { .. }));
         self.crashes += report.count(|e| matches!(e, TraceEvent::NodeCrashed { .. }));
@@ -1061,6 +1065,7 @@ impl Coverage {
             placeholder_seeds,
             placeholder_install_seeds,
             overlap_refusal_seeds,
+            returns,
         } = other;
         self.seeds += seeds;
         self.uniform_seeds += uniform_seeds;
@@ -1229,6 +1234,7 @@ impl Coverage {
         self.placeholder_seeds += placeholder_seeds;
         self.placeholder_install_seeds += placeholder_install_seeds;
         self.overlap_refusal_seeds += overlap_refusal_seeds;
+        self.returns.add(returns);
     }
 
     /// Everything the sweep must have seen, at every tier.
@@ -1883,6 +1889,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         placeholders.installed_voters_waited.len(),
         placeholders.installed_voters_never,
     );
+    println!("node: {} (D-211)", coverage.returns);
     // No placeholder answers for a replica its node holds: the install puts the range's
     // descriptor in place at the creation's trace, before its store is opened, as a
     // split's apply does, so the host drops the range's messages in between (D-109
@@ -9587,6 +9594,8 @@ struct NodeMembershipCoverage {
     /// Trace records, and the longest run in virtual seconds, for the density figure.
     records: usize,
     longest_run: f64,
+    /// The ranges that nodes left and came back to (D-211).
+    returns: collection::Returns,
 }
 
 impl NodeMembershipCoverage {
@@ -9654,9 +9663,11 @@ impl NodeMembershipCoverage {
         self.records += report.records.len();
         let end = report.records.last().map_or(0, |r| r.at.as_nanos());
         self.longest_run = self.longest_run.max(end as f64 / 1e9);
+        self.returns.add(collection::Returns::of(&report.records));
     }
 
     fn merge(&mut self, other: Self) {
+        self.returns.add(other.returns);
         self.seeds += other.seeds;
         self.uniform_seeds += other.uniform_seeds;
         self.grows_completed += other.grows_completed;
@@ -10270,9 +10281,13 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
 
 /// The correct move of shape (a) on one seed: one change, every check to the run's end, the
 /// hold's write answered while the stayer was down, and node 3's replica of X collected after
-/// it. How long the write took, and how long after node 3 left X it collected it. With
-/// `compare` the folds are compared too, and none is in violation.
-fn the_correct_move_holds(seed: u64, compare: bool) -> Result<(Duration, Duration), String> {
+/// it. How long the write took, how long after node 3 left X it collected it, and what the
+/// nodes left and came back to. With `compare` the folds are compared too, and none is in
+/// violation.
+fn the_correct_move_holds(
+    seed: u64,
+    compare: bool,
+) -> Result<(Duration, Duration, collection::Returns), String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;
@@ -10284,7 +10299,8 @@ fn the_correct_move_holds(seed: u64, compare: bool) -> Result<(Duration, Duratio
     let latency = run
         .hold_write()?
         .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))?;
-    Ok((latency, run.outgoing_collected()?))
+    let returns = collection::Returns::of(&run.records);
+    Ok((latency, run.outgoing_collected()?, returns))
 }
 
 /// The removal-first move of shape (a) on one seed: two changes, check 15 at the first one's
@@ -10408,6 +10424,7 @@ fn the_acknowledging_placeholder_is_caught(
 struct HeldArms {
     latency: Duration,
     collected: Duration,
+    returns: collection::Returns,
     removal_first: (usize, usize),
     placeholder: (String, String),
 }
@@ -10432,12 +10449,13 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     let compared = range_folds_compared();
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let (latency, collected) = the_correct_move_holds(seed, compare)?;
+        let (latency, collected, returns) = the_correct_move_holds(seed, compare)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
             latency,
             collected,
+            returns,
             removal_first,
             placeholder: the_acknowledging_placeholder_is_caught(seed, compare)?,
         })
@@ -10467,6 +10485,9 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         collected[0],
         collected[collected.len() - 1]
     );
+    let mut returns = collection::Returns::default();
+    arms.iter().for_each(|arm| returns.add(arm.returns));
+    println!("move (a): the correct move: {returns} (D-211)");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
          a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \

@@ -729,6 +729,71 @@ impl Report {
     }
 }
 
+/// How often the nodes of a run left a range, and how often they came back to it. The drawn
+/// sweeps print it at every tier and assert nothing of it.
+// D-211
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Returns {
+    /// The replicas that their nodes removed.
+    pub removed: usize,
+    /// The replicas made on a node that had removed one of the same range before.
+    pub back: usize,
+    /// The streams that a node refused because they are from before its removal.
+    pub outdated: usize,
+}
+
+impl Returns {
+    /// What the trace says of it.
+    #[must_use]
+    pub fn of(records: &[TraceRecord]) -> Self {
+        let mut found = Self::default();
+        let mut left: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for record in records {
+            let Some(node) = node_of(record) else {
+                continue;
+            };
+            match &record.event {
+                TraceEvent::RangeRemoved { range, .. } => {
+                    left.insert((node, *range));
+                    found.removed += 1;
+                }
+                TraceEvent::RangeCreated { range, .. } => {
+                    found.back += usize::from(left.contains(&(node, *range)));
+                }
+                TraceEvent::RaftSnapshotStartOver {
+                    reason: StartOver::Outdated,
+                    ..
+                } => found.outdated += 1,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Adds another run's.
+    pub fn add(&mut self, other: Self) {
+        let Self {
+            removed,
+            back,
+            outdated,
+        } = other;
+        self.removed += removed;
+        self.back += back;
+        self.outdated += outdated;
+    }
+}
+
+impl std::fmt::Display for Returns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} replicas removed by their nodes, {} made on a node that had removed one of the \
+             range before, {} streams refused as from before a removal",
+            self.removed, self.back, self.outdated
+        )
+    }
+}
+
 /// The simulator: the sweeps' delays, on the network and at the disk, and nothing dropped,
 /// duplicated or rotted. Every fault of a run is the driver's.
 #[must_use]

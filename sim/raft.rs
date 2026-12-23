@@ -4969,7 +4969,7 @@ impl Report {
         {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 23, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
@@ -11269,7 +11269,7 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, of them 15 only in a
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 23, of them 15 only in a
     /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
     /// Inactive on one group.
     // D-097
