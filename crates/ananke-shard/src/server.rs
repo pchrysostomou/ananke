@@ -66,6 +66,9 @@ use ananke_storage::{EngineConfig, WriteBatch};
 use bytes::Bytes;
 
 use crate::client::{RangedRequest, RangedResponse, is_ranged};
+use crate::collection::{
+    Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof,
+};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
 use crate::ids::{self, IdBlocks};
@@ -79,7 +82,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
-use crate::registry::{NodeRecord, PeerLookup};
+use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -132,7 +135,7 @@ impl Range {
     /// Whether this is one of the two system ranges, whose bounds are encoded already.
     #[must_use]
     pub fn is_system(&self) -> bool {
-        self.id.is_system()
+        self.id.get() < FIRST_USER_RANGE
     }
 
     /// The span over the engine's key order (SHARD.md §1): the system ranges' bounds
@@ -440,8 +443,8 @@ struct Replica {
     /// Entries proposed and not yet applied, by index.
     pending: BTreeMap<Index, Waiting>,
     /// Requests this replica proposed, by client and sequence number, with the index
-    /// and term their entry took: a duplicate of one still in the log is not
-    /// proposed again.
+    /// and term their entry took. A duplicate waits for the pending apply. A
+    /// refill already applied can be proposed again if its grant was lost (Q17).
     proposed: BTreeMap<(u64, u64), (Index, Term)>,
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, (SocketAddr, Request)>,
@@ -581,6 +584,15 @@ const READS_OUTSTANDING: usize = 38;
 /// (SHARD.md §1, Q3).
 // D-098
 pub enum MetaJob {
+    /// Ask meta for the current placement of a silent local replica.
+    CheckRemoval(RemovalCandidate),
+    /// A response to one of this node's collection reads.
+    RemovalReply {
+        /// The sending endpoint.
+        from: SocketAddr,
+        /// The addressed range and sequenced reply.
+        answer: RangedResponse,
+    },
     /// Resolve a peer that has no configured address through range 0 (Q8).
     LookupNode(ServerId),
     /// A core of `range` took office: its descriptor goes to the meta range.
@@ -626,7 +638,7 @@ async fn discover_ranges<E: Environment>(
             && let Some(bytes) = engine.get_at(&prefix.descriptor_key(), &version).await?
             && let Ok(descriptor) = RangeDescriptor::decode(bytes)
         {
-            let (start, end) = if id.is_system() {
+            let (start, end) = if id.get() < FIRST_USER_RANGE {
                 (descriptor.start, descriptor.end)
             } else {
                 match (user_key_of(&descriptor.start), user_key_of(&descriptor.end)) {
@@ -656,8 +668,36 @@ fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
 }
 
+fn collection_client(id: ServerId) -> u64 {
+    meta_client(id) ^ (1 << 61)
+}
+
 /// What the node's tasks hand the `raft` task besides its peers' messages.
 pub enum Local {
+    /// A range leader confirmed an exclusion after the local replica went quiet.
+    RemovalVerified(RemovalProof),
+    /// A plain configuration excluding the local voter was just written (D-171).
+    UncommittedRemoval {
+        /// The user range the configuration belongs to.
+        range: RangeId,
+        /// Its position in the local log.
+        index: Index,
+    },
+    /// The snapshot task finished the collection attempt.
+    CollectionFinished {
+        /// The range whose core was held.
+        range: RangeId,
+        /// Whether deletion completed, or the shared engine needs recovery.
+        result: io::Result<bool>,
+    },
+    /// One collector poll. A repeated poll for the same key can wait for
+    /// the next interval while the core still owes this sender an answer.
+    CollectionRead {
+        /// The collector's socket.
+        from: SocketAddr,
+        /// The location or descriptor read.
+        ranged: RangedRequest,
+    },
     /// A client's request, with the range it named.
     Request {
         /// The range.
@@ -706,6 +746,8 @@ pub struct ServerHost<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
+    quiet: Option<Arc<Mutex<QuietRanges>>>,
+    local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -840,6 +882,14 @@ impl<E: Environment> ServerHost<E> {
         *lock(&self.gaps)
     }
 
+    /// The address this node's frames to `to` go to, and a lookup asked for where it has
+    /// none ([`registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
     /// Revalidate the operator's observation before handing the single change to Raft.
     fn replacement_voters(
         &self,
@@ -882,7 +932,7 @@ impl<E: Environment> ServerHost<E> {
     /// neither changes in Phase 3 (Q4).
     // D-098
     fn took_office(&self, range: RangeId, term: Term) {
-        if range.is_system() {
+        if range == META_RANGE || range == ROOT_RANGE {
             return;
         }
         {
@@ -1110,6 +1160,10 @@ impl<E: Environment> ServerHost<E> {
             Some(config.clone()),
             tail,
             core.quarantined(),
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         // The `apply` task's applied state moves with the replica, as the core's
         // watermark does (`Cores::installed`). The switch replaced this range's state
@@ -1310,6 +1364,10 @@ impl<E: Environment> ServerHost<E> {
             Some(config.clone()),
             Vec::new(),
             self.on_a_reseed,
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         // The quarantine the install wrote on a node a re-seed rebuilt (D-035): this
         // replica may be one whose votes were in the engine the node lost.
@@ -1348,13 +1406,39 @@ impl<E: Environment> ServerHost<E> {
 impl<E: Environment> Host for ServerHost<E> {
     type Local = Local;
 
+    fn ticked(&self, cores: &Cores) {
+        let Some(quiet) = &self.quiet else { return };
+        let due = lock(quiet).due(cores, self.env.clock().now());
+        for (range, last_contact) in due {
+            let Some(descriptor) = lock(&self.descriptors).get(&range).cloned() else {
+                continue;
+            };
+            let incarnation = lock(&self.stores)
+                .get(&range)
+                .map(|store| store.incarnation());
+            if let Some(incarnation) = incarnation {
+                self.meta.push(MetaJob::CheckRemoval(RemovalCandidate {
+                    descriptor,
+                    node: self.id,
+                    incarnation,
+                    last_contact,
+                }));
+            }
+        }
+    }
+
     fn local_range(&self, local: &Self::Local) -> RangeId {
         match local {
             Local::Request { range, .. }
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
             | Local::RangeAdded { range, .. } => *range,
+            Local::CollectionRead { ranged, .. } => ranged.range,
             Local::Snapshot(answer) => answer.range(),
+            Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
+            Local::CollectionFinished { range, .. } | Local::UncommittedRemoval { range, .. } => {
+                *range
+            }
         }
     }
 
@@ -1425,7 +1509,8 @@ impl<E: Environment> Host for ServerHost<E> {
     /// is what asks for the snapshot: it moves the leader's next index for the node to
     /// 1, which feeds it the snapshot once the log is compacted, and otherwise draws the
     /// rejection at previous index 0 that designates it snapshot-fed (D-037). Silence
-    /// would ask nothing (§5).
+    /// would ask nothing (§5), so where this node has no route to the leader the node
+    /// sends the rejection back to the append's own sender (D-180).
     ///
     /// It grants nothing: a vote or pre-vote request, a `TimeoutNow` and every response
     /// go unanswered, as a refused server drops them. It cannot vote twice, because it
@@ -1458,21 +1543,30 @@ impl<E: Environment> Host for ServerHost<E> {
             .contains(RangeVariant::UninitialisedReplicaVotes);
         match message {
             Message::AppendEntries {
-                term, prev_index, ..
-            } => outputs.push(Output::Send {
-                to: from,
-                message: Message::AppendEntriesResponse {
-                    term,
-                    success: false,
-                    prev_index,
-                    match_index: 0,
-                    hint: 1,
-                    echo: 0,
-                    local: 0,
-                    incarnation: 0,
-                    refused: true,
-                },
-            }),
+                term,
+                prev_index,
+                entries,
+                ..
+            } => {
+                let acknowledges = self
+                    .range_variants
+                    .contains(RangeVariant::PlaceholderAcknowledges);
+                let matched = entries.last().map_or(prev_index, |entry| entry.index);
+                outputs.push(Output::Send {
+                    to: from,
+                    message: Message::AppendEntriesResponse {
+                        term,
+                        success: acknowledges,
+                        prev_index,
+                        match_index: if acknowledges { matched } else { 0 },
+                        hint: u64::from(!acknowledges),
+                        echo: 0,
+                        local: 0,
+                        incarnation: 0,
+                        refused: !acknowledges,
+                    },
+                });
+            }
             Message::PreVote { term, .. } if grants => {
                 outputs.push(Output::Trace(TraceEvent::RaftVote {
                     server: self.id.0,
@@ -1550,6 +1644,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
+            Local::RemovalVerified(_)
+            | Local::CollectionFinished { .. }
+            | Local::UncommittedRemoval { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -1583,6 +1680,19 @@ impl<E: Environment> Host for ServerHost<E> {
                 from,
                 request,
             } => (range, from, request),
+            Local::CollectionRead { from, ranged } => {
+                let request = ranged.request;
+                if self.replica(ranged.range).is_some_and(|replica| {
+                    lock(&replica).reads.values().any(|(sender, pending)| {
+                        *sender == from
+                            && pending.client == request.client
+                            && pending.command == request.command
+                    })
+                }) {
+                    return None;
+                }
+                (ranged.range, from, request)
+            }
         };
         // §3, at receipt, against this node's own descriptors and never the
         // client's: a node with no replica of the range answers `RangeMismatch` with
@@ -1770,7 +1880,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
                 let cut = user_key(key);
                 let held = lock(&self.descriptors).get(&range).cloned();
-                let refused = if range.is_system() {
+                let refused = if range == ROOT_RANGE || range == META_RANGE {
                     Some(SplitRefusal::SystemRange)
                 } else if core.changing() {
                     // Q23: a split is refused at proposal while a change is under way
@@ -1835,9 +1945,12 @@ impl<E: Environment> Host for ServerHost<E> {
             _ => {
                 if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
                     && core.term_at(index) == Some(term)
+                    && !(matches!(request.command, Command::Refill { .. })
+                        && core.applied() >= index)
                 {
-                    // A copy of a request whose entry is in the log: it is answered
-                    // when that entry applies, once.
+                    // A pending entry still owes its one reply. For a refill already
+                    // applied, the earlier reply may have been lost. Q17 permits a
+                    // fresh disjoint block, including for a node without the root store.
                     return None;
                 }
                 state.in_flight = Some(InFlight::Propose {
@@ -1854,10 +1967,82 @@ impl<E: Environment> Host for ServerHost<E> {
         matches!(
             local,
             Local::Snapshot(SnapAnswer::Switched { .. } | SnapAnswer::Abandoned { .. })
+                | Local::CollectionFinished { .. }
         )
     }
 
     fn local_core(&self, local: &Self::Local, core: &Raft) -> CoreWork {
+        if let Local::CollectionFinished { range, result } = local {
+            let removed = match result {
+                Ok(removed) => *removed,
+                Err(error) => {
+                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
+                }
+            };
+            if removed {
+                lock(&self.replicas).remove(range);
+                if let Some(quiet) = &self.quiet {
+                    lock(quiet).forget(*range);
+                }
+                return CoreWork::Remove;
+            }
+            return CoreWork::Release;
+        }
+        if let Local::UncommittedRemoval { range, index } = local {
+            if !self
+                .range_variants
+                .contains(RangeVariant::GcBeforeRemovalCommitted)
+                || core.membership_index() != *index
+                || core.commit() >= *index
+                || core.membership().new_voters.is_some()
+                || core.membership().voters.contains(&self.id)
+            {
+                return CoreWork::Step;
+            }
+            let descriptor = lock(&self.descriptors).get(range).cloned();
+            let incarnation = lock(&self.stores)
+                .get(range)
+                .map(|store| store.incarnation());
+            if let (Some(descriptor), Some(incarnation)) = (descriptor, incarnation)
+                && descriptor.voters.contains(&self.id)
+            {
+                self.jobs.push(ApplyJob {
+                    range: *range,
+                    work: ApplyWork::Collect(crate::collection::Collection::Uncommitted {
+                        descriptor,
+                        incarnation,
+                    }),
+                });
+                return CoreWork::Hold;
+            }
+            return CoreWork::Step;
+        }
+        if let Local::RemovalVerified(proof) = local {
+            let candidate = &proof.candidate;
+            let range = candidate.descriptor.range;
+            // After recovery the durable applied index can be ahead of the
+            // volatile commit index, which restarts at the snapshot floor.
+            if core.role() != Role::Leader
+                && core.commit() <= core.applied()
+                && self
+                    .quiet
+                    .as_ref()
+                    .is_some_and(|quiet| lock(quiet).still_quiet(candidate))
+                && lock(&self.descriptors).get(&range) == Some(&candidate.descriptor)
+                && lock(&self.stores)
+                    .get(&range)
+                    .is_some_and(|s| s.incarnation() == candidate.incarnation)
+            {
+                self.jobs.push(ApplyJob {
+                    range,
+                    work: ApplyWork::Collect(crate::collection::Collection::Verified(
+                        proof.clone(),
+                    )),
+                });
+                return CoreWork::Hold;
+            }
+            return CoreWork::Step;
+        }
         let Local::Snapshot(answer) = local else {
             return CoreWork::Step;
         };
@@ -2005,8 +2190,25 @@ impl<E: Environment> Host for ServerHost<E> {
         let replica = self.replica(range);
         let jobs = self.jobs.clone();
         let apply_before_commit = self.variants.contains(Variant::ApplyBeforeCommit);
+        let removal = if self
+            .range_variants
+            .contains(RangeVariant::GcBeforeRemovalCommitted)
+            && range.get() >= FIRST_USER_RANGE
+        {
+            persist.config.as_ref().and_then(|(index, config)| {
+                (config.new_voters.is_none()
+                    && !config.voters.contains(&self.id)
+                    && persist.append.iter().any(|e| e.index == *index))
+                .then(|| (self.local.clone(), *index))
+            })
+        } else {
+            None
+        };
         Box::pin(async move {
             store.persist(&persist).await?;
+            if let Some((local, index)) = removal {
+                local.push(Local::UncommittedRemoval { range, index });
+            }
             if let Some(from) = persist.truncate_from
                 && let Some(replica) = replica
             {
@@ -2050,16 +2252,23 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
-    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
+    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
         Box::pin(async move {
-            let addr = self.addrs.get(&to).copied().or_else(|| {
-                self.peer_lookup
-                    .as_ref()?
-                    .address(to, self.env.clock().now())
-            });
-            if let Some(addr) = addr {
-                let _ = self.sock.send(addr, frame).await;
-            }
+            let Some(addr) = self.route(to) else {
+                return false;
+            };
+            let _ = self.sock.send(addr, frame).await;
+            true
+        })
+    }
+
+    fn unrouted(&self, to: ServerId) -> bool {
+        self.route(to).is_none()
+    }
+
+    fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()> {
+        Box::pin(async move {
+            let _ = self.sock.send(sender, frame).await;
         })
     }
 
@@ -2501,7 +2710,7 @@ impl<E: Environment> ServerApplier<E> {
             .get(&range)
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
-        let refused = if range.is_system() {
+        let refused = if range == ROOT_RANGE || range == META_RANGE {
             Some(SplitRefusal::SystemRange)
         } else if !(parent.start < cut && cut < parent.end) {
             Some(SplitRefusal::KeyOutsideSpan)
@@ -2547,7 +2756,10 @@ impl<E: Environment> ServerApplier<E> {
             voters: config.voters.clone(),
             state: RangeState::Live,
         };
-        let voter = config.voters.contains(&self.id);
+        let creates_right = config.voters.contains(&self.id)
+            || self
+                .range_variants
+                .contains(RangeVariant::SplitCreatesRightOnNonVoter);
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -2562,7 +2774,7 @@ impl<E: Environment> ServerApplier<E> {
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
-        if voter {
+        if creates_right {
             batch.put(right_prefix.descriptor_key(), created.encode());
             split_state_into(
                 &right_prefix,
@@ -2572,7 +2784,16 @@ impl<E: Environment> ServerApplier<E> {
                 quarantined,
                 &mut batch,
             );
-            store.apply(index, batch).await?;
+            if self
+                .range_variants
+                .contains(RangeVariant::SplitNotAtomicWithDescriptor)
+            {
+                // A crash after the first sync can recover P past the split with its old span.
+                store.apply(index, WriteBatch::new()).await?;
+                store.engine().write(batch, true).await?;
+            } else {
+                store.apply(index, batch).await?;
+            }
         } else {
             // Not a voter of the parent's configuration at the split: no right half
             // here, and the right span's keys go, so this node holds no R outside R's
@@ -2628,7 +2849,7 @@ impl<E: Environment> ServerApplier<E> {
                 left.start.clone()..left.end.clone(),
             ],
         });
-        if voter {
+        if creates_right {
             self.env.trace(TraceEvent::RangeCreated {
                 range: right,
                 cause: RangeCause::Split,
@@ -2653,11 +2874,11 @@ impl<E: Environment> ServerApplier<E> {
         // is traced before its descriptor is in place, as before, and nothing here
         // awaits, so a simulated schedule is the same.
         // D-114
-        put_split_descriptors(&self.descriptors, left, voter.then_some(created));
+        put_split_descriptors(&self.descriptors, left, creates_right.then_some(created));
         // The store and the table are the split's: a switch of P waiting on it reads them
         // now (PROPOSED D-133).
         drop(inside);
-        if !voter {
+        if !creates_right {
             return Ok(Some((ApplyEffect::Took, Outcome::Done)));
         }
         // The right half's store beside the parent's, its core from the floor, and
@@ -2716,6 +2937,10 @@ impl<E: Environment> ServerApplier<E> {
             Some(config),
             recovered.log,
             recovered.quarantined,
+        )
+        .with_joint_before_caught_up(
+            self.range_variants
+                .contains(RangeVariant::JointBeforeCaughtUp),
         );
         core.step(Input::Applied(index));
         self.local.push(Local::RangeAdded {
@@ -2992,19 +3217,22 @@ impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
             let ApplyJob { range, work } = job;
-            let Some(store) = lock(&self.stores).get(&range).cloned() else {
-                return;
-            };
-            let entries = match work {
-                ApplyWork::Entries(entries) => entries,
+            let store = lock(&self.stores).get(&range).cloned();
+            let (store, entries) = match (store, work) {
+                (_, ApplyWork::Collect(proof)) => {
+                    self.snaps.push(SnapJob::Collect(proof));
+                    return;
+                }
+                (None, _) => return,
+                (Some(store), ApplyWork::Entries(entries)) => (store, entries),
                 // A take and a follower's compaction record run **here**, between two
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
                 // the node, because there is one `apply` task and it takes one job at
                 // a time (Q14).
                 // PROPOSED(D-083): the take and the record are the `apply` task's.
-                ApplyWork::Take => return self.take(range, &store, true).await,
-                ApplyWork::Record => return self.take(range, &store, false).await,
+                (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
+                (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
             };
             for entry in entries {
                 // The store's own applied index wins when it is ahead: a live install
@@ -3129,7 +3357,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     _ => None,
                 };
                 let config = match &entry.payload {
-                    Payload::Config(config) if !range.is_system() => Some(config),
+                    Payload::Config(config) if range.get() >= FIRST_USER_RANGE => Some(config),
                     _ => None,
                 };
                 let _configuration_hold = if config.is_some() {
@@ -3533,8 +3761,15 @@ async fn meta_sender<E: Environment>(
     root_generation: u64,
     resends_refill: bool,
     peer_lookup: PeerLookup,
+    root_answers: RootAnswers,
+    local: Queue<Local>,
 ) {
     let client = meta_client(id);
+    let mut queries = Queries::new(collection_client(id), lock(&ids).run());
+    let meta_targets: BTreeSet<_> = voters
+        .iter()
+        .filter_map(|id| addrs.get(id).copied())
+        .collect();
     let mut pending: BTreeMap<RangeId, (RangeDescriptor, u64)> = BTreeMap::new();
     // The task's sequence numbers start at the run's nonce, so that no run's request
     // carries a (client, seq) an earlier run's did: a leader answers a copy of a
@@ -3571,6 +3806,24 @@ async fn meta_sender<E: Environment>(
         let mut send_refill = false;
         match event {
             Either::Left(Either::Left(None) | Either::Right(None)) => return,
+            Either::Left(Either::Left(Some(MetaJob::CheckRemoval(candidate)))) => {
+                if let Some(read) = queries.begin(candidate, meta_targets.clone()) {
+                    read.send(sock.as_ref()).await;
+                }
+            }
+            Either::Left(Either::Left(Some(MetaJob::RemovalReply { from, answer }))) => {
+                let observed = queries.observe(from, answer, |peer| {
+                    addrs
+                        .get(&peer)
+                        .copied()
+                        .or_else(|| peer_lookup.address(peer, env.clock().now()))
+                });
+                match observed {
+                    Some(Observed::Read(read)) => read.send(sock.as_ref()).await,
+                    Some(Observed::Proof(proof)) => local.push(Local::RemovalVerified(proof)),
+                    None => {}
+                }
+            }
             Either::Left(Either::Left(Some(MetaJob::LookupNode(peer)))) => {
                 let request = RangedRequest {
                     range: ROOT_RANGE,
@@ -3592,7 +3845,7 @@ async fn meta_sender<E: Environment>(
                 if let Reply::Outcome(Outcome::Value(Some(bytes))) = response.reply
                     && let Ok(record) = NodeRecord::decode(&bytes)
                 {
-                    peer_lookup.learn(ServerId(response.seq), record.address);
+                    root_answers.learn(ServerId(response.seq), record.address);
                 }
             }
             Either::Left(Either::Left(Some(MetaJob::Send { range, descriptor }))) => {
@@ -3842,6 +4095,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // The answers to the node's own `MetaUpdate`s, for its `meta` task
     // (D-098).
     let meta_answers: Queue<Response> = Queue::new();
+    let meta_jobs = Queue::new();
+    let silence = Duration::from_nanos(
+        raft.tick_nanos
+            .saturating_mul(raft.election_ticks.1)
+            .saturating_mul(10),
+    );
+    let quiet = Arc::new(Mutex::new(QuietRanges::new(silence)));
     // Set while the `snapshot` task makes an install, which it answers nothing during.
     // PROPOSED(D-127)
     let installing = install::Installing::default();
@@ -3852,6 +4112,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         let snaps = snaps.clone();
         let meta_answers = meta_answers.clone();
+        let collection_jobs = meta_jobs.clone();
+        let quiet = quiet.clone();
         let root_peers: BTreeSet<_> = bootstrap
             .iter()
             .filter_map(|peer| addrs.get(peer).copied())
@@ -3864,20 +4126,28 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
-                        local.push(Local::Request {
-                            range: ranged.range,
-                            from,
-                            request: ranged.request,
-                        });
-                    } else if let Ok(answered) = RangedResponse::decode(bytes)
-                        && (answered.response.client == meta_client(id)
+                        if bytes.first() == Some(&crate::client::COLLECTION_READ_TAG) {
+                            local.push(Local::CollectionRead { from, ranged });
+                        } else {
+                            local.push(Local::Request {
+                                range: ranged.range,
+                                from,
+                                request: ranged.request,
+                            });
+                        }
+                    } else if let Ok(answered) = RangedResponse::decode(bytes) {
+                        if answered.response.client == collection_client(id) {
+                            collection_jobs.push(MetaJob::RemovalReply {
+                                from,
+                                answer: answered,
+                            });
+                        } else if answered.response.client == meta_client(id)
                             || (answered.range == ROOT_RANGE
                                 && answered.response.client == lookup_client(id)
-                                && root_peers.contains(&from)))
-                    {
-                        // An answer to the node's own `MetaUpdate`, for the `meta`
-                        // task (D-098).
-                        meta_answers.push(answered.response);
+                                && root_peers.contains(&from))
+                        {
+                            meta_answers.push(answered.response);
+                        }
                     }
                     continue;
                 }
@@ -3894,6 +4164,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
                 let received = env.decision();
                 for tagged in decoded.messages {
+                    if tagged.range.get() >= FIRST_USER_RANGE
+                        && matches!(
+                            tagged.frame.message,
+                            Message::AppendEntries { .. }
+                                | Message::InstallSnapshot { .. }
+                                | Message::TimeoutNow { .. }
+                        )
+                    {
+                        lock(&quiet).heard(tagged.range, env.clock().now());
+                    }
                     // Issue #96. `Raft::on_message`'s arm for `InstallSnapshot` and
                     // its response is empty, because "the server routes these to it
                     // before the core sees them" — which the one-group server's `net`
@@ -3945,7 +4225,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    let admission = inbox.admit(Received::stamped(tagged, received));
+                    // D-180: with the address `recv` gave the frame (D-015), which a
+                    // placeholder's rejection goes back to where the node has no route.
+                    let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
                             server,
@@ -3965,7 +4247,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // refusal that is the directory configuration named; after one it is the directory
     // the re-seed built, and the refused one is stepped over for the rest of the run.
     let base_dir = engine.dir.clone();
-    let present = generations(&env, &base_dir).await?;
+    let (present, dynamic) = generations(&env, &base_dir).await?;
+    let bootstrap_ranges = hosted.clone();
+    hosted.retain(|range| !dynamic.contains(&range.id));
     let mut engine = EngineConfig {
         dir: newest_not_lost(&present, node_variants)
             .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
@@ -4013,6 +4297,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 &engine,
                 &present,
                 &hosted,
+                &bootstrap_ranges,
                 &bootstrap,
                 &servers,
                 variants,
@@ -4073,6 +4358,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         }
     }
 
+    for range in dynamic {
+        if !hosted.iter().any(|r| r.id == range) {
+            snaps.push(SnapJob::SweepRetired(range));
+        }
+    }
+
     // §2: a fresh bootstrap node writes the initial state, computed from configuration
     // alone, in one synced batch before its tasks run, and its meta replica traces
     // range 1's first record at index 0 (§8). The digest of the bootstrap
@@ -4097,7 +4388,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // (SHARD.md §8; D-098).
     let mut bootstrap_meta: Option<Vec<MetaDescriptor>> = None;
     if bootstrapped_now {
-        let (batch, descriptors) = initial_state(&bootstrap, &servers, &hosted);
+        let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges);
         engine_of_node.write(batch, true).await?;
         bootstrap_meta = Some(descriptors);
     }
@@ -4184,7 +4475,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             snapshot_record.as_ref().map(|record| record.config.clone()),
             recovered.log,
             recovered.quarantined,
-        );
+        )
+        .with_joint_before_caught_up(range_variants.contains(RangeVariant::JointBeforeCaughtUp));
         let applied = store.applied();
         core.step(Input::Applied(applied));
         lock(&applied_at).insert(
@@ -4264,15 +4556,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // A range's switch and its split's apply, held against each other across the `apply`
     // task, the `snapshot` task and the host (PROPOSED D-133).
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
-    let meta_jobs = Queue::new();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
-    let peer_lookup = PeerLookup::new(meta_jobs.clone(), resend);
+    let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
     let host = ServerHost {
         env: env.clone(),
         id,
         sock: sock.clone(),
         addrs: addrs.clone(),
         peer_lookup: Some(peer_lookup.clone()),
+        quiet: Some(quiet.clone()),
+        local: local.clone(),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -4335,7 +4628,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let jobs = host.meta.clone();
         let answers = meta_answers.clone();
         let voters: Vec<ServerId> = bootstrap.clone();
-        let peer_lookup = peer_lookup.clone();
         let generation = lock(&descriptors)
             .get(&META_RANGE)
             .map_or(FIRST_GENERATION, |descriptor| descriptor.generation);
@@ -4345,6 +4637,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let ids = ids.clone();
         let root = lock(&stores).get(&ROOT_RANGE).cloned();
         let resends_refill = !range_variants.contains(RangeVariant::RefillNotResent);
+        let local = local.clone();
+        let peer_lookup = peer_lookup.clone();
         async move {
             meta_sender(
                 env,
@@ -4361,6 +4655,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 root_generation,
                 resends_refill,
                 peer_lookup,
+                root_answers,
+                local,
             )
             .await;
         }
@@ -4447,6 +4743,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             installing,
         );
         task.peer_lookup = Some(peer_lookup);
+        task.quiet = Some(quiet);
+        task.base_dir = base_dir;
         async move {
             task.run().await;
         }
@@ -4480,29 +4778,32 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 /// A parent with no listing at all is a node starting on an empty disk: no candidates,
 /// and the caller opens the directory configuration named.
 // PROPOSED(D-077): Q15's whole-node refusal, and the re-seed per replica.
-async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Candidate>> {
-    let Some(parent) = base.parent() else {
-        return Ok(Vec::new());
-    };
-    let listed = match env.fs().read_dir(parent).await {
+async fn generations<E: Environment>(
+    env: &E,
+    base: &Path,
+) -> io::Result<(Vec<Candidate>, BTreeSet<RangeId>)> {
+    let directory = crate::collection::inventory_dir(base);
+    let listed = match env.fs().read_dir(directory).await {
         Ok(listed) => listed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
+    let mut dynamic = BTreeSet::new();
     let mut candidates = Vec::new();
     for entry in listed {
         // A listing hands back names, not paths: the parent is put back on, or the
         // marker below would be read from wherever a relative name happened to land.
-        let Some(name) = entry
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
+        let Some(name) = entry.file_name() else {
             continue;
         };
-        let Some(generation) = generation_of(base, &name) else {
+        if let Some(range) = crate::collection::dynamic_range(base, name) {
+            dynamic.insert(range);
+            continue;
+        }
+        let Some(generation) = generation_of(base, &name.to_string_lossy()) else {
             continue;
         };
-        let path = parent.join(&name);
+        let path = base.with_file_name(name);
         candidates.push(Candidate {
             lost: is_marked_lost(env, &path).await?,
             generation,
@@ -4510,7 +4811,7 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
         });
     }
     candidates.sort_by_key(|candidate| candidate.generation);
-    Ok(candidates)
+    Ok((candidates, dynamic))
 }
 
 /// Q15's whole-node re-seed: the refusal of every replica the node holds, and the fresh
@@ -4568,6 +4869,7 @@ async fn reseed<E: Environment>(
     refused: &EngineConfig,
     present: &[Candidate],
     ranges: &[Range],
+    bootstrap_ranges: &[Range],
     bootstrap: &[ServerId],
     servers: &[(ServerId, SocketAddr)],
     variants: Variants,
@@ -4681,9 +4983,9 @@ async fn reseed<E: Environment>(
                     bootstrap_descriptor(range, bootstrap).encode(),
                 );
                 if range.id == ROOT_RANGE {
-                    root_state_into(bootstrap, servers, ranges, &mut initial);
+                    root_state_into(bootstrap, servers, bootstrap_ranges, &mut initial);
                 } else {
-                    let descriptors = meta_state_into(bootstrap, ranges, &mut initial);
+                    let descriptors = meta_state_into(bootstrap, bootstrap_ranges, &mut initial);
                     reseeded_meta = Some(descriptors);
                 }
                 store.engine().write(initial, true).await?;
@@ -5614,6 +5916,95 @@ mod tests {
         assert!(!kept_past_the_switch(380, 383, buggy));
     }
 
+    #[test]
+    fn collection_waits_for_a_committed_entry_that_has_not_applied() {
+        use crate::collection::QuietRanges;
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let checked = Arc::new(Mutex::new(false));
+        let finished = checked.clone();
+        env.clone().spawn("collection", async move {
+            let range = RangeId(2);
+            let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+            let mut core = Raft::new(
+                host.id,
+                Configuration::of(&host.initial),
+                host.raft.clone(),
+                7,
+            );
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntries {
+                    term: 1,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries: vec![Entry {
+                        index: 1,
+                        term: 1,
+                        payload: Payload::Noop,
+                    }],
+                    commit: 1,
+                    sent: 0,
+                },
+                now: 0,
+            });
+            assert_eq!((core.commit(), core.applied()), (1, 0));
+            let mut cores = Cores::new(NodeVariants::correct());
+            cores.insert(range, core.clone());
+            let interval = Duration::from_secs(1);
+            let mut quiet = QuietRanges::new(interval);
+            let last_contact = env.clock().now();
+            assert!(quiet.due(&cores, last_contact).is_empty());
+            assert_eq!(
+                quiet.due(&cores, last_contact.checked_add(interval).unwrap()),
+                [(range, last_contact)]
+            );
+            host.quiet = Some(Arc::new(Mutex::new(quiet)));
+            let descriptor = lock(&host.descriptors)[&range].clone();
+            let proof = Local::RemovalVerified(RemovalProof {
+                excluded_at: descriptor.generation + 1,
+                candidate: RemovalCandidate {
+                    node: host.id,
+                    incarnation: lock(&host.stores)[&range].incarnation(),
+                    descriptor,
+                    last_contact,
+                },
+            });
+            assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
+            assert!(host.jobs.is_empty());
+            let store = lock(&host.stores)[&range].clone();
+            store.installed_at(1);
+            let (floor, floor_term) = core.snapshot();
+            let mut restored = Raft::restore_compacted(
+                host.id,
+                Configuration::of(&host.initial),
+                host.raft.clone(),
+                7,
+                core.term(),
+                None,
+                floor,
+                floor_term,
+                None,
+                core.log().to_vec(),
+                false,
+            );
+            restored.step(Input::Applied(store.applied()));
+            assert_eq!((restored.commit(), restored.applied()), (0, 1));
+            assert!(matches!(host.local_core(&proof, &restored), CoreWork::Hold));
+            assert_eq!(
+                host.jobs
+                    .count(|job| matches!(job.work, ApplyWork::Collect(_))),
+                1
+            );
+            *lock(&finished) = true;
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert!(*lock(&checked));
+    }
+
     /// A live replica with its task and store applied through `held`.
     async fn install_host(
         env: &ananke_env::sim::SimEnv,
@@ -5651,6 +6042,8 @@ mod tests {
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
             peer_lookup: None,
+            quiet: None,
+            local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -5974,6 +6367,197 @@ mod tests {
         }
     }
 
+    /// Where a placeholder's rejection goes, through the node and its socket (SHARD.md §5;
+    /// D-180). A node that has the leader's address, configured or registered, sends it
+    /// there, configuration first, and nothing goes back to the append's sender. A node
+    /// with neither sends it back to that sender and learns nothing from it: the leader's
+    /// address is as unknown afterwards as before, and range 0 has been asked for it. Once
+    /// range 0 answers, the next append off the same sender is answered at the registered
+    /// address.
+    ///
+    /// The pair: `PlaceholderRefusalDropped` asks range 0 as the correct node does and
+    /// sends nothing until range 0 answers.
+    // D-180
+    #[test]
+    fn a_rejection_sent_back_teaches_the_node_no_address() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const LEADER: ServerId = ServerId(4);
+        const UNHELD: RangeId = RangeId(9);
+        const RETRY: Duration = Duration::from_secs(1);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum At {
+            /// The transport sender of every append here, which the node is told nowhere.
+            Sender,
+            Registered,
+            Configured,
+        }
+        impl At {
+            fn address(self) -> SocketAddr {
+                let port = match self {
+                    At::Sender => 7404,
+                    At::Registered => 7504,
+                    At::Configured => 7604,
+                };
+                SocketAddr::from(([10, 0, 0, 1], port))
+            }
+        }
+        /// The leader's address as the node held it between the two appends, and how often it
+        /// had asked range 0 for it.
+        type Held = (Option<SocketAddr>, usize);
+        /// Where the answer to each of two appends went, the second taken once range 0 has
+        /// answered; what the node held for the leader between them, and what it asked for.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            answered: Vec<(At, Index)>,
+            learned: Option<SocketAddr>,
+            lookups: usize,
+            returned: usize,
+        }
+
+        let run = |variants: NodeVariants, registered: bool, configured: bool| -> Seen {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node_id = sim.add_node();
+            let env = sim.env(node_id);
+            let answered: Arc<Mutex<Vec<(At, Index)>>> = Arc::default();
+            let between: Arc<Mutex<Option<Held>>> = Arc::default();
+            env.clone().spawn("test", {
+                let (env, answered, between) = (env.clone(), answered.clone(), between.clone());
+                async move {
+                    for at in [At::Sender, At::Registered, At::Configured] {
+                        let socket = env.net().bind(at.address()).await.expect("a bind");
+                        let answered = answered.clone();
+                        env.clone().spawn("listen", async move {
+                            while let Ok((_, frame)) = socket.recv().await {
+                                let frame = decode(&frame).expect("a batch frame");
+                                let [tagged] = frame.messages.as_slice() else {
+                                    panic!("one rejection a frame: {frame:?}")
+                                };
+                                let Message::AppendEntriesResponse {
+                                    term: 3,
+                                    success: false,
+                                    prev_index,
+                                    match_index: 0,
+                                    hint: 1,
+                                    echo: 0,
+                                    local: _,
+                                    incarnation: 0,
+                                    refused: true,
+                                } = tagged.frame.message
+                                else {
+                                    panic!("a placeholder's rejection: {tagged:?}")
+                                };
+                                assert_eq!(
+                                    (tagged.range, tagged.frame.from),
+                                    (UNHELD, ServerId(1))
+                                );
+                                lock(&answered).push((at, prev_index));
+                            }
+                        });
+                    }
+                    let mut host = install_host(&env, 0, variants).await;
+                    let jobs = Queue::new();
+                    let (lookup, root) = PeerLookup::new(jobs.clone(), RETRY);
+                    host.peer_lookup = Some(lookup.clone());
+                    if registered {
+                        root.learn(LEADER, At::Registered.address());
+                    }
+                    if configured {
+                        host.addrs.insert(LEADER, At::Configured.address());
+                    }
+                    let task = TaskConfig {
+                        id: host.id,
+                        tick: Duration::from_secs(2),
+                        variants,
+                    };
+                    let cores = Cores::new(variants);
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    let inbox = Inbox::new(1024);
+                    env.clone().spawn("raft", {
+                        let inbox = inbox.clone();
+                        async move {
+                            let _ = node.raft(&inbox, &Queue::new()).await;
+                        }
+                    });
+                    let append = |prev_index| Received {
+                        range: UNHELD,
+                        from: LEADER,
+                        sender: At::Sender.address(),
+                        message: Message::AppendEntries {
+                            term: 3,
+                            prev_index,
+                            prev_term: 2,
+                            entries: Vec::new(),
+                            commit: prev_index,
+                            sent: 0,
+                        },
+                        bytes: 64,
+                        received: env.decision(),
+                    };
+                    assert!(inbox.admit(append(11)).is_admitted());
+                    env.clock().sleep(RETRY / 2).await;
+                    // Asked inside the interval, so this asks range 0 for nothing itself.
+                    let learned = lookup.address(LEADER, env.clock().now());
+                    let lookups = jobs
+                        .count(|job| matches!(job, MetaJob::LookupNode(node) if *node == LEADER));
+                    *lock(&between) = Some((learned, lookups));
+                    root.learn(LEADER, At::Registered.address());
+                    assert!(inbox.admit(append(12)).is_admitted());
+                }
+            });
+            sim.run_for(RETRY * 2);
+            let (learned, lookups) = lock(&between).take().expect("the test ran");
+            let returned = sim
+                .trace()
+                .iter()
+                .filter(|record| {
+                    matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. })
+                })
+                .count();
+            Seen {
+                answered: lock(&answered).clone(),
+                learned,
+                lookups,
+                returned,
+            }
+        };
+
+        let correct = NodeVariants::correct();
+        assert_eq!(
+            run(correct, false, false),
+            Seen {
+                answered: vec![(At::Sender, 11), (At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 1,
+            },
+            "no route, and then the registered one"
+        );
+        for (configured, at) in [(false, At::Registered), (true, At::Configured)] {
+            assert_eq!(
+                run(correct, true, configured),
+                Seen {
+                    answered: vec![(at, 11), (at, 12)],
+                    learned: Some(At::Registered.address()),
+                    lookups: 0,
+                    returned: 0,
+                },
+                "a route from the start: {at:?}"
+            );
+        }
+        let buggy = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+        assert_eq!(
+            run(buggy, false, false),
+            Seen {
+                answered: vec![(At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 0,
+            },
+            "silent until range 0 answers"
+        );
+    }
+
     fn client_addr() -> SocketAddr {
         "10.0.0.9:7000".parse().expect("an address")
     }
@@ -6139,6 +6723,8 @@ mod tests {
             sock: Arc::new(sock),
             addrs: BTreeMap::new(),
             peer_lookup: None,
+            quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
