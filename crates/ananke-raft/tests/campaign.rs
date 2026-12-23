@@ -51,6 +51,7 @@ fn a_campaign_pre_votes_now_and_every_heartbeat_interval_until_a_leader_is_heard
         entries: Vec::new(),
         commit: 0,
         sent: 0,
+        settled: false,
     };
     core.step(Input::Message {
         from: ServerId(2),
@@ -77,6 +78,7 @@ fn a_campaign_does_nothing_for_a_server_that_knows_a_leader_or_cannot_win() {
             entries: Vec::new(),
             commit: 0,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });

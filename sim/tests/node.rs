@@ -79,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, raft_as_found, seeds, sweep, tally, variant_violation, verdict,
-    violations, write_trace,
+    VariantOutcome, assert_decided, node_as_found, raft_as_found, seeds, sweep, tally,
+    variant_violation, verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -108,10 +108,11 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
-/// changed in the cores is off as well: such a run takes its cores from [`raft_as_found`].
-// D-195, D-213, D-219
+/// changed is off as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores
+/// that such a run takes.
+// D-195, D-212, D-213, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`correct`] as its seed was found ([`as_found`]).
@@ -4890,7 +4891,10 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     // index again, and that was the run's verdict. On this seed it never trips: the
     // created-twice clause is the only check that sees the run, and the run's verdict.
     // PROPOSED(D-127)
-    let mut log = ananke_raft::invariants::Checker::new(raft::SERVERS as usize);
+    let mut log = ananke_sim::judging(
+        ananke_raft::invariants::Checker::new(raft::SERVERS as usize),
+        variant.variants,
+    );
     let raft_tripped = records.iter().position(|record| {
         log.extend(ananke_sim::traced(std::slice::from_ref(record)));
         log.verdict().is_err()
@@ -5527,7 +5531,8 @@ struct QuorumNodeFigures {
     /// The answers D-049's rule is about: rejections **carrying the refused mark**
     /// (PROPOSED D-087). Under the key this figure was written for — a rejection
     /// stamped incarnation 0 — it was 0 on every seed at every tier, because the
-    /// node has no store-less state. It is not 0 now.
+    /// node has no store-less state. It is not 0 now. Counted from the refusal on: the cut
+    /// waits for the refused node's fences, and most of these answers come before it (D-212).
     refused_rejections: usize,
     /// Answers from **no store at all**, stamped incarnation 0. D-077's node has
     /// none, which is the half of PROPOSED D-085's finding that D-087 leaves
@@ -5596,7 +5601,7 @@ impl QuorumNodeFigures {
         for hold in holds.values() {
             self.ranges_refused += usize::from(hold.replica_refused);
             self.ranges_reseeded += usize::from(hold.reseeded);
-            self.refused_rejections += hold.refused_rejections;
+            self.refused_rejections += hold.refused_rejections + hold.refused_before_the_cut;
             self.store_less_answers += hold.store_less_answers;
             self.marked_after_fitted += hold.marked_after_fitted;
             self.unmarked_before_fitted += hold.unmarked_before_fitted;
@@ -5754,6 +5759,10 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
 /// office needed a majority it should not have had. The clause that names it is the one
 /// the user ranges have always had: "became leader of it in the hold".
 ///
+/// **The second witness** is the check of D-035's promise itself (D-212): a server that lost
+/// its store gives no vote and no pre-vote. It is asked last, so it speaks on the seeds where
+/// the replica's word elected nobody in the hold. It must name `range`.
+///
 /// Any other verdict fails this test: the variant is one range's, and every other replica
 /// still keeps D-035. The vote could elect a candidate without an entry the range committed
 /// before the crash, as `RefuseOneRangeOnly`'s amnesiac vote once did on seed 2994, but no
@@ -5783,11 +5792,21 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
         verdict.contains(&elected_in_the_hold)
             && verdict.contains("became leader of it in the hold")
     };
+    // D-212
+    let of_the_range = format!(" of group {range}");
+    let by_the_promise =
+        |verdict: &str| verdict.contains(": a lost store: ") && verdict.ends_with(&of_the_range);
     let caught: Vec<&str> = outcomes
         .iter()
         .filter_map(|(o, ..)| o.violation())
         .collect();
     let by_clause = caught.iter().filter(|v| by_the_clause(v)).count();
+    let by_promise = caught.iter().filter(|v| by_the_promise(v)).count();
+    eprintln!(
+        "sharded quorum, {:?}: {by_promise} seeds caught by a vote after the loss that elected \
+         nobody in the hold",
+        Variants::from(variant)
+    );
     eprintln!(
         "sharded quorum, {:?}: caught on {} of {} seeds ({by_clause} by the hold's election \
          clause on range {range}); the cut left its leader on the far side on {} seeds and the \
@@ -5805,11 +5824,11 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
     );
     assert_decided(outcomes.iter().map(|(outcome, ..)| outcome));
     assert_eq!(
-        by_clause,
+        by_clause + by_promise,
         caught.len(),
-        "{variant:?} was caught by something other than the hold's election clause on range \
-         {range}, where every other replica keeps D-035; read it before admitting it: \
-         {caught:?}"
+        "{variant:?} was caught by something other than the hold's election clause and a vote \
+         after the loss on range {range}, where every other replica keeps D-035; read it before \
+         admitting it: {caught:?}"
     );
     // The mechanism, on every seed the clause caught: the vote that made the majority.
     for (outcome, cut_off, voted) in &outcomes {
@@ -5903,9 +5922,18 @@ fn a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario()
 /// and the variant's firing, one range refused per seed where the correct node refuses six
 /// (the review of D-136, N1). A fold that names any other catch fails this test as "caught
 /// by something other than", and is read before it is admitted.
+///
+/// D-212 gives the bug a **fifth witness**. The commit check asks which store holds an entry
+/// and not only which server. The variant's unrefused replicas stand in the engine that the
+/// re-seed built, carry no quarantine and so answer without the re-seeded mark, and a leader
+/// counts them at once: "on [2] only in a store built after its first was lost". The check is
+/// asked before the ranges' folds, so some seeds that check 20 or the meta range named are
+/// this one's now. Of group 0 it is not this bug, for that range is refused and its loss is
+/// fenced, and it fails the test.
 // PROPOSED(D-085): sharded is one fault and four answers, not the scenario four times.
 // D-101: leader completeness off group 0 is the third witness of the one bug.
 // PROPOSED(D-136): check 20 off group 0 is the fourth.
+// D-212: the commit check off group 0 is the fifth.
 #[test]
 fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario() {
     let (outcomes, figures) = quorum_node_sweep(
@@ -5937,16 +5965,26 @@ fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario()
         .iter()
         .filter(|v| unheld_grant_range(v) == Some(0))
         .collect();
+    let by_store = caught
+        .iter()
+        .filter(|v| rebuilt_store_group(v).is_some_and(|group| group != 0))
+        .count();
+    let store_on_the_root: Vec<&String> = caught
+        .iter()
+        .filter(|v| rebuilt_store_group(v) == Some(0))
+        .collect();
     eprintln!(
         "sharded quorum, RefuseOneRangeOnly: caught on {} of {} seeds ({by_fan_out} by the \
          fan-out clause, {by_meta} by state machine safety on the meta range, {by_vote} by \
          leader completeness off group 0, {} by leader completeness of group 0, \
-         {by_check_20} by check 20 off group 0, {} by check 20 on group 0), {figures:?}, \
+         {by_check_20} by check 20 off group 0, {} by check 20 on group 0, {by_store} by the \
+         commit check off group 0, {} by the commit check on group 0), {figures:?}, \
          first: {}",
         caught.len(),
         seeds(),
         on_the_root.len(),
         check_20_on_the_root.len(),
+        store_on_the_root.len(),
         caught.first().map_or("", String::as_str)
     );
     assert_eq!(
@@ -5983,12 +6021,35 @@ fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario()
          correct node does, so it is not the variant's unrefused replicas: \
          {check_20_on_the_root:?}"
     );
-    assert_eq!(
-        by_fan_out + by_meta + by_vote + by_check_20,
-        caught.len(),
-        "caught by something other than the fan-out, the meta range's state machine, \
-         leader completeness off group 0 or check 20 off group 0: {caught:?}"
+    assert!(
+        store_on_the_root.is_empty(),
+        "a leader of group 0 counted a rebuilt store before its loss was settled. The variant \
+         refuses that range exactly as the correct node does, so its fence failed: \
+         {store_on_the_root:?}"
     );
+    assert_eq!(
+        by_fan_out + by_meta + by_vote + by_check_20 + by_store,
+        caught.len(),
+        "caught by something other than the fan-out, the meta range's state machine, leader \
+         completeness off group 0, check 20 off group 0 or the commit check off group 0: \
+         {caught:?}"
+    );
+}
+
+/// The group of a commit that counted a store built after its server's first was lost, read
+/// off the words `ananke_raft::invariants` writes, "commit majority: leader {leader} committed
+/// index {index} of group {group} (term {entry_term}) in term {term} with it durable on
+/// {holders} of voters {voters}, and on {rebuilt} only in a store built after its first was
+/// lost", or `None` for any other verdict.
+// D-212: the commit check off group 0 is the fifth witness of the one bug.
+fn rebuilt_store_group(verdict: &str) -> Option<u64> {
+    let (_, after) = verdict.split_once(": commit majority: leader ")?;
+    let (_, after) = after.split_once(" of group ")?;
+    let (group, after) = after.split_once(" (term ")?;
+    if !after.contains(" only in a store built after its first was lost") {
+        return None;
+    }
+    group.parse().ok()
 }
 
 /// The range a check 20 verdict names when the grant is from a node that holds no replica

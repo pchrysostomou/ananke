@@ -1694,6 +1694,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(follower.membership(), &joint, "adopted on append");
@@ -1723,6 +1724,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(
@@ -2428,6 +2430,7 @@ fn who_stays_silent_outside_its_configuration() {
             entries: vec![],
             commit: 0,
             sent: 0,
+            settled: false,
         };
         for message in [heartbeat, Message::TimeoutNow { term }] {
             core.step(Input::Message {
@@ -2492,6 +2495,7 @@ fn who_stays_silent_outside_its_configuration() {
             entries: vec![],
             commit: 2,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });
@@ -2579,6 +2583,7 @@ fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
             entries: vec![],
             commit: 0,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });

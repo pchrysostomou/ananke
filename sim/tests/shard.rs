@@ -33,8 +33,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, raft_as_found, seeds, sweep, variant_violation, verdict,
-    write_trace,
+    VariantOutcome, assert_decided, lin, node_as_found, raft_as_found, seeds, sweep,
+    variant_violation, verdict, write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -2282,11 +2282,12 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed in the
-/// cores is off as well: such a run takes its cores from [`raft_as_found`].
-// D-195, D-213, D-219
+/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed is off
+/// as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores that such a run
+/// takes.
+// D-195, D-212, D-213, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`pinned`] as its seed was found ([`as_found`]).
@@ -3558,6 +3559,20 @@ fn a_right_half_takes_a_right_halfs_quarantine(report: &shard::Report) -> bool {
     })
 }
 
+/// Asserts that the run is caught by the vote of `node`'s replica of `range` after the node lost
+/// its store, and by nothing before it: [`shard::Report::check`] asks for such a vote last. The
+/// checks before it name what a vote does, as on seed 9535, and on the runs asserted here the
+/// vote did no harm yet.
+// D-212
+fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
+    let caught = report.check().expect_err("the replica votes");
+    assert!(
+        caught.contains(&format!("server {node} lost its store and then"))
+            && caught.ends_with(&format!("of group {range}")),
+        "caught by something else: {caught}"
+    );
+}
+
 /// Seed 329: a quarantine a right half took at its split's apply is durable and a restart
 /// restates it. Node 1 is refused and re-seeded, applies a split of range 28 on its quarantined
 /// replica of it, and range 51 takes the quarantine in the split's batch and states it. Node 1
@@ -3674,9 +3689,7 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
-    variant
-        .check()
-        .expect("the variant's named failure is 9535's");
+    caught_by_its_vote(&variant, node, right);
     let on_variant = variant.records();
     let granted = on_variant.iter().any(|record| {
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
@@ -3710,7 +3723,8 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 /// 28's at 96 and range 3 takes it from a parent that took no install. Each is stated quarantined
 /// at its creation and, asked for a vote, grants none. Only this pin fails if a split-made parent
 /// stops passing the quarantine on: the store's test shows a right half reopens quarantined, the
-/// other pins that a quarantined parent passes it on, and the sweep's checks pass either way.
+/// other pins that a quarantined parent passes it on, and the sweep's checks say so only where the
+/// next right half votes (D-212).
 /// Under `SplitLeavesQuarantineBehind` the first link's replica has no quarantine, and votes,
 /// and no right half the node makes by a split after its refusal is quarantined (D-130).
 ///
@@ -3855,9 +3869,7 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
-    variant
-        .check()
-        .expect("the variant's named failure is 9535's");
+    caught_by_its_vote(&variant, node, chain[0].1);
     let on_variant = variant.records();
     // The first link is made as on the correct run, and votes with no quarantine; its vote moves
     // the variant's schedule, so the later links are not the correct run's (on seed 9, where
