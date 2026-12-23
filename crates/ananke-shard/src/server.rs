@@ -667,8 +667,8 @@ fn lookup_client(id: ServerId) -> u64 {
 /// and the network can have lost it.
 ///
 /// Both may apply twice. A refill advances range 0's counter at every apply (`ids::grant`),
-/// so a second block shares no id with the first, and the node adopts one of them (SHARD.md
-/// §5, Q17). The meta range stores a descriptor only over an older generation
+/// so a second block shares no id with the first, and the node adopts each block at most once
+/// (SHARD.md §5, Q17). The meta range stores a descriptor only over an older generation
 /// (`meta::merge`), so a second apply of an update stores nothing (§1). No other command may:
 /// a client's write that applies twice is two writes (D-026), and a copy of an `AddNode`
 /// that applies after a `RemoveNode` undoes the removal.
@@ -3809,9 +3809,9 @@ impl Target {
 /// once too and the two would storm.
 ///
 /// A request keeps its number at every resend, so its leader drops a copy that comes before
-/// the request's entry has applied. A copy that comes later finds an answer given and lost,
-/// and the leader proposes it again (D-210). So a request is answered in the end, whichever
-/// of its answers the network loses.
+/// the request's entry has applied. A copy that comes later finds the one answer given, and
+/// maybe lost, so the leader proposes it again (D-210). So a request is answered in the end,
+/// whichever of its answers the network loses.
 #[allow(clippy::too_many_arguments)]
 async fn meta_sender<E: Environment>(
     env: E,
@@ -7931,7 +7931,8 @@ mod tests {
     /// dropped, whatever the command (D-026). Once the entry has applied, a copy of a refill and
     /// one of a meta update are proposed again, and the new entry takes the old one's place: a
     /// third copy is dropped until that one has applied too. A copy of any other applied command
-    /// is still dropped, a split's among them. `AppliedCopyDropped` drops all of them.
+    /// is still dropped, a split's among them. `AppliedCopyDropped` drops all of them. The two
+    /// lists hold every command that a leader proposes as an entry.
     ///
     /// The last copy finds server 2 in office. This server proposed the request and applied it,
     /// and leads no more. It hands a copy of the two to its core as well, which refuses it, and
@@ -8070,6 +8071,20 @@ mod tests {
                 R2,
                 Command::Put {
                     key: Bytes::from_static(b"k3"),
+                    value: Bytes::from_static(b"v"),
+                },
+            ),
+            (
+                R2,
+                Command::Delete {
+                    key: Bytes::from_static(b"k3"),
+                },
+            ),
+            (
+                R2,
+                Command::Cas {
+                    key: Bytes::from_static(b"k3"),
+                    expect: None,
                     value: Bytes::from_static(b"v"),
                 },
             ),
@@ -8695,6 +8710,44 @@ mod tests {
         assert_eq!(later.0, [(1, 1, 2), (101, 2, 2), (351, 2, 3)]);
     }
 
+    /// Both errands are outstanding together, and each keeps a tick of its own. The refill's
+    /// come a period after the refill and the update's a period after the update, so the task
+    /// wakes at the earlier of the two and moves the target of that errand alone.
+    ///
+    /// With both variants on, the task as it was before D-209, the update begins the period of
+    /// both again, and the two tick together.
+    // D-209
+    #[test]
+    fn two_errands_outstanding_together_tick_apart() {
+        let both = |variants: &[RangeVariant]| {
+            let script = vec![(0, Does::Refill), (40, update(5))];
+            meta_task(variants, 320, script).0
+        };
+        assert_eq!(
+            both(&[]),
+            [
+                (1, 1, 2),
+                (41, 1, 3),
+                (101, 2, 2),
+                (141, 2, 3),
+                (201, 3, 2),
+                (241, 3, 3),
+                (301, 1, 2)
+            ]
+        );
+        assert_eq!(
+            both(&[OUTLIVES, TWICE]),
+            [
+                (1, 1, 2),
+                (41, 1, 3),
+                (141, 2, 2),
+                (141, 2, 3),
+                (241, 3, 2),
+                (241, 3, 3)
+            ]
+        );
+    }
+
     /// The two errands do not move each other's target, and an errand with nothing outstanding
     /// has no tick. The refill asks 1, 2 and 3 before 3 grants it. An update handed over then
     /// goes to server 1, the first of its own turns. A second answer to the refill, late, names
@@ -8896,6 +8949,70 @@ mod tests {
                 "refill {refill}: the task before D-209 gets there in every state"
             );
         }
+    }
+
+    /// How often a leader is asked again when its answers are lost or late. That is what a link
+    /// cut one way costs: the leader hears each copy, and proposes it again once the entry before
+    /// it has applied (D-210).
+    ///
+    /// The other two voters name the leader. If each answers within a period, every second
+    /// request goes to the leader. One of the two can be the asker's own server, which hears no
+    /// leader through such a cut and names nobody. Then it is every third request if the voter
+    /// that names the leader comes just before it in the turn, since the name and the leader's
+    /// own turn fall on one tick, and every second one if not. With no such server, and the voter
+    /// just before the leader answering later than a period, the leader has its own turn first
+    /// and the name brings it one more: three requests in five. For one request no delay makes it
+    /// more. Between two turns of the leader each of the other two has one, and gives one answer.
+    ///
+    /// Nothing needs to be lost. A leader whose answer takes two periods and a half is asked a
+    /// second time before the answer is there.
+    // D-209, D-210
+    #[test]
+    fn a_leader_whose_answers_are_lost_or_late_is_asked_three_periods_in_five_at_most() {
+        const PERIODS: usize = 60;
+        // How many of the requests go to the leader. `before` is the voter just before it in the
+        // turn and `after` the one just after it: how many milliseconds later it names the
+        // leader, or `None` for the asker's own server.
+        let asked = |leader: u64, before: Option<u64>, after: Option<u64>| {
+            let says: Says = Arc::new(move |server, _| {
+                if server == leader {
+                    return None;
+                }
+                let names = if server % 3 + 1 == leader {
+                    before
+                } else {
+                    after
+                };
+                let leader = names.map(|_| ServerId(leader));
+                Some((names.unwrap_or(20), Reply::NotLeader { leader }))
+            });
+            let through = u64::try_from(100 * PERIODS - 50).expect("small");
+            let (asked, _) = meta_task_among(&[], through, vec![(0, Does::Refill)], says);
+            assert_eq!(asked.len(), PERIODS, "one request a period");
+            asked.iter().filter(|(_, to, _)| *to == leader).count()
+        };
+        for leader in 1..=3 {
+            assert_eq!(asked(leader, Some(20), Some(20)), 30, "leader {leader}");
+            assert_eq!(asked(leader, Some(20), None), 20, "leader {leader}");
+            assert_eq!(asked(leader, None, Some(20)), 30, "leader {leader}");
+            assert_eq!(asked(leader, Some(150), Some(20)), 36, "leader {leader}");
+            let waits = [None, Some(20), Some(150), Some(250), Some(350), Some(450)];
+            for both in sequences(&waits, 2) {
+                let most = asked(leader, both[0], both[1]);
+                assert!(most <= 36, "leader {leader}, {both:?}: {most} of {PERIODS}");
+            }
+        }
+
+        let slow: Says = Arc::new(|server, _| {
+            Some(if server == 1 {
+                (250, Reply::Outcome(Outcome::Done))
+            } else {
+                let leader = Some(ServerId(1));
+                (20, Reply::NotLeader { leader })
+            })
+        });
+        let (asked, _) = meta_task_among(&[], 1_000, vec![(0, update(5))], slow);
+        assert_eq!(asked, [(1, 1, 2), (101, 2, 2), (201, 1, 2)]);
     }
 
     /// A node with a replica of range 0 reads its lease record back at a tick, and a record that

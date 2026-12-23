@@ -285,10 +285,10 @@ pub enum RangeVariant {
     /// with a client's write, also where the request is a refill or a meta update and its
     /// entry has applied. That entry gave its answer when it applied. If the network lost the
     /// answer, the node that asked sends the same request again and hears nothing, until the
-    /// leader changes or compacts past the entry. For as long, a node with no replica of range
-    /// 0 gets no block of range ids, and a node's update of the meta range is not
-    /// acknowledged. D-210 has the leader propose such a copy again. A test instrument
-    /// outside §10's count: D-210's directed tests catch it.
+    /// leader changes or forgets the request. For as long, a node with no replica of range 0
+    /// gets no block of range ids, and a node's update of the meta range is not acknowledged.
+    /// D-210 has the leader propose such a copy again. A test instrument outside §10's count:
+    /// D-210's directed tests catch it.
     // D-210
     AppliedCopyDropped,
     /// The node's `meta` task keeps the leader an answer named although that server answers
@@ -301,11 +301,11 @@ pub enum RangeVariant {
     // D-209
     MetaHintOutlivesItsLeader,
     /// The node's `meta` task moves to the next voter when an answer names no leader, and once
-    /// more at the next resend, whatever it has heard by then, so one failed attempt passes a
-    /// server over (issue #260). It does so for the updates and for the refill. D-209 has the
-    /// resend alone move the target. A test instrument outside §10's count: D-209's directed
-    /// tests catch it. With [`RangeVariant::MetaHintOutlivesItsLeader`] on as well, the task is
-    /// the one before D-209 in everything (`meta_sender`).
+    /// more at the next resend, unless an answer has named a leader by then. So one failed
+    /// attempt passes a server over (issue #260). It does so for the updates and for the refill.
+    /// D-209 has the resend alone move the target. A test instrument outside §10's count:
+    /// D-209's directed tests catch it. With [`RangeVariant::MetaHintOutlivesItsLeader`] on as
+    /// well, the task is the one before D-209 in everything (`meta_sender`).
     // D-209
     RefillTurnMovesTwice,
 }
