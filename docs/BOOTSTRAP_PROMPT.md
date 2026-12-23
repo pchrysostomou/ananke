@@ -101,7 +101,7 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +114,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
@@ -206,6 +205,11 @@ recover from the log.
 abort the process if a spawned task panics. The child-process tests check SIGABRT,
 the original panic and the task identity for an initial poll, a later poll and
 a panic during cancellation. The simulator still propagates the panic to its caller.
+
+**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
+leader located through meta for a strictly newer exclusion. Its synced delete
+survives a restart and a later refusal of the shared store. The four-node
+test then moves the range back and checks the incarnation and the data.
 
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
