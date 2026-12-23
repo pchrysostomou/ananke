@@ -1826,8 +1826,14 @@ impl Search {
                     None => format!("{id}: down"),
                 })
                 .collect();
-            if self.leader().is_some() {
-                self.say("it stands still under a leader", roles.join("; "));
+            if let Some(id) = self.leader() {
+                // One that was elected after the last write has committed what it has.
+                let core = self.servers[&id].core.as_ref().expect("it runs");
+                if core.commit() < core.last_index()
+                    || core.term_at(core.commit()) != Some(core.term())
+                {
+                    self.say("it stands still under a leader", roles.join("; "));
+                }
             } else if let Some(able) = self.who_can_win() {
                 self.say(
                     "it stands still",
