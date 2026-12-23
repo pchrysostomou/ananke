@@ -16,7 +16,7 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
-    VariantOutcome, assert_decided, released_seeds, sweep, tally, traced, variant_violation,
+    VariantOutcome, assert_decided, lease, released_seeds, sweep, tally, traced, variant_violation,
     verdict, violations, write_trace,
 };
 use moirae_trace::trace_hash;
@@ -2205,9 +2205,10 @@ fn the_correct_server_passes_every_seed() {
     let per_seed = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
         tally(&coverage).add(&report);
-        let result = checked(&report, &moved).inspect_err(|_| {
-            write_trace(&format!("raft-{seed}"), &report.jsonl());
-        });
+        let result = checked(&report, &moved)
+            // D-215: no server votes while a lease can count on its promise.
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
+            .inspect_err(|_| write_trace(&format!("raft-{seed}"), &report.jsonl()));
         (result, report.reseed_episodes())
     });
     let coverage = coverage.into_inner().unwrap();
@@ -4099,6 +4100,8 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
                     ))
                 }
             })
+            // D-215
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
             .inspect_err(|_| write_trace(&format!("membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();
