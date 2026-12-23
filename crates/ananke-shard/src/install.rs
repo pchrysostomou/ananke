@@ -4968,7 +4968,12 @@ pub(crate) mod tests {
     /// start-over, failing closed; and P's post-split snapshot, overlapping nothing,
     /// switches. Before the review a walk that never found the descriptor installed the
     /// first two with every test green.
+    ///
+    /// The node has a mark of P at generation 4 in every case. A collection leaves one beside its
+    /// replica where it finds, once the mark is written, that the replica is in use again.
+    /// Nothing asks the mark while P is here: P takes the snapshot of generation 2.
     // D-110: the overlap rule on an install onto an initialised replica.
+    // D-211: the mark that nothing asks.
     #[test]
     fn an_install_onto_a_held_replica_is_refused_where_it_overlaps_another_or_names_no_span() {
         let before = described(R2, "k0", "k2", 1);
@@ -4982,6 +4987,12 @@ pub(crate) mod tests {
         for (case, (held, streamed)) in cases.into_iter().enumerate() {
             let (outcome, trace) = on_a_node(move |env| async move {
                 let (mut task, store, local, follower) = task_on(&env, R2, &held).await;
+                let mark = Mark {
+                    excluded_at: 4,
+                    term: 7,
+                    vote: None,
+                };
+                task.marks = Marks::as_left(&[(R2, mark)]);
                 let from = FOLLOWER;
                 let source = PathBuf::from("/n1/staging-r2-s3");
                 checkpoint_of(&env, R2, 30, streamed.as_ref(), &source).await;
