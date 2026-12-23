@@ -35694,17 +35694,20 @@ moves no pin.
 
 ### The nightly's rows
 
-Each of the 19 tests of the collector's
-directed runs, and the node's arm of check 14, ran alone at 1000 seeds
-beside the fixed test, on three machines
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51369170673)). A test's three
-weights are within 9 % of their mean. The arm runs at most a hundred seeds, so
-its weight is a tenth of what the others' rule gives. The 20 are 1,023.6 s
-together, from 27.9 to 132.8. The heaviest went first, and each into the
-lightest shard. Five tests whose runs this entry changes were weighed with
-them, and each stays in its shard: the determinism test at 49.6, the arm of
-check 16 under `MetaOverwritesByArrival` at 52.5, seed 522's pin and that of
-seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
+The 19 tests of the collector's directed runs, and the node's arm of check 14, were weighed as D-206 says, on
+three machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51369170673)). The arm runs at most a
+hundred seeds and has 27.9. Five tests whose runs this entry changes were weighed with them, and each stays in its
+shard: the driver's test of a node's seed, the arm of check 16 under `MetaOverwritesByArrival` at 52.5, seed
+522's pin and that of seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
+
+Every correct run of `collection` and of membership on the node is asked two checks more now. So the 25 rows of
+`collection`, the membership sweep and the driver's test were weighed again, on two machines
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51449394655)). In CPU seconds at 10,000 seeds the 25 are
+2,096.3 together, where they were 1,727.6, from 32.4 to 215.9. One of them doubles, from 71.1 to 143.0:
+`a_learner_restarted_behind_its_log_collects_when_its_leader_answers` has had a second half since D-211, and was
+not weighed again then. The membership sweep is 3,371.9, where it was 2,462.3, and the driver's test 56.6, where
+it was 52.9. The table has 308 rows in 24 shards with 146,999.0 s, from 5,879.5 to 7,818.6. The most is still
+shard 1, which is one test.
 
 ### Beside the checks that a move needs
 
