@@ -27,7 +27,7 @@ if [[ ${1:-} == --ci ]]; then
 else
     tier=nightly
     group_column=1
-    test_command+=(--release)
+    test_command+=(--profile sweep)
     workspace+=(--no-fail-fast)
     harness+=(--nocapture)
 fi

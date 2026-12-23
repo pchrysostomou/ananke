@@ -341,7 +341,7 @@ git clone https://github.com/pchrysostomou/ananke && cd ananke
 rustup toolchain install     # the toolchain pinned in rust-toolchain.toml
 
 scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds)
-scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in release, catch rates printed
+scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in the sweep profile (D-197), catch rates printed
 ```
 
 CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
@@ -352,8 +352,8 @@ its merge (D-154). `scripts/premerge.sh` is that tier as one local command. Any 
 by hand:
 
 ```sh
-ANANKE_SEEDS=500 cargo test --release -p ananke-sim --test engine
-ANANKE_SEEDS=1000 cargo test --release -p ananke-sim --all-features --test shard -- --nocapture
+ANANKE_SEEDS=500 cargo test --profile sweep -p ananke-sim --test engine
+ANANKE_SEEDS=1000 cargo test --profile sweep -p ananke-sim --all-features --test shard -- --nocapture
 ```
 
 The main sweeps write each failing seed's trace to `sim/out/<scenario>-<seed>.jsonl`
@@ -367,9 +367,12 @@ ananke_sim::write_trace("raft-5909", &report.jsonl()); // sim/out/raft-5909.json
 report.check().unwrap();
 ```
 
+The `sweep` profile is release with overflow checks and debug assertions on (D-197). A seed
+that fails on one of those may pass under `--release`, so replay it under `sweep`:
+
 ```sh
-cargo test --release -p ananke-sim --all-features --test shard seeds_3870   # a pinned seed's tests
-npx moirae replay sim/out/raft-42.jsonl                                     # open a trace in the studio
+cargo test --profile sweep -p ananke-sim --all-features --test shard seeds_3870   # a pinned seed's tests
+npx moirae replay sim/out/raft-42.jsonl                                           # open a trace in the studio
 ```
 
 The three-process echo cluster on real sockets, one process per node:
