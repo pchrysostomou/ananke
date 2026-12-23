@@ -36,7 +36,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::RaftConfig;
-use ananke_raft::invariants::Checker;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
@@ -103,8 +103,21 @@ impl HeldMove {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
+        self.checked().map(|_| ())
+    }
+
+    /// [`Self::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-216
+    pub fn checked(&self) -> Result<IncomingJudged, String> {
         invariants::all_for_moves(&self.records)
-            .and_then(|()| self.raft_checks().verdict())
+            .and_then(|()| {
+                let raft = self.raft_checks();
+                raft.verdict().map(|()| raft.incoming_judged())
+            })
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
