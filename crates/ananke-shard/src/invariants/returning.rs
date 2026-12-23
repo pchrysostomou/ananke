@@ -35,9 +35,12 @@
 //! leader in between keeps the replica with the mark beside it. No record says so until the next
 //! start states the mark. A replica made from a state below it before then passes here. So does
 //! one made from below a mark, if a crash cuts its `RangeCreated` from the trace: the start then
-//! states a replica from below the mark, as it does for the node that kept one. And a replica
-//! that came back at the very generation of its removal, and has stated no later one, can be lost
-//! at a crash and pass clause 4 for one that was collected again.
+//! states a replica from below the mark, as it does for the node that kept one. A replica that
+//! came back at the very generation of its removal, and has stated no later one, can be lost at a
+//! crash and pass clause 4 for one that was collected again. And a deletion whose `RangeRemoved` a
+//! crash cut is not held to clause 2. The start says at which generation the node left, and not
+//! which answer told it so. One that a lease gave passes, and so does a generation that no leader
+//! answered. What the old replica had stated still binds the next one.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};

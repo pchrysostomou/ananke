@@ -1391,8 +1391,8 @@ impl Raft {
     /// server that deletes what it holds on such an answer cannot take it back, so its
     /// question asks for the round (D-211).
     ///
-    /// A leader refuses a read no round can ever confirm: no lease holds, and it and
-    /// the followers able to confirm form no majority of some voter set in force
+    /// A leader refuses a read no round can ever confirm: no lease answers it, and it
+    /// and the followers able to confirm form no majority of some voter set in force
     /// ([`Raft::can_confirm`]). It answers [`Output::Rejected`] with **no** leader, for
     /// two reasons. It is not a pointer to anywhere: naming itself, as a follower names
     /// the leader it knows, tells a client that follows hints to come straight back. And
