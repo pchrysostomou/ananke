@@ -9,7 +9,7 @@
 //! check 14 catches the answer on every seed of the shapes whose read reaches a leader that
 //! names its asker. Whether the asker then deletes a replica that the change counts on is a
 //! race of the answer against the leader's next append, so that is a rate, which each tier
-//! prints with its seeds.
+//! prints with its seeds and holds to a floor.
 // D-166
 
 use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
@@ -189,9 +189,10 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
 
 /// The share of the seeds, in percent, on which the answer has to beat the leader's next append
 /// in a race shape, so that a sweep that passes is known to have had an asker delete its
-/// replica. A quarter of the lower of the two rates measured over seeds 0 to 999, @R1@ % in
-/// [`Shape::Replayed`] and @R2@ % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at
-/// every tier. Twenty seeds at the lower rate fall under it about once in 10^4 redraws.
+/// replica. Measured over seeds 0 to 999, it does on 55.9 % of them in [`Shape::Replayed`] and
+/// on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at every tier, at under
+/// a quarter of the lower rate. Twenty seeds drawn at that rate fall short of the floor with a
+/// chance of 1.4 in 10 000.
 // D-061
 const RACE_FLOOR: usize = 10;
 
@@ -247,7 +248,7 @@ fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
             collected.len() - later,
             span_of(collected.iter().filter_map(|(_, latency)| *latency))
         );
-        // The crash as the change commits lands before the leader's own apply is durable on @U@ %
+        // The crash as the change commits lands before the leader's own apply is durable on 99.0 %
         // of seeds 0 to 999. A sweep that never saw that would not have tried the later answer.
         assert!(
             how != Dropped::LeaderUnapplied || later * 2 >= collected.len(),
@@ -849,7 +850,7 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
         span_of(counts.iter().map(|count| count.1 as u128))
     );
     // The write has its deadline for the refusal, for the servers it goes on to and for the
-    // commit, and returned within it on @W@ % of seeds 0 to 999.
+    // commit, and returned within it on 95.0 % of seeds 0 to 999.
     // D-061
     assert!(
         returned * 2 >= counts.len(),

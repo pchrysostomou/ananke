@@ -66,8 +66,9 @@
 //! range dropped it. Either way it collects the right half and keeps X.
 //!
 //! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
-//! another while its collection runs, and the sweeps' client is sent there once it is over.
-//! Each gets the refusal of a node with no replica, and the client goes on to the next server.
+//! another, from before its collector asks until after it has deleted the replica, and then the
+//! sweeps' client is sent there. What comes after the deletion gets the refusal of a node with
+//! no replica, and the client goes on to another server.
 //!
 //! **A success of the replica that is gone** ([`Shape::HeldSuccess`]). `n`'s acknowledgement of
 //! the entry that dropped it is lost, `n` collects its replica and is added back by the same
@@ -760,7 +761,7 @@ async fn converse<E: Environment>(
             if sock.send(server_addr(to), request.encode()).await.is_err() {
                 return;
             }
-            next = next + every;
+            next += every;
         }
         let until = if requests.peek().is_some() {
             next
