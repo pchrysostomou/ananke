@@ -17,21 +17,22 @@
 //! exhaustive match, so a variant added later does not compile until it has been
 //! classified as well as given a bit:
 //!
-//! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Eight are built:
+//! - **One of §10's twenty-five**, the variants SHARD.md tables, each breaking one
+//!   rule with a reference, built by the stage §12 assigns it. Nine are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
-//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
-//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110). The
+//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109),
+//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110) and
+//!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
-//!   §8 has something that trips it where no protocol mistake of §10 does. Six are
-//!   built. Two were moved here from the node's set by PROPOSED D-108 because each
-//!   breaks a rule of the range layer's and not of the node's:
+//!   §8 or a directed test has something that trips it where no protocol mistake of
+//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
+//!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
 //!   (D-096), and [`RangeVariant::IncarnationPerRangeStream`] draws a
@@ -46,14 +47,19 @@
 //!   check 19's instrument under the per-fold equivalence test, as the owner ruled on
 //!   D-093 (PROPOSED D-140).
 //!   [`RangeVariant::RestartDropsRightHalves`] is check 8's right half's clause's,
-//!   under the owner's reading R of D-107 (PROPOSED D-141). One more is proposed and not
+//!   under the owner's reading R of D-107 (PROPOSED D-141).
+//!   [`RangeVariant::IncarnationFromRangeStream`] repeats a collected incarnation
+//!   (D-165), and [`RangeVariant::ClientRetriesRefuser`] keeps the client as built for
+//!   a refusal from a node with no replica of the range, the instrument of D-195's
+//!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
+//!   write's number past such a refusal whatever its earlier sends were answered, the
+//!   instrument of D-195's T6. One more is proposed and not
 //!   built: Stage D's variant for the re-add window assertion (§12, Stage D's question
 //!   1), which needs a stream derived anew at each creation and so is not
 //!   `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
 //!
-//! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
-//! and the four instruments built or proposed beside them, two of each, would leave a
-//! `u32` four bits for every variant the stages' reviews add, and the node's own set,
+//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-five and the nine
+//! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
 //! and a variant past the sixty-fourth bit is an overflow in `RangeVariant::bit`'s
@@ -66,6 +72,8 @@
 // PROPOSED(D-108): the two range-layer instruments the node's set held.
 // PROPOSED(D-140): `SplitLeavesGap`, check 19's instrument (the owner's ruling on D-093).
 // PROPOSED(D-141): check 8's right half's clause's instrument.
+// D-195: the client as built, for a refusal from a node with no replica.
+// D-166: `CollectionAnswersNamedAsker`, §10's variant for a leader's answer to a collector.
 
 use std::fmt;
 
@@ -227,6 +235,37 @@ pub enum RangeVariant {
     /// At each creation, derive this node and range's protocol stream anew.
     /// Re-creating a replica then repeats its collected incarnation (Q26).
     IncarnationFromRangeStream,
+    /// The client as built, for a refusal from a node that holds no replica of the
+    /// range a send named (SHARD.md §3): it takes a fresh sequence number, evicts the
+    /// entry when the refusal carries nothing, and keeps the range's leader hint, so it
+    /// can send to the refuser again and can take a write to a fresh number while the
+    /// old one is pending. A test instrument outside §10's count, which has no client
+    /// variant for this refusal: D-195's directed client tests catch it.
+    // D-195
+    ClientRetriesRefuser,
+    /// K3 as D-195 first ruled it, on the correct client otherwise: after a refusal from a
+    /// node with no replica of the range, a write keeps its sequence number and moves on
+    /// whatever its earlier sends of that number were answered, and never waits out its
+    /// deadline. A send a replica answered `NotLeader` can be pending then: the network
+    /// can bring that replica a copy of the request once it leads, which it proposes
+    /// beside the kept number's proposal elsewhere. A test instrument outside §10's
+    /// count: D-195's T6 catches it.
+    // D-195
+    ClientKeepsSeqPastPending,
+    /// A range's leader answers every node that asks whether the range dropped its replica,
+    /// whomever its configuration in force and its change in flight name, and a change asked of
+    /// it takes no such read back. SHARD.md §7 has it refuse a node either of them names
+    /// (Q27): until the configuration that adds a node applies, the range's descriptor leaves
+    /// that node out as if it had been removed, and a node that asks then deletes the replica
+    /// its leader is catching up, or one the joint entry already counts among its voters.
+    /// Check 14's clause per answer sees the leader give the answer (SHARD.md §8, §10). A read
+    /// that does not carry its asker's own client is refused as on the correct node.
+    // D-166
+    CollectionAnswersNamedAsker,
+    /// A node that collected its replica of a range makes one again from any snapshot,
+    /// however old, and from any replay of the split that makes the range.
+    // PROTOTYPE(readd-vote): the node without the tombstone's rule.
+    ReturnsBelowRemoval,
 }
 
 impl RangeVariant {
@@ -247,6 +286,10 @@ impl RangeVariant {
         RangeVariant::SplitLeavesGap,
         RangeVariant::RestartDropsRightHalves,
         RangeVariant::IncarnationFromRangeStream,
+        RangeVariant::ClientRetriesRefuser,
+        RangeVariant::ClientKeepsSeqPastPending,
+        RangeVariant::CollectionAnswersNamedAsker,
+        RangeVariant::ReturnsBelowRemoval,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -285,10 +328,18 @@ impl RangeVariant {
             // D-140's at 12, and was renumbered at the Stage C integration.
             RangeVariant::RestartDropsRightHalves => 1 << 13,
             RangeVariant::IncarnationFromRangeStream => 1 << 14,
+            // D-195: the client as built, for a refusal from a node with no replica.
+            RangeVariant::ClientRetriesRefuser => 1 << 15,
+            // D-195: K3 as first ruled, a write's number kept past a send that may be
+            // pending.
+            RangeVariant::ClientKeepsSeqPastPending => 1 << 16,
+            // D-166: a leader that answers the collector of a node it names.
+            RangeVariant::CollectionAnswersNamedAsker => 1 << 17,
+            RangeVariant::ReturnsBelowRemoval => 1 << 18,
         }
     }
 
-    /// Whether this variant is one of SHARD.md §10's twenty-four, rather than a test
+    /// Whether this variant is one of SHARD.md §10's twenty-five, rather than a test
     /// instrument outside that count. Exhaustive, so a variant added later is
     /// classified before it compiles.
     #[must_use]
@@ -301,14 +352,18 @@ impl RangeVariant {
             | RangeVariant::MetaOverwritesByArrival
             | RangeVariant::IdBlockResumed
             | RangeVariant::UninitialisedReplicaVotes
-            | RangeVariant::SnapshotOverlapsReplica => true,
+            | RangeVariant::SnapshotOverlapsReplica
+            | RangeVariant::CollectionAnswersNamedAsker => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
             | RangeVariant::RefusedAfterRefill
             | RangeVariant::SplitLeavesGap
             | RangeVariant::RestartDropsRightHalves
-            | RangeVariant::IncarnationFromRangeStream => false,
+            | RangeVariant::IncarnationFromRangeStream
+            | RangeVariant::ClientRetriesRefuser
+            | RangeVariant::ClientKeepsSeqPastPending
+            | RangeVariant::ReturnsBelowRemoval => false,
         }
     }
 
@@ -331,6 +386,10 @@ impl RangeVariant {
             RangeVariant::SplitLeavesGap => "SplitLeavesGap",
             RangeVariant::RestartDropsRightHalves => "RestartDropsRightHalves",
             RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
+            RangeVariant::ClientRetriesRefuser => "ClientRetriesRefuser",
+            RangeVariant::ClientKeepsSeqPastPending => "ClientKeepsSeqPastPending",
+            RangeVariant::CollectionAnswersNamedAsker => "CollectionAnswersNamedAsker",
+            RangeVariant::ReturnsBelowRemoval => "ReturnsBelowRemoval",
         }
     }
 }
@@ -424,7 +483,7 @@ mod tests {
 
     /// SHARD.md §10's table, row by row: the names a variant classified as one of
     /// §10's must carry, and an instrument must not.
-    const SECTION_10: [&str; 24] = [
+    const SECTION_10: [&str; 25] = [
         "SplitNotAtomicWithDescriptor",
         "ApplyIgnoresSpan",
         "ReadCheckAtReceiptOnly",
@@ -445,6 +504,7 @@ mod tests {
         "RemoveBeforeCaughtUp",
         "JointBeforeCaughtUp",
         "GcBeforeRemovalCommitted",
+        "CollectionAnswersNamedAsker",
         "RemovalNotDurable",
         "MoveNeverRetried",
         "RebalancerIgnoresLeaders",
@@ -460,12 +520,14 @@ mod tests {
         }
         // D-097's three for routing, D-098's one for the meta range, D-099's one for
         // the range-id blocks, D-109's one for placeholders, D-110's one for the
-        // overlap rule and D-131's one for the read check, all of them §10's; and
-        // the two instruments PROPOSED D-108 moved here from the node's set,
-        // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
-        // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
-        // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 15);
+        // overlap rule, D-131's one for the read check and D-166's one for a leader's
+        // answer to a collector, all of them §10's; and the two instruments PROPOSED
+        // D-108 moved here from the node's set, D-113's one for D-092's refill, PROPOSED
+        // D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED D-141's
+        // one for check 8's right half, D-165's one for a repeated incarnation and
+        // D-195's two, for the client as built and for K3 as first ruled, none of them
+        // §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 19);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -478,12 +540,13 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 8, "§10's eight built so far");
+        assert_eq!(counted, 9, "§10's nine built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
-        // (the right halves a restart drops), and D-165's repeated incarnation.
+        // (the right halves a restart drops), D-165's repeated incarnation, and D-195's
+        // client as built and K3 as first ruled.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -498,7 +561,10 @@ mod tests {
                 "RefusedAfterRefill",
                 "SplitLeavesGap",
                 "RestartDropsRightHalves",
-                "IncarnationFromRangeStream"
+                "IncarnationFromRangeStream",
+                "ClientRetriesRefuser",
+                "ClientKeepsSeqPastPending",
+                "ReturnsBelowRemoval"
             ],
             "the range layer's instruments outside §10's count"
         );

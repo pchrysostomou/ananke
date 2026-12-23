@@ -1658,6 +1658,21 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 /// never does.
 // D-110: the overlap rule's refusal is its own status.
 #[must_use]
+pub fn outdated(term: Term, staged: (Index, Term)) -> Message {
+    Message::InstallSnapshotResponse {
+        term,
+        last_index: staged.0,
+        last_term: staged.1,
+        file: Bytes::new(),
+        offset: 0,
+        status: SnapshotStatus::Outdated,
+        incarnation: 0,
+    }
+}
+
+/// The receiver's answer that the stream completed and its snapshot was not installed,
+/// because its span overlaps another initialised replica on the receiving node.
+#[must_use]
 pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
         term,

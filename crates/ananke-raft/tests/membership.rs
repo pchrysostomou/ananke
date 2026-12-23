@@ -4,7 +4,8 @@
 //! of both voter sets and an election while joint needs both; a leader outside
 //! `C_new` drives the change but does not count itself and steps down once `C_new`
 //! commits; one change is in flight at a time; a change is under way, for a split's
-//! refusal, from its acceptance until `C_new` commits; a learner's first catch-up
+//! refusal, from its acceptance until `C_new` commits, and names the servers it adds
+//! until its joint entry does (D-166); a learner's first catch-up
 //! round runs to a no-op the leader appends as it accepts the change, so an answer
 //! sent before the acceptance ends no round, and a round is judged on what the
 //! answer that ends it acknowledged (D-196); a truncation reverts the
@@ -65,6 +66,10 @@ struct Group {
     /// numbers its first store 1 (`FIRST_INCARNATION`), but the core reads only
     /// whether the number changed (D-087), so the harness's numbers serve.
     incarnations: BTreeMap<ServerId, u64>,
+    /// The reads the cores confirmed: the server, the read, and whether its lease did.
+    ready: Vec<(ServerId, u64, bool)>,
+    /// Every server's clock. At 0 an answer promises and confirms nothing.
+    now: u64,
 }
 
 impl Group {
@@ -96,6 +101,8 @@ impl Group {
             inbox: Vec::new(),
             events: Vec::new(),
             incarnations: BTreeMap::new(),
+            ready: Vec::new(),
+            now: 0,
         }
     }
 
@@ -108,9 +115,13 @@ impl Group {
                     if let Message::AppendEntriesResponse { incarnation, .. } = &mut message {
                         *incarnation = self.incarnation(id);
                     }
+                    if let Message::AppendEntries { sent, .. } = &mut message {
+                        *sent = self.now;
+                    }
                     self.inbox.push((id, *to, message));
                 }
                 Output::Trace(event) => self.events.push(event.clone()),
+                Output::ReadReady { id: read, lease, .. } => self.ready.push((id, *read, *lease)),
                 _ => {}
             }
         }
@@ -176,7 +187,7 @@ impl Group {
                     Input::Message {
                         from,
                         message,
-                        now: 0,
+                        now: self.now,
                     },
                 );
             } else {
@@ -734,6 +745,85 @@ fn a_change_is_under_way_from_its_acceptance_until_its_c_new_commits() {
     assert_eq!(group.commit(s(1)), c_new + 1, "the command commits");
     invariants::all(&group.events).unwrap();
     invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// `Raft::change_in_flight` names the voters a leader was asked for, and the learners
+/// among them, from the moment it accepts the change until it appends the joint entry.
+/// The configuration in force takes over there: it names nobody the change adds before
+/// that entry and all of them from it on, so one of the two always names a server the
+/// change adds. The accessor is empty on every other server, for a change that only
+/// removes, whose joint entry is appended at once, and after a step-down, which abandons
+/// the change. A leader reads both before it answers a node that asks whether the range
+/// dropped its replica.
+// D-166
+#[test]
+fn a_change_in_flight_names_whom_it_adds_until_the_joint_entry_does() {
+    let in_flight = |group: &Group, id: u64| {
+        group.cores[&s(id)]
+            .change_in_flight()
+            .map(|change| (change.new_voters.to_vec(), change.learners))
+    };
+    // Whether the leader's configuration in force names 4 and 5, the servers added.
+    let added = |group: &Group| [4, 5].map(|id| group.membership(s(1)).is_voter(s(id)));
+
+    let mut group = before_the_change(Variant::Correct);
+    assert_eq!(in_flight(&group, 1), None, "no change asked");
+
+    // 2 leaves and 4 and 5 join, asked out of order: 4 and 5 catch up as learners.
+    let outputs = group.step(s(1), Input::Change(ids(&[5, 1, 4, 3])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    assert_eq!(
+        in_flight(&group, 1),
+        Some((ids(&[1, 3, 4, 5]), ids(&[4, 5]))),
+        "the voters asked for, and the two the configuration in force does not name"
+    );
+    assert_eq!(
+        added(&group),
+        [false, false],
+        "nothing in the log names them"
+    );
+    for id in 2..=5 {
+        assert_eq!(in_flight(&group, id), None, "server {id} does not lead it");
+    }
+
+    // Caught up: the joint entry is appended, and held back in flight.
+    group.settle_where(|_, _, m| !carries_config(m));
+    assert!(
+        group.membership(s(1)).new_voters.is_some(),
+        "the joint entry is in force on the leader"
+    );
+    assert_eq!(in_flight(&group, 1), None, "the change is the log's now");
+    assert_eq!(added(&group), [true, true], "the joint entry names them");
+
+    // A change that only removes: its joint entry is appended as it is accepted.
+    let mut group = before_the_change(Variant::Correct);
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    assert_eq!(group.membership(s(1)).new_voters, Some(ids(&[1, 2])));
+    assert_eq!(in_flight(&group, 1), None, "no server catches up");
+
+    // A leader that hears of a later term steps down, and its change with it.
+    let mut group = before_the_change(Variant::Correct);
+    group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
+    assert_eq!(in_flight(&group, 1), Some((ids(&[1, 2, 3, 4]), ids(&[4]))));
+    let term = group.cores[&s(1)].term() + 1;
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::RequestVoteResponse {
+                term,
+                granted: false,
+            },
+            now: 0,
+        },
+    );
+    assert_eq!(group.cores[&s(1)].role(), Role::Follower);
+    assert_eq!(
+        in_flight(&group, 1),
+        None,
+        "a step-down abandons the change"
+    );
 }
 
 /// A learner's catch-up is measured in rounds against the election timeout
@@ -1691,4 +1781,224 @@ fn a_server_with_no_configuration_sits_quiet() {
         outputs.is_empty(),
         "no sends, no persists, no role changes: {outputs:?}"
     );
+}
+
+/// PROTOTYPE(readd-vote): what is left of the hole when a node remembers the generation of its
+/// removal and nothing else. {1, 2, 4, 5, 6} are the voters. Server 3 is outside, with an old
+/// replica of its own.
+///
+/// 1. Server 4 leads term 1 and then stands still. Server 1 leads term 2 and commits an entry.
+/// 2. Server 1 adds server 3, whose old replica catches up and takes the joint entry. Nobody
+///    else does, and server 1 falls silent.
+/// 3. Server 3 stands in term 3. Servers 1 and 6 vote for it, and the votes stay on the wire.
+/// 4. Server 2 leads term 4, commits, and answers server 3 that it is out: its configuration
+///    leaves it out, no change of its names it, and a round begun after the question confirms
+///    it. Server 3 collects its replica.
+/// 5. Server 4 wakes and adds server 3 from its own checkpoint, which is as new as the
+///    descriptor server 2 answered with. The new replica gets a joint entry of term 1.
+/// 6. It reaches term 2 by a late heartbeat, and stands in term 3. Server 4 votes for it.
+///
+/// `kept` says whether the new replica starts from the old one's term and vote.
+fn a_replica_stands_again_in_the_old_ones_term(kept: bool) -> Group {
+    fn only(allowed: &[u64]) -> impl Fn(ServerId, ServerId, &Message) -> bool + '_ {
+        move |from, to, _| allowed.contains(&from.0) && allowed.contains(&to.0)
+    }
+    fn lead(group: &mut Group, id: u64, awake: &[u64]) {
+        for other in awake.iter().filter(|other| **other != id) {
+            group.tick(s(*other), 10);
+        }
+        group.inbox.clear();
+        for _ in 0..400 {
+            if group.cores[&s(id)].role() == Role::Leader {
+                break;
+            }
+            group.tick(s(id), 1);
+            group.settle_where(only(awake));
+        }
+        assert_eq!(group.cores[&s(id)].role(), Role::Leader, "{id} leads");
+        group.inbox.clear();
+        group.apply_committed(s(id));
+    }
+    // Takes the messages of one kind out of the wire.
+    fn taken(
+        group: &mut Group,
+        kind: impl Fn(ServerId, ServerId, &Message) -> bool,
+    ) -> Vec<(ServerId, ServerId, Message)> {
+        let (held, rest) = std::mem::take(&mut group.inbox)
+            .into_iter()
+            .partition(|(from, to, message)| kind(*from, *to, message));
+        group.inbox = rest;
+        held
+    }
+    fn stands(group: &mut Group) {
+        for _ in 0..200 {
+            group.tick(s(3), 1);
+            if group
+                .inbox
+                .iter()
+                .any(|(from, _, m)| *from == s(3) && matches!(m, Message::PreVote { .. }))
+            {
+                return;
+            }
+        }
+        panic!("server 3 does not stand");
+    }
+
+    let voters = [1, 2, 4, 5, 6];
+    let mut group = Group::new(
+        &[1, 2, 3, 4, 5, 6].map(|id| (id, &voters[..])),
+        Variant::Correct,
+    );
+    group.now = 1;
+    // 1. Server 4's own entry is index 1, of term 1. Server 1's is index 2, of term 2.
+    lead(&mut group, 4, &[1, 2, 4, 5, 6]);
+    assert_eq!(group.commit(s(4)), 1);
+    lead(&mut group, 1, &[1, 2, 5, 6]);
+    assert_eq!(group.commit(s(1)), 2, "committed on 1, 2, 5 and 6");
+
+    // 2.
+    let with_three = ids(&[1, 2, 3, 4, 5, 6]);
+    assert!(!rejected(&group.step(s(1), Input::Change(with_three.clone()))));
+    group.settle_where(only(&[1, 3]));
+    assert!(group.membership(s(3)).is_voter(s(3)), "the joint entry");
+    group.inbox.clear();
+    group.tick(s(1), 2);
+    let late_heartbeat = taken(&mut group, |_, to, _| to == s(3));
+    assert_eq!(late_heartbeat.len(), 1);
+    group.tick(s(1), 60);
+    assert_ne!(group.cores[&s(1)].role(), Role::Leader);
+    for id in [5, 6] {
+        group.tick(s(id), 10);
+    }
+    group.inbox.clear();
+
+    // 3. The first round of pre-votes stays on the wire, and the second reaches it.
+    let asks = |from: ServerId, _: ServerId, m: &Message| {
+        from == s(3) && matches!(m, Message::PreVote { .. })
+    };
+    let may = |_: ServerId, to: ServerId, m: &Message| {
+        matches!(m, Message::PreVote { .. }) && [1, 5, 6].contains(&to.0)
+            || matches!(m, Message::PreVoteResponse { .. })
+    };
+    stands(&mut group);
+    group.settle_where(|from, to, m| asks(from, to, m) && may(from, to, m));
+    let late_pre_votes = taken(&mut group, |_, to, _| to == s(3));
+    group.inbox.clear();
+    stands(&mut group);
+    group.settle_where(may);
+    assert_eq!(group.cores[&s(3)].role(), Role::Candidate);
+    assert_eq!(group.cores[&s(3)].term(), 3);
+    group.settle_where(|from, to, m| {
+        from == s(3) && matches!(m, Message::RequestVote { .. }) && [1, 6].contains(&to.0)
+    });
+    let late_votes = taken(&mut group, |_, to, _| to == s(3));
+    assert_eq!(late_votes.len(), 2);
+    group.inbox.clear();
+
+    // 4.
+    lead(&mut group, 2, &[2, 5, 6]);
+    assert_eq!(group.cores[&s(2)].term(), 4);
+    assert_eq!(group.commit(s(2)), 3);
+    assert!(!group.membership(s(2)).is_voter(s(3)));
+    assert!(group.cores[&s(2)].change_in_flight().is_none());
+    group.step(
+        s(2),
+        Input::Read {
+            id: 7,
+            now: 1,
+            by_lease: false,
+        },
+    );
+    group.settle_where(only(&[2, 5, 6]));
+    assert_eq!(group.ready, vec![(s(2), 7, false)], "answered by a round");
+    group.inbox.clear();
+    let hard = (group.cores[&s(3)].term(), group.cores[&s(3)].vote());
+    assert_eq!(hard, (3, Some(s(3))));
+
+    // 5. The new replica: server 4's checkpoint at index 1, and a store of its own.
+    assert_eq!(group.cores[&s(4)].role(), Role::Leader);
+    assert!(!rejected(&group.step(s(4), Input::Change(with_three))));
+    let (term, vote) = if kept { hard } else { (1, None) };
+    let plain = Configuration::of(&ids(&voters));
+    let range = group.cores[&s(3)].config().range;
+    let fresh = Raft::restore_compacted(
+        s(3),
+        plain.clone(),
+        config(Variant::Correct),
+        3 * 7919 + 1,
+        term,
+        vote,
+        1,
+        1,
+        Some(plain),
+        vec![],
+        false,
+    );
+    group.cores.insert(s(3), fresh);
+    group.incarnations.insert(s(3), 1);
+    group.events.push(TraceEvent::RaftSnapshot {
+        server: 3,
+        range,
+        last_index: 1,
+        last_term: 1,
+        taken: false,
+    });
+    group.settle_where(only(&[3, 4]));
+    assert_eq!(
+        group.membership(s(3)).is_voter(s(3)),
+        !kept,
+        "a replica that starts at term 3 takes nothing from a leader of term 1"
+    );
+    group.tick(s(4), 60);
+    assert_ne!(group.cores[&s(4)].role(), Role::Leader);
+    group.inbox.clear();
+
+    // 6.
+    for (from, to, message) in late_heartbeat {
+        let now = 1;
+        group.step(to, Input::Message { from, message, now });
+    }
+    group.inbox.clear();
+    for _ in 0..200 {
+        group.tick(s(3), 1);
+        group.settle_where(only(&[3, 4]));
+        if group.cores[&s(3)].role() != Role::PreCandidate {
+            continue;
+        }
+        let late: Vec<_> = late_pre_votes.iter().chain(&late_votes).cloned().collect();
+        for (from, to, message) in late {
+            let now = 1;
+            group.step(to, Input::Message { from, message, now });
+            group.settle_where(only(&[3, 4]));
+        }
+        break;
+    }
+    group.inbox.retain(|(from, to, _)| only(&[1, 3])(*from, *to, &Message::TimeoutNow { term: 0 }));
+    group.settle_where(only(&[1, 3]));
+    group
+}
+
+/// PROTOTYPE(readd-vote): without the old term and vote, the new replica wins the term its
+/// predecessor stood in with the votes given to that one. It leads without an entry that is
+/// committed, and a server that holds the entry gives it up.
+#[test]
+fn a_returned_replica_counts_the_votes_given_to_the_one_before_it() {
+    let group = a_replica_stands_again_in_the_old_ones_term(false);
+    assert_eq!(group.cores[&s(3)].role(), Role::Leader);
+    assert_eq!(group.cores[&s(3)].term(), 3);
+    let complete = invariants::leader_completeness(&group.events);
+    let kept = invariants::committed_never_truncated(&group.events);
+    eprintln!("leader completeness: {complete:?}\ncommitted never truncated: {kept:?}");
+    assert!(complete.is_err() && kept.is_err());
+    invariants::election_safety(&group.events).unwrap();
+    invariants::state_machine_safety(&group.events).unwrap();
+}
+
+/// PROTOTYPE(readd-vote): with them it never stands in that term again.
+#[test]
+fn a_returned_replica_that_keeps_its_term_and_vote_counts_none_of_them() {
+    let group = a_replica_stands_again_in_the_old_ones_term(true);
+    assert_eq!(group.cores[&s(3)].role(), Role::Follower);
+    assert_eq!(group.cores[&s(3)].term(), 3);
+    invariants::all(&group.events).unwrap();
 }
