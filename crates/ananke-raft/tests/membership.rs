@@ -1830,6 +1830,24 @@ impl Group {
         }
     }
 
+    /// Ticks `id` until `done`, and delivers what `allow` lets through after each tick. Fails
+    /// where that takes longer than ten election timeouts.
+    fn tick_until(
+        &mut self,
+        id: ServerId,
+        done: impl Fn(&Self) -> bool,
+        allow: impl Fn(ServerId, ServerId, &Message) -> bool,
+    ) {
+        for _ in 0..10 * TIMEOUT {
+            if done(self) {
+                return;
+            }
+            self.tick(id, 1);
+            self.settle_where(&allow);
+        }
+        panic!("ten election timeouts of server {} were not enough", id.0);
+    }
+
     /// The servers that took the lead after the first `from` events, in order.
     fn led_since(&self, from: usize) -> Vec<u64> {
         self.events[from..]
@@ -2051,10 +2069,11 @@ fn a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committ
         group.tick(s(2), TIMEOUT / 2);
         group.tick(s(4), TIMEOUT / 2);
         group.inbox.clear();
-        while group.cores[&s(3)].role() != Role::Leader {
-            group.tick(s(3), 1);
-            group.settle_where(|_, _, m| !matches!(m, Message::AppendEntries { .. }));
-        }
+        group.tick_until(
+            s(3),
+            |group| group.cores[&s(3)].role() == Role::Leader,
+            |_, _, m| !matches!(m, Message::AppendEntries { .. }),
+        );
         assert_eq!(group.cores[&s(3)].term(), 2);
         assert_eq!(group.cores[&s(3)].last_index(), noop + 1);
         group.inbox.clear();
@@ -2063,16 +2082,17 @@ fn a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committ
         group.tick(s(2), TIMEOUT / 2);
         group.tick(s(4), TIMEOUT / 2);
         group.inbox.clear();
-        while !(group.cores[&s(1)].role() == Role::Leader && group.cores[&s(1)].term() == 3) {
-            group.tick(s(1), 1);
+        group.tick_until(
+            s(1),
+            |group| group.cores[&s(1)].role() == Role::Leader && group.cores[&s(1)].term() == 3,
             // Its old heartbeats reach 2, which tells it of term 2. What it appends as the
             // new leader reaches nobody yet.
-            group.settle_where(|from, to, m| {
+            |from, to, m| {
                 let append = matches!(m, Message::AppendEntries { .. });
                 let held = append && (to == s(4) || carries_past(m, noop + 1));
                 from != s(3) && to != s(3) && !held
-            });
-        }
+            },
+        );
         // 2's log ends at the no-op, so it refuses the new leader's first append, and the
         // joint entry is what its answer brings.
         group.deliver_where(&|from, to, _| (from, to) == (s(1), s(2)));
@@ -2413,10 +2433,11 @@ fn deposed_by_an_answer(variant: Variant) -> Group {
         "3's vote is under way"
     );
     let term = group.cores[&s(3)].term();
-    while group.cores[&s(1)].role() == Role::Leader {
-        group.tick(s(1), 1);
-        group.settle_where(|from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)));
-    }
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)),
+    );
     assert_eq!(group.cores[&s(1)].term(), term);
     group
 }
