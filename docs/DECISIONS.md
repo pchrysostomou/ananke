@@ -32316,21 +32316,22 @@ what ran before it.
 **What it does not do.** The line does not say where in the code the panic happened,
 because the payload does not carry that. The hook's own copy does, under `--nocapture`.
 
-The trace is that of the last simulation the input started. Seven sweeps start more than
+The trace is that of the last simulation the input started. Eight sweeps start more than
 one simulation in an input. So an input must check each report before it starts the next
-simulation, as the documentation of `sweep` says. Two of the seven checked an earlier
+simulation, as the documentation of `sweep` says. Three of the eight checked an earlier
 report after a later simulation had started:
 `a_node_that_leaves_a_refused_reads_registration_behind_is_caught` in
 `sim/tests/ranges.rs`, and
 `the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset`
-in `sim/tests/node.rs`. If such a check had panicked, the line would have given the right
-seed and another run's trace. Both now check first. Whatever else a sweep reads of an
+and `a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node` in
+`sim/tests/node.rs`. If such a check had panicked, the line would have given the right
+seed and another run's trace. All three now check first. Whatever else a sweep reads of an
 earlier report after that only counts or compares records, or looks for random draws among
 them, and cannot fail. No test holds a new sweep to this rule.
 
 Nested sweeps print in the order in which they end, and that depends on the workers. If a
-closure handles the panic of one simulator while an outer one is alive, and a later panic
-stops the outer one too, the trace is still the inner one's. No sweep does that today.
+closure handles a simulator's panic and later panics itself, the trace is still the handled
+simulator's, unless another one has started since. No sweep does that today.
 
 A destructor that panics during unwinding still aborts the process. A panic at the record
 of a task's poll hangs the sweep (D-205). Nothing is named in either case. Two runs of one
@@ -32403,7 +32404,7 @@ time:
 - *The tally.* `tally` unwraps the poison, or clears it.
 - *The counts.* Each of the three getters takes a malformed count for none.
 
-A panic was also planted in the check of an earlier run, in both sweeps that now check
+A panic was also planted in the check of an earlier run, in all three sweeps that now check
 first. The trace was that run's own. In the old order it was the last run's.
 
 ---
