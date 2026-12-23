@@ -15,8 +15,8 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
-    wal,
+    echo, engine, install, left_out, membership, r#move, quorum, raft, ranges, reseed, shard,
+    split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -46,6 +46,10 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     // It starts its simulator in a place of its own, and so names its decoder there (D-198).
     same_inside_the_driver("one group's quorum", |seed| {
         quorum::run(seed, RaftVariant::Correct, quorum::Half::Open).jsonl()
+    });
+    // D-213: a change whose leader is gone.
+    same_inside_the_driver("one group's unfinished change", |seed| {
+        left_out::unfinished(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
     });
 }
 
@@ -151,6 +155,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     });
     same_inside_the_driver("quorum on the node", |seed| {
         quorum::node_run(seed, cores, node).jsonl()
+    });
+    // D-213: a change whose leader is gone.
+    same_inside_the_driver("the unfinished change on the node", |seed| {
+        left_out::unfinished(Cluster::Node, seed, cores).jsonl()
     });
     same_inside_the_driver("the install scenario", |seed| {
         format!("{:?}", install::run(seed, cores, node).records)
