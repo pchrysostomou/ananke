@@ -35038,10 +35038,9 @@ updates' target.
 
 ### Which server the turn passes over
 
-The one that the last tick asked, or before the first tick the one that the errand began with. A
-tick sends all of the errand's requests, and so does its beginning. So that server got every one of
-them, and had a whole period to answer. Two other readings of "the server just asked" can keep a
-request from the leader for good:
+The one that the last tick asked, or before the first tick the one that the errand began with. It got
+every request that was outstanding then, and it had a whole period to answer. Two other readings of
+"the server just asked" can keep a request from the leader for good:
 
 - **The target of the moment.** Server 3 leads, and 2 names it. Server 1 knows no leader, and its
   answer takes a period and a half. The node asks 1, and at the first tick 2. Server 2 names 3, and
