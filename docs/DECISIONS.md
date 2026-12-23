@@ -31130,7 +31130,7 @@ change. Astra reviewed the PR until 2026-12-20, and an independent Claude review
 (D-202). AGENTS.md §5 allows a workflow change only where an owner's entry names and
 assigns it. The number was reserved on the board for this change (#266, 7602510311) and
 stayed reserved (D-149 §8). The entry is appended last in the file, and every merge
-recomputes the footer (AGENTS.md §4).
+recomputes the footer (AGENTS.md §6.4).
 
 ### The design
 
