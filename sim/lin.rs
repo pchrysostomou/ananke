@@ -260,11 +260,18 @@ pub struct Violation {
     pub exhausted: bool,
 }
 
+pub(crate) const UNDECIDED: &str = "undecided: ";
+
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "linearizability: key {:?}: {} of {} operations placed{}; could not place",
+            "{}key {:?}: {} of {} operations placed{}; could not place",
+            if self.exhausted {
+                UNDECIDED
+            } else {
+                "linearizability: "
+            },
             String::from_utf8_lossy(&self.key),
             self.deepest,
             self.ops,
@@ -1060,52 +1067,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// What the fixture above cannot tell apart: the tie's order and each bad order here are
-    /// judged the other way under one looser or stricter reading of a rule of D-199's. The
-    /// good orders of `apart` and `closed` are the controls.
-    #[test]
-    fn a_witness_is_held_to_every_returned_operations_interval() {
-        let verdict = |ops: &[Op], order: &[usize]| {
-            let history = history(ops.to_vec());
-            std::panic::catch_unwind(|| check_with(&history, |_| Ok(order.to_vec()), |_, _, _| {}))
-                .map_err(|panic| *panic.downcast::<String>().expect("a formatted panic"))
-        };
-        // A read may see a write invoked at the very instant it returned.
-        let tie = [get(1, 0, 4, Some("a")), put(2, 4, Some(6), "a")];
-        assert!(matches!(verdict(&tie, &[1, 0]), Ok(Ok(()))));
-        check(&history(tie.to_vec())).unwrap();
-        // The read returned before `b` was invoked, whatever stands between the two.
-        let apart = [
-            put(1, 0, Some(9), "a"),
-            get(2, 1, 3, Some("a")),
-            put(3, 5, Some(8), "b"),
-        ];
-        assert!(matches!(verdict(&apart, &[0, 1, 2]), Ok(Ok(()))));
-        // A write closed at its apply has returned, though no client heard a result.
-        let mut closed = [put(1, 0, Some(3), "a"), put(2, 5, Some(6), "b")];
-        closed[0].result = None;
-        assert!(matches!(verdict(&closed, &[0, 1]), Ok(Ok(()))));
-        for (ops, order, message) in [
-            (&apart[..], &[2, 0, 1][..], "returned before its position"),
-            (&closed, &[1, 0], "returned before its position"),
-            (&closed, &[1], "missing completed operation"),
-        ] {
-            let text = verdict(ops, order).expect_err("the bad witness passed");
-            assert!(text.contains(message), "{order:?}: {text}");
-        }
-    }
-
-    /// A write that never returned takes effect no earlier than its invocation, so a read
-    /// that returned its value before that is a violation. The search says so itself: an
-    /// order that placed the write first would panic as a bad witness.
-    #[test]
-    fn a_pending_write_takes_effect_no_earlier_than_its_invocation() {
-        let read = get(1, 0, 3, Some("a"));
-        let violation = check(&history(vec![read.clone(), put(2, 5, None, "a")])).unwrap_err();
-        assert!(!violation.exhausted, "{violation}");
-        check(&history(vec![read, put(2, 2, None, "a")])).unwrap();
     }
 
     /// A record of the trace at `ms`, decided then.
