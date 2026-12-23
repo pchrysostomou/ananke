@@ -1249,10 +1249,13 @@ impl Walk {
 
 /// A leader's machine is suspended while the others move on, and the range takes server 3 back
 /// and commits the end of that change with it. The leader wakes, its lease still good by its
-/// own clock, and server 3 asks it. `None` where the draw does not reach that point. Otherwise
-/// whether server 3 deleted its replica, whether a server without the committed entry led
-/// afterwards, and what broke.
-fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
+/// own clock, and server 3 asks it. Whether server 3 deleted its replica, whether a server
+/// without the committed entry led afterwards, and what broke; or where the draw went another
+/// way.
+fn suspended(
+    seed: u64,
+    rules: Rules,
+) -> Result<(bool, bool, Option<String>), &'static str> {
     let [one, two, three, four] = [1, 2, 3, 4].map(ServerId);
     let mut walk = Walk::empty(seed, rules);
     walk.config.snapshot_threshold = 2;
@@ -1262,11 +1265,11 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
     };
     // Server 1 leads and moves the range from 3 to 4. Server 3 hears nothing of it.
     if !walk.elect(one, &[one, two, three]) {
-        return None;
+        return Err("1 does not lead");
     }
     walk.wire.clear();
     if walk.step(one, Input::Change(vec![one, two, four])) {
-        return None;
+        return Err("1 refuses the move");
     }
     for _ in 0..150 {
         walk.tick(one);
@@ -1275,14 +1278,21 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
     let moved = Configuration::of(&[one, two, four]);
     for id in [one, two, four] {
         if walk.config_of(id) != Some(&moved) || walk.servers[&id].generation != 2 {
-            return None;
+            return Err("the move is not over");
         }
     }
     // Its machine is suspended here. Server 2 leads, and takes 3 back in place of 4.
     let asleep = walk.now;
     walk.wire.clear();
-    if !walk.elect(two, &[two, four]) || walk.step(two, Input::Change(vec![one, two, three])) {
-        return None;
+    if !walk.elect(two, &[two, four]) {
+        return Err("2 does not lead");
+    }
+    if walk.step(two, Input::Change(vec![one, two, three])) {
+        return Err("2 refuses to take 3 back");
+    }
+    // Where the checkpoint falls depends on how many entries there are.
+    for _ in 0..seed % 4 {
+        walk.step(two, Input::Propose(Bytes::from_static(b"more")));
     }
     let back = Configuration::of(&[one, two, three]);
     let ends = |wire: &Wire| {
@@ -1303,27 +1313,37 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
             break;
         }
     }
-    let joint = walk.config_of(four)?.clone();
-    if walk.config_of(two) != Some(&back)
-        || !below(&walk)
-        || joint.new_voters.is_none()
-        || walk.config_of(three) != Some(&joint)
-    {
-        return None;
+    if walk.config_of(two) != Some(&back) {
+        return Err("the end of the change is not appended");
+    }
+    if !below(&walk) {
+        return Err("no checkpoint just below the end of the change");
+    }
+    let joint = walk.config_of(four).expect("4 holds a replica").clone();
+    if joint.new_voters.is_none() || walk.config_of(three) != Some(&joint) {
+        return Err("3 and 4 do not both hold the joint entry alone");
     }
     // It reaches server 3, whose word commits it, and nothing reaches server 3 after that.
-    let end = walk.core(two)?.last_index();
-    let at = walk.wire.iter().position(|(_, to, wire)| *to == three && ends(wire))?;
+    let index_of_end = |walk: &Walk| {
+        let log = walk.core(two).expect("2 leads").log();
+        let end = log.iter().find(|entry| entry.payload == Payload::Config(back.clone()));
+        end.map(|entry| (entry.index, entry.term))
+    };
+    let (end, end_term) = index_of_end(&walk).ok_or("2 has compacted the end of the change")?;
+    let at = walk.wire.iter().position(|(_, to, wire)| *to == three && ends(wire));
+    let at = at.ok_or("the end of the change was not sent to 3")?;
     let (from, to, wire) = walk.wire.remove(at);
     walk.wire.clear();
     walk.deliver(from, to, wire);
     walk.catch_up(three);
     walk.run(|from, to, _| (from, to) == (three, two));
     walk.catch_up(two);
-    if walk.core(two)?.commit() < end || walk.core(three)?.last_index() != end {
-        return None;
+    if walk.core(two).expect("2 leads").commit() < end {
+        return Err("3's word does not commit the end of the change");
     }
-    assert!(walk.core(three)?.commit() < end, "server 3 has not heard that it is committed");
+    if walk.core(three).expect("3 holds a replica").commit() >= end {
+        return Err("3 has heard that the change is over");
+    }
     walk.wire.clear();
     // Ten seconds later server 1 wakes, and server 3, silent for that long, asks it.
     walk.now += 10_000_000_000;
@@ -1350,7 +1370,7 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
             walk.tick(two);
         }
         walk.run(|from, to, _| [two, three].contains(&from) && [two, three].contains(&to));
-        walk.back.take()?;
+        walk.back.take().ok_or("3 does not come back")?;
     }
     // Server 2 is cut off from the rest, and they elect whom they can.
     walk.wire.clear();
@@ -1361,7 +1381,9 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
         led |= [one, three, four].iter().any(|id| {
             let core = walk.core(*id);
             core.is_some_and(|core| {
-                core.role() == Role::Leader && core.term() > 2 && core.term_at(end) != Some(2)
+                core.role() == Role::Leader
+                    && core.term() > end_term
+                    && core.term_at(end) != Some(end_term)
             })
         });
         if led {
@@ -1371,7 +1393,7 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
     if !led {
         assert!(walk.heal().is_ok(), "seed {seed}: the group comes back");
     }
-    Some((deleted, led, walk.verdict()))
+    Ok((deleted, led, walk.verdict()))
 }
 
 /// ATTACK(readd-vote): R1 as designed, and the answer given by the core's lease, as the rebuild
@@ -1391,10 +1413,15 @@ fn a_lease_kept_over_a_suspension_gets_past_the_tombstone() {
     ] {
         let (mut reached, mut deleted, mut led) = (0, 0, 0);
         let mut broken: BTreeMap<String, usize> = BTreeMap::new();
+        let mut elsewhere: BTreeMap<&str, usize> = BTreeMap::new();
         let mut first = None;
         for seed in 0..2000 {
-            let Some((gone, wrong, verdict)) = suspended(seed, rules) else {
-                continue;
+            let (gone, wrong, verdict) = match suspended(seed, rules) {
+                Ok(seen) => seen,
+                Err(why) => {
+                    *elsewhere.entry(why).or_default() += 1;
+                    continue;
+                }
             };
             reached += 1;
             deleted += usize::from(gone);
@@ -1408,7 +1435,7 @@ fn a_lease_kept_over_a_suspension_gets_past_the_tombstone() {
         println!(
             "ATTACK-SUSPENDED {name}: {reached} of 2000 seeds reach the question; server 3 \
              deleted its replica on {deleted}, a server without the committed entry led on {led}, \
-             broken {broken:?}; first {first:?}"
+             broken {broken:?}; first {first:?}; elsewhere {elsewhere:?}"
         );
         assert!(reached > 100, "{name}: {reached}");
         if rules.round {
@@ -1416,6 +1443,101 @@ fn a_lease_kept_over_a_suspension_gets_past_the_tombstone() {
         } else {
             assert_eq!((deleted, led), (reached, reached), "{name}");
             assert_eq!(broken.values().sum::<usize>(), reached, "{name}");
+        }
+    }
+}
+
+/// ATTACK(readd-vote): the one stuck group that is not issue 349's shape, looked at closely.
+#[test]
+fn look_at_the_stuck_seed() {
+    let seed = 1_189_935;
+    let (generation, round, lease) = (true, true, false);
+    let all = [
+        ("the design", DESIGN),
+        ("the term and not the vote", Rules { vote: false, ..DESIGN }),
+        (
+            "the generation alone",
+            Rules { generation, hard_state: false, vote: false, round, lease },
+        ),
+        ("no rule", NONE),
+    ];
+    for (name, rules) in all {
+        let mut walk = Walk::new(seed, rules);
+        for _ in 0..2000 {
+            walk.walk();
+        }
+        let before: Vec<String> = walk
+            .servers
+            .iter()
+            .map(|(id, server)| match &server.core {
+                Some(core) => format!(
+                    "{}: {:?} term {} commit {} last {} snapshot {:?} generation {} {:?}, its \
+                     checkpoint {:?}, tombstone {:?}",
+                    id.0,
+                    core.role(),
+                    core.term(),
+                    core.commit(),
+                    core.last_index(),
+                    core.snapshot(),
+                    server.generation,
+                    core.membership(),
+                    server.checkpoint.as_ref().map(|kept| (kept.index, kept.term, kept.generation)),
+                    server.tombstone,
+                ),
+                None => format!("{}: nothing, tombstone {:?}", id.0, server.tombstone),
+            })
+            .collect();
+        println!("ATTACK-STUCK {name}: at the end of the walk:");
+        for line in before {
+            println!("ATTACK-STUCK   {line}");
+        }
+        match walk.heal() {
+            Ok(()) => {
+                println!("ATTACK-STUCK {name}: it came back, in {} rounds", walk.counted.slowest);
+                continue;
+            }
+            Err(why) => println!("ATTACK-STUCK {name}: {why}"),
+        }
+        let leaders: Vec<ServerId> = walk
+            .servers
+            .keys()
+            .copied()
+            .filter(|id| walk.leads(*id))
+            .collect();
+        for leader in &leaders {
+            let whole = format!("{:?}", walk.core(*leader).expect("it leads"));
+            let from = whole.find("progress:").unwrap_or(0);
+            println!("ATTACK-STUCK   leader {}: {}", leader.0, &whole[from..]);
+            let server = &walk.servers[leader];
+            println!(
+                "ATTACK-STUCK   its checkpoint {:?}, its record {:?}, its streams {:?}, log from {}",
+                server.checkpoint,
+                server.record,
+                server.streams,
+                walk.core(*leader).map_or(0, Raft::first_index),
+            );
+        }
+        let whole = format!("{:?}", walk.core(ServerId(3)));
+        println!("ATTACK-STUCK   server 3: {whole}");
+        let everyone: Vec<ServerId> = walk.servers.keys().copied().collect();
+        for round in 0..45 {
+            for id in &everyone {
+                walk.step(*id, Input::Tick);
+            }
+            for _ in 0..4000 {
+                if walk.wire.is_empty() {
+                    break;
+                }
+                walk.now += 1;
+                let (from, to, wire) = walk.wire.remove(0);
+                if from == ServerId(3) || to == ServerId(3) {
+                    println!("ATTACK-STUCK   round {round}: {} to {}: {wire:?}", from.0, to.0);
+                }
+                walk.deliver(from, to, wire);
+            }
+            for id in &everyone {
+                walk.catch_up(*id);
+            }
         }
     }
 }
