@@ -1009,7 +1009,7 @@ fn prefix(
         Shape::Resplit => (resplit_config(seed), OVERLAP_LOAD, "split-resplit"),
         Shape::Vote => (config(seed), VOTE_LOAD, "split-vote"),
     };
-    let mut sim = Sim::new(config);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     for id in 1..=NODES {
@@ -1309,7 +1309,7 @@ pub fn run_overlap_resplit(seed: u64, node: NodeVariants) -> Report {
 #[must_use]
 pub fn run_cut_from_the_start(seed: u64) -> Report {
     let range_variants = RangeVariants::correct();
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_raft::message::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let mut draw = moirae_sched::stream(seed, "split-cut");
@@ -1672,6 +1672,7 @@ impl LateCopy {
     /// The key with no linearization, with the seed.
     pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
+            .map(|_| ())
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
@@ -2570,7 +2571,7 @@ fn deliver(
 // PROPOSED(D-147)
 #[must_use]
 pub fn run_late_copy(seed: u64, range_variants: RangeVariants) -> LateCopy {
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_raft::message::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     for id in 1..=NODES {
