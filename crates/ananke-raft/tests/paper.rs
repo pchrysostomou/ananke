@@ -927,8 +927,9 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
             );
         } else {
             assert!(!reset, "the leader as built forgets nothing");
+            // What it sends is the fence, from the stale match on (issue 348).
             assert!(
-                probes.is_empty(),
+                probes.iter().all(|&prev| prev >= 6),
                 "the leader as built probes only above its stale match: {outputs:?}"
             );
         }

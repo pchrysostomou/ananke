@@ -365,21 +365,43 @@ impl Applied {
     }
 }
 
-/// The first store of a replica, gone with a refusal. It is the store that voted. What it
-/// held when it was lost stays counted: the replica had acknowledged it before the loss,
-/// and the vote it cast after that went to a log that has it. What a later store of the
-/// same replica holds is another matter: the first one may have voted for a leader that
-/// the leader now committing has not heard of, and that leader's log lacks the entry
+/// One store of a replica as the trace showed it when a refusal took it: its entries, and
+/// the index its snapshot reached.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+struct Held {
+    log: Log,
+    floor: Index,
+}
+
+impl Held {
+    /// Whether the store held `entry` at `index`. The view keeps the entries of a prefix
+    /// that the replica compacted itself, so those are compared: the prefix may have been
+    /// committed by another leader than the one asking. A prefix that came as a snapshot
+    /// shows no entries, and it is taken as committed.
+    fn had(&self, index: Index, entry: (Term, u64)) -> bool {
+        self.log
+            .get(&index)
+            .map_or(self.floor >= index, |&held| held == entry)
+    }
+}
+
+/// A replica whose first store went with a refusal. The first store is the one that voted.
+/// What it held when it was lost stays counted: the replica may have acknowledged it before
+/// the loss, and any vote it cast after that went to a log that has it. What a later store
+/// of the same replica holds is another matter: the first one may have voted for a leader
+/// that the leader now committing has not heard of, and that leader's log lacks the entry
 /// (issue 348). It counts from the commit, without it, of an entry made after the loss: no
 /// candidate the lost store voted for holds that entry, so none of them can win any more.
 ///
 /// The check asks for that reason and not for the way the leader sees to it, so it does
 /// not read [`TraceEvent::RaftFenced`].
 // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[derive(Default)]
 struct Loss {
-    /// What the store held: its log, and the index its snapshot reached.
-    log: Log,
-    floor: Index,
+    /// What each store held when it was lost, the first one first. No store after the first
+    /// ever voted, so what one of those had acknowledged is counted as if it were still
+    /// there (D-035).
+    stores: Vec<Held>,
     /// Per leader, its term and the first entry it appended after the loss.
     since: BTreeMap<u64, (Term, Index)>,
     /// The lowest term a leader has committed such an entry in. The later stores count for
@@ -1072,22 +1094,21 @@ impl Checker {
         entry: (Term, u64),
     ) -> bool {
         let holds = self.logs.holds(group, other, index, entry);
-        match self.lost.get(&(group, other)) {
-            Some(loss) if other != leader => {
-                loss.floor >= index
-                    || loss.log.get(&index) == Some(&entry)
-                    || (holds && loss.cleared.is_some_and(|since| since <= term))
-            }
-            _ => holds,
-        }
+        let Some(loss) = self.lost.get(&(group, other)).filter(|_| other != leader) else {
+            return holds;
+        };
+        let mut stores = loss.stores.iter();
+        stores.next().is_some_and(|first| first.had(index, entry))
+            || (loss.cleared.is_some_and(|since| since <= term)
+                && (holds || stores.any(|store| store.had(index, entry))))
     }
 
     /// Commit on a majority, one event at a time: see [`commit_majority`].
     fn commit_majority(&mut self, event: &TraceEvent) -> Result<(), String> {
         match event {
             // A node's refusal takes every replica on it. Only the first store of each
-            // could vote: a store a re-seed built never does (D-035), so losing one of
-            // those changes nothing here.
+            // could vote: a store a re-seed built never does (D-035), so the loss of one of
+            // those changes nothing about who counts.
             // Issue 348: a re-seeded store counts once an entry made after its loss is
             // committed.
             TraceEvent::RaftRefused { server, .. } => {
@@ -1100,13 +1121,15 @@ impl Checker {
                     .map(|&(group, _)| group)
                     .collect();
                 for group in held {
-                    let logs = &self.logs;
-                    self.lost.entry((group, *server)).or_insert_with(|| Loss {
-                        log: logs.log(group, *server).cloned().unwrap_or_default(),
-                        floor: logs.floor_of(group, *server),
-                        since: BTreeMap::new(),
-                        cleared: None,
-                    });
+                    let store = Held {
+                        log: self.logs.log(group, *server).cloned().unwrap_or_default(),
+                        floor: self.logs.floor_of(group, *server),
+                    };
+                    self.lost
+                        .entry((group, *server))
+                        .or_default()
+                        .stores
+                        .push(store);
                 }
             }
             TraceEvent::RaftAppend {
@@ -1342,9 +1365,10 @@ where
 /// snapshot's floor.
 ///
 /// A replica that lost its store counts for what the lost store held, whenever the leader
-/// commits it: its answer may have been on its way when the store went. For what it holds
-/// since, it counts only once a leader has committed, without it, an entry made after the
-/// loss: the lost store may have voted for a leader of a higher term (issue 348).
+/// commits it: its answer may have been on its way when the store went. For what the stores
+/// built after that one held, it counts only once a leader has committed, without it, an
+/// entry made after the first loss: the lost store may have voted for a leader of a higher
+/// term (issue 348).
 ///
 /// # Errors
 ///

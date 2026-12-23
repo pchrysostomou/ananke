@@ -467,6 +467,10 @@ pub struct RangeHold {
     /// the mark on a store of their own, and this is now non-zero.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
     pub refused_rejections: usize,
+    /// The same answers between the refusal and the cut. The cut waits for the fence of the
+    /// refused node, and by then its first answers have come.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    pub refused_before_the_cut: usize,
     /// The leader's first commit of its term past its commit index at the cut, in
     /// the hold.
     pub commit_after_cut: Option<Instant>,
@@ -1050,6 +1054,24 @@ impl NodeReport {
                                     usize::from(hold.reseeded && !hold.sent_fitted);
                             }
                             _ => {}
+                        }
+                    }
+                }
+                TraceEvent::MessageDelivered { id, to, .. } if i > refusal && r.at <= cut => {
+                    let messages = payloads
+                        .get(id)
+                        .and_then(|bytes| ananke_shard::frame::decode(bytes).ok())
+                        .map_or(Vec::new(), |decoded| decoded.messages);
+                    for tagged in messages {
+                        if let Some(hold) = holds.get_mut(&tagged.range.get())
+                            && tagged.frame.from.0 == victim
+                            && server_of(*to) == Some(hold.leader)
+                            && matches!(
+                                tagged.frame.message,
+                                Message::AppendEntriesResponse { refused: true, .. }
+                            )
+                        {
+                            hold.refused_before_the_cut += 1;
                         }
                     }
                 }

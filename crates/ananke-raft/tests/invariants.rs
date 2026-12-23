@@ -457,6 +457,30 @@ fn a_reseeded_follower_counts_for_nothing_made_before_an_entry_of_after_its_loss
     );
 }
 
+/// The same when the voter had compacted the new leader's entry before its store went. What
+/// a store compacted was committed, but not by the leader that asks here, so the entries
+/// themselves are compared.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn a_lost_stores_own_snapshot_does_not_vouch_for_another_leaders_entry() {
+    let mut events = a_voter_lost_after_its_vote();
+    let lost = events.pop();
+    events.push(TraceEvent::RaftSnapshot {
+        server: 3,
+        range: B,
+        last_index: 2,
+        last_term: 2,
+        taken: true,
+    });
+    events.extend(lost);
+    events.extend(reseeded_by_server_1());
+    events.push(commit(1, B, 1, 2));
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+}
+
 /// The same follower counts once its leader has committed, without it, an entry made after
 /// the loss, and not before.
 // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
@@ -535,6 +559,49 @@ fn what_a_lost_store_had_acknowledged_stays_counted() {
         SERVERS,
     )
     .unwrap();
+}
+
+/// A replica that counts again loses its rebuilt store too, with an answer on its way: what
+/// that store held stays counted, as no store after the first ever voted.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn what_a_rebuilt_store_had_acknowledged_stays_counted_at_its_own_loss() {
+    let empty = || (3, created(B, &[1, 2, 3], 0, 0));
+    let mut events = vec![
+        (1, role(1, B, 1, "leader")),
+        (1, leader(1, B, 1)),
+        (1, append(1, B, 1, 1, 0xa1)),
+        (2, append(2, B, 1, 1, 0xa1)),
+        (1, commit(1, B, 1, 1)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (3, refused(3)),
+        empty(),
+        (1, append(1, B, 2, 1, 0xf2)),
+        (2, append(2, B, 2, 1, 0xf2)),
+        (1, commit(1, B, 1, 2)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (3, append(3, B, 2, 1, 0xf2)),
+        (1, append(1, B, 3, 1, 0xa3)),
+        (3, append(3, B, 3, 1, 0xa3)),
+        (3, refused(3)),
+        empty(),
+    ];
+    let majority = |events: &[(u64, TraceEvent)]| {
+        invariants::commit_majority(
+            events
+                .iter()
+                .map(|(node, event)| Traced::new(Some(*node), event)),
+            SERVERS,
+        )
+    };
+    events.push((1, commit(1, B, 1, 3)));
+    majority(&events).unwrap();
+    // It had not acknowledged index 4 in any of its lives.
+    events.extend([(1, append(1, B, 4, 1, 0xa4)), (1, commit(1, B, 1, 4))]);
+    assert_eq!(
+        majority(&events).unwrap_err(),
+        "commit majority: leader 1 committed index 4 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
+    );
 }
 
 /// An entry of after the loss clears the replica for the leaders of its term and above, and
