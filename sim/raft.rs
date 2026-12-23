@@ -238,7 +238,7 @@ pub fn server_of(addr: SocketAddr) -> Option<u64> {
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
-fn node_of_server(id: u64) -> NodeId {
+pub(crate) fn node_of_server(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
@@ -406,7 +406,7 @@ impl Cluster {
     }
 
     /// Spawns server `id` on its node, as a start or as a restart.
-    fn spawn(
+    pub(crate) fn spawn(
         self,
         sim: &Sim,
         id: u64,
@@ -15770,7 +15770,8 @@ mod tests {
     }
 
     /// The core of `server` as a start finds it: in `term`, with `log`, in a group whose
-    /// bootstrap made it of servers 1 to 3.
+    /// bootstrap made it of servers 1 to 3. The promise that a start keeps has run out
+    /// (D-215), since these tests ask who can be elected and not when.
     // D-186
     fn core_on(server: u64, term: u64, log: Vec<Entry>, quarantined: bool) -> Raft {
         core_with(Variant::Correct, server, term, log, quarantined)
@@ -15801,6 +15802,7 @@ mod tests {
             log,
             quarantined,
         )
+        .promised_nothing()
     }
 
     /// The records that leave a replica of `range` where `core` is: its log, its

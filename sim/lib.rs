@@ -35,6 +35,7 @@ pub mod engine;
 pub mod far_behind;
 pub mod folds;
 pub mod install;
+pub mod lease;
 pub mod left_out;
 pub mod lin;
 pub mod membership;
@@ -109,20 +110,25 @@ pub fn raft_checks(
 /// record. A decision that moves schedules, and whose old behaviour is a variant of the cores,
 /// adds that variant here. This is the one place: `sim/tests/node.rs` and `sim/tests/shard.rs`
 /// read it.
-// D-212, D-213, D-219
+// D-212, D-213, D-215, D-219
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-212
     Variant::ReseededCountsAtOnce,
     // D-213
     Variant::LeftOutNeverStands,
     Variant::SilentServerKeepsItsLeader,
+    // D-215
+    Variant::LeaseOutlivesHandOver,
+    Variant::HandOverMarkKept,
+    Variant::PromiseForgottenAtStart,
+    Variant::PromiseForgottenAtAnswer,
     // D-219
     Variant::DeposedLeaderStandsAtOnce,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195).
-// D-212, D-213
+// D-212, D-213, D-215
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND

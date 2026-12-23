@@ -59,8 +59,8 @@ const FIVE: World = World {
     ..THREE
 };
 
-/// The worlds. The two with reads have no restart and no hand-over: a read by the lease can
-/// miss a write after either, with no store lost at all, and that is another rule's matter.
+/// The worlds. The two with reads have no restart and no hand-over: before D-215 a read by the
+/// lease could miss a write after either, with no store lost at all.
 pub const WORLDS: [World; 6] = [
     THREE,
     World {

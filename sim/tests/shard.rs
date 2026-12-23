@@ -33,7 +33,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, node_as_found, raft_as_found, seeds, sweep,
+    VariantOutcome, assert_decided, lease, lin, node_as_found, raft_as_found, seeds, sweep,
     variant_violation, verdict, write_trace,
 };
 
@@ -235,12 +235,17 @@ fn seen_of(seed: u64) -> Seen {
     // replica its client counted, a write keeps its number and range, and sends nothing more
     // once such a refusal finds a send no such node refused; and no operation goes twice back
     // to a server that had refused it.
+    // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
     let verdict = report
         .check()
         .and_then(|()| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
-        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone));
+        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
+        .and_then(|()| {
+            let run = &report.checked;
+            lease::promises_kept(seed, &run.records, &run.schedule.drifts)
+        });
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
     }
@@ -2285,7 +2290,7 @@ fn pinned_to_the_end(
 /// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed is off
 /// as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores that such a run
 /// takes.
-// D-195, D-212, D-213, D-219
+// D-195, D-212, D-213, D-215, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }

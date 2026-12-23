@@ -79,7 +79,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, node_as_found, raft_as_found, seeds, sweep, tally,
+    VariantOutcome, assert_decided, lease, node_as_found, raft_as_found, seeds, sweep, tally,
     variant_violation, verdict, violations, write_trace,
 };
 
@@ -110,7 +110,7 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
 /// changed is off as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores
 /// that such a run takes.
-// D-195, D-212, D-213, D-219
+// D-195, D-212, D-213, D-215, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
@@ -1681,10 +1681,12 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         // replica its client counted, a write keeps its number and range, and sends nothing
         // more once such a refusal finds a send no such node refused; and no operation goes
         // twice back to a server that had refused it.
+        // D-215: and no replica votes while a lease can count on its promise.
         let outcome = checked(&report)
             .and_then(|()| report.right_half_held())
             .and_then(|()| report.writes_keep_their_seq())
-            .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()));
+            .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()))
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts));
         let mut mine = Coverage::default();
         mine.add(&report);
         tally(&coverage).merge(mine);
@@ -10003,7 +10005,8 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         }
         tally(&coverage).merge(mine);
         checked
-            .map(|_| ())
+            // D-215
+            .and_then(|_| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
             .inspect_err(|_| write_trace(&format!("node-membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();

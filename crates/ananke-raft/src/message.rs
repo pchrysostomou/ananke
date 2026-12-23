@@ -38,7 +38,8 @@ pub enum Message {
     },
     /// Figure 2's RequestVote. With `transfer` set the leader asked for this
     /// election (thesis §3.10), and a follower that has heard from its leader votes
-    /// anyway.
+    /// anyway. The mark is for that one election: the candidate's next one carries none
+    /// (D-215).
     RequestVote {
         /// The candidate's term.
         term: Term,

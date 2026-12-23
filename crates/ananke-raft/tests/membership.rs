@@ -2456,7 +2456,10 @@ fn who_stays_silent_outside_its_configuration() {
                 (index > 0).then(|| checkpoint.clone()).flatten(),
                 log.clone(),
                 quarantined,
-            );
+            )
+            // This test asks who stands and not when, and a server that has just started
+            // waits before it follows the range layer's ask (D-215).
+            .promised_nothing();
             core.step(Input::Applied(applied));
             core
         };

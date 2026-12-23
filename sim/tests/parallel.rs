@@ -15,8 +15,8 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, left_out, membership, r#move, quorum, raft, ranges, reseed, shard,
-    split, sweep, wal,
+    echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges, reseed,
+    shard, split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -55,6 +55,23 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("one group's lead handed over", |seed| {
         left_out::handed_over(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
     });
+    the_shapes_of_a_lease_inside_the_driver(Cluster::OneGroup);
+}
+
+/// The three shapes of `sim/lease.rs`, each a scenario of its own.
+// D-215
+fn the_shapes_of_a_lease_inside_the_driver(cluster: Cluster) {
+    type Shape = fn(Cluster, u64, Variants) -> lease::Report;
+    let shapes: [(&str, Shape); 3] = [
+        ("a read at a leader that handed over", lease::hand_over),
+        ("a read after a follower's restart", lease::restart),
+        ("a hand-over that is lost", lease::lost_hand_over),
+    ];
+    for (name, shape) in shapes {
+        same_inside_the_driver(&format!("{name}, {cluster:?}"), |seed| {
+            shape(cluster, seed, Variants::default()).checked.jsonl()
+        });
+    }
 }
 
 /// A scenario's seed 42 run alone and the same seed inside the driver beside its
@@ -255,6 +272,8 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
         });
     }
+    // D-215
+    the_shapes_of_a_lease_inside_the_driver(Cluster::Node);
     // D-168: a move with a stayer down.
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
