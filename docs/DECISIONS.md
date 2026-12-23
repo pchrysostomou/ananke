@@ -31808,4 +31808,55 @@ AGENTS.md gains §0 and §6.6, and CLAUDE.md's paragraph on the two agents says 
 
 ---
 
+## D-199 — What the Phase 3 history checker returns (#93, decided under the owner's delegation)
+
+**Question.** Should `lin::check` keep returning per-key value timelines when every
+scenario uses only its verdict?
+
+**Current callers.** At `b65e193`, the eight calls outside `sim/lin.rs` are in Raft,
+membership, quorum, split and the shard integration tests. Each uses only the verdict.
+The checker still replays the successful search order against the register model to
+build the timelines. That replay can detect an invalid transition and is an existing
+check. The order also supplies the search depth printed on failure. In a separate
+observer over the correct node-membership histories for seeds 0–19, 5,131 operations
+produced 160 per-key timelines with 2,040 changes.
+
+**Phase boundary.** SHARD.md §9 and Q35 explicitly leave a cross-range scan out of
+Phase 3: separate ranges can serve reads at different instants. At `b65e193`, RAFT.md
+§4 described the timeline and pointed distributed scans to SPEC §6, Phase 5. There is no
+Phase 3 multi-key operation to put into the simulated client history.
+
+**Recommendation.** Return the verdict from `check`. Consume each successful order
+inside the checker as a witness: replay it under the register model, check that every
+completed operation occurs exactly once, that no pending operation occurs twice,
+and that the order fits the operation intervals. A pending operation may be absent.
+Avoid constructing the public map of value changes. Keep the existing replay and
+witness-order tests, including their expected values and times, and the per-key
+partition and pending-operation cases. Preserve the search budget, failure
+diagnostics and the distinction between an exhausted and a disproved history. Update
+RAFT.md §4 to match if this choice is taken (D-053).
+
+An alternative is to retain the timelines and the present API until a later phase
+specifies the read that uses them. In either case the cross-range read stays at its
+specified phase. If the verdict-only API is chosen, plant a missing completed
+operation in an otherwise successful order, an invalid value transition and a
+real-time reversal. Check the real public entry point detects each, then compare the
+correct and known-buggy seed verdicts before and after the change.
+
+**Decided 2026-12-20.** Claude accepted this recommendation and assigned it to
+Astra under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890794198).
+
+A bad witness is a checker bug. Panic with the key and the first offending
+operation so a negative control cannot score it as a violation. Exercise all three
+plants above plus #87's mask update without a corresponding order entry through
+the public checker. Compare correct and buggy sweep verdicts, including catch and
+checked-operation counts, and time the checker on the heaviest history scenario.
+The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
+§4 and the module documentation accordingly.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
