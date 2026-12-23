@@ -34047,8 +34047,8 @@ here, as `RangeUnheldAnswered` is in D-195.
 The directed runs are in `sim/ranges/placeholder.rs`, on five nodes whose network drops no
 message at random. Each builds its state on every seed. Every verdict covers the whole run:
 checks 1 to 4, the range layer's folds and the payloads. The runs place replicas, so check 15
-is asked among the folds (D-168). The correct arms run every seed of the tier. The pairs and
-the cut's control run a tenth of them and never fewer than twenty.
+is asked among the folds (D-168). The correct arms run every seed of the tier, and the pairs a
+tenth of them and never fewer than twenty.
 
 - **The cut** (`cut`). Node 5 starts again cut off from nodes 1 to 3, and node 4 takes it
   into a range as a learner. Node 5 also holds a replica of another range that node 4 leads.
@@ -34099,9 +34099,9 @@ the cut's control run a tenth of them and never fewer than twenty.
 ### Plants
 
 Each breaks one rule alone. Every one was caught, and the controls beside them passed
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). Two of them, "the
-leader keeps its progress for a store that is gone" and "the leader keeps the reads", did not
-build there and ran again, beside their control
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). Two of them, the
+leader that keeps its progress and the leader that keeps the reads, did not build there and
+ran again, beside their control
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51318766195)).
 
 | what it breaks | what caught it |
@@ -34255,8 +34255,7 @@ asserts that the situation is absent from seed 833. The sweep of this branch mov
 replica, so nodes 4 and 5 hold nothing, and every node has every other's address in its
 configuration. The test fails on the stack
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51338268180)). So the PR that
-brings the moves cannot leave the pin out while seed 833 keeps its schedule there: the pin
-takes that test's place. If the schedule moves, that PR finds the seed the pin runs.
+brings the moves cannot leave the pin out: there it takes that test's place.
 
 **One pin of the stack must move.** The stack's node, sharded, split, re-seed, install and
 `ranges` suites ran with this change
@@ -34273,7 +34272,7 @@ tests fails. Three of the ordinary seeds that its pins run changed their trace
   change it was those three and seed 0
   ([before](https://github.com/pchrysostomou/ananke/actions/runs/51310615765)).
 - **Seed 20**, `seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection`,
-  a test of the stack alone, still has its mechanism, which the pin asserts.
+  still has its mechanism, which the pin asserts.
 - **Seed 73**. Its pin runs another schedule, and asserts that its situation is absent from
   the ordinary one. It is still absent.
 
@@ -34291,10 +34290,9 @@ The last review of D-195 ([the verdict](https://github.com/pchrysostomou/ananke/
 approved the entry and named these. No rule changes.
 
 1. **Two halves of its list have been run**
-   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51374363255), 200 seeds, with a
-   client that waits 3 s for a write, where the simulation's waits 60 ms). D-195 says that the
-   fifth way's half with a node that is creating the range was read from the code. The second way
-   has such a half too, which had not been run either.
+   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51374363255), 200 seeds). D-195
+   says that the fifth way's half with a node that is creating the range was read from the
+   code. The second way has such a half too, which had not been run either.
    - *The fifth way.* On 92 seeds the late copy reached `L` while it was creating R. This client
      went on from `L` on all 92. On 62 it asked `M` next, which proposed the write again, and
      the write took effect twice. On the other 30 node 4 was next and refused, so the write
@@ -34325,8 +34323,7 @@ approved the entry and named these. No rule changes.
   learned route, so a replica on a restarted node stays silent toward a leader that is no
   bootstrap node while range 0 has no leader. The options there are to resolve from the
   node's own root replica first, a follower-served lookup of the write-once record, and
-  addresses kept on disk. The majority rule does not see such a silence (D-186). D-129's
-  question about reads that expire stays open.
+  addresses kept on disk. D-129's question about reads that expire stays open.
 - **Phase 6's list.** Answering "the authenticated peer" needs an inbound connection that
   can carry the answer, or an authenticated listen address. Inbound connections are
   read-only today. Each new destination also gets a peer task that is never removed, as
@@ -34977,10 +34974,10 @@ hold the joint entry and another not, and the trace has no single configuration 
 range. The rule therefore asks what an election asks, of each server by its own.
 
 - **In the state its trace ends in, it never calls a range live that could elect nobody,
-  with two exceptions (#220 and #320, below).** A voter it finds wins. Its timer fires, and
-  each voter it counted grants, because a vote looks at the term, the log and the quarantine
-  and never at who is a member. The same voters then acknowledge what it appends. The other
-  server it can find is the leader of a change that leaves it out: it has appended the last
+  with one exception (#220, below).** A voter it finds wins. Its timer fires, and each voter
+  it counted grants, because a vote looks at the term, the log and the quarantine and never
+  at who is a member. The same voters then acknowledge what it appends. The other server it
+  can find is the leader of a change that leaves it out: it has appended the last
   configuration of the change and not committed it. It sends that entry to a voter that is
   in no later term. With the entry, that voter wins.
 - **It never excuses a range that a majority could serve.** Nobody else can win. A replica
@@ -34990,46 +34987,18 @@ range. The rule therefore asks what an election asks, of each server by its own.
   replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
   changes, and no configuration does either, so the range stays as it is.
 
-**The first exception is a right half that needs a placeholder's vote, as on main.** A voter
-that the rule counts can have only a placeholder of the right half, which grants nothing (Q22,
+**The exception is a right half that needs a placeholder's vote, as on main.** A voter that
+the rule counts can have only a placeholder of the right half, which grants nothing (Q22,
 check 20). SHARD.md §5 says where no apply of the split will end it. An install put the
 voter's replica of the parent past the split, or the voter has no replica of the parent:
 that is #220. Once ranges move, the parent can also have left the node before it applied the
 split. Then only a leader of the right half can install it there. If none can be elected
-without that vote, nobody is, and the rule still calls the range live. Two pins of the
-sharded sweep hold such an end. They run their seeds as they were found, on the node from
-before D-195 (`UnheldLocalDropped`): 2272 ends so with ranges 36 and 37, and 1137 with range
-51. On each of the three, server 2 alone can vote, and the rule counts server 1's placeholder
-beside it. The pins assert that the rule calls the ranges live and that no leader stands.
-With D-195 the sweep's own runs of these two seeds no longer end so. The exceptions of D-113
-and D-142 answer for #220's shape in the meta convergence bound alone, and the sharded sweep
-prints what they excuse: 95 ranges on 73 of its first ten thousand seeds, the first of them
-range 35 of seed 333
-([run 51385269747](https://github.com/pchrysostomou/ananke/actions/runs/51385269747)).
-
-**The second exception is a voter that has no address of another one.** The rule reads no
-routes. So it counts two voters as a majority though one of them cannot answer the other. A
-node gets the address of a node that joined later from the leader of range 0. It has none if
-it never asked in time, and a restart forgets it (#320, and "Left as it is" in D-180). While
-range 0 has no leader, nobody can give it one. If the range needs the votes of both, nobody is
-elected, and the rule still calls it live. A directed pair shows it. Two voters of three were
-up with the whole log, and range 0 had no leader. Without each other's address they elected
-nobody within 5 s on any of 20 seeds. With the addresses configured they had a leader within
-375 ms on all 20
-([run 51392811369](https://github.com/pchrysostomou/ananke/actions/runs/51392811369)).
-
-No sweep on main reaches the second one, since every node there has every address in its
-configuration. The workload that draws moves does. On this tree with that workload 25 ranges
-on 16 of 6,000 seeds ended so
-([1](https://github.com/pchrysostomou/ananke/actions/runs/51390683258),
-[2](https://github.com/pchrysostomou/ananke/actions/runs/51393666319)). Seed 4161 is one of
-them, and there a correct run fails: the write bound waits for a write, and nobody can serve
-one in the three ranges that the rule calls live. With every address configured that seed
-passes ([run 51395789184](https://github.com/pchrysostomou/ananke/actions/runs/51395789184)).
-On seed 2629 a correct run fails too, on the bound of the move itself. So the change that draws
-moves has to settle this before the sharded sweep asks the rule there. It can give every voter
-the address of every other one without a leader of range 0, and keep it across a restart (#320).
-It can count only voters that can reach each other. Or it can excuse such a range.
+without that vote, nobody is, and the rule still calls the range live. Two pinned seeds of
+the sharded sweep end so: 2272 with ranges 36 and 37, and 1137 with range 51. On each of the
+three, server 2 alone can vote, and the rule counts server 1's placeholder beside it. The
+pins assert that the rule calls the ranges live and that no leader stands. The exceptions of
+D-113 and D-142 answer for #220's shape in the meta convergence bound alone, and the sharded
+sweep prints what they excuse.
 
 Both claims hold for the state the trace ends in, and a change can still be under way there.
 The review of this change judged 80,000 random worlds of real cores at once, let them
@@ -35159,9 +35128,8 @@ shard: the majority rule excused 0 ranges with a majority of voters able on each
        seeds (D-186, #349)
 ```
 
-The five pins that ask this rule by name pass unchanged, each on its seed as it was found
-(D-195): 1137, 2272 and 6773 of the sharded sweep, and 137 and 189 of the node sweep. The pins
-that read it through `keys_with_only_a_tail` pass too, on the node as it stands.
+The pinned seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded
+sweep, and 137 and 189 of the node sweep.
 
 A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
 waits for the moves workload, and its seed has to be found on the tree that draws them.
@@ -35235,103 +35203,409 @@ pinned seed waits for the moves workload.
 
 ---
 
-## D-218 — Check 8 owes a right half until its node removes it, and asks every start as it stood (SHARD.md §8; amends D-107 and D-141; decided under the owner's delegation)
+## D-166 — Collect a silent replica after the range leader confirms its removal (Q27)
 
-SHARD.md §8 says that a voter that has applied a split holds the right half "from then until
-a `RangeRemoved` of R or a `RaftRefused` on that node". Check 8's fold judged otherwise in two
-ways. Neither matters while no node removes a replica and no split stays unknown across a
-start.
+After ten maximum election timeouts without an append, transfer or snapshot from
+a leader of a user range, the replica looks up its start key in meta. It asks
+the voters in that result for the range's descriptor. Only the range leader
+can complete that read. The range, generation, voters, local incarnation and
+last contact are checked before the core is held. An old answer, an equal
+generation, a different range or a descriptor still naming this node gives
+no authority to delete. An unanswered read is tried again after another ten
+timeouts. A self-leading range has heard from its leader at every tick.
 
-- **A removal did not end the debt.** The parent stays past the split for good, so every later
-  start states it there. The fold read each such start of a voter that had applied the split as
-  an apply. Once a move has taken the right half off that node, each of them would have failed a
-  correct run. Where an install had put the parent past the split, the start passed, and so did
-  one that had lost a right half which a later move had put back.
-- **A loss before the split is traced could pass.** The fold kept a node's last start alone, and
-  asked how the parent had come past the split. Such a loss was caught once the split was known,
-  also where another start or an install followed. It passed where an install of the parent, or
-  a switch that a crash cut, and then one more start followed (S2 and its wider form). It passed
-  where a later start had the right half again. And it passed where an install had put the parent
-  past the split before the node got the right half (S3). D-141 found S2 and S3 in its third
-  round and filed them as #256. Both folds were run side by side on each of these shapes
-  ([1](https://github.com/pchrysostomou/ananke/actions/runs/51403646042),
-  [2](https://github.com/pchrysostomou/ananke/actions/runs/51404437922)).
+The apply queue drains first. The snapshot task holds the range against a
+split and checks the span against the other local descriptors. Stage A's
+synced multi-span delete removes its Raft prefix and its user interval in
+one manifest switch. A switch that quiesces the shared engine stops the
+node for recovery. The node traces collection after the switch. Any old
+checkpoints left by a crash are swept at restart.
 
-**Decided 2026-12-23** under the owner's delegation of 2026-12-10
-([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+After a restart the volatile commit index starts at the snapshot floor. The engine can already have applied entries beyond that floor. Only committed work above the durable applied index needs to drain before a proved exclusion can proceed. A host test delivers the same proof with a committed entry pending and after recovery of its apply.
 
-### The rule
+The initial configuration cannot decide whether a moved range still lives
+on this node. Before deletion, sync a per-range name beside the engine
+generations. It means “discover this replica from its descriptor.” If the
+node crashes before deletion its descriptor still opens it. After deletion
+the descriptor is gone. A re-add's installed descriptor opens it again. A
+refused engine cannot supply descriptors, so a marked range returns only
+through a placeholder and an install, as a split-created range does under
+D-109. System replicas still reconstruct their original index-zero catalog.
+With only an in-engine tombstone, a whole-store refusal after collection
+restated the retired range. The directed test reproduced this failure.
 
-R is the right half of a split of P at index `s`. Only the split's voters are asked, as before.
+On the four-node fixture the old follower stayed isolated during its removal.
+After the heal it collected 3.965995568 s after the configuration commit.
+A crash within 1 ms, followed separately by an ordinary restart and by a
+whole-store refusal, restated no such replica. A return move gave it a new
+incarnation and the last written value. This exercises the rule for an older
+replica. When the old leader applied its own removal, its descriptor and
+the authoritative descriptor both had generation 2 and voters [2,3,4].
+It retains its state until a higher generation supplies the exclusion (§7).
 
-1. **A node owes the R it has until it removes it.** It has one from a creation, from a
-   statement of it, or from a traced apply of the split. Only a `RangeRemoved` or a refused
-   store ends that. If a later move puts R back, the node owes it again.
-2. **What the trace says of how a replica of P came past `s` goes with that replica.** A start
-   that states P past `s` is read as an apply that a crash cut only where it is the first that
-   the trace says of that replica past `s`: no apply of `s`, no install past it and no earlier
-   start. D-141 asked only about installs. When the node removes P and gets it back from below
-   the split, the second apply is asked about like the first one.
-3. **Every closed start is kept and asked of every split, also of one that becomes known
-   later.** It is asked as it stood when it closed. So no later install, start or removal
-   hides a loss that it shows, and an R that moved off and came back is not taken for one lost
-   in between.
-4. **A start that a crash cuts is asked nothing, and what it stated is kept.** The node's next
-   start that closes is asked with it. A refused store forgets it.
-5. **A split that becomes known opens waits for its own right half alone (D-141).** No wait
-   opens for a right half that the node removed and has not held since.
+Collection uses a separate ranged request tag for its location and descriptor
+reads. A receiver with a read still waiting for the same collector, socket
+and command discards another poll until the first registration is gone.
+Each answer keeps its original request sequence. A collector which has
+superseded that query discards its reply and asks again on its next interval.
+Ordinary lookup and client read admission keep their established semantics.
 
-### What it ends, and what it leaves
+In the split-after-reseed scenario, seed 1's meta leader previously
+accumulated 39 outstanding registrations during a partition. Two collectors
+were polling several quiet ranges every two seconds. Its high-water mark
+with the collection envelope is eight, and all twenty seeds pass the
+original quarantine assertion with the read-registration bound of 38.
 
-- S2, its wider form and S3 of #256 are violations now. S2 does not depend any more on whether
-  a crash-cut switch landed: the start before it is asked by itself. `crash_cut_installs` still
-  counts such a switch. No verdict reads that number, and the sweeps print it.
-- **A crash between a durable removal and its `RangeRemoved`** still reads as a loss. Nothing
-  on main removes a replica. The change that does (#312) has to settle it.
-- A right half that moved off before the node ever held it leaves no removal in the node's
-  trace. Its wait opens and does not end. The waits are printed and not asserted (#220), and
-  the printed line says so.
-- A replica that is not the right half of a split at which its node was a voter can still be
-  lost across a restart unseen (#360).
+On the membership run for seeds 0 through 19, OneGroup's twenty traces were
+unchanged. All twenty Node traces changed. Seed 0 first diverged at the
+existing meta task's poll at 3.395140138 s and collected six replicas.
+Across the twenty Node seeds, 112 collections followed the first observed
+commit covering the applied exclusion by 1.737–2.186 s (median 2.098 s).
+The timer counts from leader contact. The 260 accepted changes all followed
+their leader's first apply. The dedicated collection-crash variant belongs to
+a later slice. D-168 measures a move's hold.
 
-### SHARD.md
+Q27's reads also move four older pins. In the unchanged draw of seed 522,
+node 1 creates range 14 once, by the split at index 54. Keep every fault
+and shorten the quiet before the first split from 608 to 1.5 ms. The
+overlap variant now creates it by the split at 16.135285 s and by the
+install at 16.217445 s. Check 8 first fails on the second creation. The
+Raft checker stays green. The correct node refuses the install after its
+split at that timing. With 12.5 ms of quiet it refuses the install before
+its split, and the variant makes the range twice there too. Both correct
+runs make the right half once. None of the first thousand unchanged node
+schedules gave the variant a second creation
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51362981560)). D-195 had
+moved this pin to a node that drops the requests D-195 answers. It runs on
+the node as it stands again.
 
-SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in chat on
-2026-12-10, relayed on the board in 7602855745:
+On seed 1137 the drawn last crash loses a table and leaves nodes 2 and 3
+impaired. Delaying that crash 100 ms keeps node 2 able to vote and restores
+the one-quarantined-voter case. On seed 20 only range 3 splits. The old
+meta overwrite on range 4 at index 57 disappears. Seeds 12 and 30 retain a
+higher meta index with a lower descriptor generation under
+MetaOverwritesByArrival.
 
-> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+Seed 1969's shape (D-103) is built on seed 1972's run again, and not on
+seed 1973's. In that run client 1 asks for `k3` 150 ms after the heal and
+gets what client 2 put 113 ms later. That put is the range's first write
+after the heal. So a trace that is cut before it holds an answer that
+nothing in it wrote.
 
-§8's check 8 counted every start that states P at or past `s` as an apply, and said nothing of a
-right half that comes back. It says now which start counts, what a voter owes that an install
-put there, and that a node owes R again when it gets it again.
+**The nightly's rows** (D-206). Each of the 19 tests of the collector's
+directed runs, and the node's arm of check 14, ran alone at 1000 seeds
+beside the fixed test, on three machines
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51369170673)). A test's three
+weights are within 9 % of their mean. The arm runs at most a hundred seeds, so
+its weight is a tenth of what the others' rule gives. The 20 are 1,023.6 s
+together, from 27.9 to 132.8. The heaviest went first, and each into the
+lightest shard. Five tests whose runs this entry changes were weighed with
+them, and each stays in its shard: the determinism test at 49.6, the arm of
+check 16 under `MetaOverwritesByArrival` at 52.5, seed 522's pin and that of
+seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
 
-### Not chosen
+**Beside the checks that a move needs.** D-168, D-174, D-186, D-187 and
+D-107's change to check 8 were written before a node removed a replica. A
+probe that is not in the tree asked them of runs that collect, each at a
+thousand seeds: the 17 directed shapes, the membership scenario on the node
+and D-168's move
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51363063270)).
 
-- **To count a crash-cut switch only where the index moved**, as #256 proposes for S2. It
-  leaves the wider form: a real install, a crash and a start hide the loss the same way.
-- **To keep only the first start past each split.** The first review showed a half that is put
-  back and then lost.
+- Checks 8, 14 and 21 fail on no seed. Check 15 fails on none of the runs
+  that keep three voters. The other shapes take voters off X on purpose.
+- The membership scenario collects 8,660 replicas, and 1,492 of them were
+  voters of their own configuration. No election timer has a gap. With the
+  `RangeRemoved` records left out, the timer check finds a false gap on 719
+  seeds there, and on 321 of the move's.
+- Every range has a majority of its current voters able to serve, and the
+  majority rule names nobody impaired.
+- In D-168's move node 3 collects its replica of X once on every seed, 2.041
+  to 2.092 s after it left the configuration in force.
 
-### Checked
+Three assertions came of it. The move's test asserts node 3's collection,
+which D-168 left to this entry. The shapes of a move that was given up ask
+check 15 too. The node that keeps the left half of a split restarts after it
+collected the right one. It states the left half alone, and check 8 owes it
+nothing. With the removal left out of the trace, the check takes the right
+half for lost.
 
-- One test asks every trace of up to five steps of one voter, 31,919 with the cut starts and a
-  second split among them. A start has lost the right half of a known split in 3,490, and the
-  clause fails exactly those
-  (`the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half`). The fold before
-  this change fails 2,651 of them, and 219 traces that lost nothing, every one after a removal.
-  It was asked with one start of the other voter in front, since every node's trace begins with
-  one ([run 51405617893](https://github.com/pchrysostomou/ananke/actions/runs/51405617893)).
-- Of 20,000,000 random traces of a broken node it fails each of the 5,023,515 that show a loss,
-  where the fold before it misses 2,004,663. It fires on none of as many traces of a correct
-  one ([run 51373017526](https://github.com/pchrysostomou/ananke/actions/runs/51373017526)).
-- On 90 seeds each of the sharded, the node and the ranges sweep, both folds agree on every
-  verdict, wait and excused start (the same run).
-- `a_right_half_lost_before_its_split_is_traced_is_caught_once_it_is` holds S2, its wider form
-  and S3. The other unit tests are in `invariants.rs` beside it. Each was seen to fail with a
-  behaviour planted, which the commit that brings it names. The last plants are in runs
-  [51372405006](https://github.com/pchrysostomou/ananke/actions/runs/51372405006) and
-  [51383145878](https://github.com/pchrysostomou/ananke/actions/runs/51383145878).
+The registration tests that collect asked only the folds that judge a
+removal. Their operator changes voters, so they ask the whole range layer
+now, check 15 among it (D-168).
+
+Two gaps stay open, and no sweep reaches them today. A crash can fall between
+a collection's switch and its `RangeRemoved`. Then check 8 takes a right half
+that the node collected for lost (D-107). Or it can fall between a re-add's
+switch and its `RangeCreated`. Then check 21 fails the next start (D-174). In
+the thousand runs of the membership scenario above the first is at most
+26.4 ms long. In the same runs, done again, the second is at most 12.6 ms
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51365238940)). That scenario
+crashes no node, and the sharded sweep removes no replica. Both gaps have to
+be settled before one sweep does both. The timer check also reads servers 1
+to 3 alone. The probe widened it to five.
+
+A node that collected its replica answers as one that never held the range.
+So D-195's proposer that has lost the range exists in ordinary running now.
 
 ---
 
-_Next entry: D-219. Add one before implementing anything not covered above._
+## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138 and D-141; decided under the owner's delegation)
+
+A split of range P at index `s` makes the right half R on every node that applies it. A voter of P
+writes R's Raft state at `s`. A replica with no vote removes the keys of R's span, so that its node
+holds no R outside R's configuration (D-107). Both act on R by P's log alone, and that is right only on
+a node that has no R. The apply did not ask. D-138 §5 named the one way to a node that has one, and
+said that no run reaches it (#248, window 1). The review of #333 reached it.
+
+**The schedule.**
+
+1. Node L loses its store. Configuration names P to it, and P's leader has never compacted its log. So
+   P comes back to L by that log, from the first entry. P has no descriptor on L until its log brings
+   one, and a replica with no descriptor is not initialised (D-128, D-138).
+2. R's leader reaches L first and streams R to it. R overlaps no initialised replica of L, so the
+   overlap rule lets it in. L installs R at an index past `s`.
+3. P's log brings the split to L.
+
+**What the apply then did.**
+
+- **L had a vote in P at `s`.** The apply made R a second time. R's term, vote, floor and applied index
+  became those of a new replica, so L's store no longer had what L had acknowledged of R. The core that
+  runs R was still the install's. So L refused the next entry that R committed ("apply of 11 after 3"),
+  and its replica of R applied nothing more. Check 8's created-twice clause names it.
+- **L had no vote in P at `s`.** The apply removed every key of R. R's Raft state stayed, so L went on
+  as a replica of R with none of those keys. Check 8's install clause names it.
+
+R's leader counts L either way. So an entry that a majority of R acknowledged can be on one store fewer
+than its leader counts.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The ruling is
+R3 of [8001877725](https://github.com/pchrysostomou/ananke/issues/346#issuecomment-8001877725): before a
+split's apply makes R or removes its span, it asks under R's hold whether the node has R, and leaves an R
+that is there. The rule below goes further than the ruling in two places, and says where.
+
+### The rule
+
+1. The apply takes a hold of R and of R's span, after P's (`SwitchOrSplit::enter_to_make`, beside
+   D-133's). Then it asks the overlap rule's own question of R's span: does an initialised range of this
+   node other than P hold a key of it? The host's table names every such range.
+2. If one does, the batch holds P's applied index and P's descriptor alone. Nothing is made, nothing is
+   removed, and no core is handed over. The trace has the `RangeSplit`, P's `RangeDescriptor` and the
+   entry's `RaftApply`, and no `RangeCreated`. The outcome is `Done`.
+3. If none does, the apply does what it did. It keeps the hold until both halves are in the table.
+4. An install into a placeholder takes the same hold, of its own range and span, right before the engine
+   numbers its switch, and asks the overlap rule once more under it. If the rule refuses now, the install
+   is refused as an overlap. If not, it keeps the hold until its range is in the table.
+
+### Where it goes further than the ruling
+
+**The question is about R's span, not about R's id.** R can split too. Its right half D then holds keys
+that were R's, and D's leader can reach L before R's does. P's log brings the split to a node that holds
+D and no R. Asked for R alone, the apply finds nothing. A voter then makes R over D's keys, which check
+8's overlap clause names, and a later install onto that R would replace D's keys with it. A node with no
+vote removes D's keys. L needs no R from this apply: R's leader streams it, as D's leader streamed D.
+
+**An install into a placeholder holds too.** The ruling took it that an install of R in flight holds R.
+Only an install onto a replica that is there does that (D-133). One into a placeholder held nothing. It
+asks the overlap rule when its stream is complete (D-109). After that it waits for the stream's tables to
+open and for the engine to make the switch. A split that applied in between found nothing in the table. On
+a voter two ranges were then made over the same keys, one by each. On a node with no vote the split
+removed the keys that the switch had just put there. With 4, whichever comes first, the other waits for it
+and sees what it left. The two hold a span and not only an id, since the install can be D's.
+
+### When a node holds R
+
+A range is held when it is in the host's table. It is the same for R and for a range that R split into.
+
+| on the node | in the table | what the split does |
+|---|---|---|
+| a placeholder | no | as before. A placeholder holds nothing |
+| initialised, quarantined or not | yes | leaves it. Every replica of a node that lost its store is quarantined (D-035) |
+| staged by an install that has not taken the hold | no | as before. The install then meets what the split left: it is refused where the split made R, and goes in where the split removed R's span |
+| at its install's switch | yes, once the split has the hold | waits for the hold, and leaves it |
+| installed, and its store did not open | yes | leaves it. The next start opens it from its keys |
+| there when the node starts | yes | leaves it. The table is filled from the disk before the `apply` task begins |
+
+### Why it is right
+
+- **What is there is never older than what the split makes.** R begins at `s`, so every snapshot of R is
+  at `s` or past it, and D begins later still. A range that is there has all that the split would give it,
+  and what it acknowledged since.
+- **P is the same everywhere.** P's half of the batch and the effect `took` do not depend on what is there,
+  and they are what the other replicas and check 4 compare.
+- **Nothing else is owed.** A P that finds R or D beside it came back by its log after a loss. It is
+  quarantined and never leads (D-035). So P's leader, on another node, answers the client and tells the
+  meta range of both halves. R's leader told it of R when it took office.
+- **What P's replay left in the rest of R's span does no harm.** Where D is there and R is not, L's engine
+  keeps P's old values of the other keys of R's span. No replica of L holds those keys, so nothing reads
+  them. An install of R replaces the whole span that it brings (D-128).
+
+**The holds make no circle.** The `apply` task alone holds two ranges, and takes P before R. The
+`snapshot` task waits for a range while it holds none. An install onto a replica that is there hands its
+hold to the `raft` task, which waits for no hold. An id that is taken twice can make R P itself
+(`IdBlockResumed`). The apply does not ask for a hold that it has.
+
+### Check 8
+
+No event and no field was needed. Check 8 finds what the node holds among its spans, and the splits it
+knows say which ranges R has split into. Check 18 reads R's id in the `RangeSplit`.
+
+One clause had to change. A voter that applied `s` owes R from then on (D-107, reading R). A voter that
+applied `s` beside D made no R, and is right. The clause now takes it for an installed voter (D-141), from
+its apply of `s`: its wait for R opens there and is measured, and it owes R from the moment it holds it. A
+start that states P past `s`, where a crash cut that apply from the trace, owes no R beside D either. A
+voter that holds neither R nor a range that R split into owes R as before.
+
+The fold also counts the splits that found something there (`splits_beside_their_right_half`). The node
+and the sharded sweep print the count.
+
+### A node that had no vote
+
+It was open whether `main` can reach this branch with R there.
+
+- A node that joined cannot. It gets P by an install, which brings a descriptor. From then on the overlap
+  rule keeps R out while P covers R's span, and keeps such a P out while R is there.
+- A node that configuration names P to can. P leaves the node, splits, and comes back to it. The node has
+  lost its store, R comes to it first, and then P's log does. The directed run below does it on every seed.
+
+### Cost
+
+Each split asks for the lock of the host's table once more. The two unit tests that count it said one
+acquisition and say two. The first only looks. Both halves still go in in one, which is what D-114 holds.
+Each install into a placeholder asks the overlap rule once more. A hold that is free is taken without an
+await, and neither question draws a number. So a run moves only where a split finds R or D, or where a
+split and an install meet in one span.
+
+On the sweeps it moves none. The whole traces of 4,100 runs, of the node, membership, sharded, ranges,
+split, install, re-seed, quorum and move sweeps, are the base's, record for record
+([51413712111](https://github.com/pchrysostomou/ananke/actions/runs/51413712111) against
+[51403597023](https://github.com/pchrysostomou/ananke/actions/runs/51403597023)). Over 1,000 seeds each of
+the node and the sharded sweep 18,700 applies of a split asked, and 2,261 installs asked again. No split
+found anything there, neither waited, and no install was refused at its second question
+([51413752480](https://github.com/pchrysostomou/ananke/actions/runs/51413752480)).
+
+Where the two do meet, the split waits for the install's switch, or the install for the split's apply. The
+`apply` task carries the entries of every range of the node, so they wait with the split, as they do for a
+switch of P itself (D-133).
+
+### Not chosen
+
+- **Keeping R out until P's log has come.** P would get configuration's descriptor at the re-seed or at its
+  first entry (D-138 §3, 2 and 3). That undoes D-128, which lets a right half come back beside such a
+  replica. L would have no R for as long as P's leader cannot reach it.
+- **Comparing R's applied index with `s`.** No R is older than `s`, so there is nothing to compare.
+- **Stopping the node**, as D-109 §2 first built it. Under `IdBlockResumed` every voter would stop before
+  check 18 could read the id that was taken twice.
+- **Making R in what D leaves free of its span.** R's descriptor and its generation are the split's on every
+  other node. L would hold an R with another span.
+- **Removing the rest of R's span where D is there.** It is a removal of several spans in one step, for
+  keys that nobody reads.
+- **One hold for the whole node.** Every split would wait for every install into a placeholder, and all of
+  the node's applies with it.
+
+### SHARD.md
+
+Four passages were no longer true, and are edited under the same delegation.
+
+- §5, the apply. After "[...] it does not make it impossible, since a learner added after the split may
+  still replay `s`." now follows: "A node that holds R initialised already, or a range that R has split into
+  since, takes neither: its batch holds P's applied index and descriptor alone, and what is there stays as
+  it is (D-214)."
+- §5, the overlap rule. It was: "The same rule makes the apply's "R already initialised here" unreachable: R
+  could have been installed on the node only if no initialised replica of P covered its span, and then no
+  initialised replica of P is there to apply `s`." It is: "The same rule makes the apply's "R already
+  initialised here" unreachable for a replica of P that was initialised before R came: R could have been
+  installed on the node only if no initialised replica of P covered its span."
+- §5, the same. It was: "Where R's install landed beside it before it replayed to `s`, which no run has
+  reached, that apply would make R a second time (D-138 names the window)." It is: "R's install can land
+  beside that one before it reaches `s`, or the install of a range that R has split into since. The apply of
+  `s` then leaves what is there as it is (D-214). It asks the overlap rule's question of R's span, and holds
+  that span meanwhile against an install into a placeholder. Such an install asks the rule once more under
+  the same hold, right before its switch. So a node makes R once, and makes it over nothing."
+- §8, check 8. After "[...] holds R initialised from then until a `RangeRemoved` of R or a `RaftRefused` on
+  that node; a `RangesRestated` without it is a violation." now follows: "Such a voter that held no R at `s`,
+  but a range that R had split into, made no R (§5, D-214): it holds R from when R is installed there."
+
+### The older entries
+
+They stay as they were written. Read them with this:
+
+- D-107: a split's apply on a node with no vote removes the right span only where no other range of the node
+  holds a key of it. Reading R owes R from an apply of `s` that made it.
+- D-109 §2 and D-116: the overlap rule and a fresh id do not make "R already initialised here" unreachable.
+  Check 8's clause stays, and this entry is what keeps the correct node from it.
+- D-138 §5: the first window is reached, and what it recommended is built. D-138 §2 says that a
+  configuration change does not touch the descriptor. That ended with D-160.
+- D-141: an installed voter is also one that applied `s` beside a range that R had split into.
+
+### Checked
+
+**The schedule as a run.** `sim/ranges/held.rs` builds it on every seed, in five shapes. Each runs on the
+correct nodes and again with `SplitIgnoresHeldRightHalf` (range bit 28), which keeps both the apply and the
+install as they were. Every cell is 1,000 of 1,000 seeds
+([51414917990](https://github.com/pchrysostomou/ananke/actions/runs/51414917990)).
+
+| L at the split | what it holds | correct | with the variant |
+|---|---|---|---|
+| a voter of P | R | R stays | R is made twice, and L refuses the next entry of R |
+| the same, started again before the split | R | R stays | the same |
+| no voter of P | R | R stays | every key of R goes |
+| a voter of P | D, and no R | D stays | R is made over D |
+| no voter of P | D, and no R | D stays | every key of D goes |
+
+"Stays" means: the split makes nothing and removes nothing, L keeps every key that was written to the range
+it holds, that range follows its leader past the split, the fold counts one such split, and no check fails.
+In the two shapes with no vote check 8's overlap clause fails before the split. That is the fourth window
+below, and the test asserts it open. In a first form of the run the split could come between the install's
+switch and the start of the core that the install brings. On 2 of 1,000 seeds with the variant the split's
+core then took the place. L refused nothing, and its R began again at `s`
+([51413788908](https://github.com/pchrysostomou/ananke/actions/runs/51413788908)). The run now waits for the
+install's core.
+
+Three of the shapes run in the multi-threaded driver too, and give the sequential run's trace.
+
+**Unit tests.**
+
+- `a_split_leaves_a_right_half_the_node_holds_as_it_is`: the split over R and over D, quarantined or not,
+  with its store open or not, on a voter and on a node with no vote.
+- `an_install_and_a_split_that_meet_in_one_span_make_one_range_there`: whichever of the two is first, for R
+  and for D, on a voter and on a node with no vote.
+- `two_that_make_a_replica_wait_where_their_spans_meet_and_nowhere_else`: the hold.
+- `a_split_that_waits_for_its_right_half_and_its_ranges_switch_both_end` and
+  `a_split_whose_right_half_is_its_own_range_does_not_wait_for_itself`: no wait is without end.
+- `a_split_beside_its_right_half_is_counted_and_breaks_no_clause` and
+  `a_voter_that_applies_a_split_beside_a_part_of_its_right_half_waits_for_it`: check 8.
+
+**The nightly's rows.** The six tests ran alone at 1,000 seeds beside the reference test on two machines
+([51413545381](https://github.com/pchrysostomou/ananke/actions/runs/51413545381)). They weigh 579.9, 493.1,
+328.9, 108.3, 104.2 and 35.8 CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group
+2. It took 172 s on average in the last six green runs, the least of the six groups.
+
+### What is left
+
+- **Window 2 of #248.** What P's log writes below `s` still goes over the newer values that R's install
+  brought, because P's apply check asks nothing of a replica with no descriptor (D-097). A key that P wrote
+  before the split and R after it had P's old value on L at the end, in each of 15 runs
+  ([51412461694](https://github.com/pchrysostomou/ananke/actions/runs/51412461694)). L's R is quarantined
+  and never leads, so no client reads the old value from it. This entry changes nothing there.
+- **Window 3 of #248.** Keys that P's replay left outside a snapshot's span stay until an install replaces
+  them. The rule adds one way to such keys: the rest of R's span, where only D is there.
+- **A fourth window, not in #248.** P's log can change P's voters below `s`. That entry's apply gives P a
+  descriptor, configuration's with P's whole old span (D-160), while R is there. Check 8's overlap clause
+  names the two, on the correct node. The runs with no vote reach it on every seed and assert it open. It
+  gets worse if L stops right there and P's leader compacts past `s` meanwhile. P then comes by a snapshot.
+  The switch of that install replaces the span that P's descriptor names (D-132), and R's keys go with it.
+  A probe did that on 20 of 20 seeds, with this rule and without it, and check 8's install clause names it
+  ([51414135564](https://github.com/pchrysostomou/ananke/actions/runs/51414135564)).
+
+One change would close these three, and the window that this entry closes: a range that configuration names
+comes back to a node that lost its store through a placeholder, as every other range does, and never by
+replay. It moves every run that loses a store. The second half of the fourth has a smaller way out: an
+install replaces no key that another range of its node holds. Neither is built here.
+
+Replay with `cargo test --profile sweep -p ananke-sim --test ranges -- a_split_` and
+`cargo test -p ananke-shard --lib -- server::tests install::tests invariants::tests`.
+
+---
+
+_Next entry: D-209. Add one before implementing anything not covered above._
