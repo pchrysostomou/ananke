@@ -6,7 +6,7 @@
 #   name    a short name
 #   test    the arguments of `cargo test`, split at spaces, for example
 #           "--release -p ananke-sim --lib lin:: -- --nocapture"
-#   expect  "fail": the tests must fail; "pass": they must pass
+#   expect  "fail": cargo test must fail; "pass": it must pass
 #   fails   tests that must be in libtest's list of failures, a list of full names
 #   says    texts the output must hold, a list
 #           a case that expects "fail" gives one of the two, or both
@@ -15,7 +15,8 @@
 # BASE is a patch in the same form that is applied first, or empty.
 #
 # Exits 0 only when the outcome is the expected one, 1 when it is another, and 3 when the
-# case shows nothing: a patch that does not apply, tests that do not build, no test run.
+# case shows nothing: a field that is wrong, a patch that does not apply, tests that do not
+# build, no test run.
 #
 # Exit 0 of a case that expects "fail" does not show why its tests failed: `fails` takes any
 # failure of the tests it names, and `says` finds its texts anywhere in the output. What
