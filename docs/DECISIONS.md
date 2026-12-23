@@ -36055,8 +36055,8 @@ Each line of the rule and of its checks was taken out alone. The unit tests of `
 [51424626402](https://github.com/pchrysostomou/ananke/actions/runs/51424626402),
 [51426139231](https://github.com/pchrysostomou/ananke/actions/runs/51426139231),
 [51427836766](https://github.com/pchrysostomou/ananke/actions/runs/51427836766) and
-[51428950502](https://github.com/pchrysostomou/ananke/actions/runs/51428950502)). A plant that catches many
-tests is named by those written for it.
+[51428950502](https://github.com/pchrysostomou/ananke/actions/runs/51428950502)). Where many
+tests failed, those are named that were written for the line.
 
 | taken out | what failed |
 |---|---|
@@ -36119,7 +36119,18 @@ The same 11,800 on the tree with that rule give the same traces
 
 **No pin failed.** The whole suite is green at 1,000 seeds
 ([51424547544](https://github.com/pchrysostomou/ananke/actions/runs/51424547544)) and the one-group server at
-1,000 of its own ([51427906021](https://github.com/pchrysostomou/ananke/actions/runs/51427906021)).
+1,000 of its own ([51427906021](https://github.com/pchrysostomou/ananke/actions/runs/51427906021)). After
+D-214's last change the gate ran at twenty seeds
+([51432497480](https://github.com/pchrysostomou/ananke/actions/runs/51432497480)) and `collection`, `split`,
+`returning`, the splits beside a right half and the unit tests at 1,000
+([51432549473](https://github.com/pchrysostomou/ananke/actions/runs/51432549473)). Both are green.
+
+The pins of `sim/tests/node.rs` and `sim/tests/shard.rs` run with the three variants on, so that suite cannot
+show what the rule does to them. They ran once with the rule on
+([51434722729](https://github.com/pchrysostomou/ananke/actions/runs/51434722729)). All 124 tests of the two
+files pass at twenty seeds, and each of their 1,867 runs is the same, record for record. No leader answers a
+collector in a run that had the variants on there. So only D-166's two races need them. With the rule on no
+collector of those deletes its replica, on any seed, and they fail on their floor.
 
 Every run of every test at the gate's twenty seeds was compared as well, by a digest of its trace
 ([51428976071](https://github.com/pchrysostomou/ananke/actions/runs/51428976071) against
@@ -36129,8 +36140,11 @@ are the same. Of the other 681:
 
 - 673 are the same up to the first question of a collector;
 - 3 are D-214's. Under `IdBlockResumed` a split of seed 1 finds its right half there;
-- 5 end sooner. The driver stops a run at its first violation, and under `RestartDropsRightHalves` check 23
-  names the lost right half at the start that lost it, on seeds 0, 4, 5, 8 and 10. Check 8 names the same five.
+- 5 end sooner and are the base's until then
+  ([51433225720](https://github.com/pchrysostomou/ananke/actions/runs/51433225720),
+  [51433683870](https://github.com/pchrysostomou/ananke/actions/runs/51433683870)). The driver stops a run at
+  its first violation, and under `RestartDropsRightHalves` check 23 names the lost right half at the start that
+  lost it, on seeds 0, 4, 5, 8 and 10. Check 8 names the same five.
 
 Most of them are sweeps. These name their seeds, and all of them moved by the round before the answer. Each
 still asserts what it did, and none was changed:
