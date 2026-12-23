@@ -2969,8 +2969,11 @@ impl<E: Environment> ServerApplier<E> {
             // PROPOSED(D-083): what a take took is read back and traced.
             self.state_of(range, state.index, state.term, store).await;
             // The versions nothing reads any more can go, and only this range's
-            // (D-043, D-075).
-            self.snaps.push(SnapJob::Taken { range });
+            // (D-043, D-075). This one stays: the core is told of it below (D-217).
+            self.snaps.push(SnapJob::Taken {
+                range,
+                version: (state.index, take),
+            });
         }
         // No `RaftSnapshot` for a record: that event says a snapshot was taken or
         // installed, and a compaction point is neither. Tracing it moved the one-group
@@ -4166,15 +4169,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             // on a node that joined, every replica an install made on it
             // (D-109); the anchor holds no descriptor and is no range.
             // D-100
-            // The instrument that drops node 1's right halves at its restart reopens
-            // none of them, nor any replica an install made there (PROPOSED D-141).
+            // The instrument that drops right halves at a restart reopens none of them on
+            // node 1, nor any replica an install made there (PROPOSED D-141). A node that is
+            // no bootstrap node has only replicas that installs made, and reopens none.
             // PROPOSED(D-141)
-            let discovered =
-                if server == 1 && range_variants.contains(RangeVariant::RestartDropsRightHalves) {
-                    Vec::new()
-                } else {
-                    discover_ranges(anchor.engine(), &hosted).await?
-                };
+            // D-216: the node that a move put a replica on.
+            let drops = range_variants.contains(RangeVariant::RestartDropsRightHalves)
+                && (server == 1 || !is_bootstrap);
+            let discovered = if drops {
+                Vec::new()
+            } else {
+                discover_ranges(anchor.engine(), &hosted).await?
+            };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
                     .open_sibling(KeyPrefix::group(range.id.get()))
@@ -5132,6 +5138,53 @@ pub(crate) async fn split_applied<E: Environment>(
             .expect("the split's apply"),
         Some((ApplyEffect::Took, _))
     )
+}
+
+/// A take of `range` at `index` as the `apply` task makes it, for `install.rs`'s directed test
+/// of a take that meets the clean-up of the range's old versions: the real
+/// [`ServerApplier::take`] over `store`, the host's `table` and the `snapshot` task's `sock` and
+/// `snaps`, under the correct node's variants.
+// D-217
+#[cfg(test)]
+pub(crate) async fn take_made<E: Environment>(
+    env: E,
+    store: Arc<RaftStore<E>>,
+    sock: Arc<<E::Net as Network>::Socket>,
+    table: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
+    snaps: Queue<SnapJob>,
+    (range, index): (RangeId, Index),
+) {
+    let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    let applier = ServerApplier {
+        env,
+        id: ServerId(1),
+        sock,
+        stores: Arc::default(),
+        replicas: Arc::default(),
+        local: Queue::new(),
+        snaps,
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+        cores: Variants::default(),
+        descriptors: table,
+        applied: Arc::new(Mutex::new(
+            [(
+                range,
+                Applied {
+                    index,
+                    term: 1,
+                    config,
+                },
+            )]
+            .into(),
+        )),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: Arc::default(),
+        configured: Arc::default(),
+    };
+    applier.take(range, &store, true).await;
 }
 
 #[cfg(test)]
