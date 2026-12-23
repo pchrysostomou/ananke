@@ -12,9 +12,12 @@
 //! of a released phase's system runs [`released_seeds`] instead, which the premerge
 //! alone lowers, to CI's hundred (D-094). A seed that fails a sweep has its
 //! trace written through [`write_trace`] so the nightly can upload it and the studio
-//! can open it.
+//! can open it. A seed that panics never gets that far, so [`sweep`] names it and
+//! writes its trace beside the others (D-198).
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
@@ -131,43 +134,48 @@ pub fn write_trace(name: &str, jsonl: &str) {
     });
 }
 
-/// Writes one new D-198 artifact. Two invocations reaching the same call site and
-/// input cannot truncate one another's evidence, even across test processes.
-fn write_new_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
+/// How many times this process has used each name of a panic trace (D-198). Only a failed
+/// sweep reads or changes it, so no simulation depends on it.
+static PANIC_TRACES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// Writes the trace of a panicking input to `out/<name>.jsonl` and returns that path
+/// (D-198).
+///
+/// It replaces a file that an earlier run left there, as [`write_trace`] does, so a second
+/// failing run in one checkout prints the path the first one printed. A test can also reach
+/// one call site several times, which gives one name several times in a process. From the
+/// second time on the name takes a suffix, so no trace of this run replaces another.
+fn write_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
+    let earlier = {
+        let mut used = tally(&PANIC_TRACES);
+        let count = used.entry(name.to_owned()).or_default();
+        *count += 1;
+        *count - 1
+    };
+    let path = match earlier {
+        0 => format!("out/{name}.jsonl"),
+        _ => format!("out/{name}-{earlier}.jsonl"),
+    };
     RealEnv::run(|env| async move {
         let fs = env.fs();
         fs.create_dir_all(Path::new("out")).await?;
-        let mut suffix = 0u64;
-        loop {
-            let path = if suffix == 0 {
-                format!("out/{name}.jsonl")
-            } else {
-                format!("out/{name}-{suffix}.jsonl")
-            };
-            let file = match fs
-                .open(
-                    Path::new(&path),
-                    OpenOptions::new().write(true).create_new(true),
-                )
-                .await
-            {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    suffix += 1;
-                    continue;
-                }
-                result => result?,
-            };
-            let result = async {
-                file.write_at(0, Bytes::from(jsonl)).await?;
-                file.sync().await
-            }
-            .await;
-            if let Err(error) = result {
-                let _ = fs.remove_file(Path::new(&path)).await;
-                return Err(error);
-            }
-            return Ok(path);
+        let file = fs
+            .open(
+                Path::new(&path),
+                OpenOptions::new().write(true).create(true).truncate(true),
+            )
+            .await?;
+        let written = async {
+            file.write_at(0, Bytes::from(jsonl)).await?;
+            file.sync().await
         }
+        .await;
+        if let Err(error) = written {
+            // The line says there is no trace, so half of one must not stay behind.
+            let _ = fs.remove_file(Path::new(&path)).await;
+            return Err(error);
+        }
+        Ok(path)
     })
 }
 

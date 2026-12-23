@@ -1,19 +1,23 @@
 //! Running a scenario over many seeds at once (D-040).
 //!
-//! Every seed's `Sim` is independent: nothing in the workspace holds process-wide
-//! mutable state, and a `Sim` draws every stream from its seed by name (D-017), so
-//! the trace a seed produces does not depend on which thread ran it or on what ran
-//! beside it. [`sweep`] runs seeds `0..count` across rayon's global thread pool and
-//! hands back each seed's result in seed order. The pool is one per process, so
-//! several sweeps in one test binary share it and no more simulations run at once
-//! than the machine has cores, whatever the test harness's own parallelism.
-//! `sim/tests/parallel.rs` proves the independence: a seed run alone and the same
-//! seed run inside the driver, beside its neighbours, hash to the same trace.
+//! Every seed's `Sim` is independent: it reads no process-wide mutable state, and it
+//! draws every stream from its seed by name (D-017), so the trace a seed produces does
+//! not depend on which thread ran it or on what ran beside it. [`sweep`] runs seeds
+//! `0..count` across rayon's global thread pool and hands back each seed's result in
+//! seed order. The pool is one per process, so several sweeps in one test binary share
+//! it and no more simulations run at once than the machine has cores, whatever the test
+//! harness's own parallelism. `sim/tests/parallel.rs` proves the independence: a seed
+//! run alone and the same seed run inside the driver, beside its neighbours, hash to
+//! the same trace.
 //!
 //! A sweep's closure returns something small — a verdict, a count, a summary — and
 //! drops the report, since a thousand traces do not fit in memory together; the
 //! failing seed's trace is written inside the closure, where the report still is.
 //! [`verdict`] then names the first failing seed in seed order and every other one.
+//!
+//! A closure that panics never gets that far, so [`sweep`] reports it (D-198). It lets
+//! the other inputs finish, names every input that panicked, with the panic's text, and
+//! writes the traces of the first five. What it prints does not depend on the workers.
 //!
 //! This is the one place outside `crates/ananke-env` that puts work on host
 //! threads. The scheduler's ban on spawning (clippy.toml) is about the code under
@@ -159,7 +163,7 @@ impl Failures {
                     let name = site.trace_name(input, seed, label);
                     match catch_unwind(AssertUnwindSafe(|| {
                         let jsonl = trace.jsonl().map_err(std::io::Error::other)?;
-                        crate::write_new_panic_trace(&name, jsonl)
+                        crate::write_panic_trace(&name, jsonl)
                     })) {
                         Ok(Ok(path)) => path,
                         Ok(Err(error)) => format!("trace unavailable: {error}"),
@@ -327,14 +331,16 @@ mod tests {
         assert_eq!(finished.load(Ordering::Relaxed), 9);
     }
 
-    fn trace_files() -> Vec<(String, String)> {
+    /// The files in `out` under `dir`, by path, with what they hold.
+    fn trace_files(dir: &Path) -> Vec<(String, String)> {
         use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
         RealEnv::run(|env| async move {
             let fs = env.fs();
-            let paths = fs.read_dir(Path::new("out")).await.unwrap();
+            let out = dir.join("out");
+            let names = fs.read_dir(&out).await.unwrap();
             let mut files = Vec::new();
-            for name in paths {
-                let path = Path::new("out").join(name);
+            for name in names {
+                let path = out.join(name);
                 let file = fs.open(&path, OpenOptions::new().read(true)).await.unwrap();
                 let data = file
                     .read_at(0, usize::try_from(file.size().await.unwrap()).unwrap())
@@ -351,7 +357,7 @@ mod tests {
 
     #[test]
     fn panicking_inputs_are_ordered_and_leave_the_original_traces() {
-        use ananke_env::{Environment, FileSystem, OpenOptions, RealEnv};
+        use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
         use std::process::Command;
 
         if let Ok(case) = std::env::var(PANIC_CASE) {
@@ -367,8 +373,9 @@ mod tests {
                 });
             }
             if case == "collision" {
-                // Both outer inputs call the same nested site with the same seed. A
-                // repeat in the same directory must preserve both earlier files.
+                // Both outer inputs call the same nested site with the same seed, and the
+                // loop then has each call it again. So this process uses two names, each
+                // of them twice, and all four traces must stay.
                 for _ in 0..2 {
                     sweep(2, |_| {
                         let escaped = catch_unwind(|| {
@@ -381,7 +388,7 @@ mod tests {
                         assert!(escaped.is_err());
                     });
                 }
-                let files = trace_files();
+                let files = trace_files(Path::new(""));
                 assert_eq!(files.len(), 4);
                 assert!(
                     files
@@ -415,7 +422,7 @@ mod tests {
             if case == "unwritable" {
                 return;
             }
-            let files = trace_files();
+            let files = trace_files(Path::new(""));
             // The first panic has no simulator. Only the next four have artifacts.
             assert_eq!(files.len(), 4);
             let expected = crate::echo::run(43, crate::echo::Variant::Correct);
@@ -450,15 +457,14 @@ mod tests {
             return;
         }
 
-        let run = |case, workers| {
-            let dir = tempfile::tempdir().unwrap();
+        let run_in = |dir: &Path, case, workers| {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "parallel::tests::panicking_inputs_are_ordered_and_leave_the_original_traces",
                     "--nocapture",
                 ])
-                .current_dir(dir.path())
+                .current_dir(dir)
                 .env(PANIC_CASE, case)
                 .env("RAYON_NUM_THREADS", workers)
                 .output()
@@ -470,6 +476,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
+        let run = |case, workers| run_in(tempfile::tempdir().unwrap().path(), case, workers);
         let single = run("basic", "1");
         assert_eq!(single, run("basic", "4"));
         assert_eq!(single.len(), 8);
@@ -506,10 +513,33 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("input 2: no simulator started"))
         );
-        let collisions = run("collision", "4");
-        assert_eq!(collisions.len(), 4);
-        let names: std::collections::BTreeSet<_> = collisions.iter().collect();
-        assert_eq!(names.len(), 4);
+
+        // A name takes a suffix only if the same process has used it before. So a second
+        // failing run in one directory prints the paths that the first one printed, and
+        // replaces the files behind them. They are made longer in between, so a writer
+        // that leaves the end of an old file in place fails here.
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = run_in(dir.path(), "collision", "4");
+        let traces = trace_files(dir.path());
+        let written = &traces;
+        RealEnv::run(|env| async move {
+            for (path, trace) in written {
+                let options = OpenOptions::new().write(true);
+                let file = env.fs().open(Path::new(path), options).await.unwrap();
+                let end = u64::try_from(trace.len()).unwrap();
+                file.write_at(end, "stale".into()).await.unwrap();
+            }
+        });
+        let mut second = run_in(dir.path(), "collision", "1");
+        first.sort();
+        second.sort();
+        assert_eq!(first, second);
+        assert_eq!(trace_files(dir.path()), traces);
+        let paths = |ending: &str| first.iter().filter(|line| line.contains(ending)).count();
+        assert_eq!(first.len(), 4, "{first:?}");
+        assert_eq!(paths("-partial.jsonl: "), 2, "{first:?}");
+        assert_eq!(paths("-partial-1.jsonl: "), 2, "{first:?}");
+
         let errors = run("unwritable", "2");
         assert!(
             errors
