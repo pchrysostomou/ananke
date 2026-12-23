@@ -35459,12 +35459,18 @@ under any rule. So D-186's check can use it word for word, and it does now.
 
 **In time.** Every server that may stand does so within one maximum timeout. A voter refuses its
 pre-vote for one of three reasons. Its own log is better, which the claim is about. Or it has heard
-its leader within one minimum timeout. With rule 3 nobody goes on saying that: a server names a leader
-for two maximum timeouts at the most after it last heard it, one until its timer runs out, and one
-more if it gave its vote in that leader's own term meanwhile. Or the term that the request asks for is
+its leader within one minimum timeout, and rule 3 ends that. Or the term that the request asks for is
 not above the voter's own. Then the server that asks learns that term, and asks again at its next
 timeout. D-215, which lands with this decision, adds a fourth: a server that has just started refuses
 for one minimum timeout. This proves no bound. The worlds below measure the wait.
+
+With rule 3 a server names a leader that it no longer hears until its timer runs out, and for one
+timeout more each time that it grants a vote request of that leader's own term, a copy that arrives
+late among them. A maximum timeout is 20 ticks. On a real core, over 2,000 core seeds, with each
+request just before the timer runs out, the name stays for 37 ticks at the most if the request arrives
+once, and for 54, 70 and 85 if it arrives twice, three and four times
+([51460955150](https://github.com/pchrysostomou/ananke/actions/runs/51460955150)). No sweep shows
+this. There a copy comes within 10 ms, and the worlds below double nothing.
 
 **Rule 3 breaks no promise.** A server that answers its leader promises its vote to nobody else until
 its election timer next fires (RAFT.md §1, lease reads). Here it has fired.
@@ -35488,7 +35494,8 @@ win after it. Four kinds of server are silent from the start:
   the last configuration commits, as a leader outside the new side did before.
 - **A truncation** that takes back the entry which leaves the server out makes it a voter again.
 - **A restart.** Both servers give the core its applied index right after they restore it, so the core
-  knows it before the first tick.
+  knows it before the first tick. A server that knew of its removal and had not applied it has
+  forgotten that, and stands again. `left_out::started_again` runs both cases (below).
 - **The right half of a split** starts with its configuration at its floor, which is committed. So the
   election that D-100 hurries never comes from a replica that is left out.
 - **What clients are told.** A silent server names no leader now, where it named one that it no longer
@@ -35497,18 +35504,33 @@ win after it. Four kinds of server are silent from the start:
 ### Cost
 
 **A removed server goes on asking.** The leader sends the last configuration to the servers that it
-names. A removed server gets it only as the answer to a late acknowledgement of its own, and then
-nobody tells it that the entry has committed. It sends about four requests for a pre-vote in a maximum
-election timeout, as one that had the joint entry alone did before. A request that is refused changes
-nothing on the others. On a node the collection of replicas will end this (#312). On the one-group
-server nothing does (#370).
+names. A removed server gets it only as the answer to a late acknowledgement of its own. If the entry
+has committed by then, that answer says so. If not, only the answer to one more acknowledgement does,
+and the leader sends one only where its log has something new. So often nobody tells the server. In
+the membership scenario, 1,000 seeds on each cluster, 2,103 voters that a change removed got the entry
+on one group and 4,882 on the node. 382 and 580 of them were told that it has committed before they
+won an election or started again
+([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664)). A server that is
+not told sends about four requests for a pre-vote in a maximum election timeout, as one that had the
+joint entry alone did before. A request that is refused changes nothing on the others. On a node the
+collection of replicas will end this (#312). On the one-group server nothing does (#370).
 
 **It can win one term.** It moves no leader that a majority still hears. But where a majority has not
-heard its leader for one minimum timeout, and nobody has written since the change, its log is as good
-as any. It has been asking all the time, so it is often the first. It wins, commits its first entry,
-learns that it is out and leaves, and a voter is elected after it. The first entry that commits after
-the last configuration ends this for good, since the removed server does not get it. On real cores,
-4,000 worlds a row, with a leader that is silent for some ticks of 10 ms and then comes back:
+heard its leader for one minimum timeout, it wins if none of that majority has a better log than its
+own. It has been asking all the time, so it is often the first. It wins, commits its first entry,
+learns that it is out and leaves, and a voter is elected after it.
+
+A write after the change does not always end this. The leader answers each late acknowledgement with
+all that is new in its log, so a removed server can hold entries after the last configuration: 474 of
+those 2,103 did, and 632 of the 4,882. It can then win after they have committed. Of the 297 elections
+that removed servers won in that run two were such, on seed 791 of one group (range 2, server 4) and
+on seed 921 of the node (range 4, server 4). The first entry that commits while it is neither in the
+log of the removed server nor on its way there ends this for good. Every later leader has that entry,
+and an append that is sent to the removed server after that says that its removal is committed.
+
+Two tables show what this costs where the removed server has the last configuration, was not told that
+it has committed, and nobody writes. On real cores, 4,000 worlds a row, with a leader that is silent
+for some ticks of 10 ms and then comes back:
 
 | The leader is silent for | The lead moved, before | now | The removed server led in | Ticks without a leader that this adds, each time |
 |---|---|---|---|---|
@@ -35529,7 +35551,7 @@ until a voter leads and stays, as the mean, 99 in 100 and the most, 20,000 world
 | 20 | 14.09, 35, 64 | 16.98, 44, 75 | 27 % |
 | 100 | 14.09, 35, 64 | 16.54, 44, 89 | 23 % |
 
-So an election right after a removal takes 24 to 37 ms longer on average. Both tables are of a tree
+So the election after such a removal takes 24 to 37 ms longer on average. Both tables are of a tree
 that has D-212 and D-215 too
 ([51424102602](https://github.com/pchrysostomou/ananke/actions/runs/51424102602)).
 
@@ -35593,7 +35615,13 @@ s before, and 6 s are allowed
   fails the run. Under "Servers that disagree" these no longer hold: that the rule can find the leader
   of a change that leaves it out only while it leads, that "a server that is no voter of its own
   configuration never asks", and the paragraphs on #349. Both exceptions stay: a right half that needs
-  the vote of a placeholder (#220), and a voter that has no address of another one (#320).
+  the vote of a placeholder (#220), and a voter that has no address of another one (#320). One
+  sentence there says too little, and did before this change. A sitting leader without such a majority
+  can commit by what a voter acknowledged before it went down, and not only by what a quarantined
+  replica acknowledges. That can end a change, and then the servers that are up can be a majority of
+  its voters. In 60 of 2,000,000 random worlds a range went on that the rule excuses. Three of them
+  were read, and it was that each time
+  ([51453470055](https://github.com/pchrysostomou/ananke/actions/runs/51453470055)).
 - **D-187** stays. The rule no longer reads a replica's term, so there is none to end at a removal.
 
 Two sweeps that land with this decision excuse a group that stands still for #349: the ones of D-212
@@ -35638,14 +35666,23 @@ core and the variant that it is about.
   (bit 30) a learner refuses most pre-votes for a leader that is gone.
 - `who_stays_silent_outside_its_configuration`: ten states, by the timer, by the range layer's ask and
   by a leader's wish.
+- `a_removed_server_can_win_until_it_lacks_a_committed_entry_or_knows_that_it_is_out`: what the cost
+  above says of a removed server. It fails if the leader leaves the acknowledgement of such a server
+  without an answer, and if the answer hides the commit index
+  ([51458572332](https://github.com/pchrysostomou/ananke/actions/runs/51458572332)).
+- `a_late_copy_of_a_vote_request_keeps_the_name_of_a_leader_no_longer_heard`: how long a name can stay
+  (above), of a voter and of a server that may not stand. It fails if a copy that is granted leaves
+  the timer as it is
+  ([51460955150](https://github.com/pchrysostomou/ananke/actions/runs/51460955150)).
 
 **Random worlds** (`sim/left_out.rs`). A world is six real cores and no simulator: a leader of three,
 in half of the worlds one whole change of the voters, then one change that a random stop cuts short,
 then servers down and links cut at random. Then everybody that is up hears everybody. After two
 windows of check quorum the world has ten maximum timeouts, 200 ticks, to get a leader. It has to get
 one exactly where D-186's rule calls it live. Checks 1 to 4 and 13 hold, and nobody names a leader
-that it has not heard for two maximum timeouts. A seed runs a hundred worlds, at every tier. At 1,000
-seeds, where the last column counts from the end of the faults
+that it has not heard for two maximum timeouts, which is the bound where no message is doubled. A seed
+runs a hundred worlds, at every tier. At 1,000 seeds, where the last column counts from the end of the
+faults
 ([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)):
 
 | 100,000 worlds | Live without a leader | A check of Raft's fails | A left-out server led in | The slowest leader |
@@ -35661,11 +35698,22 @@ variant comes on 1.4 % of the seeds, so it is asserted from 1,000 (D-061). At 20
 variant is caught on 8. No random world reaches the state of the second question. They have no
 checkpoints, so `LeftOutForgetsItsTail` has the core test alone.
 
+The review of this change ran worlds of its own on these cores, with restarts, streamed checkpoints
+and replicas that are deleted and come back. The rule called 1,750,604 of 2,000,000 live at the end.
+Each of those had a leader, and no check of Raft's failed. The longest wait was 98 ticks
+([51453470055](https://github.com/pchrysostomou/ananke/actions/runs/51453470055)).
+
 **On whole clusters.** `left_out::unfinished` builds the dead end on every seed, on one group and on
 the node. The last configuration reaches the voter that leaves and nobody else, and then the leader is
 gone for 3 s. On each of 1,000 seeds of both the voter that leaves stood at most 191 ms after the
 crash, led first, left, and a voter led at the end. With `LeftOutNeverStands` nobody led in the 3 s,
 on every seed of both.
+
+`left_out::started_again` takes the leader out of its range, and it crashes and starts again. If it
+had applied its removal, it asks for no vote, on each of 1,000 seeds of both. If it had only committed
+it, it stands again on every seed, at most 200.2 ms after its start, and wins one term on 225 seeds of
+one group and 211 of the node
+([51458572332](https://github.com/pchrysostomou/ananke/actions/runs/51458572332)).
 
 **The checks.** `a_left_out_server_owes_an_election_until_it_knows_it_is_out` holds the timer check to
 rule 1, and `a_timer_catch_removed_by_the_loss_of_its_election_decided_before_the_flag` has two cases
@@ -35676,7 +35724,8 @@ again: 1,952 are live, for 1,856 before, and the rule and the cores agree on all
 `a_change_can_leave_every_voter_up_and_nobody_to_elect`, run the correct core and the one from before.
 
 **Each line taken out**, one at a time, beside a control that passed
-([51435638243](https://github.com/pchrysostomou/ananke/actions/runs/51435638243), at 20 seeds):
+([51435638243](https://github.com/pchrysostomou/ananke/actions/runs/51435638243), and for the last two
+rows [51458572332](https://github.com/pchrysostomou/ananke/actions/runs/51458572332), at 20 seeds):
 
 | Taken out | What fails |
 |---|---|
@@ -35691,6 +35740,8 @@ again: 1,952 are live, for 1,856 before, and the rule and the cores agree on all
 | `TimeoutNow` is for voters | `who_stays_silent_outside_its_configuration` |
 | a silent server forgets its leader | `a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears` and the worlds |
 | a re-seeded one does not | the first of these |
+| the applied index that the one-group server gives its core at the start | `a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart`, on one group |
+| the one that the node gives | the same test, on the node |
 
 In the timer check: that a crash forgets what a server knows, that the clock starts where the duty
 does, that the server's own entry is enough, and each of the three records that tell of a commit.
@@ -35740,6 +35791,12 @@ At 1,000 seeds every sweep passes, of the correct system on both servers and of 
 D-219 in the tree as well
 ([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)).
 
+The shard table has six more rows for the tests of this decision, and one for D-219. Each was weighed
+as the head of the table says, beside the reference test on two machines
+([51433787971](https://github.com/pchrysostomou/ananke/actions/runs/51433787971), and
+[51458591702](https://github.com/pchrysostomou/ananke/actions/runs/51458591702) for the row of
+`started_again`).
+
 Replay with `cargo test -p ananke-raft --test membership`,
 `cargo test -p ananke-sim --lib -- left_out a_range_is_live a_leader_its_new a_change_that_stops`, and
 `cargo test -p ananke-sim --all-features --test left_out`.
@@ -35751,7 +35808,7 @@ Replay with `cargo test -p ananke-raft --test membership`,
   reach a server whose replica is gone.
 - **A change that ends with too few voters that may vote (#369).** Then the range has no leader for
   good, although nobody is down. The cause is the quarantine and not this rule, and it was so before.
-- **No bound is proved.** The worlds measure the wait, 63 ticks at the most.
+- **No bound is proved.** The worlds measure the wait, 63 ticks at the most, and 98 in the review's.
 - **The sweeps.** None that draws moves with crashes exists yet. When one does, the majority rule
   catches `LeftOutNeverStands` there.
 - **One bit.** The set of variants is a `u32`, and after this batch one bit of it is free.
