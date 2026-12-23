@@ -852,7 +852,7 @@ pub fn alone_of(
         gaps: Vec::new(),
         settle: Duration::ZERO,
     };
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let at = sim.add_node();
     spawn_node_of(
         &sim,
@@ -923,7 +923,7 @@ fn refused_sim(
         gaps: Vec::new(),
         settle: Duration::ZERO,
     };
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let at = sim.add_node();
     let env = sim.env(at);
     let inner = env.clone();
@@ -1444,7 +1444,7 @@ pub fn run_with_of(
     snapshot_threshold: u64,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES as usize).map(|_| sim.add_node()).collect();
     let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
     let stats: Vec<Arc<Mutex<ClientStats>>> = (0..CLIENTS).map(|_| Arc::default()).collect();
@@ -1585,6 +1585,8 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
 }
 
 pub(crate) mod fixture;
+pub mod held;
+pub mod left;
 pub mod placeholder;
 
 #[cfg(test)]
