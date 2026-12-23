@@ -1,0 +1,9 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	node	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	1000	100
+1	2	N	parallel	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	node	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	1000	100
+2	2	N	parallel	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	1000	100
+3	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+3	1	N	node	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	1000	100
+3	2	N	parallel	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	1000	100
