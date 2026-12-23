@@ -2836,15 +2836,16 @@ impl<E: Environment> ServerApplier<E> {
     /// both halves, and R's leader told it of R when it took office (`took_office`).
     ///
     /// **A right half that this node has left is not made again** (SHARD.md §7, D-211). Where
-    /// nothing of the node stands in R's span the apply asks R's mark, under the same hold, which
-    /// a collection of R keeps to its end. A mark above the split's generation says that the node
+    /// neither R nor a part of it is here the apply asks R's mark, under the same hold, which a
+    /// collection of R keeps to its end. A mark above the split's generation says that the node
     /// held a later R and was told that it is out, so this is a replay on a node that lost its
     /// store. An R made here would stand at the split again, with the configuration of the split,
     /// and vote in it. The node takes the step of a replica that is no voter instead: the parent's
-    /// shrunk descriptor, and the range delete of the right span. The keys there are what the
-    /// parent's replay wrote, and no replica of the node holds them. The mark is asked last for
-    /// that reason: R can have split since, and where the node holds a range that R split into,
-    /// the rule above has left those keys alone already.
+    /// shrunk descriptor, and the range delete of the right span. The mark is asked last because
+    /// of that delete: R can have split since, and where the node holds a range that R split into,
+    /// the rule above has left its keys alone already. What goes otherwise is what a replay wrote
+    /// there: the parent's, or that of a range the parent came of, which gives the span up at a
+    /// split that its own log has yet to bring.
     ///
     /// `None` is the entry left to an install: a non-voter's removal waited for the
     /// engine while P's own live install switched P past `index`, which then carries
