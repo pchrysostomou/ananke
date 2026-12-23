@@ -152,6 +152,8 @@ impl State {
                 if received.instant() > decided),
             "a message received after the step that took it: {event:?} decided at {decided:?}"
         );
+        // PLANT: the records counted in eight bits, which overflow at the 256th.
+        let _ = self.trace.len() as u8 + 1;
         self.trace.push(TraceRecord {
             at: self.now,
             decided: decided.min(self.now),
