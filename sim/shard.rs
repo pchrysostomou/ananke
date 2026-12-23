@@ -841,7 +841,7 @@ impl Spans {
     pub fn user(&self) -> impl Iterator<Item = (u64, &Span)> {
         self.latest
             .iter()
-            .filter(|(range, _)| **range >= FIRST_RANGE)
+            .filter(|(range, _)| !RangeId(**range).is_system())
             .map(|(range, span)| (*range, span))
     }
 }

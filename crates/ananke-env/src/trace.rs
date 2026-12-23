@@ -541,10 +541,9 @@ pub enum TraceEvent {
         // PROPOSED(D-069): `key` and `effect` on `RaftApply`.
         effect: ApplyEffect,
     },
-    /// A Raft configuration entry took effect on a server (RAFT.md §1): appended
-    /// to its log, restored at a restart, or re-stated after a truncation
-    /// reverted to an earlier entry. The membership in force is the latest
-    /// configuration entry in the log, committed or not.
+    /// The membership in force on a server (RAFT.md §1). A configuration entry
+    /// was appended, a truncation reverted to an earlier configuration, or
+    /// startup or snapshot install restored the core's effective membership.
     RaftConfig {
         /// The server.
         server: u64,
@@ -552,7 +551,8 @@ pub enum TraceEvent {
         /// group and every replica event carries its id.
         // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
         range: u64,
-        /// The configuration entry's index; 0 for the initial configuration.
+        /// The latest retained configuration entry's index, the snapshot floor
+        /// when its configuration is in force, or zero for the initial configuration.
         index: u64,
         /// The voters, or the old voters while joint.
         old: Vec<u64>,
@@ -1085,10 +1085,13 @@ pub enum TraceEvent {
         range: u64,
         /// The learner.
         learner: u64,
-        /// The learner's match index when the round started.
+        /// Where the round started from: 0 for the first round, and for a later one
+        /// the match index of the answer that ended the round before it (D-196).
         from_index: u64,
-        /// The index the round ran to: the leader's last index when it started,
-        /// which the acknowledgement that ends the round covers.
+        /// The index the round ran to, which the answer that ends the round
+        /// acknowledges: for the first round, the no-op the leader appended when it
+        /// accepted the change; for a later one, the leader's last index when the
+        /// round started (D-196).
         to_index: u64,
         /// How many of the leader's ticks the round took.
         ticks: u64,
