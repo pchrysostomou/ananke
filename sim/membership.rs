@@ -30,7 +30,8 @@
 //! enum existed, so seed 7's trace is byte for byte the trace it was pinned on.
 //! [`Cluster::Node`] is SHARD.md §4's node: `ananke_shard::server::run`, **four ranges
 //! on every one of the five nodes**, each range placed as today's one group is —
-//! servers 1 to 3 its voters, servers 4 and 5 outside it with empty replicas. What
+//! servers 1 to 3 its voters, servers 4 and 5 outside it. These two hold no replica of
+//! it until its leader fills their placeholder with a snapshot (D-109). What
 //! differs between them is small and is all on the enum and the four functions below:
 //! how a server is spawned, which ranges it holds, which range a partition's leader is
 //! read of, how a request is encoded, and whether a joining server is fed by snapshot.
@@ -50,18 +51,23 @@
 //!
 //! **What this scenario keeps unreached is asserted absent, with its reason, on every
 //! seed** (CLAUDE.md): its node cluster runs at [`NODE_SNAPSHOT_THRESHOLD`], `1 << 30`,
-//! so no replica reaches the threshold, no core asks for a take, a record or a stream,
-//! and no joiner is fed one. The `snapshot` task *is* wired to
-//! `ananke_shard::server::ServerHost` (PROPOSED D-083), and the raft-arms sweep runs
-//! its node at 12 and measures the path on every seed (PROPOSED D-086); this scenario's
-//! rates and bounds were measured without it, and it keeps its own setting rather than
-//! become a different scenario unmeasured (see the constant). The half of issue #46
-//! that is *met* — a joining server fed by a snapshot in its learner phase, and the
-//! configuration key an install's repair writes — therefore stays asserted on
-//! [`Cluster::OneGroup`], unmoved and unweakened, and on the node [`Report::check`]
-//! fails any seed whose replicas reach the threshold, whose trace holds a snapshot
-//! action, or whose joiners were fed one: that is the scenario's own configuration
-//! being held to, and the day it is changed the sweep says so.
+//! so no replica reaches the threshold and no leader compacts its log. The raft-arms
+//! sweep runs its node at 12 and measures that on every seed (PROPOSED D-086); this
+//! scenario's rates and bounds were measured without it, and it keeps its own setting
+//! rather than become a different scenario unmeasured (see the constant).
+//! [`Report::check`] fails any seed on the node whose replicas reach the threshold: that
+//! is the scenario's own configuration being held to, and the day it is changed the
+//! sweep says so. A joiner is fed by a snapshot there all the same. It holds nothing of a
+//! range, so the range's leader fills its placeholder with one (D-109), and the check asks
+//! that of every joiner and every range where the grow completed. What issue #46 asks of a
+//! joiner behind a compacted prefix stays asserted on [`Cluster::OneGroup`], unmoved and
+//! unweakened.
+//!
+//! **On the node, servers 4 and 5 give their replicas up again** (D-166). A change back to
+//! {1, 2, 3} drops them, or the change that was adding them is lost with its leader. They
+//! hear no leader then, ask whether the range dropped them, and delete their replicas. So
+//! this is the sweep that asks the election timer check and the majority rule of replicas
+//! that their nodes removed ([`Report::judged`]).
 //!
 //! The checks are the sweep's (RAFT.md §2): the log invariants and rule folds,
 //! commit majority against the configuration in force, linearizability, and, on
@@ -115,8 +121,8 @@ pub const SNAPSHOT_THRESHOLD: u64 = 12;
 // PROPOSED(D-058): the membership scenario past the snapshot threshold.
 pub const SNAPSHOT_CHUNK: usize = 4096;
 /// The **node** cluster's `snapshot_threshold`, `1 << 30`: far above what a run writes,
-/// so no replica of the node cluster reaches it and no core asks for a take, a record
-/// or a stream.
+/// so no replica of the node cluster reaches it and no leader compacts its log. A take for
+/// a joiner's placeholder asks for no threshold (D-109).
 ///
 /// Until PROPOSED D-086 this was `raft::NODE_SNAPSHOT_THRESHOLD`, shared with the
 /// raft-arms sweep, and the absence it produced had a different reason: the `snapshot`
@@ -124,8 +130,8 @@ pub const SNAPSHOT_CHUNK: usize = 4096;
 /// sweep runs its node at 12 and reaches the path on every seed. This scenario keeps
 /// `1 << 30` as **its own** setting, because PROPOSED D-084's overlap, its rates and
 /// tiers and its two per-range bounds were all measured with the path unreached, and a
-/// threshold that reached it would be a different scenario — joiners fed by streams on
-/// a node — with every figure re-measured. That is the owner's to take; D-086 records
+/// threshold that reached it would be a different scenario — leaders that compact under a
+/// change — with every figure re-measured. That is the owner's to take; D-086 records
 /// it as not taken. The absence is still asserted on every seed, with this reason.
 // PROPOSED(D-086): the threshold is this scenario's own, not the raft sweep's.
 pub const NODE_SNAPSHOT_THRESHOLD: u64 = 1 << 30;
@@ -577,8 +583,8 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// One node of [`Cluster::Node`], configured as this scenario needs it: the
 /// scenario's tick, drift bound and address book over [`crate::ranges`]'s four
 /// ranges, with **each range placed as today's one group is** — servers 1 to
-/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, their replicas
-/// created empty and caught up by a leader's entries.
+/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, which hold no replica of
+/// it until its leader fills their placeholder with a snapshot (D-109).
 ///
 /// Two parameters are **not** the one-group server's, and each is an absence this
 /// scenario asserts rather than leaves to be found (CLAUDE.md):
@@ -587,7 +593,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 ///   `1 << 30`, far above what a run writes, where the one-group server's is
 ///   [`SNAPSHOT_THRESHOLD`], 12. The node's `snapshot` task is wired (PROPOSED D-083)
 ///   and the raft-arms sweep runs its node at 12 (PROPOSED D-086); a threshold of 12
-///   here would be a scenario with joiners fed by streams, whose overlap, rates and
+///   here would be a scenario with leaders that compact, whose overlap, rates and
 ///   per-range bounds nobody has measured. [`Report::check`] asserts on every seed
 ///   that no replica reached the threshold, so the day the setting is changed the
 ///   sweep says so.
@@ -618,7 +624,7 @@ pub fn node_server_config(
             .collect(),
         ranges: crate::ranges::ranges(),
         // SHARD.md §2: the bootstrap nodes are the same list on every node; a node not
-        // among them starts its replicas with an empty configuration (D-096).
+        // among them starts with no replica of the ranges (D-096, D-109).
         bootstrap: (1..=INITIAL_VOTERS).map(ServerId).collect(),
         raft: RaftConfig {
             variants: variants.into(),

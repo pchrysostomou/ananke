@@ -127,6 +127,19 @@ stay open. The parent's replay writes its old values over the right half's newer
 ones (#248, window 2). And a change of voters below the split gives the parent its
 whole old span back, so that a later snapshot of it removes the right half's keys.
 
+**2026-12-23, Stage D, a node deletes the replica of a range that dropped it (D-166,
+#312).** A node that hears no leader of a range for ten election timeouts asks the voters
+that meta names whether the range dropped it. Only the leader answers, once a round has a
+majority. It refuses a node that its configuration in force or its change in flight names,
+and a change takes back the questions that wait. A descriptor that leaves the node out is
+proof at a later generation than the replica's own, or where it is the very same one.
+Check 14 holds each answer to what the leader held, and `CollectionAnswersNamedAsker` is
+its variant. SHARD.md §10 has twenty-eight variants with it and D-211's three. A node
+traces where it holds a core to delete it and where it lets it go, and the election timer
+check exempts that hold. The timer check and the majority rule read every server of a run
+now. Both are asked of runs in which nodes delete replicas: the membership sweep on the
+node, with 8,694 removals in 1,000 seeds, and the directed runs of `sim/collection.rs`.
+
 **2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
@@ -136,11 +149,11 @@ configuration placed by range and node. The sweeps print how many ranges it
 excused at the dead end of #349. Check 8 no longer asks a node for a right half
 it removed, and asks again for one that a move put back. It asks each start as it
 stood, of every split, also of one that is traced later, and it keeps what a start
-had stated when a crash cut it. No sweep on main that asks these checks changes a
-range's voters or removes a replica yet, so there they answer as they did, and
-check 8's waits are the same. The sharded sweep will have non-voters once it draws
-moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first.
+had stated when a crash cut it. The membership sweep on the node asks the first two
+of replicas that their nodes removed (D-166). The sharded sweep changes no range's
+voters and removes no replica until it draws moves, so there they answer as they did,
+and check 8's waits are the same. Check 21 still fails a start that states a replica
+whose creation a crash cut. D-216 settles that before a sweep draws moves.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
@@ -232,11 +245,6 @@ abort the process if a spawned task panics. The child-process tests check SIGABR
 the original panic and the task identity for an initial poll, a later poll and
 a panic during cancellation. The simulator still propagates the panic to its caller.
 
-**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
-leader located through meta for a descriptor that leaves it out. Its synced delete
-survives a restart and a later refusal of the shared store. The four-node
-test then moves the range back and checks the incarnation and the data.
-
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
@@ -253,7 +261,8 @@ A four-node test loses the first change in a leader crash and completes a
 second after the heal. Returning to the former voter waits for collection.
 
 **2026-12-19, Stage D, collection checks (D-162).** Check 14 requires a
-higher-generation descriptor excluding a collected node, or the preceding
+descriptor excluding a collected node, of a higher generation or its own, and
+its leader's answer (D-166), or the preceding
 merge for a merged replica. Check 21 checks for a deleted replica returning
 after restart. Both are included in the incremental and whole-trace verdicts.
 
