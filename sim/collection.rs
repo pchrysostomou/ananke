@@ -705,35 +705,43 @@ impl Report {
     ///
     /// The first violation.
     pub fn raft_checks(&self) -> Result<(), String> {
+        self.raft_checks_before(self.records.len())
+    }
+
+    /// [`Self::raft_checks`] of the records before record `end`.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    // D-211
+    pub fn raft_checks_before(&self, end: usize) -> Result<(), String> {
         let mut checker = invariants::Checker::for_membership(
             BOOTSTRAP as usize,
             RaftConfig::default().election_ticks.0,
         );
-        checker.extend(crate::traced(&self.records));
+        checker.extend(crate::traced(&self.records[..end]));
         checker.verdict()
     }
 
-    /// The first of the asker and the third voter of before the change to lead the range while
-    /// they were alone ([`Mark::Cut`]), and its term. X's leader and node 4 are on the other
-    /// side.
+    /// The first of `servers` to lead the range between the marks [`Mark::Cut`] and
+    /// [`Mark::Healed`], by its record.
     // D-211
     #[must_use]
-    pub fn led_alone(&self) -> Option<(u64, u64)> {
-        let until = self.marks.get(&Mark::Healed).copied();
-        let apart = self.at(Mark::Cut)..until.unwrap_or(self.records.len());
-        self.records[apart]
-            .iter()
-            .find_map(|record| match record.event {
-                TraceEvent::RaftLeader {
-                    server,
-                    range,
-                    term,
-                    ..
-                } if range == self.range && ![self.leader, JOINER].contains(&server) => {
-                    Some((server, term))
-                }
-                _ => None,
-            })
+    pub fn led_apart(&self, servers: impl Fn(u64) -> bool) -> Option<usize> {
+        let healed = self.marks.get(&Mark::Healed).copied();
+        let mut apart = self.at(Mark::Cut)..healed.unwrap_or(self.records.len());
+        apart.find(|&at| {
+            matches!(self.records[at].event, TraceEvent::RaftLeader { server, range, .. }
+                if range == self.range && servers(server))
+        })
+    }
+
+    /// The first of the asker and the third voter of before the change to lead the range while
+    /// they were alone, by its record. X's leader and node 4 are on the other side.
+    // D-211
+    #[must_use]
+    pub fn led_alone(&self) -> Option<usize> {
+        self.led_apart(|server| ![self.leader, JOINER].contains(&server))
     }
 
     /// Check 14's verdict on what leaders answered and on what a collection rests on.

@@ -1200,9 +1200,22 @@ fn from_before(report: &Report, cause: &str, made: u64, left: u64) -> String {
 fn nobody_led_alone(report: &Report) -> Result<(), String> {
     match report.led_alone() {
         None => Ok(()),
-        Some((server, term)) => Err(format!(
-            "node {server} leads range {} in term {term} with the voters of before the change",
-            report.range
+        Some(led) => Err(format!(
+            "with the voters of before the change: {:?}",
+            report.records[led].event
+        )),
+    }
+}
+
+/// The leader that record `led` names lacks a committed entry as it takes office. The checks are
+/// asked at that record, since they go on to find the same loss in other words, and give those
+/// first: two sides that compacted at one index, say, differ in its term.
+fn leads_without_a_committed_entry(report: &Report, led: usize) -> Result<(), String> {
+    match report.raft_checks_before(led + 1) {
+        Err(why) if why.starts_with("leader completeness:") => Ok(()),
+        other => Err(format!(
+            "at {:?} Raft's checks say {other:?}",
+            report.records[led].event
         )),
     }
 }
@@ -1290,12 +1303,9 @@ fn a_node_that_asks_no_mark_revives_the_voters_of_before_its_removal() {
             shape,
             RangeVariant::ReturnsBelowRemoval,
             |report| from_before(report, "snapshot", 1, 2),
-            |report| match (report.led_alone(), report.raft_checks()) {
-                (None, Ok(())) => Ok(false),
-                (Some(_), Err(why)) if why.starts_with("leader completeness:") => Ok(true),
-                (led, checks) => Err(format!(
-                    "{led:?} led alone, and Raft's checks say {checks:?}"
-                )),
+            |report| match report.led_alone() {
+                None => report.raft_checks().map(|()| false),
+                Some(led) => leads_without_a_committed_entry(report, led).map(|()| true),
             },
         );
         let lost = led.iter().filter(|led| **led).count();
@@ -1511,17 +1521,8 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
             )
         },
         |report| {
-            let alone = &report.records[report.at(Mark::Cut)..];
-            let led = alone.iter().any(|record| {
-                matches!(record.event, TraceEvent::RaftLeader { server: JOINER, range, .. }
-                    if range == report.range)
-            });
-            match report.raft_checks() {
-                Err(why) if led && why.starts_with("leader completeness:") => Ok(()),
-                other => Err(format!(
-                    "node 4 led: {led}, and Raft's checks say {other:?}"
-                )),
-            }
+            let led = report.led_apart(|server| server == JOINER);
+            leads_without_a_committed_entry(report, led.ok_or("node 4 never led")?)
         },
     );
 }
