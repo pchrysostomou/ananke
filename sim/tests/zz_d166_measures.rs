@@ -65,6 +65,9 @@ fn measure(records: &[TraceRecord]) -> Measured {
             TraceEvent::RaftCommit { server, range, index, .. } => {
                 let Some(of) = plain.get(range) else { continue };
                 let last = committed.entry(*range).or_insert((0, Vec::new()));
+                if *index <= last.0 {
+                    continue;
+                }
                 let fresh: Vec<(u64, Vec<u64>)> = of
                     .range(last.0 + 1..=*index)
                     .map(|(index, voters)| (*index, voters.clone()))
