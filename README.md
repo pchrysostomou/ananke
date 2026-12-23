@@ -5,7 +5,7 @@
 **A distributed database in Rust, built so that every failure it can have is reproducible.**
 
 [![CI](https://github.com/pchrysostomou/ananke/actions/workflows/ci.yml/badge.svg)](https://github.com/pchrysostomou/ananke/actions/workflows/ci.yml)
-[![Nightly: 10 000 seeds](https://github.com/pchrysostomou/ananke/actions/workflows/nightly.yml/badge.svg?event=schedule)](https://github.com/pchrysostomou/ananke/actions/workflows/nightly.yml)
+[![Nightly: 10 000 seeds](https://github.com/pchrysostomou/ananke/actions/workflows/nightly.yml/badge.svg)](https://github.com/pchrysostomou/ananke/actions/workflows/nightly.yml)
 [![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg)](rust-toolchain.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
@@ -340,20 +340,16 @@ The full accounts, with seeds, traces and commits, are in the devlogs and in
 git clone https://github.com/pchrysostomou/ananke && cd ananke
 rustup toolchain install     # the toolchain pinned in rust-toolchain.toml
 
-scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds, in the sweep profile, D-205)
-scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in the sweep profile (D-197), catch rates printed
+scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds)
+scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in release, catch rates printed
 ```
 
 CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
-local command. The premerge's 1 000 seeds run on GitHub too, in the nightly workflow's own
-jobs (D-156's matrix): dispatched with `tier=premerge`, or with `tier=both`, the premerge and
-then, if it passed, the 10 000 seeds on the same build, which a pull request's head gets before
-its merge (D-154). `scripts/premerge.sh` is that tier as one local command. Any tier can be run
-by hand:
+local command. Any tier can be run by hand:
 
 ```sh
-ANANKE_SEEDS=500 cargo test --profile sweep -p ananke-sim --test engine
-ANANKE_SEEDS=1000 cargo test --profile sweep -p ananke-sim --all-features --test shard -- --nocapture
+ANANKE_SEEDS=500 cargo test --release -p ananke-sim --test engine
+ANANKE_SEEDS=1000 cargo test --release -p ananke-sim --all-features --test shard -- --nocapture
 ```
 
 The main sweeps write each failing seed's trace to `sim/out/<scenario>-<seed>.jsonl`
@@ -367,13 +363,9 @@ ananke_sim::write_trace("raft-5909", &report.jsonl()); // sim/out/raft-5909.json
 report.check().unwrap();
 ```
 
-The sweeps of every tier build in the `sweep` profile, release with overflow checks and debug
-assertions on (D-197, D-205). A seed that fails on one of those may pass under `--release`, so
-replay it under `sweep`:
-
 ```sh
-cargo test --profile sweep -p ananke-sim --all-features --test shard seeds_3870   # a pinned seed's tests
-npx moirae replay sim/out/raft-42.jsonl                                           # open a trace in the studio
+cargo test --release -p ananke-sim --all-features --test shard seeds_3870   # a pinned seed's tests
+npx moirae replay sim/out/raft-42.jsonl                                     # open a trace in the studio
 ```
 
 The three-process echo cluster on real sockets, one process per node:
@@ -401,7 +393,7 @@ sim/                 scenarios, sweeps, the linearizability checker, trace folds
   tests/             the tiered sweeps, variant pairs and pinned seeds
 docs/                SPEC, RAFT, SHARD, DECISIONS, the devlogs
 scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table and its check
-.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds, or the premerge's 1 000, in 16 simulation groups plus the workspace)
+.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds in 16 simulation groups plus the workspace)
 ```
 
 ---
