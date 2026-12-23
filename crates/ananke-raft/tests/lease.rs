@@ -965,7 +965,8 @@ fn random_schedule(
                         _ => {}
                     }
                 }
-                let ticks = 1 + dice.below(if dice.one_in(2) { 4 } else { 25 });
+                let most = if dice.one_in(2) { 4 } else { 25 };
+                let ticks = 1 + dice.below(most);
                 group.pass_at_random(&together, &alone, ticks, &mut dice);
                 format!("{ticks} ticks, {together:?} together and {alone:?} alone")
             }
