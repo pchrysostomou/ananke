@@ -117,6 +117,11 @@ pub enum Message {
         /// a response frame is the length it always was.
         // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
         refused: bool,
+        /// Whether the answerer runs on a store rebuilt after its own was lost (RAFT.md
+        /// §3), or on none yet: a server that may have voted and does not know it. Every
+        /// answer of a quarantined server carries it, a success too. It rides in the byte
+        /// of `success`.
+        lost: bool,
     },
     /// The leader asks the receiver to start an election at once, without a
     /// pre-vote (thesis §3.10, leadership transfer).
@@ -485,9 +490,10 @@ impl Frame {
                 local,
                 incarnation,
                 refused,
+                lost,
                 ..
             } => {
-                out.put_u8(answer_byte(*success, *refused));
+                out.put_u8(answer_byte(*success, *refused, *lost));
                 out.put_u64_le(*prev_index);
                 out.put_u64_le(*match_index);
                 out.put_u64_le(*hint);
@@ -626,7 +632,7 @@ impl Frame {
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
-                let (success, refused) = answer_of(bytes.get_u8())?;
+                let (success, refused, lost) = answer_of(bytes.get_u8())?;
                 let prev_index = u64_field(&mut bytes)?;
                 let match_index = u64_field(&mut bytes)?;
                 let hint = u64_field(&mut bytes)?;
@@ -643,6 +649,7 @@ impl Frame {
                     local,
                     incarnation,
                     refused,
+                    lost,
                 }
             }
             8 => {
@@ -711,19 +718,20 @@ fn int(v: u64) -> Json {
 /// (D-056, D-072), so a frame that grew by one byte would move schedules on seeds
 /// that have nothing to do with this rule.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_byte(success: bool, refused: bool) -> u8 {
-    u8::from(success) | (u8::from(refused) << 1)
+fn answer_byte(success: bool, refused: bool, lost: bool) -> u8 {
+    u8::from(success) | (u8::from(refused) << 1) | (u8::from(lost) << 2)
 }
 
 /// The inverse of [`answer_byte`]. A byte claiming both success and the refused mark
 /// is malformed: a refused server holds nothing of the log, so nothing ever fits in
 /// it, and a frame saying otherwise is not one this codec produced.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_of(byte: u8) -> io::Result<(bool, bool)> {
-    match byte {
-        0 => Ok((false, false)),
-        1 => Ok((true, false)),
-        2 => Ok((false, true)),
+fn answer_of(byte: u8) -> io::Result<(bool, bool, bool)> {
+    let lost = byte & 4 != 0;
+    match byte & !4 {
+        0 => Ok((false, false, lost)),
+        1 => Ok((true, false, lost)),
+        2 => Ok((false, true, lost)),
         _ => Err(bad("frame malformed")),
     }
 }
@@ -792,6 +800,7 @@ pub fn studio(payload: &[u8]) -> Json {
             hint,
             incarnation,
             refused,
+            lost,
             ..
         } => {
             fields.push(("success", Json::Bool(*success)));
@@ -804,6 +813,9 @@ pub fn studio(payload: &[u8]) -> Json {
             // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
             if *refused {
                 fields.push(("refused", Json::Bool(true)));
+            }
+            if *lost {
+                fields.push(("lost", Json::Bool(true)));
             }
         }
         Message::InstallSnapshot {
@@ -908,6 +920,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: false,
+                lost: false,
             },
             // The refused server's rejection, the answer D-049's rule is about: the
             // same shape with the mark set, so the round trip covers both values of
@@ -923,6 +936,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: true,
+                lost: true,
             },
             Message::InstallSnapshot {
                 term: 3,

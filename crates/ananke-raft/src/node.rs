@@ -2366,6 +2366,7 @@ async fn reseed<E: Environment>(
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    lost: true,
                 };
                 send_message(env, sock, addrs, id, from, message, 0).await;
             }

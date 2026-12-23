@@ -748,6 +748,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                lost: false,
             },
         },
     );
@@ -828,6 +829,7 @@ fn a_replayed_success_response_does_not_move_match_index_back() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                lost: false,
             },
         },
     );
@@ -885,6 +887,7 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
                     local: 0,
                     incarnation: 7,
                     refused: false,
+                    lost: true,
                 },
             },
         );
@@ -1256,6 +1259,7 @@ fn leader_beside_a_follower_answering_as(
                             local: 0,
                             incarnation,
                             refused,
+                            lost: true,
                         },
                         now,
                     },
@@ -1698,6 +1702,7 @@ fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) 
                 local: 0,
                 incarnation,
                 refused: false,
+                lost: echo == 0,
             },
         },
     )
@@ -1725,6 +1730,7 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
                 local: 0,
                 incarnation: 0,
                 refused: true,
+                lost: true,
             },
         },
     )
@@ -2086,6 +2092,7 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    lost: echo == 0,
                 },
             },
         );
@@ -2269,4 +2276,142 @@ fn the_variant_keeps_the_read_it_can_never_confirm() {
     }
     assert!(cluster.dropped.is_empty(), "and never dropped");
     assert!(cluster.reads.is_empty(), "and never served");
+}
+
+// Issue 348 on the cores, with the prototype of the rule.
+
+/// `id` loses its store and is back at once, empty and quarantined.
+fn lose(cluster: &mut Cluster, id: ServerId, config: &RaftConfig) {
+    let membership = cluster.cores[&id].membership().clone();
+    cluster.cores.insert(
+        id,
+        Raft::restore_compacted(
+            id,
+            membership,
+            config.clone(),
+            id.0 * 7919 + 1,
+            0,
+            None,
+            0,
+            0,
+            None,
+            Vec::new(),
+            true,
+        ),
+    );
+    cluster.persisted.insert(id, (0, None, Vec::new()));
+    cluster.inbox.retain(|(from, to, _)| *from != id && *to != id);
+}
+
+/// Delivers what is in flight until nothing is, the answers of `lost` stamped as those of a
+/// rebuilt store are.
+fn settle_stamped(cluster: &mut Cluster, lost: ServerId) {
+    for _ in 0..50 {
+        if cluster.inbox.is_empty() {
+            return;
+        }
+        for (from, to, mut message) in std::mem::take(&mut cluster.inbox) {
+            if let (true, Message::AppendEntriesResponse { incarnation, .. }) =
+                (from == lost, &mut message)
+            {
+                *incarnation = 7;
+            }
+            cluster.deliver(from, to, message);
+        }
+    }
+    panic!("the messages never settle");
+}
+
+/// The issue's schedule: server 3 elects server 2, commits with it, loses its store and is
+/// fed by server 1, which nobody told. Server 1 must not commit through it.
+#[test]
+fn r348_the_old_leader_does_not_commit_through_the_voter_that_elected_the_next() {
+    let members = vec![s(1), s(2), s(3)];
+    let config = config(Variant::Correct);
+    let mut cluster = Cluster::new(&members, &config, &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    assert_eq!(cluster.commit(s(1)), 1);
+    cluster.isolate(s(1), &members);
+    cluster.propose(s(1), "one");
+    cluster.inbox.clear();
+    cluster.tick(s(3), 10);
+    cluster.inbox.clear();
+    for _ in 0..40 {
+        if cluster.role(s(2)) == Role::Leader {
+            break;
+        }
+        cluster.tick(s(2), 1);
+        cluster.settle();
+    }
+    assert_eq!(cluster.role(s(2)), Role::Leader);
+    assert_eq!(cluster.commit(s(2)), 2, "server 2 commits its own entry 2");
+    assert_eq!(cluster.role(s(1)), Role::Leader, "nobody told server 1");
+
+    lose(&mut cluster, s(3), &config);
+    cluster.heal();
+    cluster.isolate(s(2), &members);
+    cluster.tick(s(1), 2);
+    settle_stamped(&mut cluster, s(3));
+    println!("server 3 holds {:?}", terms_of(&cluster.log(s(3))));
+    assert!(cluster.log(s(3)).len() >= 2, "server 1 fed server 3");
+    assert_eq!(cluster.role(s(1)), Role::Leader);
+    assert_eq!(cluster.commit(s(1)), 1, "and committed nothing through it");
+}
+
+/// With the third server there, one more entry is all the re-seeded one waits for: after it
+/// the leader commits and stays in office with the re-seeded server alone.
+#[test]
+fn r348_a_reseeded_follower_counts_once_the_other_holds_an_entry_appended_since() {
+    let members = vec![s(1), s(2), s(3)];
+    let config = config(Variant::Correct);
+    let mut cluster = Cluster::new(&members, &config, &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    lose(&mut cluster, s(3), &config);
+    cluster.tick(s(1), 2);
+    settle_stamped(&mut cluster, s(3));
+    assert_eq!(cluster.commit(s(1)), 2, "the no-op of the sight, on servers 1 and 2");
+    assert_eq!(cluster.log(s(3)).len(), 2);
+    cluster.down.push(s(2));
+    cluster.propose(s(1), "x");
+    settle_stamped(&mut cluster, s(3));
+    assert_eq!(cluster.commit(s(1)), 3, "servers 1 and 3 commit");
+    for _ in 0..60 {
+        cluster.tick(s(1), 1);
+        settle_stamped(&mut cluster, s(3));
+    }
+    assert_eq!(cluster.role(s(1)), Role::Leader, "check quorum counts it too");
+}
+
+/// With the third server away since before the loss, the leader commits nothing and steps
+/// down, and the group goes on when that server is back.
+#[test]
+fn r348_beside_a_reseeded_follower_alone_the_leader_waits_for_the_other() {
+    let members = vec![s(1), s(2), s(3)];
+    let config = config(Variant::Correct);
+    let mut cluster = Cluster::new(&members, &config, &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    cluster.down.push(s(2));
+    cluster.propose(s(1), "x");
+    cluster.settle();
+    assert_eq!(cluster.commit(s(1)), 2);
+    lose(&mut cluster, s(3), &config);
+    cluster.propose(s(1), "y");
+    settle_stamped(&mut cluster, s(3));
+    for _ in 0..20 {
+        cluster.tick(s(1), 1);
+        settle_stamped(&mut cluster, s(3));
+    }
+    assert_eq!(cluster.commit(s(1)), 2);
+    assert_ne!(cluster.role(s(1)), Role::Leader);
+    cluster.heal();
+    for _ in 0..100 {
+        cluster.tick(s(1), 1);
+        cluster.tick(s(2), 1);
+        settle_stamped(&mut cluster, s(3));
+    }
+    assert_eq!(cluster.role(s(1)), Role::Leader, "it holds the longest log");
+    assert_eq!(cluster.commit(s(1)), cluster.log(s(1)).last().unwrap().index);
 }
