@@ -31261,9 +31261,7 @@ recomputes the footer (AGENTS.md §6.4).
    workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
    and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
    itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
-   the only seed settings the code reads at run time. A few tests read another `ANANKE_*`
-   variable, which each sets for its own child process alone, such as
-   `ANANKE_TEST_WORKER_REPLAY` (`sim/tests/support/worker_counts.rs:4`).
+   the only variables the code reads at run time.
 4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
    own to a file and to the log, waits for both copies, and then writes the exit status. It
    uploads them as `streams-premerge-<shard>`, as the board agreed for the proof (#266,
@@ -31279,8 +31277,8 @@ recomputes the footer (AGENTS.md §6.4).
    `PREMERGE_ENV_RECORD` is set, into the file it names: the step names `env.txt`, and the
    local run its own record's file (the proof, step 2). That name is outside the three
    families below, so it never records itself. The script considers every exported
-   `RUST*`, `CARGO*` and `ANANKE*` variable that bash lists, in name order, and writes a
-   value only if this fixed vocabulary allows it, which it checks before anything is written:
+   `RUST*`, `CARGO*` and `ANANKE*` variable, in name order, and writes a value only if this
+   fixed vocabulary allows it, which it checks before anything is written:
    - `RUSTFLAGS`: `-D warnings`, exactly;
    - `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS`, `ANANKE_DEEP_SEEDS`, `CARGO_BUILD_JOBS`,
      `RUST_TEST_THREADS` and `RUST_MIN_STACK`: digits only, 1 to 9 of them;
@@ -31330,10 +31328,9 @@ recomputes the footer (AGENTS.md §6.4).
    settings.
 6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
    gets 210, with the premerge step capped at 60, so the nightly half never has less time
-   than a night. Both were estimates. The proof's two runs bear out the 60: their longest
-   premerge steps took 431 s and 447 s. The 210 waits for the first `both` run. The proof's
-   report gives each job's premerge-step time and its headroom under the 60, and if a cap
-   proves too tight, a later commit changes it on that evidence.
+   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
+   proof's report gives each job's premerge-step time and its headroom under the 60, and if
+   the cap proves too tight, a later commit changes it on that evidence.
 7. **No concurrency group,** as before. A `both` run on a pull request's head and the
    scheduled night on main neither cancel nor wait for each other. They share the account's
    runners.
@@ -31405,8 +31402,7 @@ README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name t
   premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
 - **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
   on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
-  `ln` and `exp` (`sim/raft.rs:1591-1595` at `8247c17`), goes through the platform's maths
-  library.
+  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
 - **Concurrency.** A job runs fewer tests in one process at a time than the script does.
 
 ### Not chosen
@@ -31510,13 +31506,12 @@ the board, #266, 7891069193).
    panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
    prints once, at its first panic, so that its count follows how a binary's panicking
    tests fall into processes, one per binary locally and one per binary and job on GitHub;
-   the thread id in a panic's first line, which Rust prints since 1.91 and which differs on
+   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
    every run and between platforms, so that both sides rewrite `(<id>)` in
    `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
    lines; and colour codes. Where another thread's line lands between libtest's test name and
-   its verdict, or right behind the verdict, the comparison takes the two apart and says so. A
-   log with both streams in one file does not serve, since a line of one stream can split a
-   line of the other (7602557581).
+   its verdict, the comparison joins the two and says so. A log with both streams in one file
+   does not serve, since a line of one stream can split a line of the other (7602557581).
 4. **The verdict:** equal, or every difference explained as the platform's. That is the
    only explanation a difference may have, and a run on Linux settles it: the PR does not
    merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
@@ -31540,26 +31535,6 @@ the board, #266, 7891069193).
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
 
-### The proof's result
-
-**Equal, 2026-12-23.** The proof's head is `6c06b0b`, tree `b31d3ff`. This PR's own commits
-after it change this entry and comments in two scripts, and nothing that runs.
-
-- **GitHub against GitHub.** Run A
-  ([51283107065](https://github.com/pchrysostomou/ananke/actions/runs/51283107065)) and run B
-  ([51283123646](https://github.com/pchrysostomou/ananke/actions/runs/51283123646)) are
-  green, 17 of 17 jobs each, and equal.
-- **GitHub against the laptop.** The local run exited 0 after 1 928 s. It equals run A, and
-  run B too.
-- **What was compared.** Each side has 942 cases in 34 binaries, all `ok`, and 459 printed
-  lines. Both sides built the `release` profile. Their environments differ in
-  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` alone, the two that step 3 allows.
-- **Time.** The two runs took 455 s and 468 s from the first job's start to the last one's
-  end. The longest premerge step took 447 s of its 3 600.
-- No difference was left to explain, so no run on Linux was needed.
-
-The report is on #339, with the comparison's script and its sha256.
-
 ### Checked
 
 - The workflow parses as YAML. Each expression that reads the tier gives the nightly's
@@ -31568,9 +31543,8 @@ The report is on #339, with the comparison's script and its sha256.
   (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
   run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
   `gh run list` shows main's scheduled and dispatched runs titled today, and
-  `tier=<tier> on <ref>` for a dispatch. GitHub's own reading of them came with the proof's
-  two dispatches of `tier=premerge`: the titles, the 17 jobs, their names and the steps they
-  skipped are the ones read here. No `both` run has been made yet.
+  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
+  dispatch is GitHub's own validation of its expressions.
 - The premerge step's shell ran as GitHub runs a step (`bash -e`), taken from the workflow
   by Ruby's YAML parser, under `env -i` with the workflow's and the step's environment and
   `Swatinem/rust-cache@v2`'s `CARGO_INCREMENTAL=0`. It ran in a git checkout whose
@@ -31649,11 +31623,8 @@ The report is on #339, with the comparison's script and its sha256.
   returned 101.
 - `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
   once each.
-- The comparison has a self-test of 152 cases on this layout, and all pass. Most cases are
-  two sides that are equal or that differ in one thing, and the report each expects. With
-  106 defects planted one at a time, 92 in the comparison, 11 in the recorder and 3 in the
-  self-test's own files, each makes at least one case fail. The checks below are among the
-  cases.
+- The comparison's checks below were made with its version for the record's earlier
+  layout, at the end of `settings.txt`. None of them has been made on this layout yet.
 - The comparison, given two sides cut from one log of the script on main `b65e193`, reports
   them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
   changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
@@ -31668,7 +31639,7 @@ The report is on #339, with the comparison's script and its sha256.
   one job's. Under `--two-tier`, that value in one job of run B is one difference, run B's
   own; under `--two-local`, that value in run B's record fails the same way. The value
   appears nowhere in the output, the listings of raw lines included, and a stream's line
-  that gives such a value is hidden whole.
+  that gives such a value is printed cut short after the name.
 - The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
   GitHub runs, reports them equal, and equal again with every panic's thread id changed in
   one. It reports them different with one D-049 figure 0.8 in one run and
@@ -31886,32 +31857,6 @@ checked-operation counts, and time the checker on the heaviest history scenario.
 The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
 §4 and the module documentation accordingly.
 
-**Built and checked, 2026-12-23.** `check` is one call of `check_with`, which is given
-the search, so a test can hand it a bad order.
-
-- *Same answers.* The new checker was compared with the old one on every history of
-  2,400 seeds in 20 scenarios (1,148,560 operations, 256 histories with a violation)
-  and on 600,000 small random histories. Each time both gave the same verdict, the same
-  violation and the same value changes. No search of the sweeps ran out of its budget.
-- *Time.* Eight histories of 754 to 1,826 operations were timed, among them the two that
-  once ran out of the budget (Raft seeds 3085 and 4065). In three rounds the checker took
-  96 to 100 % of the time it took before. The witness check itself is 1 to 2 % of a call.
-- *Plants.* 29 plants were tried one at a time in the search, in the witness check and in
-  `check`, each a single defect but for one pair; 27 fail a test of `sim/lin.rs`
-  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)). Six of
-  the 27 passed at first, and
-  `a_witness_is_held_to_every_returned_operations_interval` and
-  `a_pending_write_takes_effect_no_earlier_than_its_invocation` were added for them. The
-  other two rewrite `check` itself: one skips the witness check, one returns its panic as
-  a violation. No test can fail for those, since the search returns no bad order. Whoever
-  reviews a change to `check` has to look for them.
-- *Under the sweeps.* Four of the search's defects ran in four sweeps each, among them
-  #87's. With the witness check every one of the 16 runs fails, and the panic names the
-  key and the operation. With the old checker eleven of the 16 pass: a dropped operation
-  and #87's mask go unseen everywhere, and with the real-time rule gone the lease sweep
-  counts seven stale reads where there are three, because searches that ran out of
-  budget count as stale reads there (#92).
-
 ---
 
 ## Source references for D-065, D-066, D-067 and D-132 (#94)
@@ -31920,27 +31865,331 @@ The line numbers in these entries refer to earlier versions of `RAFT.md`.
 D-065's two references to line 249 describe [leader compaction](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L339).
 In D-066, lines 225–247 describe the [staged install adopted at restart](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L313),
 and lines 225–233 specify [the receiver's repair](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L299).
-D-066 also names rows of the variant table: line 753 is [`RefusalNotDurable`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1031),
-lines 754–755 are [`RefusedCountsForQuorum` and `RefusedNeverCounts`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1032-L1033),
-and line 750 is [`AdoptionAsBuilt`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1028).
 D-067's reference to line 229 describes [the repair setting or tombstoning the quarantine flag](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L295).
 D-132's reference to lines 222–224 describes [answering installed without switching](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L288-L290).
 
 ---
 
-## D-207 — A pull request carries no `agent:` label, and build output goes once nothing builds there (the owner's words of 2026-12-23)
+## D-174 — The election timer check asks only a replica that may campaign under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
 
-**The owner, in chat on 2026-12-23,** on pull requests, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638): "episis apo edw kai pleon thelw na tous pis otan anigi pull request na min grafi agent: ..." That is: from now on, tell them not to write `agent:` when they open a pull request.
+SHARD.md §8 has the timer check skip, per range and server, a replica "that is not a
+voter of its configuration in force (D-033)", a placeholder, and a replica after its
+`RangeRemoved`. Only the placeholder's skip was written (D-109). A core that is no voter
+of its own configuration starts its timer again where a voter would campaign (D-033), so
+a learner or a former voter that hears no leader for longer than the bound would fail a
+correct run. And a term traced after a replica's removal started its clock again, with no
+replica there to campaign.
 
-And on the laptop, [relayed there too](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987608043), the end of a longer message: "… enoite pos thelw na mou apeleutherosi gb apo ton ssd mou auto ine ena allo megalo thema pou prp na vroume lisi". That is: of course I want it to free GB on my SSD; that is another big issue we have to find a solution to.
+**No run on main reaches either case yet.** The raft, ranges, node and sharded sweeps ask
+this check, and none of them changes a range's voters. The membership scenario and the
+directed move tests change them, and do not ask it. Nothing on main traces a
+`RangeRemoved`. The sharded sweep will reach the first case when it draws moves, and the
+second when a node also removes the replica a move took off it (#312).
 
-**What follows.**
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
 
-1. A new pull request gets no `agent:` label. Its body still says who wrote it, on its signed first line. Issues keep theirs, which mark a claim (AGENTS.md §4). Older pull requests keep the labels they have.
-2. Claude deletes the `target/` of every worktree whose pull request is merged or whose work has stopped, Astra's included. It checks first that cargo made the folder and that nothing runs from it. This is the one exception to AGENTS.md §5's rule that an agent removes nothing in the other's worktrees. Several of those worktrees hold uncommitted work, so nothing else in them is touched.
+### The rule
 
-On 2026-12-23 this took 101 folders, 71 of them Astra's, and the disk's free space went from 120 to 233 GiB.
+1. A replica owes an election while its own latest `RaftConfig` has it as a voter, on
+   either side while that is joint. The record's `joint` says whether it is, and not a
+   second set that is not empty: a one-group server's install repeats its one set there.
+2. A replica that becomes a voter again is measured from that record. A configuration
+   that leaves it a voter moves no deadline.
+3. Until a replica states a configuration, the voters its `RangeCreated` names decide. An
+   install states one right after its creation (#326). A split's right half states none
+   before its first change or its node's next start, so until then its creation is the
+   only record there is.
+4. A `RangeRemoved` ends the replica's timer. No term, configuration or restart starts it
+   again, until the node traces a `RangeCreated` of the range or a `RangesRestated` that
+   names it. A crash can fall after an install's durable switch and before the
+   `RangeCreated` that follows it. The next start then states the replica, and no record
+   of its creation is in the trace.
+5. `timer_removal` explains a gap that reading by decision time takes away (D-047). It
+   now takes the records above for records of the replica's status.
+6. `Report::timer_skips` names the replicas the check passed over as non-voters and as
+   removed. The sharded sweep prints how many, and on how many seeds, beside D-134's
+   released holds. The node sweep prints them in its coverage. Neither count is asserted,
+   since how often a correct system does something is no property of it.
+
+### Why
+
+- **It is the core's own rule.** The replica's timer reads the configuration in force on
+  that replica, from its append on. A truncation that takes a configuration entry back
+  states the one it falls back to, so a voter restored that way owes an election again.
+- **A new voter gets a whole bound.** Its timer ran while it was no voter, so it can fire
+  at once. But it may also have just started again, and the bound has to hold for both.
+- **The counts are there for the day moves are drawn.** A skip is silent. If the sweep
+  then prints none, or prints most of its replicas, something is wrong with this check.
+
+### Not chosen
+
+- **The voters of the range's descriptor.** It changes where `C_new` applies, so through
+  the joint phase it leaves out every new voter, and it says nothing of a server whose own
+  log is behind.
+- **Ending a removal at a `RangeCreated` alone.** A replica whose creation a crash cut
+  would then never be asked again in that run.
+- **Asking the check of non-voters under a longer bound.** They never campaign, whatever
+  the bound.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. Each was run with the old behaviour planted back, or with a
+part of the new one taken out, and failed:
+
+- `only_a_voter_in_either_half_of_its_configuration_owes_an_election`. With the non-voter's
+  skip taken out, as main was, it fails at "a non-voter": server 1 is asked for an election
+  of range 2 since 0 ms. With the new side of a joint configuration not read, it fails at "a
+  voter on the new side", where the gap since 700 ms is missing. With the old clock kept
+  when the replica becomes a voter again, it fails at the same step, with a gap since 0 ms.
+  With the voters that a creation names not read, it fails at "a learner, then a voter",
+  with a gap since 0 ms for one since 700 ms.
+- `a_retired_replica_has_no_timer_until_a_new_replica_is_created`. With a removed replica
+  asked, as main was, it fails at "removed", with a gap since 150 ms. With a
+  `RangesRestated` that ends no removal, it fails at "its creation cut by a crash, and named
+  by the start after it", where the gap since 800 ms is missing.
+- `a_timer_catch_removed_by_the_loss_of_its_election_decided_before_the_flag`. With no
+  `RaftConfig` read by `timer_removal`, it fails at "a configuration without it". With no
+  creation or removal read, it fails at "its removal". With no `RangesRestated` read, it
+  fails at its last case. Each time the answer is "no record of its status is placed
+  differently against that record".
+- `the_timer_checks_skips_are_counted_by_replica`. With the skip taken out it counts no
+  non-voter, for one. With every non-voter counted, whatever else excuses it, it counts
+  three.
+
+Replay them with `cargo test -p ananke-sim --lib -- only_a_voter_in_either_half
+a_retired_replica_has_no_timer a_timer_catch_removed_by the_timer_checks_skips`.
+
+No verdict on main can change. Where no record says a replica may not campaign, both new
+sets stay empty and the replay is the old one step for step. At twenty seeds the correct
+raft, node and sharded sweeps passed, and the last two printed no skip of either kind:
+
+```text
+node:  timer_skipped_non_voters: 0, timer_skipped_removed: 0
+shard: the timer check, asked on 10 uniform seeds, skipped 0 replicas as non-voters of
+       their own configuration in force, on 0 seeds, and 0 as removed, on 0 seeds (D-174)
+```
+
+Replay the last with `ANANKE_SEEDS=20 cargo test -p ananke-sim --test shard -- --exact
+every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the raft sweep,
+which pins a gap this check finds, passes unchanged.
 
 ---
 
-_Next entry: D-208. Add one before implementing anything not covered above._
+## D-186 — The majority rule asks what an election asks: each server is read under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
+
+SHARD.md §8 asks the checks about time only of a range "whose replicas that are neither
+refused nor quarantined form a majority at the end of the run".
+`Report::ranges_with_a_majority_up` counted every refused or quarantined server of the
+range, and compared the count with half of three. That is right while a range keeps its
+three servers. After a move, a server the range has left still counted. Its refusal and
+one voter's together excused a range that had two of its three voters up, and the checks
+passed because nobody asked them.
+
+**No run on main reaches this yet.** The raft, ranges, node and sharded sweeps ask this
+rule, and every range of theirs has the voters 1, 2 and 3 from its creation to the end of
+the run. The sharded sweep will reach it when it draws moves.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. **The record read is `RaftConfig`,** the latest one each server traced of its own
+   replica. A server traces it when it appends a configuration entry, when a truncation
+   takes one back, at a start and at an install. A split's right half traces none until
+   its first change or its node's next start, so there the voters its `RangeCreated`
+   names stand in. A server that has stated neither is read under the range's latest
+   descriptor.
+2. **A server is able** unless it is refused, quarantined, removed (D-187), or a voter that
+   holds nothing of the range on a re-seeded engine (D-113). A voter that holds nothing
+   yet on any other engine counts as able, as before: the split's apply or an install will
+   make its replica there.
+3. **A range is live** where some able server has, on each side of its own configuration,
+   a majority of voters that are able and whose logs are no more up to date than its own.
+   That server also has to be a voter of that configuration, or to lead in a term that
+   one of those voters has not passed.
+4. **`impaired_voters`** names the voters of that server's configuration that are not
+   able. Where no server qualifies it reads the able server with the most up-to-date log,
+   and where none is able the latest descriptor.
+
+### Servers that disagree
+
+A configuration is in force on a server from its append. So through a change one server can
+hold the joint entry and another not, and the trace has no single configuration for the
+range. The rule therefore asks what an election asks, of each server by its own.
+
+- **It never calls a range live that could elect nobody.** A voter it finds wins. Its timer
+  fires, and each voter it counted grants, because a vote looks at the term, the log and
+  the quarantine and never at who is a member. The same voters then acknowledge what it
+  appends. The other server it can find is the leader of a change that leaves it out: it
+  has appended the last configuration of the change and not committed it. It sends that
+  entry to a voter that is in no later term. With the entry, that voter wins.
+- **It never excuses a range that a majority could serve.** Nobody else can win. A replica
+  that is down or removed does not answer. A quarantined one refuses. One whose log is more
+  up to date refuses. A server that is no voter of its own configuration never asks
+  (D-033). A sitting leader without such a majority commits only by what a quarantined
+  replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
+  changes, and no configuration does either, so the range stays as it is.
+
+In one state the rule follows the core where the core gives up more than the thesis does. A
+leader appends the last configuration of a change that leaves it out, and crashes before
+any other server has the entry. The thesis (§4.2.2) lets it campaign again after its
+restart, and here it may not (D-033). If one more of the old voters is lost, nobody can be
+elected, though two of three are up on each side. The rule excuses that range, since
+nobody can serve it. Whether D-033 should change is not decided here.
+
+Two cases of one move from {1, 2, 3} to {1, 2, 4} show both sides. Servers 2 and 4 are lost
+in each.
+
+- Server 1 has the joint entry and server 3 does not. Server 1 needs 2 or 4 for the new
+  side. Server 3 needs one more of the old three, and only server 1 is left, whose log is
+  ahead and who refuses. Nobody can be elected, and the range is excused.
+- Only the two lost servers had the joint entry. Server 3 is elected by server 1 under the
+  old three, or the other way round, and the range is asked.
+
+Where every able server has the same configuration, the rule is a majority of able voters
+on each side, and no log is read. That is every range on main, where it gives the old
+answer.
+
+### Not chosen
+
+- **The voters of the range's latest descriptor.** It changes where `C_new` applies, so it
+  names the old side alone through the joint phase. With 2 and 4 lost and the joint entry
+  on every server it counts one voter of three as lost and calls a dead range live. A
+  uniform run would then ask it for writes it can never complete.
+- **The range's last `RaftConfig` in the trace, whoever traced it.** A server that lags, or
+  that the range has left, states an older configuration at its next start, after everyone
+  else.
+- **The configuration at the highest index any server ever held.** If only lost servers had
+  that entry, no election asks for its voters.
+- **A majority on both sides as soon as any server holds the joint entry.** A server that
+  has the final entry is elected by the new side alone.
+- **Each server's own configuration with no log compared.** A server whose log is behind
+  would count as electable by voters that refuse it.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. `a_range_is_live_exactly_where_a_core_can_still_be_elected`
+holds the rule to the core. It takes four servers of a range that moves from {1, 2, 3} to
+{1, 2, 4}, gives each one of four logs, and loses every set of them in turn: 4,096
+states. In each it starts an election on the real `Raft` cores. The rule and the cores
+agree on all of them, 1,856 live.
+`a_leader_its_new_configuration_leaves_out_still_hands_it_on` does the same for the
+sitting leader. Each test was run with an old or a rejected reading planted, and failed:
+
+- `a_moved_ranges_majority_uses_its_latest_voters`. Main's rule fails at "a former voter's
+  refusal excuses nothing": servers 1 and 3 impaired and the range not live, for server 3
+  alone and live. The range's last `RaftConfig`, whoever traced it, gives the same at "the
+  last configuration traced is not the range's".
+- `a_joint_configurations_range_needs_a_majority_on_each_side`. The descriptor's voters fail
+  at "one voter of three on the new side": server 2 impaired and the range live, for servers
+  2 and 4 and not live. Main's rule fails at "two voters of three on each side", which it
+  calls not live.
+- `a_range_whose_servers_disagree_on_its_voters_is_read_as_an_election_reads_it`. The
+  descriptor's voters, the range's last `RaftConfig`, and no log compared each fail at the
+  first case, where they call a range live that can elect nobody. Main's rule fails at the
+  second, which it excuses. With a creation that states no configuration it fails at "server
+  3 asks the voters its creation named".
+- `a_range_is_live_exactly_where_a_core_can_still_be_elected`. Main's rule, the descriptor's
+  voters, and no log compared each fail at one state: server 1 is re-seeded, server 3 has
+  the final entry, and servers 2 and 4 have the no-op alone. They call it live, and no core
+  is elected.
+- `a_leader_its_new_configuration_leaves_out_still_hands_it_on`. With such a leader not
+  counted, it fails at "the rule, where server 1 leads", which it excuses. With the terms of
+  its voters not read, it fails at "both voters are in a later term", and with a crash that
+  does not end its office at "server 1 has crashed". It calls both live.
+- `a_replicas_log_ends_where_its_records_leave_it`. With a truncation that moves no log's
+  end it fails at step 3, with the end at index 3 for index 1.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_moved_ranges_majority
+a_joint_configurations_range a_range_whose_servers_disagree a_range_is_live_exactly
+a_leader_its_new_configuration a_replicas_log_ends_where`.
+
+On the correct system at twenty seeds, the old rule and the new one were run side by side
+over the reports of all four sweeps. They named the same live ranges and the same impaired
+voters on every seed:
+
+```text
+raft:    20 ranges,  13 impaired voters,  2 ranges not live
+ranges: 120 ranges,   0 impaired voters,  0 ranges not live
+node:   153 ranges,   0 impaired voters,  0 ranges not live
+shard:  159 ranges, 119 impaired voters, 16 ranges not live
+```
+
+The test that ran them held a copy of the rule at 66b52d6, and is not kept. The pinned
+seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded sweep, and 137
+and 189 of the node sweep.
+
+A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
+waits for the moves workload, and its seed has to be found on the tree that draws them.
+
+---
+
+## D-187 — The majority rule reads a placement by range and node, so a replica that a move placed is down when its node loses its store (SHARD.md §8; decided under the owner's delegation)
+
+A node that refuses its store knows only the ranges its configuration gave it, and names
+those (D-077). The rule reads the others from the node's own `RangeCreated`s (D-113). It
+told the two apart by the range alone: a range that a bootstrap made anywhere was
+configuration's everywhere. A move can put such a range on a node whose configuration never
+had it. When that node then lost its store, the rule waited for a `RaftReplicaRefused` that
+never comes, and counted the replica as up. A range with one voter left of three could be
+called live, and a correct run would fail the checks about time.
+
+**No run on main reaches this yet.** No sweep there moves a range, so every node that has a
+bootstrap's range got it from the bootstrap. The sharded sweep will reach it when it draws
+moves. Nothing on main traces a removal either. That comes when a node removes the replica
+a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. Configuration placed a replica where that node traced a `RangeCreated` of the range
+   with the cause `bootstrap`, and on no other node. Every other replica goes down with
+   its node's `RaftRefused`.
+2. A `RangeRemoved` ends that placement, and with it everything the rule had read of the
+   replica: its refusal, its quarantine, its configuration and its term. If a later move
+   puts the range back on the node, that replica is the move's.
+3. While the node holds nothing of the range, the replica is not able (D-186), whatever
+   configuration still names it. All it could answer from is a placeholder, which grants
+   nothing (D-109).
+4. A `RangeCreated` ends the removal, and so does a `RaftRecovered`. A crash can cut the
+   creation that follows an install's durable switch, and the next start then states the
+   replica with no creation in the trace.
+
+### Not chosen
+
+- **Having the node name every range it lost.** It refuses the store before it opens it,
+  so it does not know them (D-077, #178).
+- **Taking every replica of a refused node for down.** A node that names too few of its
+  configuration's ranges is the fault `RefuseOneRangeOnly`, and the rule must not cover for
+  it (D-113).
+- **Leaving a removed replica to the configurations that still name it.** They can name it
+  for as long as one server is behind, and it would count as a vote that nobody can cast.
+
+### Checked
+
+Unit tests in `sim/raft.rs`, each run with the old reading planted, where it failed:
+
+- `a_replica_a_move_placed_is_down_when_its_node_loses_its_store`. With what configuration
+  placed read by range, as main was, it finds server 2 impaired and the range live, for
+  servers 2 and 4 and not live.
+- `collection_ends_a_replicas_bootstrap_placement_on_that_node`. The same plant, and a
+  removal that leaves the bootstrap's placement, each fail at "the replica the move put back
+  is down with its node's store": nobody is impaired, for server 1.
+- `a_replica_its_node_removed_helps_elect_nobody`. With a removed replica counted as able it
+  finds server 1 impaired and the range live, for servers 1 and 3 and not live. With a
+  removal that only a creation ends, its last step finds servers 1 and 3 and not live, for
+  server 1 and live.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_replica_a_move_placed
+collection_ends_a_replicas_bootstrap a_replica_its_node_removed`.
+
+D-186's comparison of the old rule and the new one covers this change too. As there, a
+pinned seed waits for the moves workload.
+
+---
+
+_Next entry: D-203. Add one before implementing anything not covered above._

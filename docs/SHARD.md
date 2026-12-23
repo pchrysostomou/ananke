@@ -815,7 +815,7 @@ R is initialised; P's leader must then stream a newer one. How the refusal reach
 leader, and what the leader does, are new protocol steps RAFT.md does not have (Q27).
 Today a retake starts only on the sender's side, when the leader finds no complete
 version to stream (`StreamFailed { retake: true }`, node.rs:1737-1798), and a receiver's
-ask to start over marks a checkpoint unusable only at its third ask ([RAFT.md:231–235][raft-stream-restart]).
+ask to start over marks a checkpoint unusable only at its third ask (RAFT.md:195-199).
 An install is refused with a new answer, `Overlaps`, on which the leader ends the stream
 and, after a minimum election timeout, streams again: from a fresh take if its
 checkpoint lies below the last split or merge its range applied, since only a newer
@@ -3384,4 +3384,3 @@ states it.
 [single-group-core]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L876-L890
 [single-group-ticker]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L1032-L1044
 [single-group-outputs]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L2447-L2559
-[raft-stream-restart]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L231-L235
