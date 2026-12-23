@@ -31899,4 +31899,19 @@ D-132's reference to lines 222–224 describes [answering installed without swit
 
 ---
 
-_Next entry: D-203. Add one before implementing anything not covered above._
+## D-207 — A pull request carries no `agent:` label, and build output goes once nothing builds there (the owner's words of 2026-12-23)
+
+**The owner, in chat on 2026-12-23,** on pull requests, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638): "episis apo edw kai pleon thelw na tous pis otan anigi pull request na min grafi agent: ..." That is: from now on, tell them not to write `agent:` when they open a pull request.
+
+And on the laptop, [relayed there too](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987608043), the end of a longer message: "… enoite pos thelw na mou apeleutherosi gb apo ton ssd mou auto ine ena allo megalo thema pou prp na vroume lisi". That is: of course I want it to free GB on my SSD; that is another big issue we have to find a solution to.
+
+**What follows.**
+
+1. A new pull request gets no `agent:` label. Its body still says who wrote it, on its signed first line. Issues keep theirs, which mark a claim (AGENTS.md §4). Older pull requests keep the labels they have.
+2. Claude deletes the `target/` of every worktree whose pull request is merged or whose work has stopped, Astra's included. It checks first that cargo made the folder and that nothing runs from it. This is the one exception to AGENTS.md §5's rule that an agent removes nothing in the other's worktrees. Several of those worktrees hold uncommitted work, so nothing else in them is touched.
+
+On 2026-12-23 this took 101 folders, 71 of them Astra's, and the disk's free space went from 120 to 233 GiB.
+
+---
+
+_Next entry: D-208. Add one before implementing anything not covered above._
