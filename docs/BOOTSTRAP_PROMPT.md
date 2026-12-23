@@ -101,6 +101,14 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
+a range and no address for its leader sends its rejection back to the sender of the
+append. The leader then stops registering reads that the node could never confirm, and
+opens a snapshot stream to it. Nothing is learned from the rejection, and the stream takes
+no receive slot until range 0 has named the leader. Where a route exists nothing moves:
+21 scenarios gave the same traces on 1,000 seeds each. Seed 833 of the ordinary sharded
+sweep passes with this on the Stage D stack, and its pin lands with that sweep.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
