@@ -42,7 +42,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::RaftConfig;
-use ananke_raft::invariants::{Checker, IncomingJudged};
+use ananke_raft::invariants::{Checker, IncomingJudged, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
@@ -103,7 +103,8 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`Self::raft_checks`]).
+    /// change, check 13 among them ([`Self::raft_checks`]), that no store was told twice that
+    /// its loss is settled, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
@@ -369,6 +370,8 @@ fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String>
             let raft = raft_checks(records);
             raft.verdict().map(|()| raft.incoming_judged())
         })
+        .and_then(|judged| settled_once(traced(records)).map(|()| judged))
+        .and_then(|judged| no_vote_after_a_loss(traced(records)).map(|()| judged))
         .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 

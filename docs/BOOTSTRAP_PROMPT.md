@@ -101,6 +101,47 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the promise behind a lease (D-215).** A leader that hands over
+has no lease for the rest of its term, and the mark on a vote request is for the one
+election that the leader asked for (#361). A server that starts keeps the longest
+promise it can have made for one minimum election timeout (#362), and no answer in a
+later term lifts a promise. `sim/lease.rs` builds the three shapes that broke one, and
+the sweeps of the correct system ask on every seed whether promises are kept. The
+decision moves the sweeps' schedules, from a read at a leader that has handed over or
+from a start. A pin that runs its seed as it was found has its cores as they were,
+with `raft_as_found`. The pins that run the system as it stands are repaired by the
+batch's one audit.
+
+**2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
+store lost the votes it gave, and one of them could elect a leader that lacks a
+committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
+no-op, the fence, and counts it for nothing until the others have committed that.
+Then the leader tells it so, and no later leader needs a fence for that store. It
+still never votes. A change of the voters that brings such a server in waits for its
+fence. A re-seed marks its directory whole at its end, and a start opens a re-seed's
+directory only with that mark (#99). The commit check asks which stores hold an
+entry, and two new checks ask that a refused server votes no more and that a store is
+told once. `sim/cores.rs` runs the real cores on random schedules. Every run that
+loses a store moves. A pin found before this turns the variants on with
+`raft_as_found` and `node_as_found`. The pins that moved are repaired by the batch's
+one audit.
+
+**2026-12-23, Stage D, the server that a change leaves out, and the leader that an
+answer deposes (D-213, D-219).** A server that its latest configuration leaves out
+stands for election until it knows that the range can do without it (#349). It has to
+know two entries of its log to be committed: the one of that configuration, and one of
+the last term in its log. A server that may not stand forgets a leader that it no longer
+hears, so it no longer keeps back a vote that an election needs (#368).
+`sim/left_out.rs` asks it on random worlds of bare cores: a world has a leader exactly
+where the majority rule calls it live. It also builds the dead end of #349 on both
+clusters. The timer check and the majority rule follow the core, and the count of dead
+ends is gone, since there are none. A leader that an answer in a newer term deposes
+waits an election timeout before it stands (#353), so a lead that was handed over stays
+there. D-213 moves the runs that change a range's voters, and D-219 three in ten of the
+raft, node and sharded sweeps. `raft_as_found` gives a pin that runs its seed as it was
+found the cores of that time. The other pins that moved are repaired by the batch's one
+audit.
+
 **2026-12-23, Stage D, the node's `meta` task (D-209, D-210).** A node leaves a
 server that says nothing for one resend period, for its updates of the meta range
 and for its refill of range ids apart (#355). A late answer that names that
@@ -153,21 +194,21 @@ stay open. The parent's replay writes its old values over the right half's newer
 ones (#248, window 2). And a change of voters below the split gives the parent its
 whole old span back, so that a later snapshot of it removes the right half's keys.
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
-election timer check asks only a replica that may campaign under its own
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).**
+The election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
 server under its own configuration and asks what an election asks. It reads what
-configuration placed by range and node. The sweeps print how many ranges it
-excused at the dead end of #349. Check 8 no longer asks a node for a right half
-it removed, and asks again for one that a move put back. It asks each start as it
-stood, of every split, also of one that is traced later, and it keeps what a start
-had stated when a crash cut it. No sweep on main that asks these checks changes a
-range's voters or removes a replica yet, so there they answer as they did, and
-check 8's waits are the same. The sharded sweep will have non-voters once it draws
-moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+configuration placed by range and node. Check 8 no longer asks a node for a
+right half it removed, and asks again for one that a move put back. It asks each
+start as it stood, of every split, also of one that is traced later, and it
+keeps what a start had stated when a crash cut it. No sweep on main that asks
+these checks changes a range's voters or removes a replica yet, so there they
+answer as they did, and check 8's waits are the same. The sharded sweep will
+have non-voters once it draws moves, and removals with #312. Check 21 still
+fails a start that states a replica whose creation a crash cut, and has to be
+settled first. So has #320: the majority rule counts two voters that have no
+address of each other as a majority.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.

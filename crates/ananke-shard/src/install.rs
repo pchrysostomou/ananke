@@ -2443,6 +2443,8 @@ impl<E: Environment> Task<E> {
             vote,
             tail: Vec::new(),
             quarantined: self.on_a_reseed,
+            // The word belongs to the store that was told it, and this one is new (D-212).
+            settled: false,
             incarnation,
         };
         let batch = snapshot::repair_writes(
@@ -4277,6 +4279,7 @@ pub(crate) mod tests {
             append: Vec::new(),
             config: None,
             compact_to: None,
+            settled: false,
         };
         store.persist(&hard).await.expect("a persist");
         let last_contact = env.clock().now();
@@ -5502,6 +5505,7 @@ pub(crate) mod tests {
                     tail: Vec::new(),
                     quarantined: false,
                     incarnation: 7,
+                    settled: false,
                 };
                 task.finish(R2, from, repair, env.decision()).await;
                 let let_go = local.remove_first(|_| true).map(|answer| match answer {
@@ -5608,6 +5612,7 @@ pub(crate) mod tests {
             tail: Vec::new(),
             quarantined: false,
             incarnation: 7,
+            settled: false,
         }
     }
 
@@ -7038,6 +7043,7 @@ pub(crate) mod tests {
                         tail: Vec::new(),
                         quarantined: false,
                         incarnation: 7,
+                        settled: false,
                     };
                     task.finish(R2, from, repair, env.decision()).await;
                     let switched = matches!(
@@ -7190,6 +7196,46 @@ pub(crate) mod tests {
                     "the same install where the range is not held creates it"
                 );
             }
+        }
+    }
+
+    /// What a placeholder's install writes of the quarantine (D-109, D-212). On a node whose
+    /// engine a re-seed built, the store it makes is quarantined and has no word that the
+    /// loss is settled: the word goes to a store, and this one is new. On any other node it
+    /// is not quarantined. A restart reads the store as it is read here.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn a_filled_placeholder_is_quarantined_on_a_reseeded_engine_and_was_told_nothing() {
+        for on_a_reseed in [false, true] {
+            let ((quarantined, settled), _) = on_a_node(move |env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                task.on_a_reseed = on_a_reseed;
+                let source = PathBuf::from("/n1/staging-r9-s3");
+                let streamed = described(R9, "k1", "k2", 2);
+                checkpoint_of(&env, R9, 40, Some(&streamed), &source).await;
+                let install = Install {
+                    range: R9,
+                    from: FOLLOWER,
+                    at: Identity {
+                        term: 2,
+                        last_index: 40,
+                        last_term: 2,
+                    },
+                    source,
+                    spans: vec![KeyPrefix::group(R9.get()).span()],
+                    repair_in_switch: true,
+                    reopens_engine: false,
+                    adopted: false,
+                };
+                task.install_placeholder(R9, FOLLOWER, install).await;
+                assert!(lock(&task.stores).contains_key(&R9), "the install made R9");
+                let (_, recovered) = store
+                    .open_sibling(KeyPrefix::group(R9.get()))
+                    .await
+                    .expect("R9's store opens");
+                (recovered.quarantined, recovered.settled)
+            });
+            assert_eq!((quarantined, settled), (on_a_reseed, false));
         }
     }
 

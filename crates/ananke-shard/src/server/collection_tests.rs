@@ -175,8 +175,10 @@ fn config() -> RaftConfig {
     }
 }
 
-/// `core` elected in the term after its own by the pre-votes and votes of `by`.
-fn elected(mut core: Raft, by: &[u64]) -> Raft {
+/// `core` elected in the term after its own by the pre-votes and votes of `by`. The wait of a
+/// server that starts in a term above 0 is over by then (D-215).
+fn elected(core: Raft, by: &[u64]) -> Raft {
+    let mut core = core.promised_nothing();
     let term = core.term() + 1;
     core.step(Input::Campaign);
     let granted = true;
@@ -209,6 +211,7 @@ fn holds(term: Term, through: Index, sent: u64) -> Message {
         local: sent,
         incarnation: 1,
         refused: false,
+        reseeded: false,
     }
 }
 
@@ -727,6 +730,7 @@ fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
                 entries: Vec::new(),
                 commit: 0,
                 sent: 1,
+                settled: false,
             },
             now: 1,
         });
@@ -1273,6 +1277,7 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
                     entries,
                     commit,
                     sent: 1,
+                    settled: false,
                 },
                 now: 1,
             });

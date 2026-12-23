@@ -83,12 +83,45 @@ fn created_after_heal(report: &split::Report) -> Option<u64> {
     )
 }
 
+/// The right half has its first leader before a minimum election timeout has passed since its
+/// second replica was made. One replica asks for pre-votes from the start (Q21), and the
+/// others grant them: they begin in a term above 0, but they have never run, so they have no
+/// promise to keep as a server that starts has (D-215).
+///
+/// # Errors
+///
+/// How long it took, or that a replica or the leader is missing.
+// D-215
+fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
+    let (_, right) = report.split.ok_or("no split")?;
+    let mut made = report.records.iter().filter(
+        |record| matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right),
+    );
+    let elected = report.records.iter().find(
+        |record| matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right),
+    );
+    let took = made
+        .nth(1)
+        .zip(elected)
+        .map(|(second, elected)| elected.at.duration_since(second.at));
+    if took.is_some_and(|took| took < raft::ELECTION_MIN) {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: the right half has its first leader {took:?} after its second replica was made, \
+         where a replica that keeps no promise votes at once (SHARD.md §5, Q21)",
+        report.seed
+    ))
+}
+
 /// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
 /// the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for.
+/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
+/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
+/// the median and 35 ms at most, from when the second of them was made (D-215).
 #[test]
 fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let seeds = seeds();
@@ -108,6 +141,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
                 )),
             }
         });
+        let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
         }

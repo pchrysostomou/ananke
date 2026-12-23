@@ -19,6 +19,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeCause, TraceEvent};
 use ananke_raft::apply::{Command, user_key};
+use ananke_raft::invariants::{no_vote_after_a_loss, settled_once};
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::reseed::generation_dir;
@@ -262,6 +263,13 @@ impl Beside {
             other => wrong.push(format!(
                 "sound, and the overlap before the split: {other:?}"
             )),
+        }
+        // Where there is an overlap, `sound` ends at it and does not come to these two.
+        // D-212
+        if let Err(why) = settled_once(crate::traced(&self.records))
+            .and_then(|()| no_vote_after_a_loss(crate::traced(&self.records)))
+        {
+            wrong.push(why);
         }
         for (fold, verdict) in folds.verdicts() {
             if let Err(why) = verdict

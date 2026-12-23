@@ -896,6 +896,13 @@ pub struct Repair {
     /// then grants no vote, no pre-vote and no lease promise on it, for good.
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told the receiver's store that its loss is settled. An install
+    /// into a live store keeps the word: it changes what the store holds of the log, and the
+    /// word speaks of a vote. The caller takes it from the live core together with `term`,
+    /// so the staged store never holds it without the term it came in. A re-seed starts
+    /// without it. It means nothing where `quarantined` is false.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
     /// The incarnation number the staged store carries (RAFT.md §3): the
     /// receiver's own on an install into a live store, and a fresh one on a
     /// re-seed, so a leader that recorded a match index against the lost store
@@ -1165,7 +1172,7 @@ pub fn repair_writes(
     if repair.quarantined {
         writes.insert(
             prefix.quarantine_key(),
-            Value::Live(Bytes::from_static(&[1])),
+            Value::Live(store::quarantine_value(repair.settled)),
         );
     } else {
         writes.insert(prefix.quarantine_key(), Value::Tombstone);

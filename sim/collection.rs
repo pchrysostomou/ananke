@@ -699,16 +699,18 @@ impl Report {
         ananke_shard::invariants::folded(&self.records).verdict_of(Fold::ReturnAfterRemoval)
     }
 
-    /// Raft's checks under membership changes.
+    /// Raft's checks under membership changes, and that no store was told twice that its loss is
+    /// settled (D-212).
     ///
     /// # Errors
     ///
     /// The first violation.
     pub fn raft_checks(&self) -> Result<(), String> {
-        self.raft_checks_before(self.records.len())
+        self.raft_checks_before(self.records.len())?;
+        invariants::settled_once(crate::traced(&self.records))
     }
 
-    /// [`Self::raft_checks`] of the records before record `end`.
+    /// Raft's checks under membership changes, of the records before record `end`.
     ///
     /// # Errors
     ///
@@ -755,8 +757,9 @@ impl Report {
 
     /// The run's verdict: Raft's checks under membership changes, the range layer's folds with
     /// check 14 and the re-add window among them, the payload's shape and the first rises of
-    /// a match, and no node stopped or lost its store. [`Shape::Abandoned`] moves a replica, so
-    /// it asks check 15 too (D-168). The other shapes take voters off X on purpose.
+    /// a match, no node stopped or lost its store, and no vote after a loss where the shape has
+    /// one (D-212). [`Shape::Abandoned`] moves a replica, so it asks check 15 too (D-168). The
+    /// other shapes take voters off X on purpose.
     ///
     /// # Errors
     ///
@@ -814,7 +817,8 @@ impl Report {
         if let Err(violation) = raft::match_starts_are_first_rises(&self.records) {
             return fail(violation);
         }
-        Ok(())
+        // D-212: last, as every scenario asks it.
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 }
 

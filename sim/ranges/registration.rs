@@ -824,6 +824,15 @@ fn collect_and_restart(lose_store: bool) {
         .unwrap();
     checker.readd_window().verdict().unwrap();
     checker.ended().unwrap();
+    // D-212: one of the two runs takes the node's store.
+    let mut raft = ananke_raft::invariants::Checker::for_membership(
+        NODES as usize,
+        config(1).raft.election_ticks.0,
+    );
+    raft.extend(crate::traced(&records));
+    raft.verdict().unwrap();
+    ananke_raft::invariants::settled_once(crate::traced(&records)).unwrap();
+    ananke_raft::invariants::no_vote_after_a_loss(crate::traced(&records)).unwrap();
     assert_eq!(
         cluster.call(FIRST_RANGE, Command::Get { key }),
         Reply::Outcome(Outcome::Value(Some(Bytes::from_static(&[7]))))

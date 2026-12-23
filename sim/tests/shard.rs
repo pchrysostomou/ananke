@@ -34,8 +34,8 @@ use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, node_as_found, ranges_as_found, seeds, sweep,
-    variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, lease, lin, node_as_found, raft_as_found, ranges_as_found,
+    seeds, sweep, variant_violation, verdict, write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -117,9 +117,6 @@ struct Seen {
     released: Released,
     /// The replicas the timer check asked no election of, since they may hold none (D-174).
     timer_skips: raft::TimerSkips,
-    /// The ranges the majority rule excused with a majority of voters able on each side
-    /// (D-186, #349).
-    dead_ends: usize,
     /// Whether this seed drew `Fault::MetaReorder` (PROPOSED D-135).
     reorder_drawn: bool,
     /// What each reorder arm that found a range came to (PROPOSED D-135).
@@ -246,12 +243,17 @@ fn seen_of(seed: u64) -> Seen {
     // replica its client counted, a write keeps its number and range, and sends nothing more
     // once such a refusal finds a send no such node refused; and no operation goes twice back
     // to a server that had refused it.
+    // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
     let verdict = report
         .check()
         .and_then(|()| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
-        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone));
+        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
+        .and_then(|()| {
+            let run = &report.checked;
+            lease::promises_kept(seed, &run.records, &run.schedule.drifts)
+        });
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
     }
@@ -398,7 +400,6 @@ fn seen_of(seed: u64) -> Seen {
         placeholders: count(|e| matches!(e, TraceEvent::RangeReplicaCreated { .. })),
         released: released_of(&report),
         timer_skips: checked.timer_skips(),
-        dead_ends: checked.dead_ends().len(),
         shapes: report.shapes(),
         drawn: [
             report
@@ -763,16 +764,6 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         seen.iter().filter(|s| non_voters(s) > 0).count(),
         seen.iter().map(removed).sum::<usize>(),
         seen.iter().filter(|s| removed(s) > 0).count(),
-    );
-    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes
-    // neither a crash nor a loss. A sweep that moves no range has none. Printed, not asserted:
-    // whether the core may end so is open, and until it is settled no check asks those ranges
-    // anything.
-    println!(
-        "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
-         on {} seeds (D-186, #349)",
-        seen.iter().map(|s| s.dead_ends).sum::<usize>(),
-        seen.iter().filter(|s| s.dead_ends > 0).count(),
     );
 
     // D-131: each shape, seeds that drew it and seeds that reached its window, each
@@ -2323,10 +2314,10 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed of the
-/// node is off as well ([`node_as_found`]). Such a run takes its range set from
-/// [`ranges_as_found`].
-// D-195, D-217
+/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed is off
+/// as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that such a run
+/// takes, and [`ranges_as_found`] for its range set.
+// D-195, D-212, D-213, D-215, D-217, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
@@ -2350,7 +2341,12 @@ fn pinned_of_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_of(seed, cores, as_found(node), ranges_as_found(range))
+    pinned_of(
+        seed,
+        raft_as_found(cores),
+        as_found(node),
+        ranges_as_found(range),
+    )
 }
 
 /// [`pinned_to_the_end`] as its seed was found ([`as_found`]).
@@ -2361,7 +2357,12 @@ fn pinned_to_the_end_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_to_the_end(seed, cores, as_found(node), ranges_as_found(range))
+    pinned_to_the_end(
+        seed,
+        raft_as_found(cores),
+        as_found(node),
+        ranges_as_found(range),
+    )
 }
 
 /// [`shard::run`], the sweep's schedule, as its seed was found ([`as_found`]).
@@ -2370,7 +2371,7 @@ fn run_as_found(seed: u64) -> shard::Report {
     shard::run_with(
         seed,
         shard::Schedule::draw(seed),
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         ranges_as_found(RangeVariants::correct()),
     )
@@ -2382,7 +2383,7 @@ fn shaped_as_found(seed: u64) -> shard::Report {
     shard::run_with(
         seed,
         shard::Schedule::shaped(seed),
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         ranges_as_found(RangeVariants::correct()),
     )
@@ -3600,6 +3601,20 @@ fn a_right_half_takes_a_right_halfs_quarantine(report: &shard::Report) -> bool {
     })
 }
 
+/// Asserts that the run is caught by the vote of `node`'s replica of `range` after the node lost
+/// its store, and by nothing before it: [`shard::Report::check`] asks for such a vote last. The
+/// checks before it name what a vote does, as on seed 9535, and on the runs asserted here the
+/// vote did no harm yet.
+// D-212
+fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
+    let caught = report.check().expect_err("the replica votes");
+    assert!(
+        caught.contains(&format!("server {node} lost its store and then"))
+            && caught.ends_with(&format!("of group {range}")),
+        "caught by something else: {caught}"
+    );
+}
+
 /// Seed 329: a quarantine a right half took at its split's apply is durable and a restart
 /// restates it. Node 1 is refused and re-seeded, applies a split of range 28 on its quarantined
 /// replica of it, and range 51 takes the quarantine in the split's batch and states it. Node 1
@@ -3716,9 +3731,7 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
-    variant
-        .check()
-        .expect("the variant's named failure is 9535's");
+    caught_by_its_vote(&variant, node, right);
     let on_variant = variant.records();
     let granted = on_variant.iter().any(|record| {
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
@@ -3752,7 +3765,8 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 /// 28's at 96 and range 3 takes it from a parent that took no install. Each is stated quarantined
 /// at its creation and, asked for a vote, grants none. Only this pin fails if a split-made parent
 /// stops passing the quarantine on: the store's test shows a right half reopens quarantined, the
-/// other pins that a quarantined parent passes it on, and the sweep's checks pass either way.
+/// other pins that a quarantined parent passes it on, and the sweep's checks say so only where the
+/// next right half votes (D-212).
 /// Under `SplitLeavesQuarantineBehind` the first link's replica has no quarantine, and votes,
 /// and no right half the node makes by a split after its refusal is quarantined (D-130).
 ///
@@ -3897,9 +3911,7 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
-    variant
-        .check()
-        .expect("the variant's named failure is 9535's");
+    caught_by_its_vote(&variant, node, chain[0].1);
     let on_variant = variant.records();
     // The first link is made as on the correct run, and votes with no quarantine; its vote moves
     // the variant's schedule, so the later links are not the correct run's (on seed 9, where
@@ -4248,14 +4260,20 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     ));
     let before_last = schedule.gaps.len() - 2;
     schedule.gaps[before_last] += Duration::from_millis(100);
-    let run =
-        |node, ranges| shard::run_with(seed, schedule.clone(), Variants::correct(), node, ranges);
+    let run = |cores: Variants, node, ranges| {
+        shard::run_with(seed, schedule.clone(), cores, node, ranges)
+    };
     let mut report = run(
+        raft_as_found(Variants::correct()),
         as_found(NodeVariants::correct()),
         ranges_as_found(RangeVariants::correct()),
     );
     // D-195: the situation, absent from the correct node's run.
-    let now = run(NodeVariants::correct(), RangeVariants::correct());
+    let now = run(
+        Variants::correct(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     now.check().unwrap();
     now.meta_converges().unwrap();
     moved_by_d195(
@@ -4727,7 +4745,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     let report = shard::run_with(
         992,
         shard::Schedule::shaped(992),
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         ranges_as_found(refill),
     );

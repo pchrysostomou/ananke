@@ -16,8 +16,8 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
-    VariantOutcome, assert_decided, released_seeds, sweep, tally, traced, variant_violation,
-    verdict, violations, write_trace,
+    VariantOutcome, assert_decided, lease, released_seeds, seeds, sweep, tally, traced,
+    variant_violation, verdict, violations, write_trace,
 };
 use moirae_trace::trace_hash;
 
@@ -2205,9 +2205,10 @@ fn the_correct_server_passes_every_seed() {
     let per_seed = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
         tally(&coverage).add(&report);
-        let result = checked(&report, &moved).inspect_err(|_| {
-            write_trace(&format!("raft-{seed}"), &report.jsonl());
-        });
+        let result = checked(&report, &moved)
+            // D-215: no server votes while a lease can count on its promise.
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
+            .inspect_err(|_| write_trace(&format!("raft-{seed}"), &report.jsonl()));
         (result, report.reseed_episodes())
     });
     let coverage = coverage.into_inner().unwrap();
@@ -4108,6 +4109,8 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
                     ))
                 }
             })
+            // D-215
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
             .inspect_err(|_| write_trace(&format!("membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();
@@ -4696,6 +4699,7 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
         match half {
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
             Half::Open => assert_eq!(figures.commits_after_install, figures.seeds),
+            Half::Early => unreachable!("the early cut has its own tests below"),
         }
     }
 }
@@ -4755,6 +4759,64 @@ fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
         caught.len() as u64,
         released_seeds(),
         "RefusedNeverCounts was not caught on every seed: {caught:?}"
+    );
+}
+
+/// The most seeds of the early cut, at any tier: every seed is decided the same way.
+// D-212
+const EARLY_CUT_CAP: u64 = 200;
+
+/// The re-seed scenario with the third server cut off before the leader has committed the
+/// refused follower's fence ([`Half::Early`]), under `variant`: each seed's outcome.
+// D-212
+fn early_cut(variant: Variant) -> Vec<VariantOutcome> {
+    let run = seeds().min(EARLY_CUT_CAP);
+    let outcomes = sweep(run, |seed| {
+        let report = quorum::run(seed, variant, Half::Early);
+        VariantOutcome::reported(report.check())
+    });
+    let caught = violations(&outcomes);
+    eprintln!(
+        "{:?} Early: ANANKE_SEEDS={} ran {run} (EARLY_CUT_CAP={EARLY_CUT_CAP}), {} failed, \
+         first: {}",
+        Variants::from(variant),
+        seeds(),
+        caught.len(),
+        caught.first().map_or("", String::as_str)
+    );
+    outcomes
+}
+
+/// What the fence costs (D-212). Three servers stand one loss. Here two come together: a
+/// follower has lost its store, and the third server goes before the leader has committed the
+/// entry that settles the loss. On every seed the leader steps down within two check-quorum
+/// windows and names the refused follower as the one it did not count, no server commits
+/// anything while the third is away, and the group commits again once it is back.
+// D-212
+#[test]
+fn a_cut_before_the_fence_is_committed_stops_the_group_until_it_heals() {
+    let violations = violations(&early_cut(Variant::Correct));
+    assert!(violations.is_empty(), "{}", violations[0]);
+}
+
+/// The pair: the leader before D-212 keeps its office through the same hold, on every seed,
+/// and commits through the follower that lost its store. The third server it cannot hear may
+/// lead a later term by then with that follower's vote; `sim/cores.rs` has the schedule.
+// D-212
+#[test]
+fn a_leader_that_counts_a_reseeded_follower_at_once_stays_through_the_early_cut() {
+    let outcomes = early_cut(Variant::ReseededCountsAtOnce);
+    let caught = violations(&outcomes);
+    assert_eq!(
+        caught.len(),
+        outcomes.len(),
+        "not caught on every seed: {caught:?}"
+    );
+    assert!(
+        caught
+            .iter()
+            .all(|v| v.contains(": check quorum: ") && v.contains("kept its office")),
+        "caught by something other than the kept office: {caught:?}"
     );
 }
 

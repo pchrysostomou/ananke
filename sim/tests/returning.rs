@@ -59,7 +59,7 @@ fn kinds<'a>(broken: impl Iterator<Item = &'a String>) -> BTreeMap<&'a str, usiz
 }
 
 /// No walk of D-211's rules breaks one of Raft's checks or check 23, and every healed group comes
-/// back but the ones of #349.
+/// back.
 #[test]
 fn a_server_that_comes_back_breaks_nothing_on_random_schedules() {
     let (counted, ended) = walks(Rules::CORRECT);

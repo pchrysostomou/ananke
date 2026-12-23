@@ -256,10 +256,10 @@ fn caught_with(
 
 /// The share of the seeds, in percent, on which the answer has to beat the leader's next append
 /// in a race shape where the lease answers, so that a sweep that passes is known to have had an
-/// asker delete its replica. Measured over seeds 0 to 999, it does on 55.9 % of them in
-/// [`Shape::Replayed`] and on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted
+/// asker delete its replica. Measured over seeds 0 to 999, it does on 57.4 % of them in
+/// [`Shape::Replayed`] and on 44.8 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted
 /// at every tier, at under a quarter of the lower rate. Twenty seeds drawn at that rate fall
-/// short of the floor with a chance of 1.4 in 10 000.
+/// short of the floor with a chance of 1.2 in 10 000.
 // D-061
 const RACE_FLOOR: usize = 10;
 
@@ -341,8 +341,10 @@ fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
             collected.len() - later,
             span_of(collected.iter().filter_map(|(_, latency)| *latency))
         );
-        // The crash as the change commits lands before the leader's own apply is durable on 99.0 %
-        // of seeds 0 to 999. A sweep that never saw that would not have tried the later answer.
+        // The crash as the change commits lands before the leader's own apply is durable on 98.4 %
+        // of seeds 0 to 999. On 10.6 % the server then leads once more, since it does not know
+        // that it is out (D-213), and applies the change. So the answer is a later one on 87.8 %.
+        // A sweep that never saw that would not have tried the later answer.
         assert!(
             how != Dropped::LeaderUnapplied || later * 2 >= collected.len(),
             "the crash came before the apply on {later} of {} seeds, under a half",
@@ -1078,7 +1080,7 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
         span_of(counts.iter().map(|count| count.1 as u128))
     );
     // The write has its deadline for the refusal, for the servers it goes on to and for the
-    // commit, and returned within it on 95.0 % of seeds 0 to 999.
+    // commit, and returned within it on 94.5 % of seeds 0 to 999.
     // D-061
     assert!(
         returned * 2 >= counts.len(),

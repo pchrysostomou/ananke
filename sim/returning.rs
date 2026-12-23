@@ -146,8 +146,6 @@ pub struct Counted {
     pub between: u64,
     /// Groups that were healed and came back.
     pub healed: u64,
-    /// Groups that no healing brings back, for #349's reason and no other.
-    pub left_out: u64,
 }
 
 impl Counted {
@@ -161,7 +159,6 @@ impl Counted {
         self.crashed += other.crashed;
         self.between += other.between;
         self.healed += other.healed;
-        self.left_out += other.left_out;
     }
 }
 
@@ -522,6 +519,8 @@ impl Group {
                     local: now,
                     incarnation: 0,
                     refused: true,
+                    // No server of a walk loses its store.
+                    reseeded: false,
                 };
                 self.wire.push((to, from, Carried::Core(answer)));
             }
@@ -893,25 +892,6 @@ impl Group {
         Err(state.collect::<Vec<_>>().join("; "))
     }
 
-    /// #349: nobody that may campaign can win, and a server could that its own latest
-    /// configuration leaves out.
-    fn left_out(&self) -> bool {
-        let last = |core: &Raft| (core.last_term(), core.last_index());
-        let could = |id: ServerId, core: &Raft| {
-            let grant = |voter: &ServerId| {
-                *voter == id || self.core(*voter).is_some_and(|it| last(it) <= last(core))
-            };
-            let votes: Vec<ServerId> = self.everyone().into_iter().filter(grant).collect();
-            core.membership().has_majority(&votes)
-        };
-        let cores = self.servers.iter().filter_map(|(id, server)| {
-            let core = server.core.as_ref()?;
-            could(*id, core).then(|| core.membership().is_voter(*id))
-        });
-        let winners: Vec<bool> = cores.collect();
-        !winners.is_empty() && !winners.contains(&true)
-    }
-
     /// The first of Raft's checks that the trace breaks.
     fn broken(&self) -> Option<String> {
         invariants::all(crate::traced(&self.trace)).err()
@@ -1275,10 +1255,7 @@ pub fn walk(seed: u64, rules: Rules) -> Ended {
     }
     let mut stuck = None;
     if seed.is_multiple_of(5) && group.broken().is_none() {
-        match group.heal() {
-            Err(_) if group.left_out() => group.counted.left_out += 1,
-            healed => stuck = healed.err(),
-        }
+        stuck = group.heal().err();
     }
     group.ended(stuck)
 }
