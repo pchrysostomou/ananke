@@ -31397,13 +31397,17 @@ input has a list of its own, and the one that waited gets its list back.
 
 *A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
 the claim rests on. If some were undecided it fails and names them: "this test rests on
-every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Sixteen tests
-make such a claim: twelve in `sim/tests/node.rs`, two in `shard.rs`, and one each in
-`raft.rs` and `ranges.rs`. They say that a variant is caught on no seed, that one check
-and no other catches it, that a pair of bugs is caught on the seeds of one of its halves,
-or, for seed 248, that a check which the run asks after the history did not fail.
-Thirteen of them took an undecided run for a pass. The other three failed on one already,
-in two phrases of their own.
+every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Twenty-one tests
+make such a claim: thirteen in `sim/tests/node.rs`, four in `shard.rs`, three in `raft.rs`
+and one in `ranges.rs`. They say that a variant is caught on no seed, that one check and
+no other catches it, that a pair of bugs is caught on the seeds of one of its halves, or
+that the runs of pinned seeds pass, or do not fail in one certain way. Sixteen of them
+passed on an undecided run. The other five failed on one already, in words of their own.
+
+Three tests of a pinned seed look for the words of one check. For seed 248 that check
+comes after the history, so an undecided run never asked it. For seeds 5620 and 9535 it
+comes before the history, so an undecided run has passed it. These two call the helper all
+the same, so that the claim does not depend on the order of the checks.
 
 *A positive control names every undecided run.* `verdict` gave the message of the first
 failing seed and only the numbers of the others. What the search said of each other
@@ -31413,10 +31417,11 @@ scenario do not use `verdict`. They print through `say`, and their positive cont
 `assert_decided`.
 
 **What it does not do.** A sweep that never ends prints none of its lines, and neither
-does one whose process dies. Two tests in `raft.rs` go through a list of pinned seeds and
-stop at the first that fails, so they name one undecided run and not all of them:
-`the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` and
-`the_nightlies_removed_catches_meet_the_sweeps_assertions`.
+does one whose process dies. Two tests in `raft.rs` sweep a list of pinned seeds, and
+their lines come in the order of the list. Ten unit tests of the search itself take any
+error for a violation, and a search that ran out is an error too
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51313710787)). The search is
+outside this decision, so `sim/lin.rs` stays as it is.
 
 **What was checked,** on GitHub and in release.
 
@@ -31428,32 +31433,45 @@ stop at the first that fails, so they name one undecided run and not all of them
   show their own 20 messages, in seed order. With the message printed from the closure
   again, the second test shows none.
 - *Every test of the node, raft, ranges, shard and split files, at 20 seeds*
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301216765)). Each search
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322384502)). Each search
   was made to say how it ended. At its own budget all 193 tests pass and none of the 1,292
   searches runs out. With a budget of 1 all 1,210 do, 104 tests fail and 89 pass. 27 of
   the 89 had an undecided run. None of them claims an absence. They ask for at least one
-  catch, at this tier or at a higher one, or they read a fold or only print. 63 tests had
-  no undecided run. 126 name each of theirs once, in seed order. The other four are the
-  two above and two pins of one seed, which fail in words of their own.
-- *Each of the sixteen claims, on an undecided run.* With a budget of 1 eleven of them
-  fail in `assert_decided`. The other five do not get that far: in three every run at 20
-  seeds is caught before the search, and in two the floor fails first. So a plant read
-  every violation of an even seed as undecided
+  catch, at this tier or at a higher one, or they read a fold or only print. 62 tests had
+  no undecided run. 129 name each of theirs once, in the order of the sweep's inputs. The
+  other two are pins of one seed, which fail in words of their own.
+- *The same tests, with each search left undecided in its turn*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322484036)). 35 of them
+  pass with an undecided run. None of the 35 claims an absence, and none is a pin of a
+  seed.
+- *Each of the twenty-one claims, on an undecided run.* With a budget of 1 thirteen of
+  them fail in `assert_decided`. The other eight do not get that far. In three every run
+  at 20 seeds is caught before the search, and in two the floor fails first. So a plant
+  read every violation of an even seed as undecided
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
-  and name those seeds. With `assert_decided` planted out as well they pass.
+  and name those seeds. In the pins of seeds 57, 5620 and 9535 the run that must pass is
+  undecided first. So a plant left one search of a test undecided, each in its turn
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321909061)). The three
+  fail and name the seed. With `assert_decided` planted out as well all eight pass.
 - *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
-  With `ANANKE_SEEDS` at 1,000 the sixteen tests pass. With 10,000 three of them were run,
-  and they pass. No run was undecided. This was before the change to `verdict`, which none
-  of the sixteen uses.
-- *Eleven mistakes planted in the driver, one at a time*
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301192365)). Each one makes
+  With `ANANKE_SEEDS` at 1,000 the sixteen tests that called `assert_decided` by then
+  pass. With 10,000 three of them were run, and they pass. No run was undecided. This was
+  before the change to `verdict`, which none of the sixteen uses. The other five run
+  pinned seeds, which `ANANKE_SEEDS` does not change.
+- *Sixteen mistakes planted in the driver, one at a time*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321496891)). Each one makes
   a unit test of the driver fail. An undecided run is printed from the closure. `say` prints
   at once inside a sweep. The lines come in the order in which the inputs finish. Each
   worker has one list, so a nested sweep's lines go to the wrong input. The input that
   waited does not get its list back. The lines of an input that panicked are dropped. A
   worker prints the panic report of a nested sweep. A line said outside a sweep is kept.
   `assert_decided` lets an undecided run through. `verdict` leaves out the search's words.
-  A message that only quotes the word counts as undecided.
+  A message that only quotes the word counts as undecided. The other five passed the unit
+  tests until the review of this change
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321956925)). `violation`
+  gives the message of an undecided run, and so does `violations`. A sweep keeps the
+  lines of five inputs only. `assert_decided` names five runs only. `verdict` gives the
+  search's words for five others only.
 
 ---
 
