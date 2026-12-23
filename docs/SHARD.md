@@ -733,7 +733,9 @@ outside R's configuration, which no rule of §7 ever collects, since its descrip
 never a member's. The choice between the two is a function of shared state, P's
 configuration at `s`, and each node's P descriptor is the same either way. The proposer's
 refusal while a change is catching up (Q23) makes this rare; it does not make it
-impossible, since a learner added after the split may still replay `s`.
+impossible, since a learner added after the split may still replay `s`. A node that holds R
+initialised already, or a range that R has split into since, takes neither: its batch holds
+P's applied index and descriptor alone, and what is there stays as it is (D-214).
 
 The node then starts R's core from that floor with `Raft::restore_compacted`, which
 takes a snapshot index, term and configuration and sets commit and applied to the floor
@@ -849,7 +851,7 @@ acknowledgement or a chunk answer would let the leader count as able a replica i
 hear from. A snapshot stream the node cannot answer takes no receive slot.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
-and each of them applies `s`. There are two exceptions. The first is a
+and each of them applies `s`. There are three exceptions. The first is a
 replica of P removed before it applied `s`: its node's R is then initialised only by a
 snapshot, after the stale P is collected (Q27). The second (PROPOSED D-113, #220) is a
 replica of P installed past `s`, which never applies `s`, so that its R is a placeholder
@@ -862,6 +864,10 @@ bound excuses exactly it, by the owner's ruling of 2026-11-09 recorded in #220 a
 bound's exception and nothing else counts a voter holding a replica of R quarantined under
 D-130, one a split's apply made on a quarantined replica of P, as one that cannot vote, as it
 counts such a placeholder, where the voters able to vote and the placeholders are a majority.
+The third is a replica of P that applies `s` on a node which holds a range that R has split
+into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Where
+that replica of P is quarantined, the exception counts the voter as it counts one that holds an
+R quarantined under D-130.
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
@@ -891,14 +897,22 @@ interval and the snapshot's span, as a placeholder's does, and no key configurat
 names for it beyond that (D-128). A node's replica of P that already applied past a
 snapshot answers it installed without switching ([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
 as when the stream completes (D-132), so a replica of P that applied `s` is never set
-back below it. The same rule makes the apply's "R already initialised here" unreachable:
-R could have been installed on the node only if no initialised replica of P covered its
-span, and then no initialised replica of P is there to apply `s`. A replica with no
+back below it. The same rule makes the apply's "R already initialised here" unreachable for
+a replica of P whose descriptor was in the host's table when R's install asked the rule for
+the last time, right before its switch: R could have been installed on the node only if that
+descriptor did not cover its span. P can still get a descriptor over that span after the
+question: from an earlier split, from a change of its voters, or when the host steps an install
+of P's own. Then both hold the span until the apply of `s`, which finds R there and leaves it
+(D-214, the fourth window). A replica with no
 descriptor that replays to `s` is a re-seeded replica of a range configuration names, whose
 log brought it back from the first entry; it applies `s` from the descriptor configuration
 names, which is the one its replay implies, as every other replica of P applies it (D-138,
-#199). Where R's install landed beside it before it replayed to `s`, which no run has
-reached, that apply would make R a second time (D-138 names the window). Check 8 asserts it, of the
+#199). R's install can land beside that one before it reaches `s`, or the install of a range
+that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
+looks in R's span for a range of a later generation than P's (§1), and holds that span
+meanwhile against an install into a placeholder. Such an install asks the overlap rule once
+more under the same hold, right before its switch. So a node makes R once, and over no range
+that R has split into. Check 8 asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
 initialised is a violation (§8). The node does not fail on it, which would stop every voter
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
@@ -1327,11 +1341,9 @@ when its consequence lands.
    `s`, whose replica of P has applied `s` — traced as `RangeSplit`, as a `RaftApply` of
    `s`, or restated at an applied index at or past `s` — when some replica of P applied
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
-   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A statement
-   of P past `s` counts as the apply only where it is the first that the trace says of
-   that replica past `s`. A voter whose replica an install put there owes R from the
-   moment it holds it (D-107, D-141). A node that gets R again after a `RangeRemoved` owes
-   it again (D-218). A node that is not a voter there traces no
+   `RaftRefused` on that node; a `RangesRestated` without it is a violation. Such a voter
+   that held no R at `s`, but a range that R had split into, made no R (§5, D-214): it holds
+   R from when R is installed there. A node that is not a voter there traces no
    `RangeCreated { cause: split }` of R. And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
@@ -1529,7 +1541,8 @@ every write (sim/raft.rs:990-998), which a wedged range beside a live one would 
 it is asked per key. After the last heal, meta names every key's current descriptor
 within a bound, which asks nothing of a right half §5's second exception has left with
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
-as unable to vote there beside a placeholder, D-142); a move the rebalancer began is traced
+as unable to vote there beside a placeholder, D-142, and so a voter of the third exception on
+a quarantined P, D-214); a move the rebalancer began is traced
 done or abandoned within a bound;
 a subsumed range is merged or unfrozen within a bound (each bound measured on the
 correct system before it is asserted, Q39).
