@@ -39,6 +39,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Half of the 40 jobs that the account runs at once. The rest is for CI and the nightly,
+      # which a merge waits for (D-203).
+      max-parallel: 20
       matrix:
         case: ${{ fromJSON(inputs.cases) }}
     steps:
