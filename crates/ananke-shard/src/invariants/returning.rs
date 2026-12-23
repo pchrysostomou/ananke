@@ -81,7 +81,7 @@ impl Promised {
             std::cmp::Ordering::Greater => self,
             std::cmp::Ordering::Equal => Self {
                 term: self.term,
-                vote: match (has(50), has(51)) {
+                vote: match (has(56), has(57)) {
                     (false, _) => self.vote,
                     (_, false) => other.vote,
                     _ => self.vote.or(other.vote),
@@ -98,7 +98,8 @@ pub(super) struct Returning {
     left: BTreeMap<Replica, u64>,
     /// What the replicas that a removal ended had promised.
     promised: BTreeMap<Replica, Promised>,
-    /// What each replica stated last of its term, and of its vote in it.
+    /// What each node's replica of a range stated last of its term, and of its vote in it. The
+    /// node's next one goes on from it, so nothing but a refusal of the store ends it.
     stated: BTreeMap<Replica, Promised>,
     /// The replicas made since a removal that have not stated a term yet.
     awaited: BTreeSet<Replica>,
@@ -124,7 +125,9 @@ impl Returning {
                 generation,
                 ..
             } => {
-                let answers = self.answers.entry((*asker, *range, *seq)).or_default();
+                let asker = if has(3) { *asker } else { 4 };
+                let range = if has(4) { *range } else { 6 };
+                let answers = self.answers.entry((asker, range, *seq)).or_default();
                 let confirmed = answers.entry(*generation).or_default();
                 *confirmed = (has(2) && *confirmed) || !lease || !has(1);
             }
@@ -136,20 +139,25 @@ impl Returning {
             } => {
                 if let Some(node) = node {
                     let replica = (node, *range);
-                    if has(3) {
+                    if has(5) {
                         self.held
                             .entry(node)
                             .or_default()
                             .insert(*range, *generation);
                     }
-                    if has(4) {
-                        self.stated.remove(&replica);
-                    }
-                    if let Some(&left) = self.left.get(&replica) {
-                        if has(5) {
+                    let left = self
+                        .left
+                        .iter()
+                        .filter(|((of, what), _)| {
+                            (*of == node || !has(6)) && (*what == *range || !has(7))
+                        })
+                        .map(|(_, left)| *left)
+                        .max();
+                    if let Some(left) = left {
+                        if has(8) {
                             self.awaited.insert(replica);
                         }
-                        if has(6) && *generation < left {
+                        if has(9) && (*generation < left || (!has(10) && *generation == left)) {
                             self.fault(format!(
                                 "node {node} made a replica of range {range} at generation \
                                  {generation} (cause: {}), and it had left the range at \
@@ -164,7 +172,7 @@ impl Returning {
                 range, generation, ..
             } => {
                 if let Some(node) = node
-                    && has(7)
+                    && has(11)
                 {
                     self.held
                         .entry(node)
@@ -188,14 +196,17 @@ impl Returning {
             }
             TraceEvent::RaftRefused { .. } => {
                 if let Some(node) = node {
-                    if has(8) {
+                    if has(12) {
                         self.held.remove(&node);
                     }
-                    if has(9) {
+                    if has(13) {
                         self.stated.retain(|&(of, _), _| of != node);
                     }
-                    if has(10) {
-                        self.awaited.retain(|&(of, _)| of != node);
+                    if !has(14) {
+                        self.held.clear();
+                    }
+                    if !has(15) {
+                        self.stated.clear();
                     }
                 }
             }
@@ -204,7 +215,7 @@ impl Returning {
                 range,
                 term,
                 ..
-            } if has(11) => self.states((*server, *range), *term, None),
+            } if has(16) => self.states((*server, *range), *term, None),
             TraceEvent::RaftTerm {
                 server,
                 range,
@@ -213,8 +224,8 @@ impl Returning {
                 ..
             } => {
                 // A candidate has voted for itself.
-                let vote = (*role == "candidate" && has(12)).then_some(*server);
-                if has(13) {
+                let vote = (*role == "candidate" && has(17)).then_some(*server);
+                if has(18) {
                     self.states((*server, *range), *term, vote);
                 }
             }
@@ -225,7 +236,7 @@ impl Returning {
                 candidate,
                 granted,
                 pre,
-            } if (*granted || !has(14)) && (!*pre || !has(15)) => {
+            } if (*granted || !has(19)) && (!*pre || !has(20)) => {
                 self.votes((*server, *range), *term, *candidate);
             }
             _ => {}
@@ -234,7 +245,7 @@ impl Returning {
 
     /// Keeps the first violation.
     fn fault(&mut self, what: String) {
-        if has(16) {
+        if has(21) {
             self.violation
                 .get_or_insert_with(|| format!("return after removal: {what}"));
         } else {
@@ -248,23 +259,15 @@ impl Returning {
     fn removed(&mut self, replica: Replica, cause: RangeRemovedCause, kept: Option<RemovalKept>) {
         let (node, range) = replica;
         if let Some(held) = self.held.get_mut(&node) {
-            if has(17) {
+            if has(22) {
                 held.remove(&range);
             }
         }
-        if has(18) {
-            self.awaited.remove(&replica);
-        }
-        let last = if has(19) {
-            self.stated.remove(&replica)
-        } else {
-            self.stated.get(&replica).copied()
-        };
-        if cause != RangeRemovedCause::Collected && has(20) {
+        if cause != RangeRemovedCause::Collected && has(23) {
             return;
         }
         let Some(kept) = kept else {
-            if has(21) {
+            if has(24) {
                 self.fault(format!(
                     "node {node} collected its replica of range {range} and says nothing of what it \
                      keeps"
@@ -273,7 +276,7 @@ impl Returning {
             return;
         };
         let at = kept.excluded_at;
-        let answers = if has(22) {
+        let answers = if has(25) {
             self.answers.get(&(node, range, kept.seq))
         } else {
             self.answers
@@ -282,20 +285,20 @@ impl Returning {
                 .next()
         };
         let answered = answers.and_then(|answers| {
-            if has(23) {
+            if has(26) {
                 answers.get(&Some(at))
             } else {
                 answers.values().next()
             }
         });
         match answered {
-            None if !has(24) => {}
+            None if !has(27) => {}
             None => self.fault(format!(
                 "node {node} left range {range} at generation {at}, which no leader answered \
                  its read {}",
                 kept.seq
             )),
-            Some(false) if !has(25) => {}
+            Some(false) if !has(28) => {}
             Some(false) => self.fault(format!(
                 "node {node} left range {range} at generation {at} on an answer that its leader \
                  gave by its lease"
@@ -306,11 +309,12 @@ impl Returning {
             term: kept.term,
             vote: kept.vote,
         };
-        let last = last.unwrap_or_default();
-        if (has(26) && last.term > keeps.term)
-            || (has(27)
+        let last = self.stated.get(&replica).copied().unwrap_or_default();
+        if (has(29) && last.term > keeps.term)
+            || (!has(32) && last.term == keeps.term)
+            || (has(30)
                 && last.term == keeps.term
-                && (last.vote.is_some() || !has(28))
+                && (last.vote.is_some() || !has(31))
                 && last.vote != keeps.vote)
         {
             self.fault(format!(
@@ -320,16 +324,16 @@ impl Returning {
             ));
         }
         let left = self.left.entry(replica).or_default();
-        *left = if has(29) { (*left).max(at) } else { at };
-        if has(30) {
-            self.promise(replica, if has(31) { keeps.and(last) } else { keeps });
+        *left = if has(33) { (*left).max(at) } else { at };
+        if has(34) {
+            self.promise(replica, keeps);
         }
     }
 
-    /// A replica that a removal ended had promised `last`.
+    /// `replica`, which a removal ended, had promised `last`.
     fn promise(&mut self, replica: Replica, last: Promised) {
         let promised = self.promised.entry(replica).or_default();
-        *promised = if has(32) { promised.and(last) } else { last };
+        *promised = if has(35) { promised.and(last) } else { last };
     }
 
     /// `node` closed a start with replicas of `ranges`, and says that it left those of
@@ -338,12 +342,15 @@ impl Returning {
         let marks: BTreeMap<u64, u64> = departed.iter().copied().collect();
         let known: Vec<(u64, u64)> = self
             .left
-            .range((node, 0)..=(node, u64::MAX))
+            .iter()
+            .filter(|((of, _), _)| *of == node || !has(36))
             .map(|(&(_, range), &at)| (range, at))
             .collect();
         for (range, at) in known {
             let found = marks.get(&range);
-            if has(33) && found.is_none_or(|found| has(34) && *found < at) {
+            if has(37)
+                && found.is_none_or(|found| (has(38) && *found < at) || (!has(39) && *found == at))
+            {
                 self.fault(format!(
                     "node {node} left range {range} at generation {at}, and its start finds {}",
                     found.map_or("no mark of it".to_owned(), |found| format!(
@@ -352,10 +359,14 @@ impl Returning {
                 ));
             }
         }
-        let mut held = self.held.remove(&node).unwrap_or_default();
+        let held = self.held.remove(&node).unwrap_or_default();
         for (&range, &generation) in held.iter().filter(|(range, _)| !ranges.contains(range)) {
             let found = marks.get(&range);
-            if has(35) && found.is_none_or(|found| has(36) && *found < generation) {
+            if has(40)
+                && found.is_none_or(|found| {
+                    (has(41) && *found < generation) || (!has(42) && *found == generation)
+                })
+            {
                 self.fault(format!(
                     "node {node} had a replica of range {range} at generation {generation}, and \
                      its start neither holds it nor says that the node left the range then or \
@@ -363,39 +374,40 @@ impl Returning {
                 ));
             }
             // Deleted, and a crash cut its `RangeRemoved` from the trace.
-            if let Some(last) = self.stated.remove(&(node, range))
-                && has(37)
+            if let Some(&last) = self.stated.get(&(node, range))
+                && has(43)
             {
                 self.promise((node, range), last);
             }
         }
+        // One below what is known of the node was a violation above.
         for (&range, &at) in &marks {
-            if has(38) {
-                let left = self.left.entry((node, range)).or_default();
-                *left = if has(39) { (*left).max(at) } else { at };
+            if has(44) {
+                self.left.insert((node, range), at);
             }
         }
-        held.retain(|range, _| ranges.contains(range) || !has(40));
-        for range in ranges {
-            if has(41) {
-                held.entry(*range).or_default();
-            }
-        }
+        let held = ranges
+            .iter()
+            .filter(|_| has(45))
+            .map(|range| {
+                let held = held.get(range).copied().filter(|_| has(46));
+                (*range, held.unwrap_or_default())
+            })
+            .collect();
         self.held.insert(node, held);
     }
 
     /// `replica` states `term`, with the vote for itself where it stands as a candidate. The
     /// first term of a replica made after a removal is where clause 5 is asked.
     fn states(&mut self, replica: Replica, term: u64, vote: Option<u64>) {
-        let asked = if has(42) {
+        let asked = if has(47) {
             self.awaited.remove(&replica)
         } else {
             self.awaited.contains(&replica)
         };
         if asked
             && let Some(promised) = self.promised.get(&replica).copied()
-            && term < promised.term
-            && has(43)
+            && ((has(48) && term < promised.term) || (!has(49) && term == promised.term))
         {
             let (node, range) = replica;
             self.fault(format!(
@@ -408,9 +420,9 @@ impl Returning {
         if stated.term != term {
             *stated = Promised {
                 term,
-                vote: if has(44) { vote } else { vote.or(stated.vote) },
+                vote: if has(50) { vote } else { vote.or(stated.vote) },
             };
-        } else if vote.is_some() || !has(45) {
+        } else if vote.is_some() || !has(51) {
             stated.vote = vote;
         }
     }
@@ -419,10 +431,10 @@ impl Returning {
     /// clause 5 forbids.
     fn votes(&mut self, replica: Replica, term: u64, candidate: u64) {
         if let Some(promised) = self.promised.get(&replica).copied()
-            && has(46)
-            && (promised.term == term || !has(47))
+            && has(52)
+            && (promised.term == term || !has(53))
             && let Some(before) = promised.vote
-            && (before != candidate || !has(48))
+            && (before != candidate || !has(54))
         {
             let (node, range) = replica;
             self.fault(format!(
@@ -430,7 +442,7 @@ impl Returning {
                  replica it deleted had voted for server {before} in it"
             ));
         }
-        if has(49) {
+        if has(55) {
             self.states(replica, term, Some(candidate));
         }
     }

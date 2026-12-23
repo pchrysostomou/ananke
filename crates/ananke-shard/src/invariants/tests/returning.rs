@@ -310,9 +310,14 @@ fn a_replica_is_there_at_the_next_start_or_was_left() {
     let at_6 = lost.replace("generation 4", "generation 6");
     check_23("stated since", &moved_on, Some(&at_6));
 
-    let mut refusal = held();
-    refusal.extend([crashed(4), refused(4), restated(4, &[])]);
-    check_23("the engine lost", &refusal, None);
+    for (of, breaks) in [(4, None), (3, Some(lost))] {
+        let refusal = [crashed(of), refused(of), crashed(4), restated(4, &[])];
+        check_23(
+            &format!("node {of}'s engine lost"),
+            &[&held()[..], &refusal].concat(),
+            breaks,
+        );
+    }
     // A start that a crash cut closes nothing. The next one is asked.
     let mut cut = held();
     cut.extend([crashed(4), stated(4, 6, 9, b"a", b"z", 4), crashed(4)]);
@@ -362,6 +367,8 @@ fn a_removal_keeps_the_term_and_the_vote_of_its_replica() {
     // It states its term again when it starts, and not whom it voted for.
     let started = [granted(2, 3, false), recovered(4, 6, 9)];
     keeps("not its vote, a start on", &started, (2, None), without);
+    let elsewhere = [granted(2, 3, false), crashed(3), refused(3)];
+    keeps("not its vote, 3 lost", &elsewhere, (2, None), without);
     let another = "node 4 keeps term 2 with a vote for server 1 of its replica of range 6, which \
                    had stated term 2 with a vote for server 3";
     keeps("another vote", &voted, (2, Some(1)), another);
@@ -573,76 +580,79 @@ fn each_line_taken_out_alone() {
             .collect()
     };
     assert!(caught(0).is_empty());
-    let lines: [(u32, &str); 51] = [
+    let lines: [(u32, &str); 57] = [
         (1, "a lease's answer counts as confirmed"),
         (2, "of two answers the last one counts"),
-        (3, "a replica that is made is not held"),
+        (3, "another node's answer counts"),
+        (4, "an answer about another range counts"),
+        (5, "a replica that is made is not held"),
+        (6, "another node's removal binds"),
+        (7, "a removal of another range binds"),
+        (8, "a new replica's first term is not awaited"),
+        (9, "clause 1"),
+        (10, "clause 1 asks for a later generation"),
+        (11, "a descriptor states no generation of a held replica"),
+        (12, "a refused store's replicas are still held"),
+        (13, "a refused store's replicas keep their words"),
+        (14, "one node's refusal ends what every node holds"),
         (
-            4,
-            "a replica that is made keeps the words of the one before",
+            15,
+            "one node's refusal ends the words of every node's replicas",
         ),
-        (5, "a new replica's first term is not awaited"),
-        (6, "clause 1"),
-        (7, "a descriptor states no generation of a held replica"),
-        (8, "a refused store's replicas are still held"),
-        (9, "a refused store's replicas keep their words"),
-        (10, "a refused store's replica is still awaited"),
-        (11, "a recovery states no term"),
-        (12, "a candidate has not voted for itself"),
-        (13, "a statement of a term states none"),
-        (14, "a refused vote counts"),
-        (15, "a pre-vote counts"),
-        (16, "the last violation is kept and not the first"),
-        (17, "a removed replica is still held"),
-        (18, "a removed replica is still awaited"),
-        (19, "a removed replica's words stay"),
-        (20, "a merged range is asked for what is kept of it"),
-        (21, "a removal that says nothing kept passes"),
-        (22, "an answer to any question of the node's counts"),
-        (23, "an answer of any generation counts"),
-        (24, "a removal on no answer passes"),
-        (25, "a removal on a lease's answer passes"),
-        (26, "a removal may keep a lower term"),
-        (27, "a removal may keep another vote"),
-        (
-            28,
-            "a kept vote that the replica had not stated is a violation",
-        ),
-        (
-            29,
-            "the last removal's generation binds and not the highest",
-        ),
-        (30, "a removal's term and vote do not bind"),
+        (16, "a recovery states no term"),
+        (17, "a candidate has not voted for itself"),
+        (18, "a statement of a term states none"),
+        (19, "a refused vote counts"),
+        (20, "a pre-vote counts"),
+        (21, "the last violation is kept and not the first"),
+        (22, "a removed replica is still held"),
+        (23, "a merged range is asked for what is kept of it"),
+        (24, "a removal that says nothing kept passes"),
+        (25, "an answer to any question of the node's counts"),
+        (26, "an answer of any generation counts"),
+        (27, "a removal on no answer passes"),
+        (28, "a removal on a lease's answer passes"),
+        (29, "a removal may keep a lower term"),
+        (30, "a removal may keep another vote"),
         (
             31,
-            "a removal binds to what is kept alone, without what was stated",
+            "a kept vote that the replica had not stated is a violation",
         ),
+        (32, "a removal has to keep a later term"),
         (
-            32,
+            33,
+            "the last removal's generation binds and not the highest",
+        ),
+        (34, "a removal's term and vote do not bind"),
+        (
+            35,
             "the last removal's term and vote bind and not the later of both",
         ),
-        (33, "a start may lack a mark"),
-        (34, "a start may name a mark of any generation"),
-        (35, "a replica may vanish"),
-        (36, "a replica may vanish beside a mark of any generation"),
+        (36, "a start is asked for the marks of every node"),
+        (37, "a start may lack a mark"),
+        (38, "a start may name a mark of any generation"),
+        (39, "a start has to name a later mark"),
+        (40, "a replica may vanish"),
+        (41, "a replica may vanish beside a mark of any generation"),
+        (42, "a replica may vanish only beside a later mark"),
         (
-            37,
+            43,
             "a removal that a crash cut binds to nothing that was stated",
         ),
-        (38, "a start's marks do not bind"),
-        (39, "a start's marks bind and not the higher of both"),
-        (40, "a replica that is gone at a start is still held"),
-        (41, "a replica that a start alone names is not held"),
-        (42, "every term of a new replica is asked"),
-        (43, "a new replica may start in a lower term"),
-        (44, "a vote goes on into a later term"),
-        (45, "a statement without a vote takes the vote away"),
-        (46, "a second vote passes"),
-        (47, "a vote in any term is asked"),
-        (48, "the same vote again is a second one"),
-        (49, "a vote is not stated"),
-        (50, "of two votes in one term the first counts alone"),
-        (51, "of two votes in one term the second counts alone"),
+        (44, "a start's marks do not bind"),
+        (45, "what a start holds is not asked of the next one"),
+        (46, "a start forgets the generation of what it holds"),
+        (47, "every term of a new replica is asked"),
+        (48, "a new replica may start in a lower term"),
+        (49, "a new replica has to start in a later term"),
+        (50, "a vote goes on into a later term"),
+        (51, "a statement without a vote takes the vote away"),
+        (52, "a second vote passes"),
+        (53, "a vote in any term is asked"),
+        (54, "the same vote again is a second one"),
+        (55, "a vote is not stated"),
+        (56, "of two votes in one term the first counts alone"),
+        (57, "of two votes in one term the second counts alone"),
     ];
     let mut missed = 0;
     for (line, what) in lines {
