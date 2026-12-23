@@ -488,32 +488,45 @@ fn the_leader_as_built_is_reported_at_the_commit_it_makes_through_the_voter_it_r
         let runs = sweep(seeds(), |seed| {
             let report = deposed::run(seed, setup, Variant::ReseededCountsAtOnce);
             let old = report.cast.map(|cast| cast.old);
-            let at_the_commit = report.first_report().is_some_and(|(record, why)| {
-                why.starts_with("commit majority: ")
-                    && why.contains("only in a store built after its first was lost")
-                    && matches!(
-                        &record.event,
-                        ananke_env::TraceEvent::RaftCommit { server, .. } if Some(*server) == old
-                    )
-            });
-            (
-                seed,
-                report.outcome() == Outcome::CommittedTwice,
-                at_the_commit,
-            )
+            let elsewhere = match report.first_report() {
+                Some((record, why))
+                    if why.starts_with("commit majority: ")
+                        && why.contains("only in a store built after its first was lost")
+                        && matches!(
+                            &record.event,
+                            ananke_env::TraceEvent::RaftCommit { server, .. } if Some(*server) == old
+                        ) =>
+                {
+                    None
+                }
+                first => Some(format!(
+                    "{}\n      first: {:?}",
+                    report.line(),
+                    first.map(|(record, why)| (&record.event, why))
+                )),
+            };
+            (seed, report.outcome() == Outcome::CommittedTwice, elsewhere)
         });
         let twice = runs.iter().filter(|r| r.1).count();
-        let missed: Vec<u64> = runs.iter().filter(|r| r.1 && !r.2).map(|r| r.0).collect();
+        let missed: Vec<&String> = runs
+            .iter()
+            .filter(|r| r.1)
+            .filter_map(|r| r.2.as_ref())
+            .collect();
         println!(
-            "== {setup:?}: {twice} of {} seeds commit twice; first reported elsewhere: {missed:?}",
-            runs.len()
+            "== {setup:?}: {twice} of {} seeds commit twice; {} first reported elsewhere",
+            runs.len(),
+            missed.len()
         );
+        for line in missed.iter().take(6) {
+            println!("   {line}");
+        }
         assert!(
             twice * 10 >= runs.len() * 8,
             "{setup:?}: only {twice} of {} seeds commit twice",
             runs.len()
         );
-        assert!(missed.is_empty(), "{setup:?}: {missed:?}");
+        assert!(missed.is_empty(), "{setup:?}: {}", missed.len());
     }
 }
 

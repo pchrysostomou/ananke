@@ -3229,11 +3229,64 @@ struct Draw {
     moves: bool,
 }
 
+/// The shape of issue 348 with everything about it drawn: a leader hands over and is cut off
+/// with as many of the others as leave the rest a majority, the new leader has a while, and
+/// one server of its side loses its store and comes back on the old leader's. Says who lost
+/// its store.
+fn shape(world: &mut World, dice: &mut Dice, everyone: &[u64]) -> Option<u64> {
+    let count = everyone.len() as u64;
+    let old = everyone.iter().copied().find(|&id| world.leads(id))?;
+    let new = everyone[dice.below(count) as usize];
+    if new == old {
+        return None;
+    }
+    world.input(old, Input::Transfer(ServerId(new)));
+    let on_its_way = dice.below(2 * MS);
+    world.run_for(on_its_way);
+    let mut side = BTreeSet::from([old]);
+    for &id in everyone {
+        if id != new && dice.below(3) == 0 && 2 * (side.len() as u64 + 1) < count {
+            side.insert(id);
+        }
+    }
+    world.split(&side);
+    for &id in &side {
+        if world.leads(id) {
+            world.propose(id, "beside the old leader");
+        }
+    }
+    let ruled = dice.below(60 * MS);
+    world.run_for(ruled);
+    let others: Vec<u64> = everyone
+        .iter()
+        .copied()
+        .filter(|id| !side.contains(id))
+        .collect();
+    let voter = others[dice.below(others.len() as u64) as usize];
+    if matches!(world.servers[&voter].mode, Mode::Down) {
+        return None;
+    }
+    world.crash(voter);
+    let back = world.now + dice.below(40 * MS);
+    world.at(
+        back,
+        Event::Restart {
+            server: voter,
+            lost: true,
+        },
+    );
+    side.insert(voter);
+    world.split(&side);
+    let together = 40 * MS + dice.below(160 * MS);
+    world.run_while(together, |w| !w.facts.twice.is_empty());
+    Some(voter)
+}
+
 /// A drawn run from server 1's steady office on: hand-overs that the old leader does not
 /// hear of, cuts, lost stores that come back beside one of the leaders, crashes that lose
-/// nothing, slow frames and changes, with a client on every leader. It ends at the second
-/// commit if there is one; else every link works for three seconds, and a last client asks.
-/// The second value says whether that one was answered.
+/// nothing, slow frames and changes, with a client on every leader, and once the shape of
+/// issue 348. It ends at the second commit if there is one; else every link works for three
+/// seconds, and a last client asks. The second value says whether that one was answered.
 fn drawn_run(draw: Draw, leader: &[Variant], sample: u64) -> (World, bool) {
     let mut dice = Dice(sample ^ 0x0348_0348);
     let mut plan = Plan::lan(draw.kind);
@@ -3251,7 +3304,14 @@ fn drawn_run(draw: Draw, leader: &[Variant], sample: u64) -> (World, bool) {
     let mut world = settled(plan);
     let mut lost: BTreeSet<u64> = BTreeSet::new();
     let mut writes = 0;
-    for _ in 0..24 {
+    let shape_at = dice.below(12);
+    for turn in 0..24 {
+        if turn == shape_at {
+            lost.extend(shape(&mut world, &mut dice, &everyone));
+            if !world.facts.twice.is_empty() {
+                return (world, false);
+            }
+        }
         let leaders: Vec<u64> = everyone
             .iter()
             .copied()
@@ -3283,7 +3343,12 @@ fn drawn_run(draw: Draw, leader: &[Variant], sample: u64) -> (World, bool) {
                     .collect();
                 world.split(&side);
             }
-            5..=8 if running && any != led && (lost.contains(&any) || lost.len() < draw.losses) => {
+            5..=8
+                if running
+                    && any != led
+                    && (lost.contains(&any)
+                        || lost.len() + usize::from(turn < shape_at) < draw.losses) =>
+            {
                 lost.insert(any);
                 world.crash(any);
                 let back = world.now + dice.below(40 * MS);
@@ -3440,9 +3505,10 @@ fn drawn_schedules_commit_twice_as_built_and_never_with_the_fence() {
                  unanswered in {stuck}, and {unmodelled} runs met an install this harness has not"
             );
             assert_eq!(twice, objected, "the check of commits reports each of them");
-            if samples >= 1000 {
-                assert!(twice > 0, "{draw:?}: the draw reaches the violation");
-            }
+            assert!(
+                samples < 100 || twice * 50 >= samples,
+                "{draw:?}: the draw reaches the violation in {twice} of {samples}"
+            );
         }
     }
 }
@@ -3531,12 +3597,20 @@ fn what_the_fence_costs() {
                     },
                 );
                 let returned = world.now;
-                let resumed = world.run_while(5 * SECOND, |w| {
-                    w.facts
-                        .committed
-                        .values()
-                        .any(|commit| commit.at > returned)
-                });
+                let mut resumed = false;
+                while !resumed && world.now < returned + 5 * SECOND {
+                    for id in [1, 2] {
+                        if world.leads(id) {
+                            world.propose(id, "server 2 is back");
+                        }
+                    }
+                    resumed = world.run_while(10 * MS, |w| {
+                        w.facts
+                            .told
+                            .iter()
+                            .any(|told| told.value == "server 2 is back")
+                    });
+                }
                 println!(
                     "  server 2 down {when_}: {alone} of {asked} writes answered in 2 s without it, the leader in office at the end: {leads}; back, it commits again: {resumed}, {:.0} ms after",
                     (world.now - returned) as f64 / 1e3

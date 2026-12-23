@@ -939,7 +939,8 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
             cluster.tick(s(1), 2);
             cluster.settle();
         }
-        assert_eq!(cluster.commit(s(1)), 7);
+        // Entry 7 is the fence the leader appended when it heard of the lost store.
+        assert_eq!(cluster.commit(s(1)), 8);
         invariants::all(&cluster.events).unwrap();
     }
 }
@@ -1813,12 +1814,18 @@ fn a_leader_refuses_a_read_it_can_never_confirm_and_names_nobody() {
         Vec::new(),
         "one follower left is a majority"
     );
+    // Issue 348: server 3 stores server 2's fence before it loses its own store, and server
+    // 2, which counts from then on, stores server 3's.
+    let echo = cluster.local_clock(s(1));
+    answered(&mut cluster, s(3), echo, 0);
     answered(&mut cluster, s(3), 0, 0);
     assert_eq!(
         sides(&cluster),
         vec![(false, 3, 0)],
         "the second one shows it"
     );
+    answered(&mut cluster, s(2), 0, 0);
+    assert_eq!(cluster.commit(s(1)), cluster.log(s(1)).len() as Index);
 
     cluster.inbox.clear();
     let out = read(&mut cluster, 1);
@@ -2120,7 +2127,8 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
-                    reseeded: echo == 0,
+                    // Issue 348: server 3 answers as a node that never had the range does.
+                    reseeded: echo == 0 && from == s(2),
                 },
             },
         );
@@ -2136,8 +2144,29 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
         vec![(s(1), 2)],
         "server 2 confirmed read 1 while it could, and only the no-op stands in its way"
     );
-    // Commit the no-op through the same two followers.
-    answered(&mut cluster, s(2), 0, 0);
+    // Commit the no-op, and server 2's fence with it, through server 3.
+    let term = cluster.term(s(1));
+    let now = cluster.local_clock(s(1));
+    let match_index = cluster.log(s(1)).len() as Index;
+    cluster.step(
+        s(1),
+        Input::Message {
+            from: s(3),
+            now,
+            message: Message::AppendEntriesResponse {
+                term,
+                success: true,
+                prev_index: match_index,
+                match_index,
+                hint: 0,
+                echo: 0,
+                local: 0,
+                incarnation: 0,
+                refused: false,
+                reseeded: false,
+            },
+        },
+    );
     let commit = cluster.commit(s(1));
     assert!(commit >= 1);
     cluster.step(s(1), Input::Applied(commit));
