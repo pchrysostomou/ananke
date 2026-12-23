@@ -981,6 +981,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
                     let _ = inbox.admit(Received {
                         range: X,
                         from: ServerId(2),
+                        sender: at(2),
                         message: holds(1, 1, now_nanos(&env)),
                         bytes: 64,
                         received: env.decision(),
@@ -1091,6 +1092,7 @@ fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_1
                     let _ = inbox.admit(Received {
                         range: X,
                         from: ServerId(2),
+                        sender: at(2),
                         message: holds(1, 1, now_nanos(&env)),
                         bytes: 64,
                         received: env.decision(),

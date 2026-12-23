@@ -1443,10 +1443,11 @@ impl<E: Environment> Task<E> {
             // to it until range 0's record names that leader here. It takes no slot,
             // because nothing would free the slot while its leader led: the receiver alone
             // ends an assembly, at the stream's install or its restart, and has no clock
-            // to end one by. Two such streams would keep every routable stream to this
-            // node out of a receive cap of two. The sender gives the stream up as it does
-            // toward a crashed receiver, and what it sends once the lookup is answered is
-            // taken as any stream is.
+            // to end one by. A collection ends one too (D-166), but not of a range whose
+            // leader still sends here. Two such streams would keep every routable stream to
+            // this node out of a receive cap of two. The sender gives the stream up as it
+            // does toward a crashed receiver, and what it sends once the lookup is answered
+            // is taken as any stream is.
             // D-180
             self.plan.count_unrouted();
             return;
