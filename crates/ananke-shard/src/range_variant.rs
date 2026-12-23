@@ -18,13 +18,14 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Ten are built:
+//!   rule with a reference, built by the stage §12 assigns it. Eleven are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
-//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109),
+//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
+//!   [`RangeVariant::PlaceholderAcknowledges`] (the same, D-170),
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168) and
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169). The
@@ -267,6 +268,13 @@ pub enum RangeVariant {
     /// [`RaftConfig::joint_before_caught_up`](ananke_raft::core::RaftConfig::joint_before_caught_up).
     // D-169
     JointBeforeCaughtUp,
+    /// A placeholder answers an append as matched through its last entry, or through its
+    /// previous index where it has none, where Q22 has it refuse every append. The node
+    /// holds nothing of the range, so the match stands for a log that is not there: it ends
+    /// a learner's round (D-196) and counts toward a commit. Checks 3 and 13 see the two
+    /// (SHARD.md §8, §10). The answer still carries no lease promise and no incarnation.
+    // D-170
+    PlaceholderAcknowledges,
 }
 
 impl RangeVariant {
@@ -291,6 +299,7 @@ impl RangeVariant {
         RangeVariant::ClientKeepsSeqPastPending,
         RangeVariant::RemoveBeforeCaughtUp,
         RangeVariant::JointBeforeCaughtUp,
+        RangeVariant::PlaceholderAcknowledges,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -338,6 +347,8 @@ impl RangeVariant {
             RangeVariant::RemoveBeforeCaughtUp => 1 << 17,
             // D-169: a joint entry that waits for no learner.
             RangeVariant::JointBeforeCaughtUp => 1 << 18,
+            // D-170: a placeholder that acknowledges what it has nowhere to put.
+            RangeVariant::PlaceholderAcknowledges => 1 << 19,
         }
     }
 
@@ -356,7 +367,8 @@ impl RangeVariant {
             | RangeVariant::UninitialisedReplicaVotes
             | RangeVariant::SnapshotOverlapsReplica
             | RangeVariant::RemoveBeforeCaughtUp
-            | RangeVariant::JointBeforeCaughtUp => true,
+            | RangeVariant::JointBeforeCaughtUp
+            | RangeVariant::PlaceholderAcknowledges => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -392,6 +404,7 @@ impl RangeVariant {
             RangeVariant::ClientKeepsSeqPastPending => "ClientKeepsSeqPastPending",
             RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
             RangeVariant::JointBeforeCaughtUp => "JointBeforeCaughtUp",
+            RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
         }
     }
 }
@@ -521,14 +534,14 @@ mod tests {
         }
         // D-097's three for routing, D-098's one for the meta range, D-099's one for
         // the range-id blocks, D-109's one for placeholders, D-110's one for the
-        // overlap rule, D-131's one for the read check, D-168's one for a move and D-169's
-        // one for its learner, all of them §10's; and
-        // the two instruments PROPOSED D-108 moved here from the node's set,
+        // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
+        // one for its learner and D-170's second one for placeholders, all of them §10's;
+        // and the two instruments PROPOSED D-108 moved here from the node's set,
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19, PROPOSED D-141's one for check 8's right half,
         // D-165's one for a repeated incarnation and D-195's two, for the client as
         // built and for K3 as first ruled, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 19);
+        assert_eq!(RangeVariant::BUGS.len(), 20);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -541,7 +554,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 10, "§10's ten built so far");
+        assert_eq!(counted, 11, "§10's eleven built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

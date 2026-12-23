@@ -63,7 +63,7 @@
 //! The last part is `sim/move.rs`: a replica of a compacted range moved from node 3 to
 //! node 4 on the same node, with the fault of SHARD.md §10's shape at the moment the
 //! shape names, and the variants that break a move's rules beside the correct run on every
-//! seed (D-168, D-169).
+//! seed (D-168, D-169, D-170).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -9826,10 +9826,58 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
     }
 }
 
+/// The move of shape (a) under `PlaceholderAcknowledges` on one seed: node 4 acknowledges
+/// every append of X and holds none, so the hold's write commits on the leader's log alone.
+/// Check 3 sees the first commit that counted node 4, and check 13 sees the joint entry that
+/// took node 4 on before its log reached the target of the round its answer ended. The words
+/// of the two checks.
+// D-170
+fn the_acknowledging_placeholder_is_caught(
+    seed: u64,
+    compare: bool,
+) -> Result<(String, String), String> {
+    let system = "PlaceholderAcknowledges";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::PlaceholderAcknowledges]),
+    );
+    asked_for(system, &run, &[&[1, 2, 4]])?;
+    if run.hold_write()?.is_none() {
+        return Err(format!(
+            "seed {seed}: {system} left the hold's write unanswered"
+        ));
+    }
+    let caught = format!("commit majority: leader {} committed index ", run.leader);
+    let commit = caught_first(system, &run, 3, &caught)?;
+    let index = commit[caught.len()..].split(' ').next();
+    let index = index.and_then(|index| index.parse().ok());
+    let index = index.ok_or_else(|| format!("seed {seed}: check 3 names no index: {commit}"))?;
+    run.commits_on_node_4s_word(index)?;
+    let joint = match run.raft_checks().incoming_voters() {
+        Err(words)
+            if words.starts_with(&took_node_4_on(&run))
+                && words.contains(" before the learner's log reached its round target ") =>
+        {
+            words
+        }
+        other => {
+            return Err(format!(
+                "seed {seed}: under {system} check 13 said {other:?}"
+            ));
+        }
+    };
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Err(commit.clone()), Err(joint.clone())])?;
+    }
+    Ok((commit, joint))
+}
+
 /// What one seed of the move's test leaves to print.
 struct HeldArms {
     latency: Duration,
     removal_first: (usize, usize),
+    placeholder: (String, String),
 }
 
 /// Shape (a) of `sim/move.rs` (SHARD.md §10), on every seed. The correct driver moves the
@@ -9838,11 +9886,13 @@ struct HeldArms {
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
 /// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
 /// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
-/// snapshot from node 4. On the seeds the tier compares, every arm compares every fold of
-/// the range layer at eight prefixes, and the correct one and the early joint one the Raft
-/// checks too.
+/// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
+/// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
+/// seeds the tier compares, every arm compares every fold of the range layer at eight
+/// prefixes, and every arm but the removal-first one the Raft checks too.
 // D-168
 // D-169: the arm of `JointBeforeCaughtUp`.
+// D-170: the arm of `PlaceholderAcknowledges`.
 #[test]
 fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
     let seeds = seeds();
@@ -9855,6 +9905,7 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         Ok(HeldArms {
             latency,
             removal_first,
+            placeholder: the_acknowledging_placeholder_is_caught(seed, compare)?,
         })
     });
     let failed: Vec<Result<(), String>> = outcomes
@@ -9883,6 +9934,11 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     println!(
         "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
          X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
+    );
+    println!(
+        "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \
+         seeds; on seed 0: {}; {}",
+        arms[0].placeholder.0, arms[0].placeholder.1
     );
 }
 

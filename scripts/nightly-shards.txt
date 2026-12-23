@@ -26,6 +26,9 @@
 # D-169's third arm brings that row to 322.69 user + 0.29 sys = 323.0 cpu s, on a runner with an
 # EPYC 7763. GitHub's runners differ: the same tree took 208.3 on an EPYC 9V45. The row takes the
 # larger figure and keeps its groups, which without it are still among the lightest.
+# D-170's fourth arm brings it to 438.93 user + 0.31 sys = 439.3 cpu s on an EPYC 7763, 334.4 on an
+# EPYC 9V74. The row keeps its groups. Nightly group 5 is then the longest, at 1370.2 against
+# 1028.4 for the next one, until the rows are placed again.
 #
 # Historical six-shard measurements and placement notes through 4df3698.
 # The nightly's shards (D-064): every test of ananke-sim's integration binaries, sim/tests/*.rs,
@@ -987,9 +990,9 @@
 4	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 4	raft	0.2	seed_7381_which_the_first_nightly_found_stays_green	6
 4	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
-# shard 5: 1253.9 cpu s
+# shard 5: 1370.2 cpu s
+5	node	439.3	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	3
 5	engine	424.5	the_live_install_crash_test_passes_every_seed	2
-5	node	323.0	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	3
 5	split	176.0	a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape	4
 5	raft	133.2	the_correct_server_passes_the_membership_scenario_on_every_seed	5
 5	raft	72.7	a_leader_that_counts_nothing_from_a_refused_follower_is_caught	2

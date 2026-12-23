@@ -22,7 +22,7 @@
 //! at the collection of node 3's replica, are not built here yet.
 // D-168
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -97,19 +97,23 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`raft_checker`]).
+    /// change, check 13 among them ([`Self::raft_checks`]).
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
         invariants::all_for_moves(&self.records)
-            .and_then(|()| {
-                let mut raft = raft_checker();
-                raft.extend(traced(&self.records));
-                raft.verdict()
-            })
+            .and_then(|()| self.raft_checks().verdict())
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
+    }
+
+    /// [`raft_checker`]'s checks, folded over the whole run.
+    #[must_use]
+    pub fn raft_checks(&self) -> Checker {
+        let mut raft = raft_checker();
+        raft.extend(traced(&self.records));
+        raft
     }
 
     /// The hold check of SHARD.md §8: how long after the stayer's crash the client's write
@@ -190,6 +194,68 @@ impl HeldMove {
         Ok((dropped, delivered))
     }
 
+    /// That X's leader committed `index` on the word of a node that holds nothing: when it
+    /// did, node 4 had told it, in that term, that it matched through `index`, and node 4 had
+    /// traced neither a creation of X nor an append to it.
+    ///
+    /// # Errors
+    ///
+    /// What was not so.
+    // D-170
+    pub fn commits_on_node_4s_word(&self, index: u64) -> Result<(), String> {
+        let lost = |what: &str| Err(self.lost(&format!("at X's commit of {index}, {what}")));
+        let (mut sent, mut told) = (BTreeMap::new(), None);
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RangeCreated {
+                    range: FIRST_RANGE, ..
+                } if record.node.map(id) == Some(INCOMING) => {
+                    return lost("node 4 had created X");
+                }
+                TraceEvent::RaftAppend {
+                    server: INCOMING,
+                    range: FIRST_RANGE,
+                    ..
+                } => return lost("node 4 had appended to X"),
+                TraceEvent::MessageSent {
+                    id,
+                    from,
+                    to,
+                    payload,
+                    ..
+                } if *from == server_addr(INCOMING) && *to == server_addr(self.leader) => {
+                    for (range, message) in messages_of(payload) {
+                        if let Message::AppendEntriesResponse {
+                            term,
+                            success: true,
+                            match_index,
+                            ..
+                        } = message
+                            && range == FIRST_RANGE
+                            && match_index >= index
+                        {
+                            sent.insert(*id, term);
+                        }
+                    }
+                }
+                TraceEvent::MessageDelivered { id, .. } => told = sent.remove(id).or(told),
+                TraceEvent::RaftCommit {
+                    server,
+                    range: FIRST_RANGE,
+                    index: committed,
+                    term,
+                } if *server == self.leader && *committed >= index => {
+                    if told == Some(*term) {
+                        return Ok(());
+                    }
+                    return lost("node 4 had told the leader of no such match");
+                }
+                _ => {}
+            }
+        }
+        lost("the leader made none")
+    }
+
     /// Where the hold lies, once its shape is read off the trace.
     fn hold(&self) -> Result<Hold, String> {
         let departure = &self.records[self.departure];
@@ -253,8 +319,8 @@ impl HeldMove {
     }
 }
 
-/// The Raft checks [`HeldMove::check`] asks, with nothing folded yet: those of a group whose
-/// voters change, check 13 among them.
+/// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
+/// yet.
 #[must_use]
 pub fn raft_checker() -> Checker {
     let nodes = usize::try_from(NODES).expect("small");
@@ -479,7 +545,8 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
 #[cfg(test)]
 mod tests {
     //! What a run of shape (a) must not lose: either half of [`HeldMove::check`], the
-    //! clause for a run's end, and a client that listens for as long as the hold lasts.
+    //! clause for a run's end, a client that listens for as long as the hold lasts, and
+    //! where a commit that counts node 4 came from.
 
     use ananke_shard::range_variant::RangeVariant;
 
@@ -555,6 +622,71 @@ mod tests {
                 why.starts_with("seed 0: the hold's client stopped listening"),
                 "{why}"
             );
+        }
+    }
+
+    /// Under `PlaceholderAcknowledges` X's leader commits the hold's write, its last commit,
+    /// on node 4's word. The run does not say so of records in which node 4 told the leader
+    /// nothing, or had created X or appended to it first.
+    // D-170
+    #[test]
+    fn a_commit_is_on_node_4s_word_only_if_node_4_gave_it_and_held_nothing() {
+        let variants = RangeVariants::of(&[RangeVariant::PlaceholderAcknowledges]);
+        let mut run = crash_stayer(0, variants);
+        let records = run.records.clone();
+        let committed = records.iter().rev().find_map(|record| match record.event {
+            TraceEvent::RaftCommit {
+                server,
+                range: FIRST_RANGE,
+                index,
+                ..
+            } if server == run.leader => Some(index),
+            _ => None,
+        });
+        let index = committed.expect("the hold's write committed");
+        assert_eq!(run.commits_on_node_4s_word(index), Ok(()));
+
+        let first = |is: fn(&TraceEvent) -> bool| {
+            let found = records.iter().find(|record| is(&record.event));
+            found.expect("X has replicas").clone()
+        };
+        let mut created = first(|event| {
+            matches!(
+                event,
+                TraceEvent::RangeCreated {
+                    range: FIRST_RANGE,
+                    ..
+                }
+            )
+        });
+        created.node = Some(NodeId::new(4));
+        let mut appended = first(|event| {
+            matches!(
+                event,
+                TraceEvent::RaftAppend {
+                    range: FIRST_RANGE,
+                    ..
+                }
+            )
+        });
+        let TraceEvent::RaftAppend { server, .. } = &mut appended.event else {
+            unreachable!("found by its event");
+        };
+        *server = INCOMING;
+        let with = |record: TraceRecord| [vec![record], records.clone()].concat();
+        let mut silent = records.clone();
+        silent.retain(|record| {
+            !matches!(record.event, TraceEvent::MessageSent { from, .. }
+                if from == server_addr(INCOMING))
+        });
+        for (records, what) in [
+            (with(created), "node 4 had created X"),
+            (with(appended), "node 4 had appended to X"),
+            (silent, "node 4 had told the leader of no such match"),
+        ] {
+            run.records = records;
+            let why = run.commits_on_node_4s_word(index).expect_err(what);
+            assert!(why.ends_with(what), "{why}");
         }
     }
 }
