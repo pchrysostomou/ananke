@@ -79,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, variant_violation,
+    verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -107,7 +107,8 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
+/// absent from the run on the node as it stands ([`moved_by_d195`]). Such a run takes its range
+/// set from [`ranges_as_found`].
 // D-195
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
@@ -120,7 +121,7 @@ fn correct_as_found(seed: u64) -> raft::Report {
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -131,7 +132,7 @@ fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
         seed,
         variants,
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -3384,8 +3385,8 @@ fn range_folds_under(
     range_folds_with(system, seeds, invariants::folded, run)
 }
 
-/// [`range_folds_under`] with check 15 asked too, as the sharded sweep asks it for the moves
-/// it will draw. It draws none yet, so the check has nothing there that it could catch.
+/// [`range_folds_under`] with check 15 asked too, for a scenario whose driver places or
+/// moves replicas: the sharded sweep.
 // D-168
 fn range_folds_for_moves(
     system: &str,
@@ -4769,7 +4770,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]),
+        ranges_as_found(RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica])),
     );
     // D-195: the situation, absent from the node as it stands.
     moved_by_d195(
@@ -10355,4 +10356,63 @@ fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
     traffic
         .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
         .count()
+}
+
+/// Private to a review's trial, never merged: seed 17 under `SharedSnapshotDir`, with the correct
+/// range layer, with D-210's variant alone, with D-209's two alone and with all three. For each,
+/// the verdict, and every request of the meta range that was proposed more than once.
+#[test]
+fn rev2_seed_17_with_and_without_the_copy_rule() {
+    let sets: [(&str, &[RangeVariant]); 4] = [
+        ("correct", &[]),
+        ("AppliedCopyDropped", &[RangeVariant::AppliedCopyDropped]),
+        (
+            "D-209's two",
+            &[
+                RangeVariant::MetaHintOutlivesItsLeader,
+                RangeVariant::RefillTurnMovesTwice,
+            ],
+        ),
+        (
+            "all three",
+            &[
+                RangeVariant::AppliedCopyDropped,
+                RangeVariant::MetaHintOutlivesItsLeader,
+                RangeVariant::RefillTurnMovesTwice,
+            ],
+        ),
+    ];
+    for (name, range) in sets {
+        let report = raft::run_on_the_node(
+            17,
+            Variants::of(&[Variant::SharedSnapshotDir]),
+            NodeVariants::correct(),
+            RangeVariants::of(range),
+        );
+        let mut proposed: BTreeMap<(u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+        for record in &report.records {
+            if let TraceEvent::RaftProposed {
+                server,
+                range: 1,
+                client,
+                seq,
+                index,
+                ..
+            } = record.event
+            {
+                proposed.entry((client, seq)).or_default().push((index, server));
+            }
+        }
+        let twice: Vec<_> = proposed.iter().filter(|(_, at)| at.len() > 1).collect();
+        let of = |index: u64| {
+            proposed
+                .iter()
+                .filter(|(_, at)| at.iter().any(|(own, _)| *own == index))
+                .map(|((client, seq), at)| (client & 0xffff, *seq, at.clone()))
+                .collect::<Vec<_>>()
+        };
+        println!("REV2 seed 17, {name}: {:?}", report.check());
+        println!("REV2 seed 17, {name}: requests of the meta range proposed twice: {twice:?}");
+        println!("REV2 seed 17, {name}: entry 32 {:?}, entry 34 {:?}", of(32), of(34));
+    }
 }
