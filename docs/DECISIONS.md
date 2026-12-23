@@ -36634,7 +36634,8 @@ shape (c), and the engine's crash tests of a delete and of a live install
 ([51447672752](https://github.com/pchrysostomou/ananke/actions/runs/51447672752)). The review of D-211 then took
 lines out of check 23 and gave it new runs. With those in the tree `collection`, membership on the node, the move,
 shape (c) and the split that comes once its right half has left the node passed again
-([51451765714](https://github.com/pchrysostomou/ananke/actions/runs/51451765714)).
+([51451765714](https://github.com/pchrysostomou/ananke/actions/runs/51451765714)). The whole gate passes at twenty
+seeds ([51453362730](https://github.com/pchrysostomou/ananke/actions/runs/51453362730)).
 
 **D-166's times.** On membership seeds 0 to 19 a replica that a change dropped goes 1.758 to 2.210 s after the
 first commit that covers the change, and 2.121 s in the middle of 135. Over 1,000 seeds it is 1.202 to 4.101 s, and
