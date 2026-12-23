@@ -31,8 +31,10 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::{Request, Response};
 use ananke_raft::types::ServerId;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use moirae_trace::Json;
 
 use crate::descriptor::RangeDescriptor;
+use crate::frame::int;
 use crate::range::RangeId;
 
 /// The first byte of a ranged request: above [`ananke_raft::client::RESPONSE_TAG`]
@@ -222,6 +224,65 @@ impl RangedResponse {
             response: Response::decode(bytes)?,
         })
     }
+}
+
+/// The studio's view of a ranged client packet ([`is_ranged`]), and `None` for any other
+/// payload: what `ananke-raft`'s decoder shows of the packet inside, with the envelope's fields
+/// after its `type`.
+///
+/// | packet | `type` | the envelope's fields |
+/// |---|---|---|
+/// | [`RangedRequest`] | `client.request` | `range`, `routedGeneration` |
+/// | [`RangedResponse`] | `client.response` | `range` |
+/// | [`CollectionRead`] | `shard.collection-read` | `range`, `routedGeneration`, `asker` |
+///
+/// A packet that its parser refuses is `client.malformed`, with its length. A move's request
+/// has a `generation` of its own, so the envelope's goes by another name.
+/// [`crate::frame::studio`] asks this first.
+// D-166
+#[must_use]
+pub fn studio(payload: &[u8]) -> Option<Json> {
+    if !is_ranged(payload) {
+        return None;
+    }
+    let bytes = Bytes::copy_from_slice(payload);
+    let decoded = match payload[0] {
+        RANGED_REQUEST_TAG => RangedRequest::decode(bytes).map(|ranged| {
+            let envelope = vec![
+                ("range", ranged.range.get()),
+                ("routedGeneration", ranged.generation),
+            ];
+            ("client.request", envelope, ranged.request.encode())
+        }),
+        RANGED_RESPONSE_TAG => RangedResponse::decode(bytes).map(|ranged| {
+            let envelope = vec![("range", ranged.range.get())];
+            ("client.response", envelope, ranged.response.encode())
+        }),
+        _ => CollectionRead::decode(bytes).map(|read| {
+            let envelope = vec![
+                ("range", read.range.get()),
+                ("routedGeneration", read.generation),
+                ("asker", read.asker.0),
+            ];
+            ("shard.collection-read", envelope, read.request.encode())
+        }),
+    };
+    let Ok((kind, envelope, inner)) = decoded else {
+        return Some(Json::obj(vec![
+            ("type", Json::str("client.malformed")),
+            ("len", int(payload.len() as u64)),
+        ]));
+    };
+    let mut fields = vec![("type".to_owned(), Json::str(kind))];
+    fields.extend(
+        envelope
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), int(value))),
+    );
+    if let Some(Json::Object(packet)) = ananke_raft::client::studio(&inner) {
+        fields.extend(packet.into_iter().filter(|(name, _)| name != "type"));
+    }
+    Some(Json::Object(fields))
 }
 
 /// One entry of a [`Cache`]: a span the client believes a range owns, at the
@@ -524,6 +585,86 @@ mod tests {
         let wire = ranged.encode();
         assert!(is_ranged(&wire));
         assert_eq!(RangedResponse::decode(wire).unwrap(), ranged);
+    }
+
+    /// The studio sees a ranged packet as the client's packet inside it, with its range and
+    /// the generation it was routed by, and a collection read under a type of its own, with
+    /// the node that asks. One that no parser takes is malformed, and a frame is not a client
+    /// packet at all. `frame::studio`, which a scenario names, shows each the same way.
+    // D-166
+    #[test]
+    fn the_studio_sees_a_ranged_packet_with_its_range_and_a_collectors_read_with_its_asker() {
+        let read = CollectionRead {
+            range: RangeId(7),
+            generation: 3,
+            asker: ServerId(5),
+            request: Request {
+                command: Command::DescribeRange,
+                ..request()
+            },
+        };
+        let ranged = RangedRequest {
+            range: RangeId(7),
+            generation: 3,
+            request: request(),
+        };
+        let answered = RangedResponse {
+            range: RangeId(4),
+            response: Response {
+                client: 3,
+                seq: 9,
+                reply: Reply::Outcome(Outcome::Done),
+            },
+        };
+        for (packet, shown) in [
+            (
+                read.encode(),
+                vec![
+                    ("type", Json::str("shard.collection-read")),
+                    ("range", Json::Int(7)),
+                    ("routedGeneration", Json::Int(3)),
+                    ("asker", Json::Int(5)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("op", Json::str("describe-range")),
+                ],
+            ),
+            (
+                ranged.encode(),
+                vec![
+                    ("type", Json::str("client.request")),
+                    ("range", Json::Int(7)),
+                    ("routedGeneration", Json::Int(3)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("op", Json::str("put")),
+                    ("key", Json::str("k")),
+                ],
+            ),
+            (
+                answered.encode(),
+                vec![
+                    ("type", Json::str("client.response")),
+                    ("range", Json::Int(4)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("reply", Json::str("done")),
+                ],
+            ),
+            (
+                read.encode().slice(..25),
+                vec![
+                    ("type", Json::str("client.malformed")),
+                    ("len", Json::Int(25)),
+                ],
+            ),
+        ] {
+            let shown = Json::obj(shown);
+            assert_eq!(studio(&packet), Some(shown.clone()));
+            assert_eq!(crate::frame::studio(&packet), shown);
+        }
+        assert_eq!(studio(&[crate::frame::VERSION]), None);
+        assert_eq!(studio(&[]), None);
     }
 
     #[test]

@@ -78,7 +78,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::moirae::Export;
+use ananke_env::moirae::{Decoder, Export};
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MismatchAt, Network,
@@ -443,6 +443,17 @@ impl Cluster {
                     .await;
                 });
             }
+        }
+    }
+
+    /// What shows the packets of this cluster in an exported trace: the group's own frames and
+    /// client packets, or the node's batch frames and ranged packets.
+    // D-166: a node's packets showed as malformed.
+    #[must_use]
+    pub fn decoder(self) -> &'static Decoder {
+        match self {
+            Self::OneGroup => &message::studio,
+            Self::Node => &ananke_shard::frame::studio,
         }
     }
 
@@ -2877,8 +2888,15 @@ impl Report {
     // PROPOSED(D-052): a scenario's moirae JSONL is written when it is asked for.
     #[must_use]
     pub fn jsonl(&self) -> String {
+        // [`Report::cluster`] says `OneGroup` of the node runs that another scenario drove, so
+        // the trace says which decoder it needs.
+        let cluster = if self.traces_descriptors() {
+            Cluster::Node
+        } else {
+            Cluster::OneGroup
+        };
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(cluster.decoder()))
             .expect("the raft trace exports to moirae v2")
     }
 
@@ -10689,10 +10707,7 @@ pub fn run_on(
     range_variants: RangeVariants,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::with_panic_decoder(
-        config_on(cluster, seed, &schedule),
-        &ananke_raft::message::studio,
-    );
+    let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
