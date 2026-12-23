@@ -1030,6 +1030,7 @@ fn a_read_index_read_needs_acknowledgements_sent_after_it() {
         Input::Read {
             id: 7,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1078,6 +1079,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 1,
             now: cluster.now,
+            by_lease: true,
         },
     );
     // PROPOSED(D-069): `lease: true` is on the output the core hands the server,
@@ -1099,6 +1101,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 2,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1115,6 +1118,175 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         )),
         "a round was started instead"
     );
+}
+
+/// PROTOTYPE(readd-vote): a read the lease may not answer waits for a round begun after it,
+/// although the lease holds.
+#[test]
+fn a_read_that_asks_for_a_round_is_not_served_by_the_lease() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let commit = cluster.commit(s(1));
+    assert!(cluster.cores[&s(1)].lease_end() > cluster.now, "a lease");
+    let now = cluster.now;
+    let out = cluster.step(
+        s(1),
+        Input::Read {
+            id: 3,
+            now,
+            by_lease: false,
+        },
+    );
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::ReadReady { .. })),
+        "not served by the lease: {out:?}"
+    );
+    cluster.settle();
+    assert_eq!(cluster.reads, vec![(s(1), 3, commit, false)]);
+}
+
+/// PROTOTYPE(readd-vote): the only voter of a group confirms such a read by itself, at once.
+#[test]
+fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
+    let mut cluster = Cluster::new(&[s(1)], &config(Variant::Correct), &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    let commit = cluster.commit(s(1));
+    cluster.step(s(1), Input::Applied(commit));
+    let now = cluster.now;
+    cluster.step(
+        s(1),
+        Input::Read {
+            id: 4,
+            now,
+            by_lease: false,
+        },
+    );
+    assert_eq!(cluster.reads, vec![(s(1), 4, commit, false)]);
+}
+
+/// PROTOTYPE(readd-vote): a leader whose clock stood still, as a machine's may while it is
+/// suspended, finds its lease good when it wakes, whatever the others have committed since.
+/// By its lease it answers from the old state. By a round it answers nothing.
+#[test]
+fn a_leader_whose_clock_stood_still_answers_by_its_lease_and_not_by_a_round() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let old_commit = cluster.commit(s(1));
+    let asleep = cluster.now;
+    assert!(cluster.cores[&s(1)].lease_end() > asleep, "a lease");
+    // Server 1 sleeps: nothing ticks it and nothing reaches it.
+    cluster.isolate(s(1), &members);
+    for _ in 0..400 {
+        cluster.tick(s(2), 1);
+        cluster.tick(s(3), 1);
+        cluster.settle();
+        if cluster.role(s(2)) == Role::Leader || cluster.role(s(3)) == Role::Leader {
+            break;
+        }
+    }
+    let new = if cluster.role(s(2)) == Role::Leader {
+        s(2)
+    } else {
+        s(3)
+    };
+    assert_eq!(cluster.role(new), Role::Leader);
+    assert!(cluster.term(new) > cluster.term(s(1)));
+    cluster.propose(new, "written while the old leader slept");
+    cluster.settle();
+    assert!(cluster.commit(new) > old_commit, "the new leader commits");
+    assert_eq!(cluster.role(s(1)), Role::Leader, "it does not know");
+    // It wakes a nanosecond later, by its own clock.
+    cluster.reads.clear();
+    for (id, by_lease) in [(1, true), (2, false)] {
+        cluster.step(
+            s(1),
+            Input::Read {
+                id,
+                now: asleep + 1,
+                by_lease,
+            },
+        );
+    }
+    assert_eq!(cluster.reads, vec![(s(1), 1, old_commit, true)]);
+    cluster.heal();
+    cluster.settle();
+    for _ in 0..50 {
+        for id in [s(1), s(2), s(3)] {
+            cluster.tick(id, 1);
+        }
+        cluster.settle();
+    }
+    assert_ne!(cluster.role(s(1)), Role::Leader, "it has heard");
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 1, old_commit, true)],
+        "the read that asked for a round was never served"
+    );
+}
+
+/// ATTACK(readd-vote): the round is judged by the leader's own clock, and by "not before". The
+/// answers to a heartbeat sent before the leader slept confirm a question that arrives, when
+/// it wakes, at the same reading. One nanosecond later they do not.
+#[test]
+fn answers_from_before_the_sleep_confirm_a_question_at_the_same_reading() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let old_commit = cluster.commit(s(1));
+    // One more heartbeat, and its answers stay on the wire.
+    cluster.inbox.clear();
+    while cluster.inbox.is_empty() {
+        cluster.tick(s(1), 1);
+    }
+    let asleep = cluster.now;
+    for (from, to, message) in std::mem::take(&mut cluster.inbox) {
+        cluster.deliver(from, to, message);
+    }
+    let late = std::mem::take(&mut cluster.inbox);
+    assert_eq!(late.len(), 2, "both followers have answered");
+    // Server 1 sleeps, and the others elect a new leader, which commits.
+    cluster.isolate(s(1), &members);
+    for _ in 0..400 {
+        cluster.tick(s(2), 1);
+        cluster.tick(s(3), 1);
+        cluster.settle();
+        if cluster.role(s(2)) == Role::Leader || cluster.role(s(3)) == Role::Leader {
+            break;
+        }
+    }
+    let new = if cluster.role(s(2)) == Role::Leader {
+        s(2)
+    } else {
+        s(3)
+    };
+    assert_eq!(cluster.role(new), Role::Leader);
+    cluster.propose(new, "written while the old leader slept");
+    cluster.settle();
+    assert!(cluster.commit(new) > old_commit, "the new leader commits");
+    // It wakes. The question's own round reaches nobody: only the old answers arrive.
+    let mut served = Vec::new();
+    for (id, now) in [(1, asleep + 1), (2, asleep)] {
+        cluster.reads.clear();
+        cluster.step(
+            s(1),
+            Input::Read {
+                id,
+                now,
+                by_lease: false,
+            },
+        );
+        cluster.inbox.clear();
+        for (from, to, message) in late.clone() {
+            cluster.step(to, Input::Message { from, message, now });
+        }
+        served.push(cluster.reads.clone());
+    }
+    println!("ATTACK-READ one nanosecond later {:?}, at the same reading {:?}", served[0], served[1]);
+    assert!(served[0].is_empty(), "a later question waits for its own round");
+    assert_eq!(served[1], vec![(s(1), 2, old_commit, false)]);
 }
 
 /// The drift guard (RAFT.md §1): a follower whose clock runs fast against the
@@ -1185,6 +1357,7 @@ fn check_quorum_steps_a_leader_down_that_hears_from_no_majority() {
         Input::Read {
             id: 9,
             now: cluster.now,
+            by_lease: true,
         },
     );
     let min = cluster.cores[&s(1)].config().election_ticks.0;
@@ -1734,7 +1907,14 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
 // D-129
 fn read(cluster: &mut Cluster, id: u64) -> Vec<Output> {
     let now = cluster.local_clock(s(1));
-    cluster.step(s(1), Input::Read { id, now })
+    cluster.step(
+        s(1),
+        Input::Read {
+            id,
+            now,
+            by_lease: true,
+        },
+    )
 }
 
 /// Whether the step refused the read, naming nobody.

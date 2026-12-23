@@ -220,6 +220,10 @@ pub enum SnapshotStatus {
     /// again at its next replication (`node.rs`). That arm is reached by no run.
     // D-110: the overlap rule's refusal is its own status.
     Overlaps,
+    /// The stream completed, and its snapshot is older than the removal of the replica the
+    /// node once held, so nothing was installed.
+    // PROTOTYPE(readd-vote): the tombstone's refusal.
+    Outdated,
 }
 
 impl SnapshotStatus {
@@ -230,6 +234,7 @@ impl SnapshotStatus {
             SnapshotStatus::Restart => 2,
             SnapshotStatus::Waiting => 3,
             SnapshotStatus::Overlaps => 4,
+            SnapshotStatus::Outdated => 5,
         }
     }
 
@@ -240,6 +245,7 @@ impl SnapshotStatus {
             2 => SnapshotStatus::Restart,
             3 => SnapshotStatus::Waiting,
             4 => SnapshotStatus::Overlaps,
+            5 => SnapshotStatus::Outdated,
             _ => return Err(bad("snapshot status malformed")),
         })
     }
@@ -253,6 +259,7 @@ impl SnapshotStatus {
             SnapshotStatus::Restart => "restart",
             SnapshotStatus::Waiting => "waiting",
             SnapshotStatus::Overlaps => "overlaps",
+            SnapshotStatus::Outdated => "outdated",
         }
     }
 }
@@ -975,6 +982,7 @@ mod tests {
             SnapshotStatus::Restart,
             SnapshotStatus::Waiting,
             SnapshotStatus::Overlaps,
+            SnapshotStatus::Outdated,
         ];
         for status in every {
             assert_eq!(
