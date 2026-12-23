@@ -35268,8 +35268,9 @@ ways to that vote.
 The lease runs from the moment at which L sent the append. The promise runs from the moment at
 which F took it, or from a start that comes after F's answer. F counts whole ticks, and the
 first can come early, so the lease is one tick shorter for that and shorter by another as a
-margin (D-028). This takes a follower that steps its ticks when they are due, and the first
-point of "What is left" is about one that does not. While the voters change, a lease takes a
+margin (D-028). This takes a follower that steps its ticks when they are due, and a leader that
+counts only the answers to the appends of its present office. The first two points of "What is
+left" are about a follower and a leader that do not. While the voters change, a lease takes a
 majority of each set, as an election and a commit do, so the argument is the one that keeps such
 a change safe (thesis §4.3). A read that the lease covered before the hand-over stays right,
 since nobody else led when it was asked.
@@ -35564,7 +35565,26 @@ Replay with `cargo test -p ananke-raft --test lease` and
   could count on its promise ([51410892443](https://github.com/pchrysostomou/ananke/actions/runs/51410892443)).
   The rule for it is that the loop steps the ticks that are due before it takes what has waited with
   them. With it the same 1,000 seeds are clean. It changes the order of ticks and messages in every
-  run, so it is a decision of its own.
+  run, so it is a decision of its own ([#367](https://github.com/pchrysostomou/ananke/issues/367)).
+- **An answer to an append of an earlier office.** A server led before, and leads again. An append of its
+  earlier term is late, and reaches a follower that is in the new term already. The follower refuses it
+  in the new term, with the old append's `sent` in its answer, and the leader takes that for an answer
+  to its present office. The cores did so before this entry too. Two things come of it.
+  The leader counts the old `sent` as a promise, and as the confirmation of a read. While its clock runs
+  on that does no harm: the old moment lies before its election, and a lease needs a majority that has
+  answered since. But the clock of a real server starts with its process (D-013). After a restart the
+  old `sent` can lie far ahead of it, and then the lease lasts about as long as the former process was
+  up. Where that was a minute, the lease served a stale read on 93 of 400 schedules, and on none when the
+  late append was lost. The simulator's clock runs on through a restart, so no sweep can see this. No
+  server runs on the real clock yet.
+  And if the old append began where the log begins, the leader takes the follower for one that needs a
+  snapshot. A new group has none to give. If it needs that follower, it commits nothing for good: on 400
+  of 400 schedules, and on none when the late append was lost
+  ([51438496310](https://github.com/pchrysostomou/ananke/actions/runs/51438496310)).
+  The rule for it is that a leader takes nothing from an answer to an append of an earlier term. With it
+  nothing went wrong on 1,600,000 random schedules whose clocks start with the process
+  ([51439097063](https://github.com/pchrysostomou/ananke/actions/runs/51439097063)). It has an issue of its
+  own ([#374](https://github.com/pchrysostomou/ananke/issues/374)).
 - **A hand-over that comes to nothing.** One in nineteen hand-overs of the sweeps ends so. The leader
   has no lease until the next election, and each of its reads takes a round.
 - **A restart with another election timeout.** The promise was made under the old one. A cluster whose
