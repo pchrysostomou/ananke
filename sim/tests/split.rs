@@ -42,10 +42,10 @@ use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, Fold};
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{raft, seeds, split, sweep, variant_violation, verdict, write_trace};
+use ananke_sim::{raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -92,8 +92,11 @@ fn created_after_heal(report: &split::Report) -> Option<u64> {
 #[test]
 fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let seeds = seeds();
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run(seed, RangeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
             match grants_by_x_before_its_creation(&report) {
                 0 => Ok(()),
@@ -111,6 +114,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
         (outcome, created_after_heal(&report))
     });
     let created: Vec<u64> = outcomes.iter().filter_map(|(_, at)| *at).collect();
+    println!("split (ii): {}", judged.into_inner().unwrap());
     println!(
         "split (ii): {seeds} seeds, x created the right half on {} of them, {} to {} ms after \
          the heal",
@@ -294,8 +298,11 @@ struct OverlapMeasured {
 #[test]
 fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
     let seeds = seeds();
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap(seed, RangeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         let mut measured = OverlapMeasured::default();
         let outcome = report
             .check()
@@ -312,6 +319,7 @@ fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
             .map(|(_, measured)| what(measured))
             .collect()
     };
+    println!("split (i): {}", judged.into_inner().unwrap());
     println!(
         "split (i): {seeds} seeds under a limit of {} bytes toward x: R's largest chunk frame \
          {} bytes, P's {} bytes; across the limit R's chunks delivered {} and P's dropped as \
