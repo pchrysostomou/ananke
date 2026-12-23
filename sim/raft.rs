@@ -4519,7 +4519,8 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     // D-113: the write bound per range the run ended with.
-    // D-168: and check 15, for the sharded sweep, whose driver places the replicas.
+    // D-168: and check 15, for the moves the sharded sweep will draw. It draws none yet, so the
+    // check has nothing there that it could catch.
     pub fn check_by_final_range(&self) -> Result<(), String> {
         self.check_with(
             ananke_shard::invariants::all_for_moves,

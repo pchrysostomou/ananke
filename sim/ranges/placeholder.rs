@@ -291,7 +291,8 @@ impl Run {
 
 /// The whole run under the checks every run of a node is read by: no server stopped, checks
 /// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
-/// payload well formed.
+/// payload well formed. The runs place replicas, so check 15 is asked among the folds.
+// D-168
 fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
         TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
@@ -308,7 +309,8 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     checker
         .verdict()
         .map_err(|violation| format!("seed {seed}: {violation}"))?;
-    ananke_shard::invariants::all(records).map_err(|why| format!("seed {seed}: {why}"))?;
+    ananke_shard::invariants::all_for_moves(records)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
     raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
         .map_err(|why| format!("seed {seed}: {why}"))
 }
@@ -1184,5 +1186,23 @@ impl ThreeStreams {
         slots.fed_after =
             installed(records, ROUTED).map(|at| records[at].at.duration_since(joined));
         Ok(slots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::run_end::two_voters_in_force;
+
+    /// [`sound`] asks check 15: seed 0's cut passes, and fails once its records end with a
+    /// configuration of two voters in force on a leader. No other check sees that.
+    // D-168
+    #[test]
+    fn a_runs_verdict_asks_for_the_replication_factor() {
+        let mut run = cut(0, Arm::Correct).expect("the cut is built");
+        run.check().expect("the run passes");
+        run.records = two_voters_in_force(&run.records);
+        let why = run.check().expect_err("two voters are too few");
+        assert!(why.starts_with("seed 0: replication factor: "), "{why}");
     }
 }
