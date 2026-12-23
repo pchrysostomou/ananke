@@ -538,9 +538,12 @@ const DISK_MAX: Duration = Duration::from_micros(500);
 const LOOK: Duration = Duration::from_micros(250);
 /// How long the leader of the unfinished change stays away: fifteen maximum election timeouts.
 pub const AWAY: Duration = Duration::from_millis(3000);
-/// How long the new leader goes unheard after the old one is deposed: half the shortest
-/// election timeout, so nobody's timer but one that had run out already can fire in it.
-pub const UNHEARD: Duration = Duration::from_millis(50);
+/// How long the new leader goes unheard after the old one is deposed. A timer that had run out
+/// already fires within a tick, and the two round trips of an election with their writes take
+/// at most 17 ms more. And the new leader must be heard again within its first window of check
+/// quorum, 90 ms from its election at the least: the old leader is deposed at most 24 ms after
+/// the vote, and a heartbeat and its answer take up to 28 ms.
+pub const UNHEARD: Duration = Duration::from_millis(30);
 /// How long the run goes on after its situation is over.
 const AFTER: Duration = Duration::from_millis(1000);
 /// The operator's client id.
