@@ -15,7 +15,7 @@ use ananke_raft::invariants::{self, Checker};
 use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
-use ananke_sim::{released_seeds, sweep, traced, verdict, write_trace};
+use ananke_sim::{released_seeds, sweep, tally, traced, verdict, write_trace};
 use moirae_trace::trace_hash;
 
 /// Two runs with the same seed produce byte-identical traces.
@@ -2196,7 +2196,7 @@ fn the_correct_server_passes_every_seed() {
     let moved = Mutex::new(MovedSeeds::default());
     let per_seed = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
+        tally(&coverage).add(&report);
         let result = checked(&report, &moved).map_or(Ok(()), |violation| {
             write_trace(&format!("raft-{seed}"), &report.jsonl());
             Err(violation)
@@ -2368,9 +2368,7 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                  term change of server {server} straddles the start of that isolation, from \
                  {from:?} to {until:?}"
             );
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", straddles.join("; "))));
         }
@@ -2411,13 +2409,11 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                     )
                 })
                 .collect();
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", reasons.join("; "))));
         }
-        Some(Moved::Gained(now)) => moved.lock().unwrap().added.push((seed, now)),
+        Some(Moved::Gained(now)) => tally(moved).added.push((seed, now)),
         None => {}
     }
     verdict.err()
@@ -4048,7 +4044,7 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
     let coverage = Mutex::new(MembershipCoverage::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
+        tally(&coverage).add(&report);
         report
             .check()
             // PROPOSED(D-058): a joining server fed by snapshot, on every seed.
@@ -4591,7 +4587,7 @@ fn quorum_sweep(variant: Variant, half: Half) -> (Vec<String>, QuorumFigures) {
     let figures = Mutex::new(QuorumFigures::default());
     let violations: Vec<String> = sweep(released_seeds(), |seed| {
         let report = quorum::run(seed, variant, half);
-        figures.lock().unwrap().add(&report);
+        tally(&figures).add(&report);
         report.check().err().inspect(|_| {
             if variant == Variant::Correct {
                 write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl());
