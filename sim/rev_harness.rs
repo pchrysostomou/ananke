@@ -1363,6 +1363,9 @@ fn rev_dead_ends() {
             all.iter().filter(swap).filter(|d| d.1 == 1).count(),
             all.iter().filter(swap).filter(|d| d.4).count(),
         );
+        for dead in all.iter().filter(swap).filter(|d| d.1 == 0) {
+            println!("rev dead ends {name}: SWAP, NONE LOST, world {}: {}", dead.0, dead.5);
+        }
         for dead in all.iter().filter(swap).take(4) {
             println!(
                 "rev dead ends {name}: a swap in three, {} lost, world {}, main's rule live {}: {}",
