@@ -83,9 +83,32 @@ impl CallSite {
     }
 }
 
+/// What the line of one panicking input says.
+struct Named {
+    /// The simulation it reached: its seed, and whether it was still running.
+    simulation: Option<(u64, &'static str)>,
+    /// What the panic said, from [`payload_text`].
+    text: String,
+}
+
+/// A panic's own text, escaped so that it stays on one line.
+///
+/// The panic hook has already printed it, but on a rayon worker, and libtest gives a
+/// worker's output to the test that started the pool. If that test passes, the hook's
+/// copy is dropped. The line [`Failures::report`] prints goes to the test that failed.
+fn payload_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        format!("{text:?}")
+    } else if let Some(text) = payload.downcast_ref::<&'static str>() {
+        format!("{text:?}")
+    } else {
+        "a payload that is neither String nor &'static str".to_owned()
+    }
+}
+
 #[derive(Default)]
 struct Failures {
-    by_input: BTreeMap<u64, Option<(u64, &'static str)>>,
+    by_input: BTreeMap<u64, Named>,
     // Even an input that started no simulator consumes one of the first five slots.
     traces: BTreeMap<u64, Option<Box<PanicTrace>>>,
     first: Option<(u64, Box<dyn Any + Send>)>,
@@ -93,7 +116,7 @@ struct Failures {
 
 impl Failures {
     fn add(&mut self, input: u64, panic: SimulationPanic) {
-        let seed = panic.trace.as_ref().map(|trace| {
+        let simulation = panic.trace.as_ref().map(|trace| {
             (
                 trace.seed(),
                 if trace.partial() {
@@ -103,10 +126,11 @@ impl Failures {
                 },
             )
         });
+        let text = payload_text(panic.payload.as_ref());
+        self.by_input.insert(input, Named { simulation, text });
         if self.first.as_ref().is_none_or(|(first, _)| input < *first) {
             self.first = Some((input, panic.payload));
         }
-        self.by_input.insert(input, seed);
         self.traces.insert(input, panic.trace);
         if self.traces.len() > TRACE_LIMIT {
             self.traces.pop_last();
@@ -116,13 +140,17 @@ impl Failures {
     fn report(mut self, site: &CallSite, payload: Box<dyn Any + Send>) -> ! {
         let mut lines = String::new();
         use std::fmt::Write as _;
-        for (input, simulation) in self.by_input {
+        for (input, Named { simulation, text }) in self.by_input {
             let prefix = format!(
                 "sweep {}:{}:{} input {input}",
                 site.file, site.line, site.column
             );
             let Some((seed, label)) = simulation else {
-                writeln!(lines, "{prefix}: no simulator started").unwrap();
+                writeln!(
+                    lines,
+                    "{prefix}: no simulator started: panicked with {text}"
+                )
+                .unwrap();
                 continue;
             };
             let detail = match self.traces.remove(&input).flatten() {
@@ -139,7 +167,11 @@ impl Failures {
                     }
                 }
             };
-            writeln!(lines, "{prefix}: seed {seed} {label}: {detail}").unwrap();
+            writeln!(
+                lines,
+                "{prefix}: seed {seed} {label}: {detail}: panicked with {text}"
+            )
+            .unwrap();
         }
         eprint!("{lines}");
         resume_unwind(payload)
@@ -150,8 +182,8 @@ impl Failures {
 ///
 /// # Panics
 ///
-/// Finishes the sweep, names every escaping panic in input order, writes up to five
-/// traces, and resumes the lowest panicking input's original payload (D-198).
+/// Finishes the sweep, names every escaping panic and its text in input order, writes up
+/// to five traces, and resumes the lowest panicking input's original payload (D-198).
 #[track_caller]
 pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T> {
     let site = CallSite::new(Location::caller());
@@ -276,8 +308,9 @@ mod tests {
                     2 => {
                         let mut sim = Sim::new(SimConfig::new(40 + input));
                         let node = sim.add_node();
-                        sim.env(node)
-                            .spawn("task", async { panic!("failed in task") });
+                        sim.env(node).spawn("task", async move {
+                            panic!("failed in task\nof input {input}")
+                        });
                         sim.run_for(crate::echo::PING_INTERVAL);
                     }
                     _ => {
@@ -443,9 +476,18 @@ mod tests {
         for (index, line) in single.iter().enumerate() {
             assert!(line.contains(&format!(" input {}:", index + 1)), "{line}");
         }
-        assert!(single[0].ends_with("no simulator started"));
+        assert!(single[0].ends_with(
+            ": no simulator started: panicked with a payload that is neither String nor &'static str"
+        ));
         assert!(single[1].contains("seed 42 partial: out/"));
+        assert!(single[1].ends_with(r#": panicked with "failed in task\nof input 2""#));
         assert!(single[2].contains("seed 43 completed: out/"));
+        // Every panicking input is named with its text, with or without a trace.
+        assert!(
+            single[2..]
+                .iter()
+                .all(|line| line.ends_with(r#": panicked with "failed after report""#))
+        );
         assert!(
             single[5..]
                 .iter()
@@ -454,7 +496,9 @@ mod tests {
         let tallied = run("tally", "1");
         assert_eq!(tallied, run("tally", "4"));
         assert_eq!(tallied.len(), 1, "{tallied:?}");
-        assert!(tallied[0].ends_with(" input 40: no simulator started"));
+        assert!(tallied[0].ends_with(
+            r#" input 40: no simulator started: panicked with "input 40 failed under the tally""#
+        ));
         let nested = run("nested", "4");
         assert_eq!(nested.len(), 9);
         assert!(
@@ -472,5 +516,42 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("seed 42 partial: trace unavailable:"))
         );
+    }
+
+    /// CI does not pass `--nocapture`. libtest then prints a test's output only if the test
+    /// fails, and a rayon worker writes into the output of the test that started the pool.
+    /// Here that is another test, which passes, so the hook's copy of the text is dropped.
+    /// The failing test's own output must still say what went wrong.
+    #[test]
+    fn the_panic_text_is_in_the_failing_tests_captured_output() {
+        const CASE: &str = "ANANKE_TEST_SWEEP_CAPTURED_CASE";
+        if std::env::var_os(CASE).is_some() {
+            sweep(2, |input| assert!(input != 1, "input {input} went wrong"));
+            panic!("the sweep swallowed its input's panic");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                // libtest runs these in the order of their names, one after the other.
+                "--test-threads=1",
+                "parallel::tests::results_come_back_in_seed_order",
+                "parallel::tests::the_panic_text_is_in_the_failing_tests_captured_output",
+            ])
+            .env(CASE, "1")
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(out.contains("1 passed; 1 failed"), "{out}");
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("sweep "))
+            .expect("the failing test's output has the sweep's line");
+        assert!(
+            line.ends_with(r#" input 1: no simulator started: panicked with "input 1 went wrong""#),
+            "{out}"
+        );
+        // The case is the one described above: the hook's copy is nowhere in the output.
+        assert_eq!(out.matches("went wrong").count(), 1, "{out}");
     }
 }
