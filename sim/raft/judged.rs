@@ -9,9 +9,10 @@
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use ananke_env::sim::{RunHeader, TraceRecord};
-use ananke_env::{Instant, TraceEvent};
+use ananke_env::{Instant, RangeRemovedCause, TraceEvent};
 use ananke_raft::core::Variants;
 
 use super::{ClientStats, Cluster, RecordTime, Report, Run, votes_in_force};
@@ -24,6 +25,13 @@ pub struct Judged {
     pub runs: usize,
     /// The replicas that their nodes removed.
     pub removed: usize,
+    /// How often a node held a replica's core to delete the replica.
+    pub holds: usize,
+    /// Of those, how often it let the core go with nothing deleted.
+    pub let_go: usize,
+    /// The longest of those holds. The timer check would call a hold past the timer's bound a
+    /// gap if it did not know of it.
+    pub longest_hold: Duration,
     /// The runs that were scheduled uniformly. The timer check is asked of no other, since the
     /// other policy may starve a task (D-016).
     pub uniform: usize,
@@ -51,6 +59,9 @@ impl Judged {
         let Self {
             runs,
             removed,
+            holds,
+            let_go,
+            longest_hold,
             uniform,
             owed,
             silent,
@@ -61,6 +72,9 @@ impl Judged {
         } = other;
         self.runs += runs;
         self.removed += removed;
+        self.holds += holds;
+        self.let_go += let_go;
+        self.longest_hold = self.longest_hold.max(longest_hold);
         self.uniform += uniform;
         self.owed += owed;
         self.silent += silent;
@@ -84,12 +98,16 @@ impl std::fmt::Display for Judged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} runs, {} replicas removed; the timer check judged {} runs, in which {} of the \
+            "{} runs, {} replicas removed, {} holds for that, the longest {:?} and {} let go \
+             with nothing deleted; the timer check judged {} runs, in which {} of the \
              removed owed an election until then, {} of them were silent past the bound after \
              it, and {} replicas had no vote; the majority rule judged {} ranges, {} of them \
              with servers that state different voters, {} at a dead end",
             self.runs,
             self.removed,
+            self.holds,
+            self.longest_hold,
+            self.let_go,
             self.uniform,
             self.owed,
             self.silent,
@@ -129,18 +147,18 @@ impl Report {
     /// the run was scheduled uniformly. `lost` are the nodes whose store was lost: what such a
     /// node holds since has no vote (D-035), so it may be a voter that can help elect nobody.
     /// No other voter may be one, and every range has a majority that is up, or is at a dead
-    /// end, which is counted.
+    /// end, which is counted. A replica that a node collects is one whose core it held.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn judged(&self, lost: &BTreeSet<u64>) -> Result<Judged, String> {
         let fail = |what: String| Err(format!("seed {}: {what}", self.seed));
-        let mut judged = Judged {
-            runs: 1,
-            uniform: usize::from(self.uniform()),
-            ..Judged::default()
+        let mut judged = match self.collections() {
+            Ok(collected) => collected,
+            Err(violation) => return fail(violation),
         };
+        judged.runs = 1;
         let mut live = BTreeSet::new();
         for (range, electorate) in self.electorates() {
             if let Some(server) = electorate.impaired.difference(lost).next() {
@@ -161,32 +179,45 @@ impl Report {
             judged.disputed += usize::from(electorate.disputed);
             judged.dead_ends += usize::from(electorate.dead_end);
         }
-        let (removed, owed, silent) = self.removals();
-        judged.removed = removed;
         if self.uniform() {
-            judged.owed = owed;
-            judged.silent = silent;
+            judged.uniform = 1;
             match self.timers_fire_in(&live, RecordTime::Decided) {
                 Ok(skips) => judged.non_voters = skips.non_voters.len(),
                 Err(violation) => return fail(violation),
             }
+        } else {
+            (judged.owed, judged.silent) = (0, 0);
         }
         Ok(judged)
     }
 
-    /// How many replicas their nodes removed, how many of those were voters of their own
-    /// configuration in force until then, and how many of those were then silent for longer
-    /// than their timer's bound: until the node held the range again, crashed, or the run ended.
-    fn removals(&self) -> (usize, usize, usize) {
+    /// What the run's nodes collected, whatever its policy. After its removal a replica is
+    /// silent until its node holds the range again, crashes, or the run ends. A hold lasts
+    /// until the removal or the release, or the node's crash or the run's end.
+    fn collections(&self) -> Result<Judged, String> {
         let mut voters: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut gone: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
-        let (mut removed, mut owed, mut silent) = (0, 0, 0);
+        let mut held: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+        let mut found = Judged::default();
         let past = |server: u64, since: Instant, until: Instant| {
             usize::from(until.duration_since(since) > self.timer_bound(server))
+        };
+        let longer = |found: &mut Judged, since: Instant, until: Instant| {
+            found.longest_hold = found.longest_hold.max(until.duration_since(since));
         };
         for record in &self.records {
             let on = record.node.map(|node| u64::from(node.get()));
             match (&record.event, on) {
+                (TraceEvent::RangeCollectionHeld { server, range }, _) => {
+                    found.holds += 1;
+                    held.insert((*range, *server), record.at);
+                }
+                (TraceEvent::RangeCollectionReleased { server, range }, _) => {
+                    found.let_go += 1;
+                    if let Some(since) = held.remove(&(*range, *server)) {
+                        longer(&mut found, since, record.at);
+                    }
+                }
                 (
                     TraceEvent::RaftConfig {
                         server,
@@ -218,13 +249,24 @@ impl Report {
                         voters.remove(&(*range, server));
                     }
                     if let Some(since) = gone.remove(&(*range, server)) {
-                        silent += past(server, since, record.at);
+                        found.silent += past(server, since, record.at);
                     }
                 }
-                (TraceEvent::RangeRemoved { range, .. }, Some(server)) => {
-                    removed += 1;
+                (TraceEvent::RangeRemoved { range, cause, .. }, Some(server)) => {
+                    match held.remove(&(*range, server)) {
+                        Some(since) => longer(&mut found, since, record.at),
+                        None if *cause == RangeRemovedCause::Collected => {
+                            return Err(format!(
+                                "collection: server {server} deleted its replica of range \
+                                 {range} at {:?} and never said that it held the core",
+                                record.at
+                            ));
+                        }
+                        None => {}
+                    }
+                    found.removed += 1;
                     if voters.remove(&(*range, server)) {
-                        owed += 1;
+                        found.owed += 1;
                         gone.insert((*range, server), record.at);
                     }
                 }
@@ -232,7 +274,13 @@ impl Report {
                     let crashed = u64::from(node.get());
                     gone.retain(|&(_, server), since| {
                         if server == crashed {
-                            silent += past(server, *since, record.at);
+                            found.silent += past(server, *since, record.at);
+                        }
+                        server != crashed
+                    });
+                    held.retain(|&(_, server), since| {
+                        if server == crashed {
+                            longer(&mut found, *since, record.at);
                         }
                         server != crashed
                     });
@@ -241,9 +289,12 @@ impl Report {
             }
         }
         for ((_, server), since) in gone {
-            silent += past(server, since, self.ended);
+            found.silent += past(server, since, self.ended);
         }
-        (removed, owed, silent)
+        for since in held.into_values() {
+            longer(&mut found, since, self.ended);
+        }
+        Ok(found)
     }
 }
 
@@ -312,9 +363,11 @@ mod tests {
     }
 
     /// Node 1 leads the range alone after a change that node 3 never heard of: node 3 is a voter
-    /// of its own configuration, and campaigned at 200 ms. Removed at 300 ms it is neither a gap
-    /// nor a voter that is missing, however long its node is without the range, and the report
-    /// counts it. Kept, it owes an election by 600 ms.
+    /// of its own configuration, and campaigned at 200 ms. Its node holds it at 290 ms to delete
+    /// it. Removed at 300 ms it is neither a gap nor a voter that is missing, however long its
+    /// node is without the range, and the report counts it. It is no gap either while its node
+    /// holds it, however long that takes. Let go at 300 ms, or never held, it owes an election.
+    /// A node that deletes a replica without a hold is a violation.
     #[test]
     fn a_removed_voter_is_no_violation_and_is_counted() {
         let mut dropped = Vec::new();
@@ -339,31 +392,74 @@ mod tests {
             cause: RangeRemovedCause::Collected,
             kept: None,
         };
-        let run = |rest: Vec<TraceRecord>| {
-            let mut records = dropped.clone();
-            records.extend(rest);
-            judged(records, &[])
-        };
+        let run = |rest: &[TraceRecord]| judged([&dropped[..], rest].concat(), &[]);
+        let (server, range) = (3, RANGE);
+        let held = at(
+            290,
+            Some(3),
+            TraceEvent::RangeCollectionHeld { server, range },
+        );
+        let let_go = TraceEvent::RangeCollectionReleased { server, range };
+        let let_go = at(300, Some(3), let_go);
+        let removed_at = |millis| at(millis, Some(3), removed.clone());
+
         let counted = Judged {
             runs: 1,
             removed: 1,
+            holds: 1,
+            longest_hold: Duration::from_millis(10),
             uniform: 1,
             owed: 1,
             silent: 1,
             ranges: 1,
             ..Judged::default()
         };
-        let removed = || at(300, Some(3), removed.clone());
-        assert_eq!(run(vec![removed(), quiet(900)]), Ok(counted));
+        assert_eq!(
+            run(&[held.clone(), removed_at(300), quiet(900)]),
+            Ok(counted)
+        );
         let briefly = Judged {
             silent: 0,
             ..counted
         };
-        assert_eq!(run(vec![removed(), quiet(650)]), Ok(briefly));
-        let kept = run(vec![quiet(900)]).expect_err("node 3 owes an election");
-        assert!(
-            kept.starts_with("seed 0: timers: server 3's replica of range 2 heard from no leader"),
-            "{kept}"
+        assert_eq!(
+            run(&[held.clone(), removed_at(300), quiet(650)]),
+            Ok(briefly)
+        );
+        let slowly = Judged {
+            longest_hold: Duration::from_millis(610),
+            ..briefly
+        };
+        assert_eq!(
+            run(&[held.clone(), quiet(800), removed_at(900), quiet(950)]),
+            Ok(slowly)
+        );
+
+        let campaigns = at(600, Some(3), term(3, "pre-candidate"));
+        // The two servers that are left state different voters.
+        let kept = Judged {
+            removed: 0,
+            let_go: 1,
+            owed: 0,
+            disputed: 1,
+            ..briefly
+        };
+        assert_eq!(
+            run(&[held.clone(), let_go.clone(), campaigns, quiet(900)]),
+            Ok(kept)
+        );
+        for silent in [vec![quiet(900)], vec![held, let_go, quiet(900)]] {
+            let violation = run(&silent).expect_err("node 3 owes an election");
+            let words = "seed 0: timers: server 3's replica of range 2 heard from no leader";
+            assert!(violation.starts_with(words), "{violation}");
+        }
+        assert_eq!(
+            run(&[removed_at(300), quiet(900)]),
+            Err(
+                "seed 0: collection: server 3 deleted its replica of range 2 at Instant(300ms) \
+                 and never said that it held the core"
+                    .to_owned()
+            )
         );
     }
 

@@ -1295,6 +1295,57 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
     });
 }
 
+/// The host traces where it holds its replica's core to delete it, and where it lets the core
+/// go on with nothing deleted. A core that takes no tick owes no election, so the timer check
+/// reads both. A proof it does not act on, since the leader was heard after it, holds nothing.
+/// A deletion has a record of its own.
+#[test]
+fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
+    let ((), trace) = on_a_node(|env| async move {
+        let descriptor = described(1, &[1, 2, 3]);
+        let (mut host, _) = server_one(&env, &descriptor, &Queue::new()).await;
+        let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+        let finished = |removed| Local::CollectionFinished {
+            range: X,
+            result: Ok(removed),
+        };
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&finished(false), &core),
+            CoreWork::Release
+        ));
+
+        let later = env.clock().now().checked_add(Duration::from_millis(1));
+        let quiet = host.quiet.clone().expect("the host has a collector");
+        lock(&quiet).heard(X, later.expect("a time"));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&finished(true), &core),
+            CoreWork::Remove
+        ));
+    });
+    let holds: Vec<&str> = trace
+        .iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeCollectionHeld {
+                server: 1,
+                range: 2,
+            } => Some("held"),
+            TraceEvent::RangeCollectionReleased {
+                server: 1,
+                range: 2,
+            } => Some("let go"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(holds, ["held", "let go", "held"]);
+}
+
 /// Once its replica is collected, server 1 answers for X as a node that never held it. A
 /// request that waited behind the hold while the deletion ran and one that comes after it both
 /// hear `RangeMismatch`, naming nothing. `NotLeader` would say that a replica is being created

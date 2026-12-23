@@ -670,6 +670,28 @@ pub enum TraceEvent {
         /// Why.
         cause: CollectionRefusal,
     },
+    /// A node holds the core of its own replica, which it is about to delete on a leader's
+    /// answer that the range dropped it (SHARD.md §7, Q27). A held core takes no tick, no
+    /// message and no request. The hold ends at the replica's `RangeRemoved`, at a crash of the
+    /// node, or at its [`TraceEvent::RangeCollectionReleased`]. No other record says when it
+    /// began: the answer comes before it and may be followed by none.
+    // D-166
+    RangeCollectionHeld {
+        /// The server.
+        server: u64,
+        /// The range whose replica it holds.
+        range: u64,
+    },
+    /// A node let the hold of a collection go with nothing deleted: the replica's leader was
+    /// heard after all, another task had the range, or the mark or the deletion failed. The core
+    /// goes on from where it stood.
+    // D-166
+    RangeCollectionReleased {
+        /// The server.
+        server: u64,
+        /// The range whose replica it held.
+        range: u64,
+    },
     /// A Raft leader's drift guard stopped trusting a follower's promise (RAFT.md
     /// §1): the follower's clock moved against the leader's by more than the bound.
     RaftLeaseRevoked {
