@@ -1187,6 +1187,25 @@ pub enum TraceEvent {
         /// The range the placeholder stands for.
         range: u64,
     },
+    /// A placeholder's rejection of an AppendEntries went back to the transport sender of
+    /// the frame that carried it, because the node holds no route to the leader it
+    /// answers: no address in configuration, and none range 0 registered that the node
+    /// has looked up (SHARD.md §5; D-180). Traced once per such rejection, as it is put in
+    /// the frame that leaves in the same round, and never where a route exists.
+    // D-180
+    PlaceholderRefusalReturned {
+        /// The node whose placeholder rejected the append.
+        server: u64,
+        /// The leader whose append it rejected, as the Raft frame named it. The rejection
+        /// went to the address that frame came from, which `MessageSent` carries.
+        leader: u64,
+        /// The range the placeholder stands for.
+        range: u64,
+        /// The append's term, which the rejection repeats.
+        term: u64,
+        /// The append's previous index, which the rejection repeats.
+        prev_index: u64,
+    },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
@@ -1290,7 +1309,8 @@ pub enum TraceEvent {
         /// Why it went.
         cause: RangeRemovedCause,
     },
-    /// A server answered `RangeMismatch` (SHARD.md §3).
+    /// A replica answered `RangeMismatch` (SHARD.md §3). A node with no replica of the
+    /// range traces [`TraceEvent::RangeUnheldAnswered`] instead (D-195).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
     RangeMismatchSent {
@@ -1303,6 +1323,27 @@ pub enum TraceEvent {
         /// Where the mismatch was seen.
         at: MismatchAt,
         /// The descriptors the answer carried, as (range, generation).
+        descriptors: Vec<(u64, u64)>,
+    },
+    /// A node with no replica of `range` answered a client's request for it at receipt
+    /// (SHARD.md §3; D-195): `NotLeader` with no leader while the range is being
+    /// created here, its descriptor or its store in place and its core not yet, and
+    /// otherwise `RangeMismatch` with `descriptors`. A kind of its own beside a replica's
+    /// `RangeMismatchSent`, whose counts it leaves to replicas' refusals.
+    // D-195
+    RangeUnheldAnswered {
+        /// The range asked for.
+        range: u64,
+        /// The client process.
+        client: u64,
+        /// The operation's number within the process.
+        seq: u64,
+        /// Whether the range was being created here, so the answer was `NotLeader`
+        /// with no leader and carried no descriptor.
+        creating: bool,
+        /// The descriptors the `RangeMismatch` carried, as (range, generation): every
+        /// one the node holds, but a subsumed one, whose span contains the key, often
+        /// none, and none for a command that touches no key.
         descriptors: Vec<(u64, u64)>,
     },
     /// A replica of the meta range applied a `MetaUpdate`, and at bootstrap for
