@@ -1619,7 +1619,13 @@ impl Raft {
     }
 
     /// The term rule (moirae rule 1): a higher term makes a follower of anyone.
+    /// The election timer of a leader or a candidate starts again here. A leader's ran on
+    /// through its office and may have run out long ago, and would have it campaign at its
+    /// next tick, against the successor its term gave way to (issue #353).
     fn become_follower(&mut self, term: Term, leader: Option<ServerId>) {
+        if matches!(self.role, Role::Leader | Role::Candidate) {
+            self.reset_election_timer();
+        }
         if term > self.term {
             self.term = term;
             self.vote = None;
