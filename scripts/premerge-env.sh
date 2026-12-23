@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The environment record of D-154's proof, on stdout: one line for each exported RUST*,
-# CARGO* and ANANKE* variable that bash lists, in name order. scripts/premerge.sh and
-# scripts/nightly.sh take it themselves, after their own exports and before cargo, into the
-# file that PREMERGE_ENV_RECORD names, so it gives the environment cargo runs in: the local
-# run's record (D-154, the proof's step 2) and each premerge job's env.txt on GitHub
+# CARGO* and ANANKE* variable, in name order. scripts/premerge.sh and scripts/nightly.sh
+# take it themselves, after their own exports and before cargo, into the file that
+# PREMERGE_ENV_RECORD names, so it gives the environment cargo runs in: the local run's
+# record (D-154, the proof's step 2) and each premerge job's env.txt on GitHub
 # (.github/workflows/nightly.yml). PREMERGE_ENV_RECORD is outside the three families, so it
 # never records itself.
 #
@@ -58,9 +58,8 @@ allowed() {
 }
 
 names=$(compgen -e | LC_ALL=C sort) || exit 1
-# One name a line, and never a pattern: bash 3.2 lists a name that is not an identifier, such
-# as RUST*X, as the environment gives it. Newer versions pass such a name on to cargo without
-# listing it, so there it goes unrecorded. No code here reads one.
+# One name a line, and never a pattern: bash lists a name that is not an identifier, such
+# as RUST*X, as the environment gives it.
 IFS=$'\n'
 set -f
 record=
