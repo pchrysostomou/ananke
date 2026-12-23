@@ -31900,7 +31900,7 @@ D-132's reference to lines 222–224 describes [answering installed without swit
 
 ---
 
-## D-197 — PROPOSED: Should optimized simulation sweeps check arithmetic overflow and debug assertions? (#234, item 2)
+## D-197 — Optimized simulation sweeps check arithmetic overflow and debug assertions, in a profile named `sweep` (#234 item 2, decided under the owner's delegation)
 
 **Proposed 2026-12-20. The owner decides.**
 
@@ -31950,6 +31950,40 @@ against its 60-minute cap. Compare verdicts and printed records and explain any
 difference. If a limit is exceeded, report it on the board before changing a
 limit or a shard weight. File each newly exposed failure with its seed. Its fix
 must reach main before D-197's implementation merges.
+
+**Built 2026-12-23.** `Cargo.toml` defines `sweep` as above. `scripts/premerge.sh` and the
+optimized mode of `scripts/nightly.sh` pass `--profile sweep`, so both tiers of
+`nightly.yml` use it. The workflow's cache key is now `nightly-sweep`, since the build lies
+in `target/sweep`. README.md, CLAUDE.md, CONTRIBUTING.md and `sim/lib.rs` name the
+profile. README's commands that run a tier or replay a seed use it, because a seed that
+fails on an overflow or a debug assertion may pass under `--release`.
+
+**Measured 2026-12-23,** on GitHub.
+
+- **Premerge tier, one tree under the two profiles.** Release is `66b52d6`
+  ([run 51285121160](https://github.com/pchrysostomou/ananke/actions/runs/51285121160)).
+  `sweep` is `91d1776`
+  ([run 51287336370](https://github.com/pchrysostomou/ananke/actions/runs/51287336370)),
+  which adds only this entry's change to it.
+  - Both are green, 17 of 17 jobs. The 2,401 lines the tests print are the same in both,
+    compared by job and stream as a multiset. libtest's counts and times and cargo's build
+    lines are set aside.
+  - The 17 premerge steps took 4,631 s together under `sweep` and 4,643 s under release.
+    The longest took 421 s of the step's 3,600 s.
+  - The time of a single job says little about the profile. Under `sweep` a job took 0.62
+    to 1.85 times as long as under release, and two release runs of one commit, `6c06b0b`
+    (runs 51283107065 and 51283123646), differ by 0.60 to 1.77.
+- **Nightly tier.** `91d1776` is green at 10,000 seeds, 17 of 17 jobs
+  ([run 51289025461](https://github.com/pchrysostomou/ananke/actions/runs/51289025461)):
+  no assertion and no overflow stopped a seed. The longest job took 52 min 11 s of its 150
+  minutes. The jobs took 568 minutes together. Under release, on `5bf60d3`
+  ([run 51276596791](https://github.com/pchrysostomou/ananke/actions/runs/51276596791)),
+  they took 511 and the longest 62.
+- **The measured commit** is not in main's history. The change reached main on a later
+  base, with the same `Cargo.toml`, scripts and workflow.
+- **Not compared:** the 10,000-seed records under both profiles. No code reads
+  `cfg(debug_assertions)`, so the profiles can differ only where an assertion or an
+  overflow panics, and a panic fails its job.
 
 ---
 
