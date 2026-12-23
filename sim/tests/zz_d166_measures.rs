@@ -10,7 +10,7 @@ use ananke_env::{Instant, RangeCause, RangeRemovedCause, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_raft::core::Variants;
 use ananke_raft::message::Message;
-use ananke_shard::client::{CollectionRead, is_ranged};
+use ananke_shard::client::{CollectionRead, RangedResponse, is_ranged};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::{self, Cluster};
@@ -37,6 +37,9 @@ struct Dropped {
     refusals: u64,
     /// When a frame of the range that a leader sends last reached it.
     heard: Option<Instant>,
+    /// The last answer: its number, whether it is a proof for the replica as it was, and whether
+    /// it arrived, and when.
+    answer: Option<(u64, &'static str, Option<Instant>)>,
 }
 
 #[derive(Default, Debug)]
@@ -61,6 +64,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
     let mut committed: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
     let mut dropped: BTreeMap<(u64, u64), Dropped> = BTreeMap::new();
     let mut frames: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
+    let mut answered: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
     for record in records {
         let node = record.node.map(|n| u64::from(n.get())).unwrap_or(0);
         match &record.event {
@@ -89,7 +93,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
                         let led = leaders.get(range).is_some_and(|(_, leader)| leader == gone)
                             && server == gone;
                         dropped.insert((*range, *gone), Dropped {
-                            at: record.at, led, lookups: 0, reads: 0, answers: 0, refusals: 0, heard: None,
+                            at: record.at, led, lookups: 0, reads: 0, answers: 0, refusals: 0, heard: None, answer: None,
                         });
                     }
                     for back in &voters {
@@ -126,6 +130,15 @@ fn measure(records: &[TraceRecord]) -> Measured {
                     if let Some(gone) = dropped.get_mut(&(at, node)) {
                         if at == read.range.get() { gone.reads += 1 } else { gone.lookups += 1 }
                     }
+                } else if let Ok(answer) = RangedResponse::decode(payload.clone()) {
+                    if let Some(asker) = (1..=5_u64).find(|server| raft::server_addr(*server) == *to) {
+                        let range = answer.range.get();
+                        if let Some(gone) = dropped.get(&(range, asker))
+                            && gone.answer.as_ref().is_some_and(|(seq, ..)| *seq == answer.response.seq)
+                        {
+                            answered.insert(id.get(), (range, asker, answer.response.seq));
+                        }
+                    }
                 } else if !is_ranged(payload) {
                     let by: Vec<u64> = raft::messages_of(payload)
                         .into_iter()
@@ -140,6 +153,13 @@ fn measure(records: &[TraceRecord]) -> Measured {
                 }
             }
             TraceEvent::MessageDelivered { id, .. } => {
+                if let Some((range, asker, seq)) = answered.remove(&id.get())
+                    && let Some(gone) = dropped.get_mut(&(range, asker))
+                    && let Some((of, _, arrived)) = gone.answer.as_mut()
+                    && *of == seq
+                {
+                    *arrived = Some(record.at);
+                }
                 if let Some((server, by)) = frames.remove(&id.get()) {
                     for range in by {
                         if let Some(gone) = dropped.get_mut(&(range, server)) {
@@ -151,6 +171,16 @@ fn measure(records: &[TraceRecord]) -> Measured {
             TraceEvent::RangeCollectionAnswered { range, asker, generation, .. } => {
                 if let Some(gone) = dropped.get_mut(&(*range, *asker)) {
                     gone.answers += 1;
+                    let TraceEvent::RangeCollectionAnswered { seq, voters, .. } = &record.event else { unreachable!() };
+                    let own = held.get(&(*range, *asker));
+                    let generation = generation.unwrap_or(0);
+                    let proof = match own {
+                        None => "no replica held",
+                        Some(_) if voters.contains(asker) => "it names the node",
+                        Some(own) if generation < own.generation => "it is earlier than the replica's",
+                        Some(_) => "it is a proof",
+                    };
+                    gone.answer = Some((*seq, proof, None));
                 }
                 out.count("answers");
                 answers.insert((*range, *asker), generation.unwrap_or(0));
@@ -236,6 +266,18 @@ fn measure(records: &[TraceRecord]) -> Measured {
                 "a leader answered it"
             };
             out.count(format!("left at the end, over 2.3 s after the drop, because: {did}"));
+            if did == "a leader answered it"
+                && let Some((_, proof, arrived)) = &gone.answer
+            {
+                let arrived = match arrived {
+                    None => "it never arrived".to_owned(),
+                    Some(at) => format!(
+                        "it arrived over 2.3 s after the drop, {}",
+                        if end.duration_since(*at) < Duration::from_millis(100) { "under 0.1 s before the end" } else { "over 0.1 s before the end" }
+                    ),
+                };
+                out.count(format!("left at the end, answered: {proof}, and {arrived}"));
+            }
         }
         if age >= Duration::from_millis(2300) {
             out.latencies.entry(format!("left: {role}")).or_default().push(age.as_millis());
@@ -266,7 +308,7 @@ fn report(name: &str, run: impl Fn(u64) -> (Vec<TraceRecord>, bool) + Sync + Sen
             let sum = counts.entry(what.clone()).or_default();
             sum.0 += n;
             sum.1 += 1;
-            if what.contains("over 2.3 s") || what.contains("NONE") || what.contains("never stated") {
+            if what.contains("over 2.3 s") || what.contains("answered:") || what.contains("NONE") || what.contains("never stated") {
                 late.entry(what.clone()).or_default().push(seed as u64);
             }
         }
