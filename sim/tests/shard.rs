@@ -32,7 +32,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
-use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
+use ananke_sim::{lin, seeds, sweep, variant_violation, verdict, write_trace};
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
@@ -946,7 +946,7 @@ fn under(
         let report = shard::run_of(seed, cores, node, range);
         let folded = invariants::folded(report.records());
         Under {
-            why: report.check().err(),
+            why: variant_violation(report.check()),
             tripped: folded
                 .verdicts()
                 .into_iter()
@@ -1146,6 +1146,14 @@ fn a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep() {
     );
 }
 
+/// A history counts only when the checker demonstrated a violation.
+fn history_violation(seed: u64, history: &lin::History) -> bool {
+    let result = lin::check(history)
+        .map(|_| ())
+        .map_err(|why| format!("seed {seed}: {why}"));
+    variant_violation(result).is_some()
+}
+
 /// §10's `ApplyIgnoresSpan`, the rest of what its row names: a write P applied out of its span
 /// over one R had already written is check 10 (72 of 100 seeds and 13 of the gate's 20), asserted at
 /// every tier (D-061); each run taken to its end, since check 9 would otherwise stop it first. §10's third
@@ -1168,7 +1176,7 @@ fn a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep()
         (
             folded.verdict_of(Fold::ServingWithinSpan).is_err(),
             folded.verdict_of(Fold::GenerationsRise).is_err(),
-            ananke_sim::lin::check(&report.checked.history).is_err(),
+            history_violation(seed, &report.checked.history),
         )
     });
     let (nine, ten, lin) = (
@@ -1209,7 +1217,7 @@ fn a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replace
         );
         (
             shard::stale_reads_served_of(report.records()) > 0,
-            ananke_sim::lin::check(&report.checked.history).is_err(),
+            history_violation(seed, &report.checked.history),
         )
     });
     let served = found.iter().filter(|f| f.0).count();
@@ -1801,7 +1809,7 @@ fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_eff
             .iter()
             .find_map(|retried| retried.took_no_effect(heal, bound, as_first_written(retried)));
         (
-            report.check().err(),
+            variant_violation(report.check()),
             refused_after,
             asked.len(),
             old_reading,
@@ -1859,15 +1867,14 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
     let found = sweep(run, |seed| {
         let mut schedule = shard::Schedule::draw(seed);
         schedule.clients_held_off = Some(held);
-        shard::run_with(
+        let report = shard::run_with(
             seed,
             schedule,
             Variants::default(),
             NodeVariants::correct(),
             RangeVariants::correct(),
-        )
-        .check()
-        .err()
+        );
+        variant_violation(report.check())
     });
     let failed = found.iter().flatten().count();
     let from_the_heal = found

@@ -43,7 +43,7 @@ use ananke_raft::ServerId;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{raft, seeds, split, sweep, verdict, write_trace};
+use ananke_sim::{raft, seeds, split, sweep, variant_violation, verdict, write_trace};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -1237,7 +1237,7 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
             write_trace(&format!("split-late-copy-pair-{seed}"), &report.jsonl());
         }
         let checks = report.check().err();
-        let history = report.linearizable().err();
+        let history = variant_violation(report.linearizable());
         (outcome, late_measured(&report), checks, history)
     });
     let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m, _, _)| m).collect();

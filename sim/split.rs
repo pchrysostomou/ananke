@@ -1694,7 +1694,6 @@ impl LateCopy {
     /// The key with no linearization, with the seed.
     pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
-            .map(|_| ())
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
@@ -3137,7 +3136,6 @@ impl UnheldClient {
     /// The key with no linearization, with the seed.
     pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
-            .map(|_| ())
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 }
