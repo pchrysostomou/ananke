@@ -1817,14 +1817,14 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     // a restatement past the split only where no install had put the voter's P there since
     // its last refusal, and from an installed voter's holding R. Printed at every tier:
     // the clause's trips (which the verdict fails), what reading R excused — restatements
-    // by a voter that had not applied the split, where the two readings differ, and of
-    // them those without R, where §8's reading fails and reading R passes — and the
-    // installs read off a restatement. Reading R's excuse is not asserted reached here:
-    // measured on 3 of the correct node's first 1 000 seeds (45, 401, 878) on D-141's own
-    // tree, a thousand seeds would see none about one time in 20 (0.997^1000), and on the
-    // Stage C integration's tree, D-127 having moved the node's schedules, it is reached on
-    // none of the first 1 000; so the sharded sweep, where it is far commoner, asserts it
-    // (D-061; review F2). The installed voters' waits are
+    // by a voter that had not applied the split, or had applied it beside a part of R
+    // (D-214), where the two readings differ, and of them those without R, where §8's
+    // reading fails and reading R passes — and the installs read off a restatement. Reading
+    // R's excuse is not asserted reached here: measured on 3 of the correct node's first
+    // 1 000 seeds (45, 401, 878) on D-141's own tree, a thousand seeds would see none about
+    // one time in 20 (0.997^1000), and on the Stage C integration's tree, D-127 having moved
+    // the node's schedules, it is reached on none of the first 1 000; so the sharded sweep,
+    // where it is far commoner, asserts it (D-061; review F2). The installed voters' waits are
     // printed against the candidate bound `raft::RIGHT_HALF_ARRIVAL` and **not asserted**:
     // the correct system fails that bound on the sharded sweep, and it waits on the owner
     // (D-141's question).

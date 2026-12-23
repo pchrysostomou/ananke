@@ -20,7 +20,7 @@
 //! **Check 8**, [`OneOwnerPerKey`], Stage C's four clauses: no two of a node's spans
 //! overlap, and a voter of P at a split that applied it holds R at every restatement
 //! after, until it removes R (D-107), under the owner's reading R of 2026-11-14
-//! (PROPOSED D-141);
+//! (PROPOSED D-141), but for one that found a part of R there and no R (D-214);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
 //! (D-116), SHARD.md §5's "R already initialised here" asked of the trace. The

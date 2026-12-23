@@ -642,13 +642,13 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     );
     // PROPOSED(D-141): check 8's right-half clause under the owner's reading R of D-107,
     // asserted by every seed's verdict above; printed with what reading R excused —
-    // restatements by a voter that had not applied the split, where the two readings
-    // differ, and of them those without R, where §8's reading fails and reading R passes —
-    // each with how many of its seeds fall in the gate's twenty, CI's hundred and the
-    // premerge's thousand, and with the installs read off a restatement. The installed
-    // voters' waits are printed against the candidate bound `raft::RIGHT_HALF_ARRIVAL` and
-    // **not asserted**: the correct system fails it on right halves that elect no leader
-    // after the install (#220), and it waits on the owner.
+    // restatements by a voter that had not applied the split, or had applied it beside a
+    // part of R (D-214), where the two readings differ, and of them those without R, where
+    // §8's reading fails and reading R passes — each with how many of its seeds fall in the
+    // gate's twenty, CI's hundred and the premerge's thousand, and with the installs read
+    // off a restatement. The installed voters' waits are printed against the candidate bound
+    // `raft::RIGHT_HALF_ARRIVAL` and **not asserted**: the correct system fails it on right
+    // halves that elect no leader after the install (#220), and it waits on the owner.
     let excused_seeds: Vec<u64> = (0u64..)
         .zip(&seen)
         .filter(|(_, s)| s.right_half_excused.0 > 0)
