@@ -57,6 +57,13 @@
 //!   gets every range it is added to through its placeholder's install, asserted on
 //!   every seed, joiner by joiner and range by range. Until then a joiner here started
 //!   with D-076's interim replicas and the path was asserted absent.
+//!
+//! # The directed moves
+//!
+//! The last part is `sim/move.rs`: a replica of a compacted range moved from node 3 to
+//! node 4 on the same node, with the fault of SHARD.md §10's shape at the moment the
+//! shape names, and the variant that breaks the move's rule beside the correct driver on
+//! every seed (D-168).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -9625,4 +9632,168 @@ fn a_node_changes_two_of_its_ranges_at_once() {
         report.ranges().contains(&first) && report.ranges().contains(&second),
         "both are ranges this node holds"
     );
+}
+
+use ananke_sim::r#move::{self, HeldMove};
+
+/// The voter sets of X that its leader accepted a change to, in the order it did.
+fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
+    records
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::RaftChangeAccepted {
+                range: ananke_sim::ranges::FIRST_RANGE,
+                voters,
+                ..
+            } => Some(voters.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Compares the range layer's folds over one arm of a move, check 15 among them, as
+/// [`range_folds_for_moves`] does over a sweep's. `tripped` is the one violation the arm may
+/// hold, with its words, and `None` on the correct arm.
+fn compare_moves_folds(
+    system: &str,
+    run: &HeldMove,
+    tripped: Option<(Fold, &str)>,
+) -> Result<(), String> {
+    let found =
+        compare_range_folds_with(run.seed, system, &run.records, invariants::folded_for_moves)?;
+    let expected: BTreeMap<Fold, String> = tripped
+        .into_iter()
+        .map(|(fold, words)| (fold, words.to_owned()))
+        .collect();
+    if found.tripped == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: under {system} the folds in violation are {:?}, not {expected:?}",
+        run.seed, found.tripped
+    ))
+}
+
+/// What one seed of the move's test leaves to print.
+struct HeldArms {
+    /// From the stayer's crash to the answer of the correct move's write.
+    latency: Duration,
+    /// X's snapshot frames dropped and appends delivered toward node 4 in the hold, under
+    /// `RemoveBeforeCaughtUp`.
+    removal_first: (usize, usize),
+}
+
+/// The correct move of shape (a): one change, the hold's write answered while the stayer
+/// was down, and every check to the run's end. How long the write took.
+fn the_correct_move_holds(run: &HeldMove) -> Result<Duration, String> {
+    let seed = run.seed;
+    let changes = accepted_changes(&run.records);
+    if changes != [vec![1, 2, 4]] {
+        return Err(format!(
+            "seed {seed}: the correct move asked for {changes:?}"
+        ));
+    }
+    run.check()?;
+    run.hold_write()?
+        .ok_or_else(|| format!("seed {seed}: the correct move left the hold's write unanswered"))
+}
+
+/// The removal-first move of shape (a): two changes, check 15 at the first one's
+/// configuration, and the hold's write unanswered, since both voters left must hold it and
+/// one is down. Check 15's words.
+fn the_removal_first_move_is_caught(run: &HeldMove) -> Result<String, String> {
+    let seed = run.seed;
+    let changes = accepted_changes(&run.records);
+    if changes != [vec![1, 2], vec![1, 2, 4]] {
+        return Err(format!(
+            "seed {seed}: RemoveBeforeCaughtUp asked for {changes:?}"
+        ));
+    }
+    if let Some(after) = run.hold_write()? {
+        return Err(format!(
+            "seed {seed}: two voters with one down committed the hold's write after {after:?}"
+        ));
+    }
+    let words = match run.check() {
+        Ok(()) => {
+            return Err(format!(
+                "seed {seed}: RemoveBeforeCaughtUp passed every check"
+            ));
+        }
+        Err(why) => why,
+    };
+    let caught = format!(
+        "seed {seed}: replication factor: leader {} of range {} holds 3 voters, new Some(2), at ",
+        run.leader,
+        ananke_sim::ranges::FIRST_RANGE
+    );
+    if !words.starts_with(&caught) {
+        return Err(format!("{words} (check 15 did not come first)"));
+    }
+    Ok(words[format!("seed {seed}: ").len()..].to_owned())
+}
+
+/// Shape (a) of `sim/move.rs` (SHARD.md §10), on every seed. The correct driver moves the
+/// replica in one change. With a stayer down from the moment node 3 is out, X commits a
+/// write through its leader and node 4 before the hold ends. `RemoveBeforeCaughtUp` removes
+/// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
+/// stayer. Both arms compare every fold of the range layer at eight prefixes, on the seeds
+/// the tier compares.
+// D-168
+#[test]
+fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
+    let seeds = seeds();
+    let compared = range_folds_compared();
+    let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
+        let correct = r#move::crash_stayer(seed, RangeVariants::correct());
+        let latency = the_correct_move_holds(&correct)?;
+        if seed < compared {
+            compare_moves_folds("the correct move", &correct, None)?;
+        }
+        drop(correct);
+
+        let removal_first = r#move::crash_stayer(
+            seed,
+            RangeVariants::of(&[RangeVariant::RemoveBeforeCaughtUp]),
+        );
+        let words = the_removal_first_move_is_caught(&removal_first)?;
+        if seed < compared {
+            let tripped = Some((Fold::ReplicationFactor, &words[..]));
+            compare_moves_folds("RemoveBeforeCaughtUp", &removal_first, tripped)?;
+        }
+        Ok(HeldArms {
+            latency,
+            removal_first: removal_first.incoming_traffic()?,
+        })
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let arms: Vec<HeldArms> = outcomes.into_iter().flatten().collect();
+    let mut latencies: Vec<Duration> = arms.iter().map(|arm| arm.latency).collect();
+    latencies.sort_unstable();
+    println!(
+        "move (a): {seeds} seeds, a hold of {:?}: the correct move's write was answered {:?} \
+         after the stayer's crash at the median and {:?} at most",
+        r#move::HOLD,
+        latencies[latencies.len() / 2],
+        latencies[latencies.len() - 1]
+    );
+    println!(
+        "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
+         a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \
+         on {}",
+        both_ways(arms.iter().map(|arm| arm.removal_first))
+    );
+}
+
+/// On how many seeds a frame of X's snapshot was dropped and an append of X delivered.
+fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
+    traffic
+        .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
+        .count()
 }

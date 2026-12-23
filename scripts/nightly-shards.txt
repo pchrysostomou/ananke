@@ -18,6 +18,11 @@
 # no replica of the system ranges 29.93 + 0.97 = 30.9 and the write every server refuses 20.89 +
 # 0.45 = 21.3 cpu s; placed heaviest first into the lightest nightly group, 15, 16, 1 and 2, and
 # the lightest CI group, 2, 4, 3 and 5.
+# D-168's `node` row, shape (a) of `sim/move.rs`, was weighed on its tree, run alone in release on
+# a GitHub-hosted runner at ANANKE_SEEDS=1000: 149.13 user + 0.19 sys = 149.4 cpu s. Nightly
+# groups 3 to 10 tie as the lightest, and CI groups 3, 4 and 5 lie within 10 cpu s of each other.
+# D-195's branch still adds a row to nightly group 3 and CI group 5 and one to nightly group 4 and
+# CI group 4, so this one takes nightly group 5 and CI group 3.
 #
 # Historical six-shard measurements and placement notes through 4df3698.
 # The nightly's shards (D-064): every test of ananke-sim's integration binaries, sim/tests/*.rs,
@@ -979,9 +984,10 @@
 4	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 4	raft	0.2	seed_7381_which_the_first_nightly_found_stays_green	6
 4	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
-# shard 5: 930.9 cpu s
+# shard 5: 1080.3 cpu s
 5	engine	424.5	the_live_install_crash_test_passes_every_seed	2
 5	split	176.0	a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape	4
+5	node	149.4	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	3
 5	raft	133.2	the_correct_server_passes_the_membership_scenario_on_every_seed	5
 5	raft	72.7	a_leader_that_counts_nothing_from_a_refused_follower_is_caught	2
 5	node	51.0	a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node	5

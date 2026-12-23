@@ -18,19 +18,20 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Eight are built:
+//!   rule with a reference, built by the stage §12 assigns it. Nine are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
-//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
-//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110). The
+//!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109),
+//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110) and
+//!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Eight are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
@@ -52,10 +53,7 @@
 //!   a refusal from a node with no replica of the range, the instrument of D-195's
 //!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
 //!   write's number past such a refusal whatever its earlier sends were answered, the
-//!   instrument of D-195's T6. One more is proposed and not
-//!   built: Stage D's variant for the re-add window assertion (§12, Stage D's question
-//!   1), which needs a stream derived anew at each creation and so is not
-//!   `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
+//!   instrument of D-195's T6.
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -251,6 +249,15 @@ pub enum RangeVariant {
     /// count: D-195's T6 catches it.
     // D-195
     ClientKeepsSeqPastPending,
+    /// The rebalancer moves a replica in two changes: it removes the outgoing voter and,
+    /// once it reads the smaller configuration, adds the incoming one, where SHARD.md §7
+    /// and D-029 make a move one change whose joint entry waits for the incoming replica's
+    /// catch-up. Between the two the range has two voters, and with either one down it
+    /// commits nothing. Check 15 sees the first configuration in force on the leader
+    /// without the outgoing voter (SHARD.md §8, §10). `sim/move.rs`'s shape (a) crashes the
+    /// other voter at that moment, on every seed.
+    // D-168
+    RemoveBeforeCaughtUp,
 }
 
 impl RangeVariant {
@@ -273,6 +280,7 @@ impl RangeVariant {
         RangeVariant::IncarnationFromRangeStream,
         RangeVariant::ClientRetriesRefuser,
         RangeVariant::ClientKeepsSeqPastPending,
+        RangeVariant::RemoveBeforeCaughtUp,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -316,6 +324,8 @@ impl RangeVariant {
             // D-195: K3 as first ruled, a write's number kept past a send that may be
             // pending.
             RangeVariant::ClientKeepsSeqPastPending => 1 << 16,
+            // D-168: a move that removes a voter before it adds one.
+            RangeVariant::RemoveBeforeCaughtUp => 1 << 17,
         }
     }
 
@@ -332,7 +342,8 @@ impl RangeVariant {
             | RangeVariant::MetaOverwritesByArrival
             | RangeVariant::IdBlockResumed
             | RangeVariant::UninitialisedReplicaVotes
-            | RangeVariant::SnapshotOverlapsReplica => true,
+            | RangeVariant::SnapshotOverlapsReplica
+            | RangeVariant::RemoveBeforeCaughtUp => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -366,6 +377,7 @@ impl RangeVariant {
             RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
             RangeVariant::ClientRetriesRefuser => "ClientRetriesRefuser",
             RangeVariant::ClientKeepsSeqPastPending => "ClientKeepsSeqPastPending",
+            RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
         }
     }
 }
@@ -495,13 +507,14 @@ mod tests {
         }
         // D-097's three for routing, D-098's one for the meta range, D-099's one for
         // the range-id blocks, D-109's one for placeholders, D-110's one for the
-        // overlap rule and D-131's one for the read check, all of them §10's; and
+        // overlap rule, D-131's one for the read check and D-168's one for a move, all of
+        // them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set,
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19, PROPOSED D-141's one for check 8's right half,
         // D-165's one for a repeated incarnation and D-195's two, for the client as
         // built and for K3 as first ruled, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 17);
+        assert_eq!(RangeVariant::BUGS.len(), 18);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -514,7 +527,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 8, "§10's eight built so far");
+        assert_eq!(counted, 9, "§10's nine built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
