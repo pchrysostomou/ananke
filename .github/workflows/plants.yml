@@ -1,0 +1,57 @@
+name: Plants
+
+# Runs chosen tests on a ref, each case in a job of its own, with a patch applied first
+# if the case has one (D-203). A plant is a defect put into the code on purpose, to see a
+# test catch it: the case expects a failure, and its job is green only if there is one. The
+# job does not show why the test failed, so a plant needs a control: the same tests without
+# the patch, expected to pass. A case like that can also be a directed run of one test.
+#
+# scripts/plants-dispatch.sh builds the inputs from a manifest and starts the run.
+# scripts/plant.sh runs one case. It is no check of a pull request: CI, the premerge and
+# the nightly are (AGENTS.md, section 6.5).
+run-name: "plants on ${{ github.ref_name }}: ${{ inputs.title }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: "What the cases are for."
+        required: true
+        type: string
+      base:
+        description: "A patch applied before every case's own, or nothing: base64 of its gzip."
+        required: false
+        type: string
+      cases:
+        description: "The cases, a JSON list: scripts/plant.sh gives the fields."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  case:
+    name: ${{ matrix.case.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Half of the 40 jobs that the account runs at once. The rest is for CI and the nightly,
+      # which a merge waits for (D-203).
+      max-parallel: 20
+      matrix:
+        case: ${{ fromJSON(inputs.cases) }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: rustup toolchain install
+      # No RUSTFLAGS and so no `-D warnings`: a plant often leaves something unused. The
+      # inputs reach the script as environment values, never as text of a command.
+      - run: scripts/plant.sh
+        env:
+          CASE: ${{ toJSON(matrix.case) }}
+          BASE: ${{ inputs.base }}
