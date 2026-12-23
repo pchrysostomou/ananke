@@ -1779,11 +1779,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 request,
             } => (range, from, request, None),
             Local::CollectionRead { from, read } => {
-                let asker = read.proving();
                 if self.replica(read.range).is_some_and(|replica| {
                     lock(&replica).reads.values().any(|pending| {
                         pending.from == from
-                            && pending.asker == asker
                             && pending.request.client == read.request.client
                             && pending.request.command == read.request.command
                     })
@@ -1805,6 +1803,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     );
                     return None;
                 }
+                let asker = read.proving();
                 (read.range, from, read.request, asker)
             }
         };
