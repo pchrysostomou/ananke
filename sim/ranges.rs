@@ -1635,6 +1635,7 @@ mod tests {
                         entries: Vec::new(),
                         commit: 0,
                         sent: 0,
+                        settled: false,
                     },
                 };
                 let mut batch = ananke_shard::frame::Builder::new(1024);

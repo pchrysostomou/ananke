@@ -63,6 +63,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(1, 1, "a"), entry(3, 2, "b"), entry(3, 3, "c")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -74,6 +75,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(4, 3, "c'"), entry(4, 4, "d")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -323,6 +325,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
                     append: vec![entry(1, 1, "a"), config_entry],
                     config: Some((2, joint)),
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -408,6 +411,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                 append: vec![entry(5, 1, "two"), entry(5, 2, "two")],
                 config: None,
                 compact_to: None,
+                settled: false,
             })
             .await
             .unwrap();
@@ -432,6 +436,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                     append: vec![entry(9, 1, "three"), entry(9, 2, "three")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -536,6 +541,7 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
                     append: vec![entry(1, 1, "a")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -665,6 +671,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
                     append: (1..=9).map(|index| entry(3, index, "e")).collect(),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();

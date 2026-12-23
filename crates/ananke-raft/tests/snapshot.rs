@@ -414,6 +414,7 @@ fn a_record_past_the_log_compacts_nothing() {
             o,
             Output::Persist(Persist {
                 compact_to: Some(_),
+                settled: false,
                 ..
             })
         )),
@@ -459,6 +460,7 @@ fn a_lagging_follower_blocks_compaction_until_it_is_designated() {
             o,
             Output::Persist(Persist {
                 compact_to: Some(_),
+                settled: false,
                 ..
             })
         )),
@@ -551,6 +553,7 @@ fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
             entries: vec![entry(2, 6, "x")],
             commit: 5,
             sent: 987_654,
+            settled: false,
         },
         now: 0,
     });
@@ -590,6 +593,7 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 5, "e5"), entry(1, 6, "e6")],
             commit: 6,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });
@@ -621,6 +625,7 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 9, "e9"), entry(1, 10, "e10"), entry(1, 11, "e11")],
             commit: 11,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });
@@ -675,6 +680,7 @@ fn an_append_must_agree_with_the_last_included_term() {
                 entries,
                 commit: 10,
                 sent: 123,
+                settled: false,
             },
             now: 0,
         });
@@ -758,6 +764,7 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             append: entries,
             config: Some((6, grown)),
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -893,6 +900,7 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                 vote: Some(ServerId(3)),
                 tail: vec![entry(1, 6, "tail6"), entry(1, 7, "tail7")],
                 quarantined: true,
+                settled: false,
                 incarnation: 9,
             };
             assembler.finish(&staged, &repair).await.unwrap();
@@ -1013,6 +1021,7 @@ async fn build_follower(env: &SimEnv) {
                 .collect(),
             config: None,
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -1086,6 +1095,7 @@ fn a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts() {
                     vote: Some(ServerId(3)),
                     tail: Vec::new(),
                     quarantined: false,
+                    settled: false,
                     // The receiver's own, as an install into a live store carries
                     // (D-042).
                     incarnation: 1,
@@ -1199,6 +1209,7 @@ fn a_damaged_staging_current_is_refused_and_not_swept() {
                 vote: Some(ServerId(3)),
                 tail: Vec::new(),
                 quarantined: false,
+                settled: false,
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
@@ -1308,6 +1319,7 @@ fn an_abandoned_staging_keeps_its_current_so_no_start_opens_the_old_store() {
                 vote: Some(ServerId(3)),
                 tail: Vec::new(),
                 quarantined: false,
+                settled: false,
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
@@ -2031,6 +2043,7 @@ fn an_install_clears_the_lost_mark() {
                 vote: Some(ServerId(3)),
                 tail: Vec::new(),
                 quarantined: true,
+                settled: false,
                 incarnation: 9,
             };
             assembler.finish(&staged, &repair).await.unwrap();
