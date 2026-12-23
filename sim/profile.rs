@@ -4,7 +4,8 @@
 //! with overflow checks and debug assertions on, and no tier runs them in another. If that
 //! definition lost a check, every sweep of every tier would run without it and still be
 //! green. One of these two tests fails then: `scripts/gate.sh` runs them in the `sweep`
-//! profile, and so do the premerge and the nightly.
+//! profile, and so do the premerge and the nightly. Both fail under `--release`, which has
+//! neither check.
 
 use std::hint::black_box;
 
