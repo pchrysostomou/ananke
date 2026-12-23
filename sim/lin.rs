@@ -21,8 +21,9 @@
 //! served it, so a split, a merge or a move changes no partition (SHARD.md §9).
 //!
 //! Two more things the closure reads, since routing (SHARD.md §3, §9;
-//! D-097). An operation's proposals are gathered by `invoked`: a write refused with
-//! `RangeMismatch` is sent again under a fresh sequence number, each `ClientSend`
+//! D-097). An operation's proposals are gathered by `invoked`: a write a replica
+//! refused with `RangeMismatch` is sent again under a fresh sequence number (one
+//! refused by a node with no replica keeps its number, D-195), each `ClientSend`
 //! names the `seq` of its operation's `ClientInvoke`, and a `RaftProposed` under a
 //! resend's `seq` joins the proposals of the operation that `seq`'s `ClientSend`
 //! names — a send with no `ClientSend` is its own operation's, as every send was
@@ -260,11 +261,18 @@ pub struct Violation {
     pub exhausted: bool,
 }
 
+pub(crate) const UNDECIDED: &str = "undecided: ";
+
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "linearizability: key {:?}: {} of {} operations placed{}; could not place",
+            "{}key {:?}: {} of {} operations placed{}; could not place",
+            if self.exhausted {
+                UNDECIDED
+            } else {
+                "linearizability: "
+            },
             String::from_utf8_lossy(&self.key),
             self.deepest,
             self.ops,

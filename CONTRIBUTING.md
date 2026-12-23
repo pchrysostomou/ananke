@@ -34,10 +34,10 @@ parallel jobs on every push, at 100 seeds, and CI green on a pull request's exac
 the pull request stays a draft until it is, and nothing merges without it. CI's six simulation
 groups build in the `sweep` profile, its workspace group in the dev profile, and all seven run at
 once (D-205). The nightly runs the simulation sweeps at ten thousand seeds in the `sweep`
-profile. Its sixteen simulation groups and the workspace group share sixteen runner
-slots (D-064, D-156). A new sweep in `sim/tests` names its nightly and CI groups in
-`scripts/nightly-shards.txt`. Run one group with `scripts/nightly.sh <shard>` or
-`scripts/nightly.sh --ci <shard>`.
+profile. Its simulation groups are divided by measured time and all run at once, beside the
+workspace group (D-064, D-206). A new sweep in `sim/tests` names its nightly and CI groups in
+`scripts/nightly-shards.txt`, whose first lines say how to weigh and place it. Run one group with
+`scripts/nightly.sh <shard>` or `scripts/nightly.sh --ci <shard>`.
 
 ## Determinism first
 
