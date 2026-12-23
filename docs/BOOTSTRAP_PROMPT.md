@@ -101,6 +101,14 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the replication factor through a move (D-168).**
+`sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
+moment node 3 is out, and on every seed the range still takes a write through
+node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
+write unanswered on every seed. The sharded sweep folds check 15 too, but it
+draws no move yet, so shape (a) is where the check is exercised. D-168, D-169
+and D-170 land before #312 is rebuilt.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
@@ -108,10 +116,11 @@ restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
 **2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
 configuration of the core restored by a snapshot install before reporting recovery.
 The membership workload distinguishes that statement from a completed change.
-On seeds 0–15, 48, 292, 374 and 519 the trace changed by eight installed
-configuration records per seed. All eight on each seed are joiner installs.
-The four historical #235 seeds no longer reach a retained voter's stale membership
-on main. All other timed records and driver draws matched main.
+On seeds 0–15, 48, 292, 374 and 519 the trace changed by 161 installed
+configuration records: eight joiner installs on every seed, and one retained voter
+on seed 374, whose voters had not changed. So the four historical #235 seeds no
+longer reach a retained voter's stale membership on main. All other timed records
+and driver draws matched main.
 
 **2026-12-20, system range IDs (#212).** The server and simulator use
 `RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
