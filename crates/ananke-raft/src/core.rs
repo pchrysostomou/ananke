@@ -498,6 +498,10 @@ pub enum Input {
         id: u64,
         /// The server's clock, in nanoseconds, when it arrived.
         now: u64,
+        /// Whether the lease may answer it. A question whose answer lets a server delete
+        /// what it holds asks for a round begun after it, which rests on no clock.
+        // PROTOTYPE(readd-vote)
+        by_lease: bool,
     },
     /// An operator asks for a membership change (RAFT.md §1, thesis §4.3): make
     /// these servers the voters. The leader catches servers being added up as
@@ -782,6 +786,18 @@ struct Learner {
     target: Index,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
+}
+
+/// A membership change a leader has accepted and not proposed yet, as
+/// [`Raft::change_in_flight`] shows it.
+// D-166
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeInFlight<'a> {
+    /// The voters the operator asked for, in order.
+    pub new_voters: &'a [ServerId],
+    /// Those of them the configuration in force does not name, which catch up as
+    /// learners first, in order.
+    pub learners: Vec<ServerId>,
 }
 
 /// What a leader knows about a follower.
@@ -1230,6 +1246,25 @@ impl Raft {
             || self.membership_index > self.commit
     }
 
+    /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
+    /// it was asked for and the learners among them. `None` on a server that leads no such
+    /// change: before one is accepted, on a follower, after a step-down, which abandons
+    /// it, and from the joint entry's append on, where the configuration in force names
+    /// the new voters instead ([`Raft::membership`]). A change that only removes appends
+    /// its joint entry as it is accepted, so it is never here.
+    ///
+    /// Until that joint entry nothing in the log names a server the change adds, so
+    /// whether a range is about to name a server takes both answers.
+    // D-166: a leader refuses the read that would prove a node's replica removed while a
+    // change in flight names that node.
+    #[must_use]
+    pub fn change_in_flight(&self) -> Option<ChangeInFlight<'_>> {
+        self.change.as_ref().map(|change| ChangeInFlight {
+            new_voters: &change.new_voters,
+            learners: change.learners.keys().copied().collect(),
+        })
+    }
+
     /// The configuration in force: the latest configuration entry in the log,
     /// committed or not, or the initial configuration.
     #[must_use]
@@ -1273,7 +1308,7 @@ impl Raft {
             Input::Propose(command) => self.on_propose(command),
             Input::Transfer(to) => self.on_transfer(to),
             Input::Change(voters) => self.on_change(voters),
-            Input::Read { id, now } => self.on_read(id, now),
+            Input::Read { id, now, by_lease } => self.on_read(id, now, by_lease),
             Input::Applied(index) => {
                 self.applied = self.applied.max(index);
                 self.serve_reads();
@@ -1346,7 +1381,7 @@ impl Raft {
     /// which a client takes as a reason to back off and try elsewhere. The node takes
     /// the registration back at the same output (`Replica::refuse`, D-076).
     // D-129: a leader refuses a read it can never confirm.
-    fn on_read(&mut self, id: u64, now: u64) {
+    fn on_read(&mut self, id: u64, now: u64, by_lease: bool) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
@@ -1354,7 +1389,7 @@ impl Raft {
             return;
         }
         let index = self.commit.max(self.first_of_term);
-        let lease = self.lease_holds(now);
+        let lease = by_lease && self.lease_holds(now);
         if !lease
             && !self.can_confirm(&[])
             && !self
@@ -1388,6 +1423,10 @@ impl Raft {
             self.heartbeat_elapsed = 0;
             for peer in self.replication_peers() {
                 self.replicate(peer, true);
+            }
+            if !by_lease {
+                // A leader that is a majority by itself hears no acknowledgement.
+                self.serve_reads();
             }
         }
     }
