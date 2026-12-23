@@ -10,14 +10,13 @@
 //! refusal, or something check 14 reads, is what stands between a replica and its deletion, or
 //! one in which a replica is rightly collected and has to be.
 //!
-//! X is the first user range, `[k0, k2)`. In every run but [`Shape::HeldSuccess`] and
-//! [`Shape::Unheld`] one node leads X and another every other range, the meta range among
-//! them, so that a cut between X's leader and the node it is asked about leaves the node its
-//! way to the meta range. Which node is which is drawn. The operator writes to X, changes its
-//! voters with a raw `Change`, or moves a replica with the move driver, and the driver acts on
-//! what the trace says, within [`SLICE`] of the record and before anything sent with it
-//! arrives. The network loses nothing but what the driver cuts, so every fault of a run is the
-//! schedule's.
+//! X is the first user range, `[k0, k2)`. One node leads X and another every other range, the
+//! meta range among them, so that a cut between X's leader and the node it is asked about
+//! leaves the node its way to the meta range. Which node is which is drawn. The operator writes
+//! to X, changes its voters with a raw `Change`, or moves a replica with the move driver, and
+//! the driver acts on what the trace says, within [`SLICE`] of the record and before anything
+//! sent with it arrives. The network loses nothing but what the driver cuts, so every fault of
+//! a run is the schedule's.
 //!
 //! **A replica its range dropped** ([`Shape::Dropped`]). X's leader drives the change that drops
 //! it, and applies it, restarts after it applied it, or crashes as it commits; or a follower

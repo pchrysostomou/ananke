@@ -83,9 +83,11 @@ fn probe_of(names: &[&str]) {
                     report.read_back.clone(),
                     (report.leader, report.asker, report.records.len(), took),
                     (report.client.clone(), report.probes.len()),
-                    !report.collections(from).is_empty(),
-                    report.collections(0).last().and_then(|c| report.latency_of(c)).map(|d| d.as_millis()),
-                    report.collections(0).last().map(|c| report.proof_of(c) != Some(c.generation)),
+                    (
+                        !report.collections(from).is_empty(),
+                        report.collections(0).last().and_then(|c| report.latency_of(c)).map(|d| d.as_millis()),
+                        report.collections(0).last().map(|c| report.proof_of(c) != Some(c.generation)),
+                    ),
                 )
             });
             let elapsed = started.elapsed();
@@ -110,8 +112,8 @@ fn probe_of(names: &[&str]) {
             }
             // The seeds whose asker collected once it was being added back, the fewest of them in
             // any twenty and in any hundred seeds in a row, and how long the collections took.
-            let raced: Vec<bool> = lines.iter().map(|line| line.10).collect();
-            let hits: Vec<u64> = lines.iter().filter(|line| line.10).map(|line| line.0).collect();
+            let raced: Vec<bool> = lines.iter().map(|line| line.10.0).collect();
+            let hits: Vec<u64> = lines.iter().filter(|line| line.10.0).map(|line| line.0).collect();
             let fewest = |window: usize| {
                 raced.windows(window).map(|w| w.iter().filter(|hit| **hit).count()).min()
             };
@@ -119,13 +121,13 @@ fn probe_of(names: &[&str]) {
                 println!("  collected on {} of {} ({:.2} %), at least {:?} in 20 and {:?} in 100 in a row", hits.len(), lines.len(), 100.0 * hits.len() as f64 / lines.len() as f64, fewest(20), fewest(100));
                 println!("  seeds {hits:?}");
             }
-            let mut took: Vec<u128> = lines.iter().filter_map(|line| line.11).collect();
+            let mut took: Vec<u128> = lines.iter().filter_map(|line| line.10.1).collect();
             took.sort_unstable();
             if let (Some(least), Some(most)) = (took.first(), took.last()) {
                 println!("  latency of {} collections: {least} / {} / {most} ms", took.len(), took[took.len() / 2]);
             }
-            let strict = lines.iter().filter(|line| line.12 == Some(true)).count();
-            let equal = lines.iter().filter(|line| line.12 == Some(false)).count();
+            let strict = lines.iter().filter(|line| line.10.2 == Some(true)).count();
+            let equal = lines.iter().filter(|line| line.10.2 == Some(false)).count();
             println!("  last collection strict {strict}, equal {equal}");
             for line in lines.iter().take(usize::try_from(show).unwrap()) {
                 println!("  seed {}: {line:?}", line.0);
