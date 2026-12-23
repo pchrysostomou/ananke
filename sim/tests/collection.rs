@@ -456,11 +456,11 @@ fn refused_and_kept(report: &Report) -> Result<Refused, String> {
 /// keeps the replica and votes.
 ///
 /// As the shape was found, `n` was built from a checkpoint of before its removal and replayed the
-/// entries that removed it. The correct node refuses that checkpoint, once, for `n` left X at
-/// generation 2. The leader's next one is of generation 2 and leaves `n` out too, so the premise
-/// is the same (D-211).
+/// entries that removed it. The correct node replays nothing: it refuses that checkpoint, once,
+/// for `n` left X at generation 2. The leader's next one is of generation 2 and leaves `n` out
+/// too, so the premise is the same (D-211). The run as it was found is in the test after this one.
 #[test]
-fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
+fn a_learner_added_back_at_its_removal_keeps_its_replica() {
     let refused = correct(Shape::Replayed, |report| {
         comes_back_at_its_removal(report)?;
         // The premise: the asker would take its leader's descriptor for a proof.
@@ -540,7 +540,9 @@ fn comes_back_at_its_removal(report: &Report) -> Result<(), String> {
 /// R1 under `CollectionAnswersNamedAsker`: check 14 catches the answer on every seed. Where the
 /// lease answers, the answer beats the leader's next append on a rate of them, and `n` deletes
 /// the replica that its leader is about to count as a voter's. That is the run as it was found:
-/// `n` is built from the checkpoint of before its removal there, and replays it.
+/// `n` asks no mark there, is built from the checkpoint of before its removal, and replays it.
+/// Where the leader waits for a round, `n` is the correct node and comes back as in the test
+/// before this one.
 #[test]
 fn a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers() {
     raced(Shape::Replayed, &[CHANGE, CONFIGURATION]);

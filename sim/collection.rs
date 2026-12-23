@@ -242,7 +242,8 @@ pub enum Shape {
     Dropped(Dropped),
     /// The blocked leader.
     Blocked,
-    /// A replayed removal (R1).
+    /// A replayed removal (R1). A node that asks no mark replays it, and the correct node comes
+    /// back past it (D-211).
     Replayed,
     /// A learner restarted behind its log (#312's review).
     Restarted,
