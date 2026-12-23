@@ -1,0 +1,35 @@
+name: D-206 measurement
+# Trial only, on a branch that never merges (D-206): every simulation test alone, timed.
+run-name: "D-206: each simulation test alone, 200 and 1 000 seeds"
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Unused: the plan names the seed counts."
+        type: choice
+        options:
+          - nightly
+          - premerge
+          - both
+        default: premerge
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+jobs:
+  measure:
+    name: measure ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: rustup toolchain install
+      - run: cargo test --profile sweep -p ananke-sim --all-features --no-run
+      - run: python3 -I scripts/d206-measure.py ${{ matrix.part }}

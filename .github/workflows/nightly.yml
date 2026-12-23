@@ -1,58 +1,35 @@
-name: Nightly sweep
-
-# The full sweep: every simulation scenario over 10 000 seeds, in release mode, the
-# only place ten thousand run (D-040: the gate runs 20, CI 100, scripts/premerge.sh
-# 1000 on a developer's machine). Seeds run in parallel within each sweep, and every
-# sweep's catch rates are printed into the job log (`--nocapture`). A failing seed
-# leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
-# studio (sim/lib.rs).
-#
-# PROPOSED(D-156): sixteen simulation groups and the workspace group share sixteen
-# runner slots. Every simulation test runs whole at the full seed count (D-064).
+name: D-206 measurement
+# Trial only, on a branch that never merges (D-206): every simulation test alone, timed.
+run-name: "D-206: each simulation test alone, 200 and 1 000 seeds"
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
-
+    inputs:
+      tier:
+        description: "Unused: the plan names the seed counts."
+        type: choice
+        options:
+          - nightly
+          - premerge
+          - both
+        default: premerge
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUSTFLAGS: -D warnings
-  ANANKE_SEEDS: 10000
-  # The deep-levels engine sweep (sim/tests/engine.rs) runs only here.
-  ANANKE_DEEP_SEEDS: 1000
-
 jobs:
-  sweep:
-    name: 10 000 seeds (${{ matrix.shard }})
+  measure:
+    name: measure ${{ matrix.part }}
     runs-on: ubuntu-latest
-    # A shard's tests took 27 to 39 minutes on the first sharded run (D-064); the limit is
-    # there so a hung run fails the night instead of holding a runner for five hours.
-    timeout-minutes: 150
+    timeout-minutes: 50
     strategy:
-      # A failing shard does not cancel the others: the night's result is every
-      # sweep's verdict, not the first one.
       fail-fast: false
-      max-parallel: 16
+      max-parallel: 10
       matrix:
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # One cache for every shard, since they build the same release target; one
-          # job saves it, so the jobs do not race to write the same key.
-          shared-key: nightly
-          save-if: ${{ matrix.shard == 'rest' }}
-      - run: scripts/nightly.sh ${{ matrix.shard }}
-      - name: Upload the traces of failing seeds
-        # A job that reaches its limit is cancelled, not failed; its traces still upload.
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failing-traces-${{ matrix.shard }}
-          path: sim/out/*.jsonl
-          if-no-files-found: ignore
+      - run: cargo test --profile sweep -p ananke-sim --all-features --no-run
+      - run: python3 -I scripts/d206-measure.py ${{ matrix.part }}
