@@ -1,42 +1,9 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
+use super::fixture::{Cluster, MoveResult, add, config, start, start_move};
 use super::*;
 
-struct Cluster {
-    sim: Sim,
-    nodes: Vec<(NodeId, ServerConfig)>,
-    operator: NodeId,
-    seq: u64,
-}
-
-fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
-    let env = sim.env(node);
-    env.clone().spawn("node", async move {
-        ananke_shard::server::run(env, config).await.unwrap();
-    });
-}
-
 impl Cluster {
-    fn new(configs: impl IntoIterator<Item = ServerConfig>) -> Self {
-        let mut sim = Sim::new(SimConfig::new(159));
-        let nodes = configs
-            .into_iter()
-            .map(|config| {
-                let at = sim.add_node();
-                start(&sim, at, config.clone());
-                (at, config)
-            })
-            .collect();
-        let operator = sim.add_node();
-        sim.run_for(Duration::from_secs(2));
-        Self {
-            sim,
-            nodes,
-            operator,
-            seq: 0,
-        }
-    }
-
     fn restart(&mut self) {
         for (node, _) in &self.nodes {
             self.sim.crash(*node);
@@ -48,60 +15,9 @@ impl Cluster {
         self.sim.run_for(Duration::from_secs(2));
     }
 
-    fn call(&mut self, range: u64, command: Command) -> Reply {
-        let leader = raft::leader_of_range(&self.sim, range);
-        self.call_at(range, command, server_addr(leader))
-    }
-
-    fn call_at(&mut self, range: u64, command: Command, target: std::net::SocketAddr) -> Reply {
-        self.seq += 1;
-        let seq = self.seq;
-        let env = self.sim.env(self.operator);
-        let answer = Arc::new(Mutex::new(None));
-        let received = answer.clone();
-        let request = RangedRequest {
-            range: RangeId(range),
-            generation: FIRST_GENERATION,
-            request: Request {
-                client: 80,
-                seq,
-                command,
-            },
-        };
-        env.clone().spawn("operator", async move {
-            let socket = env.net().bind(raft::admin_addr(seq)).await.unwrap();
-            socket.send(target, request.encode()).await.unwrap();
-            let (_, bytes) = socket.recv().await.unwrap();
-            let reply = RangedResponse::decode(bytes).unwrap();
-            assert_eq!(reply.range, request.range);
-            assert_eq!((reply.response.client, reply.response.seq), (80, seq));
-            *received.lock().unwrap() = Some(reply.response.reply);
-        });
-        self.sim.run_for(Duration::from_millis(300));
-        answer.lock().unwrap().take().unwrap_or_else(|| {
-            panic!("no reply from {target} to operator request {seq} for range {range}")
-        })
-    }
-
     fn installed(&self, node: u64) -> bool {
         self.sim.trace().iter().any(|r| matches!(r.event,
             TraceEvent::RaftSnapshot { server, range: FIRST_RANGE, taken: false, .. } if server == node))
-    }
-}
-
-fn config(node: u64) -> ServerConfig {
-    server_config(
-        node,
-        Variants::correct(),
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    )
-}
-
-fn add(node: u64, address: impl ToString) -> Command {
-    Command::AddNode {
-        node,
-        address: Bytes::from(address.to_string()),
     }
 }
 
@@ -261,6 +177,8 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     );
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&trace).unwrap();
     assert!(
         trace[start..].iter().any(|r| matches!(&r.event,
         TraceEvent::RangeDescriptorRead { server: 4, range: FIRST_RANGE, index, applied,
@@ -274,72 +192,6 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
             ..
         }
     )));
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoveResult {
-    Finished(ananke_env::RebalancePhase),
-    Ineligible,
-}
-
-/// Run the operator on a normal socket. A completed poll is idempotent.
-fn start_move(
-    cluster: &mut Cluster,
-    initial: ananke_shard::descriptor::RangeDescriptor,
-    from: u64,
-    to: u64,
-) -> Arc<Mutex<Option<MoveResult>>> {
-    use ananke_env::RebalancePhase;
-    use ananke_shard::movement::{MoveDriver, MoveStart};
-    cluster.seq += 1;
-    let seq = cluster.seq;
-    let env = cluster.sim.env(cluster.operator);
-    let observed = Arc::new(Mutex::new(None));
-    let finished = observed.clone();
-    env.clone().spawn("operator move", async move {
-        let roots = (1..=NODES)
-            .map(|id| (ServerId(id), server_addr(id)))
-            .collect();
-        let mut driver = MoveDriver::bind(
-            env.clone(),
-            raft::admin_addr(seq),
-            800 + seq,
-            roots,
-            Duration::from_millis(100),
-        )
-        .await
-        .unwrap();
-        let mut attempt = match driver
-            .begin(
-                &initial,
-                ServerId(from),
-                ServerId(to),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap()
-        {
-            MoveStart::Started(attempt) => attempt,
-            MoveStart::Ineligible => {
-                *finished.lock().unwrap() = Some(MoveResult::Ineligible);
-                return;
-            }
-            MoveStart::Unavailable => {
-                panic!("the operator could not reach the range or destination")
-            }
-        };
-        for _ in 0..100 {
-            let phase = driver.poll(&mut attempt).await.unwrap();
-            if phase != RebalancePhase::Began {
-                assert_eq!(driver.poll(&mut attempt).await.unwrap(), phase);
-                *finished.lock().unwrap() = Some(MoveResult::Finished(phase));
-                return;
-            }
-            env.clock().sleep(Duration::from_millis(40)).await;
-        }
-        panic!("no terminal observation for the move");
-    });
-    observed
 }
 
 #[test]
@@ -443,6 +295,8 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&trace).unwrap();
     let records = &trace[start_record..];
     let phases: Vec<_> = records
         .iter()
@@ -510,21 +364,8 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         cluster.call(ROOT_RANGE, add(4, server_addr(4))),
         value(server_addr(4))
     );
-    let write = |cluster: &mut Cluster, n: u8| {
-        for i in 0..n {
-            assert_eq!(
-                cluster.call(
-                    FIRST_RANGE,
-                    Command::Put {
-                        key: Bytes::from_static(b"k0"),
-                        value: Bytes::from(vec![i]),
-                    }
-                ),
-                Reply::Outcome(Outcome::Done)
-            );
-        }
-    };
-    write(&mut cluster, 8);
+    let key = Bytes::from_static(b"k0");
+    cluster.write_first_range(&key, 8);
     let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
     let retained = leader % 3 + 1;
     let lagging = cluster.nodes[retained as usize - 1].0;
@@ -548,7 +389,7 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         Reply::Outcome(Outcome::Done)
     );
     cluster.sim.run_for(Duration::from_secs(3));
-    write(&mut cluster, 12);
+    cluster.write_first_range(&key, 12);
     cluster.sim.heal();
     cluster.sim.run_for(Duration::from_secs(2));
 
@@ -617,10 +458,370 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         );
     }
     raft::payload_is_well_formed(&records, &raft::Cluster::Node.hosted()).unwrap();
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&records).unwrap();
     let mut checker = ananke_raft::invariants::Checker::for_membership(
         NODES as usize,
         config(1).raft.election_ticks.0,
     );
     checker.extend(crate::traced(&records));
     checker.verdict().unwrap();
+}
+
+#[test]
+fn a_silent_replica_collects_on_a_leader_read_and_rejoins_only_after_durable_removal() {
+    collect_and_restart(false);
+}
+
+#[test]
+fn a_whole_store_refusal_after_collection_cannot_recover_the_retired_replica() {
+    collect_and_restart(true);
+}
+
+/// What a collection leaves: the cluster at the node's `RangeRemoved`, and what a check
+/// after it needs.
+struct Collected {
+    cluster: Cluster,
+    key: Bytes,
+    departing: u64,
+    victim: NodeId,
+    cfg: ServerConfig,
+    current: ananke_shard::descriptor::RangeDescriptor,
+    old_incarnation: u64,
+    cursor: usize,
+}
+
+/// Moves [`FIRST_RANGE`] off a follower that is cut off, heals, and runs until that node
+/// has collected its replica.
+fn collect() -> Collected {
+    use ananke_env::{RangeRemovedCause, RebalancePhase};
+    use ananke_shard::descriptor::RangeDescriptor;
+    let mut cluster = Cluster::new((1..=4).map(|id| {
+        let mut cfg = config(id);
+        cfg.raft.snapshot_threshold = 4;
+        cfg
+    }));
+    assert_eq!(
+        cluster.call(ROOT_RANGE, add(4, server_addr(4))),
+        value(server_addr(4))
+    );
+    let key = Bytes::from_static(b"k0");
+    for i in 0..8 {
+        assert_eq!(
+            cluster.call(
+                FIRST_RANGE,
+                Command::Put {
+                    key: key.clone(),
+                    value: Bytes::from(vec![i])
+                }
+            ),
+            Reply::Outcome(Outcome::Done)
+        );
+    }
+    let locate = Command::Lookup { key: key.clone() };
+    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate.clone())
+    else {
+        panic!("no placement")
+    };
+    let initial = RangeDescriptor::decode(bytes).unwrap();
+    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    let departing = (1..=3).find(|n| *n != leader).unwrap();
+    let mut commit_to_collection = None;
+    let (victim, cfg) = cluster.nodes[departing as usize - 1].clone();
+    let peers: Vec<_> = cluster
+        .nodes
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| *n != victim)
+        .collect();
+    cluster.sim.partition(&[victim], &peers);
+    let attempt = start_move(&mut cluster, initial.clone(), departing, 4);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *attempt.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done))
+    );
+    let removed = |r: &ananke_env::sim::TraceRecord| {
+        r.node == Some(victim)
+            && matches!(
+                r.event,
+                TraceEvent::RangeRemoved {
+                    range: FIRST_RANGE,
+                    cause: RangeRemovedCause::Collected,
+                    ..
+                }
+            )
+    };
+    assert!(!cluster.sim.trace().iter().any(removed));
+    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate) else {
+        panic!("no new placement")
+    };
+    let current = RangeDescriptor::decode(bytes).unwrap();
+    assert_eq!(current.generation, initial.generation + 1);
+    let trace = cluster.sim.trace();
+    let index = trace
+        .iter()
+        .find_map(|r| match &r.event {
+            TraceEvent::RangeDescriptor {
+                range: FIRST_RANGE,
+                index,
+                generation,
+                voters,
+                ..
+            } if *generation == current.generation && !voters.contains(&departing) => Some(*index),
+            _ => None,
+        })
+        .expect("the final configuration applied");
+    let committed = trace.iter().find(|r| matches!(r.event,
+        TraceEvent::RaftCommit { range: FIRST_RANGE, index: through, .. } if through >= index
+    )).expect("the final configuration committed").at;
+    cluster.sim.heal();
+    let mut cursor = cluster.sim.trace_len();
+    let mut collected = None;
+    for _ in 0..6000 {
+        cluster.sim.run_for(Duration::from_millis(1));
+        let events = cluster.sim.trace_from(cursor);
+        cursor += events.len();
+        if let Some(record) = events.iter().find(|r| removed(r)) {
+            let TraceEvent::RangeRemoved {
+                generation,
+                incarnation,
+                ..
+            } = record.event
+            else {
+                unreachable!()
+            };
+            assert_eq!(generation, initial.generation);
+            assert!(cluster.sim.now().duration_since(record.at) <= Duration::from_millis(1));
+            commit_to_collection = Some(record.at.duration_since(committed));
+            collected = Some(incarnation);
+            break;
+        }
+    }
+    let old_incarnation = collected.expect("the stale replica received the new leader's exclusion");
+    eprintln!(
+        "collection after configuration commit: {:?}",
+        commit_to_collection.unwrap()
+    );
+    Collected {
+        cluster,
+        key,
+        departing,
+        victim,
+        cfg,
+        current,
+        old_incarnation,
+        cursor,
+    }
+}
+
+/// A node that collected its replica refuses a client's request as a node that never held
+/// one does (D-195's condition on the collection). A descriptor or a store left in the
+/// node's tables would have it answer for ever as a node still creating the range, with
+/// `NotLeader` and no leader.
+#[test]
+fn a_node_that_collected_its_replica_refuses_a_request_as_one_that_holds_none() {
+    let Collected {
+        mut cluster,
+        key,
+        departing,
+        ..
+    } = collect();
+    assert_eq!(
+        cluster.call_at(FIRST_RANGE, Command::Get { key }, server_addr(departing)),
+        Reply::RangeMismatch {
+            descriptors: Vec::new()
+        }
+    );
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&cluster.sim.trace()).unwrap();
+}
+
+/// A node that has left a range and finds its engine's directory empty is fresh again (#43), and
+/// it writes its initial state from configuration. The range that it left is not in it. Written
+/// there, a descriptor of the first generation would lie in the engine without a replica at this
+/// start, and the next one would find it and open a voter from before the removal. So the node
+/// starts twice here, and holds the range after neither. What the configuration says of the other
+/// ranges it holds after both.
+// D-211
+#[test]
+fn a_first_start_on_an_emptied_engine_places_no_range_its_node_has_left() {
+    let Collected {
+        mut cluster,
+        victim,
+        cfg,
+        ..
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let emptied = Arc::new(Mutex::new(0));
+    let env = cluster.sim.env(victim);
+    env.clone().spawn("empties the engine's directory", {
+        let (emptied, cfg) = (emptied.clone(), cfg.clone());
+        async move {
+            let dir = &cfg.engine.dir;
+            // Every file of the engine. The directories of old checkpoints beside them stay.
+            for name in env.fs().read_dir(dir).await.expect("the directory") {
+                if env.fs().remove_file(&dir.join(name)).await.is_ok() {
+                    *emptied.lock().unwrap() += 1;
+                }
+            }
+            env.fs().sync_dir(dir).await.expect("the directory");
+            ananke_shard::server::run(env, cfg).await.unwrap();
+        }
+    });
+    let mut cursor = cluster.sim.trace_len();
+    for again in [false, true] {
+        if again {
+            cluster.sim.crash(victim);
+            cluster.sim.restart(victim);
+            cursor = cluster.sim.trace_len();
+            start(&cluster.sim, victim, cfg.clone());
+        }
+        cluster.sim.run_for(Duration::from_millis(500));
+        let started: Vec<_> = cluster
+            .sim
+            .trace_from(cursor)
+            .into_iter()
+            .filter(|record| record.node == Some(victim))
+            .filter_map(|record| match record.event {
+                TraceEvent::RangesRestated {
+                    ranges, departed, ..
+                } => Some((ranges, departed)),
+                _ => None,
+            })
+            .collect();
+        let others: Vec<u64> = raft::Cluster::Node
+            .hosted()
+            .into_iter()
+            .filter(|range| *range != FIRST_RANGE)
+            .collect();
+        assert_eq!(
+            started,
+            [(others, vec![(FIRST_RANGE, FIRST_GENERATION + 1)])],
+            "started again: {again}"
+        );
+    }
+    assert!(*emptied.lock().unwrap() > 0, "the engine had files");
+}
+
+/// A node that finds a mark which it cannot read does not start. It left a range, and it does not
+/// know at which generation, so it could refuse no state of it. It says which file that is.
+// D-211
+#[test]
+fn a_node_that_cannot_read_what_it_left_does_not_start() {
+    use ananke_env::OpenOptions;
+    let Collected {
+        mut cluster,
+        departing,
+        victim,
+        cfg,
+        ..
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let from = cluster.sim.trace_len();
+    let stopped = Arc::new(Mutex::new(None));
+    let env = cluster.sim.env(victim);
+    env.clone().spawn("starts beside a mark it cannot read", {
+        let stopped = stopped.clone();
+        async move {
+            // A mark that says the range and none of its numbers.
+            let mut mark = cfg.engine.dir.clone().into_os_string();
+            mark.push("-dynamic-r3");
+            let options = OpenOptions::new().write(true).create(true);
+            let file = env.fs().open(mark.as_ref(), options).await;
+            file.expect("a file beside the engine");
+            let ended = ananke_shard::server::run(env, cfg).await;
+            *stopped.lock().unwrap() = Some(ended.map_err(|why| why.to_string()));
+        }
+    });
+    cluster.sim.run_for(Duration::from_millis(500));
+    let why = stopped.lock().unwrap().take().expect("the node stopped");
+    let why = why.expect_err("it stopped for the mark");
+    assert!(
+        why.contains("-dynamic-r3") && why.contains("cannot be read"),
+        "{why}"
+    );
+    let said: Vec<_> = cluster
+        .sim
+        .trace_from(from)
+        .into_iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
+            // It came to nothing that it holds.
+            TraceEvent::RangesRestated { .. } if record.node == Some(victim) => {
+                Some((departing, "it restated its ranges".to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, [(departing, why)]);
+}
+
+fn collect_and_restart(lose_store: bool) {
+    use ananke_env::RebalancePhase;
+    let Collected {
+        mut cluster,
+        key,
+        departing,
+        victim,
+        cfg,
+        current,
+        old_incarnation,
+        cursor,
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    if lose_store {
+        let env = cluster.sim.env(victim);
+        env.clone().spawn("restart-after-loss", async move {
+            ananke_raft::store::mark_store_lost(&env, &cfg.engine.dir, "lost after collection")
+                .await
+                .unwrap();
+            ananke_shard::server::run(env, cfg).await.unwrap();
+        });
+    } else {
+        start(&cluster.sim, victim, cfg);
+    }
+    cluster.sim.run_for(Duration::from_secs(1));
+    if lose_store {
+        assert!(cluster.sim.trace_from(cursor).iter().any(|r| matches!(
+            r.event, TraceEvent::RaftRefused { server, .. } if server == departing
+        )));
+    }
+    assert!(
+        !cluster
+            .sim
+            .trace_from(cursor)
+            .iter()
+            .any(|r| matches!(r.event,
+        TraceEvent::RaftRecovered{server,range:FIRST_RANGE,..} if server==departing))
+    );
+    assert_eq!(
+        cluster.call_at(FIRST_RANGE, Command::ProbeReplica, server_addr(departing)),
+        Reply::Outcome(Outcome::Value(None))
+    );
+    let back = start_move(&mut cluster, current, 4, departing);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *back.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done))
+    );
+    let records = cluster.sim.trace();
+    assert!(records[cursor..].iter().any(|r| r.node==Some(victim) && matches!(r.event,TraceEvent::RangeCreated {range:FIRST_RANGE,incarnation,..} if incarnation!=old_incarnation)));
+    // D-168: the operator changes voters, so check 15 is asked.
+    let checker = ananke_shard::invariants::folded_for_moves(&records);
+    checker
+        .verdict_of(ananke_shard::invariants::Fold::RemovalProof)
+        .unwrap();
+    checker
+        .verdict_of(ananke_shard::invariants::Fold::RemovalDurability)
+        .unwrap();
+    checker.readd_window().verdict().unwrap();
+    checker.ended().unwrap();
+    assert_eq!(
+        cluster.call(FIRST_RANGE, Command::Get { key }),
+        Reply::Outcome(Outcome::Value(Some(Bytes::from_static(&[7]))))
+    );
 }
