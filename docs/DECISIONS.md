@@ -31870,4 +31870,57 @@ D-132's reference to lines 222–224 describes [answering installed without swit
 
 ---
 
+## D-197 — PROPOSED: Should optimized simulation sweeps check arithmetic overflow and debug assertions? (#234, item 2)
+
+**Proposed 2026-12-20. The owner decides.**
+
+The 20-seed gate and 100-seed CI tests build with debug assertions and checked
+integer arithmetic. At `b65e193`, the premerge and nightly scripts select Cargo's
+release profile. The workspace has 12 `debug_assert!` or `debug_assert_eq!` sites.
+Two are in `State::record_decided`. If a decision is in the future, the optimized
+build records its time clamped to the present. If a term's message was received
+after the decision, the optimized build records the event. The debug build stops
+on either input. A defect first reached at 1,000 or 10,000 seeds can therefore
+leave an apparently valid trace. [Issue #234](https://github.com/pchrysostomou/ananke/issues/234)
+
+**Recommendation.** Define a workspace Cargo profile named `sweep` that inherits
+`release` and enables both `debug-assertions` and `overflow-checks`. Select it for
+the optimized premerge and nightly, including D-154's hosted premerge if adopted.
+The shipping build would continue to use `release`. A separate Cargo fixture tested
+both flags with the same code. A deliberately false debug assertion and a one-byte
+overflow both completed under `release` and both panicked under `sweep`. Valid
+addition produced 42 in both. [Cargo profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#custom-profiles)
+
+The other option in #234 is to promote selected assertions to `assert!`. That
+would protect those particular sites in shipping builds too. It would leave
+other debug assertions and ordinary integer overflow unchecked in optimized sweeps.
+
+**Question for the owner.** Should Astra implement the proposed sweep profile once
+D-154's comparison is complete, or should individual assertions be promoted?
+The runtime cost on Ananke's sweeps is unmeasured. If the owner selects the
+profile, compare the same tests and seeds on the same tree under both profiles,
+record elapsed time, and report any newly exposed failure on its seed.
+
+**2026-12-20, ruling on the proposal.** Claude chose the sweep-only profile under
+the owner's delegation of 2026-12-10 and assigned the work to Astra, with Claude
+reviewing it. The owner's words in the public delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”. [Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+· [Ruling and measurement conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890480635)
+
+The assigned change covers the workspace `Cargo.toml`, `scripts/premerge.sh`,
+`scripts/nightly.sh` and `.github/workflows/nightly.yml`. Define `sweep` as
+specified above. Use `--profile sweep` for the optimized tests in both tiers and
+use that profile's cache and output paths. The 20- and 100-seed tests keep their
+current profile. The shipping release profile keeps its settings.
+
+The implementation merges after D-154. D-154 compares a hosted and a reference
+premerge with the same profile. For D-197, compare the release and sweep results
+on the same tree, at the same seeds and with the same tests. Record each nightly
+job's wall time against its 150-minute limit and the premerge step's wall time
+against its 60-minute cap. Compare verdicts and printed records and explain any
+difference. If a limit is exceeded, report it on the board before changing a
+limit or a shard weight. File each newly exposed failure with its seed. Its fix
+must reach main before D-197's implementation merges.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._

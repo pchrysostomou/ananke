@@ -3,9 +3,9 @@ name: Nightly sweep
 # dispatched one gives its tier and ref.
 run-name: "${{ github.event_name == 'workflow_dispatch' && format('tier={0} on {1}', inputs.tier || 'nightly', github.ref_name) || github.workflow }}"
 
-# The full sweep: every simulation scenario over 10 000 seeds, in release mode, the
-# only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge 1000 here
-# or in scripts/premerge.sh). Seeds run in parallel within each sweep, and every
+# The full sweep: every simulation scenario over 10 000 seeds, in the sweep profile
+# (D-197), the only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge
+# 1000 here or in scripts/premerge.sh). Seeds run in parallel within each sweep, and every
 # sweep's catch rates are printed into the job log (`--nocapture`). A failing seed
 # leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
 # studio (sim/lib.rs).
@@ -87,10 +87,10 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          # One cache for every shard, since they build the same release target; one
+          # One cache for every shard, since they build the same target/sweep (D-197); one
           # job saves it, so the jobs do not race to write the same key. Every tier
           # builds that target too: the seed counts are read at run time (sim/lib.rs).
-          shared-key: nightly
+          shared-key: nightly-sweep
           save-if: ${{ matrix.shard == 'rest' }}
       - name: Premerge tier, shard ${{ matrix.shard }}
         # scripts/premerge.sh's environment on this shard's whole tests, so the jobs together
