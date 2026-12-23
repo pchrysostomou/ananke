@@ -754,6 +754,48 @@ impl Sim {
     }
 }
 
+/// A diagnosis, never committed: digests of a run's trace.
+mod pins {
+    use std::fmt::Write as _;
+    use std::hash::Hasher as _;
+
+    use super::{TraceEvent, TraceRecord};
+
+    pub(super) fn print(seed: u64, records: &[TraceRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let removed = |r: &TraceRecord| matches!(r.event, TraceEvent::RangeRemoved { .. });
+        let first = records.iter().position(removed);
+        let switched = first.and_then(|at| {
+            records[..at].iter().rposition(|r| {
+                r.node == records[at].node && matches!(r.event, TraceEvent::CurrentSwitched { .. })
+            })
+        });
+        let new = std::collections::hash_map::DefaultHasher::new;
+        let (mut rest, mut whole, mut before) = (new(), new(), 0);
+        let mut text = String::new();
+        for (at, record) in records.iter().enumerate() {
+            text.clear();
+            write!(text, "{record:?}").expect("a string takes it");
+            whole.write(text.as_bytes());
+            if !removed(record) {
+                rest.write(text.as_bytes());
+            }
+            if Some(at) == switched {
+                before = rest.finish();
+            }
+        }
+        println!(
+            "PINRUN {seed} {} {} {:016x} {before:016x} {:016x}",
+            records.len(),
+            records.iter().filter(|r| removed(r)).count(),
+            rest.finish(),
+            whole.finish()
+        );
+    }
+}
+
 impl Drop for Sim {
     /// Breaks the cycle between the shared state and the futures it owns, which hold
     /// environment handles pointing back at it.
@@ -761,6 +803,7 @@ impl Drop for Sim {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             recording::finishing(&self.shared, &st);
+            pins::print(st.config.seed, &st.trace);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))
