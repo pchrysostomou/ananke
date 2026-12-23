@@ -761,6 +761,8 @@ impl Drop for Sim {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             recording::finishing(&self.shared, &st);
+            // A diagnosis, never committed: one line for each run, with a digest of its trace.
+            pins::print(st.config.seed, &st.trace);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))
@@ -863,5 +865,43 @@ impl Environment for SimEnv {
         self.shared
             .lock()
             .record_decided(Some(self.node), decided.instant(), event);
+    }
+}
+
+/// Never committed. A run's line has its seed, its length and the digest of its whole trace but
+/// for the waits of D-220, which the base cannot say. A line before it for each answer of a node
+/// without the range has the digest of what stands before that answer, and one for each wait.
+mod pins {
+    use std::fmt::Write as _;
+    use std::hash::Hasher as _;
+
+    use super::TraceRecord;
+
+    pub(super) fn print(seed: u64, records: &[TraceRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut whole = std::collections::hash_map::DefaultHasher::new();
+        let mut text = String::new();
+        let mut out = String::new();
+        let mut waits = 0u64;
+        let mut written = 0u64;
+        for record in records {
+            text.clear();
+            write!(text, "{record:?}").expect("a string takes it");
+            if text.contains("event: RaftSwitchWaited {") {
+                waits += 1;
+                writeln!(out, "WAITED {seed} {written} {text}").expect("a string takes it");
+                continue;
+            }
+            if text.contains("event: RangeUnheldAnswered {") {
+                let named = text.find("descriptors: ").map_or("", |at| &text[at + 13..]);
+                writeln!(out, "UNHELD {seed} {written} {:016x} {}", whole.finish(), named.replace(' ', ""))
+                    .expect("a string takes it");
+            }
+            whole.write(text.as_bytes());
+            written += 1;
+        }
+        println!("{out}PINRUN {seed} {written} {waits} {:016x}", whole.finish());
     }
 }
