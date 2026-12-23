@@ -31110,4 +31110,18 @@ from another node between the truncation and the restatement.
 
 ---
 
+## D-194 — Exercise the confirmed index on descriptor reads (D-161, #315)
+
+D-161 recorded the serving-index rule, but none of the traces fed to the payload
+oracle contained a descriptor read. The five-node test read an idle range, where
+the engine had already applied the confirmed index. It established the final voters
+and generation without exercising the oracle's stale-read case.
+
+The registration and move tests now pass their traces through the oracle. The
+registration test also checks that the follower names node 4 as leader. In a separate
+trace test, both lease and read-index confirmations at index 9 accept applied index
+9 and reject applied index 8. Allowing a one-entry lag made that test fail.
+
+---
+
 _Next entry: D-202. Add one before implementing anything not covered above._

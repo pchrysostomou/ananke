@@ -146,6 +146,7 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
     );
     assert_eq!(cluster.call(ROOT_RANGE, add(4, addr)), active);
     let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     for (node, _) in &cluster.nodes {
         let events: Vec<_> = trace
             .iter()
@@ -249,7 +250,9 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     cluster.sim.run_for(Duration::from_secs(2));
     assert!(matches!(
         cluster.call_at(FIRST_RANGE, Command::DescribeRange, last_address),
-        Reply::NotLeader { .. }
+        Reply::NotLeader {
+            leader: Some(ServerId(4))
+        }
     ));
     let start = cluster.sim.trace().len();
     assert_eq!(
@@ -257,6 +260,7 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
         Reply::Outcome(Outcome::Value(Some(descriptor.encode())))
     );
     let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     assert!(
         trace[start..].iter().any(|r| matches!(&r.event,
         TraceEvent::RangeDescriptorRead { server: 4, range: FIRST_RANGE, index, applied,
@@ -437,7 +441,9 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     let readd = start_move(&mut cluster, final_descriptor, 4, leader);
     cluster.sim.run_for(Duration::from_millis(250));
     assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
-    let records = cluster.sim.trace_from(start_record);
+    let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
+    let records = &trace[start_record..];
     let phases: Vec<_> = records
         .iter()
         .filter_map(|r| match r.event {

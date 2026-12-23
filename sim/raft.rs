@@ -3071,7 +3071,7 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 /// range on one event kind, `applied` for a configuration entry, a single-key apply
 /// with its `key` dropped — passed every tier without it.
 ///
-/// Three folds over the records the run already walks, each naming the record it
+/// Four checks over the records the run already walks, each naming the record it
 /// fails on:
 ///
 /// - every `Raft*` record about a replica carries one of `hosted`, the ranges the
@@ -3090,10 +3090,12 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   holds a confirmed read until `applied >= index` (`core.rs`), and the value and
 ///   the index come from one engine version, so a record saying otherwise says the
 ///   read was served from a state older than the index it claims.
+/// - a [`TraceEvent::RangeDescriptorRead`] also requires the serving engine version's
+///   applied index to reach the confirmed read index, for both lease and read-index reads.
 ///
 /// # Errors
 ///
-/// The first record that breaks one of the three, in words naming it.
+/// The first record that violates one of these checks.
 // PROPOSED(D-069): the payload of SHARD.md §8's trace has an oracle here.
 pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result<(), String> {
     // The ranges the run hosts: configuration's, and every right half a split's apply
@@ -13503,6 +13505,32 @@ mod tests {
             named_nowhere.is_err_and(|why| why.contains("carries range 28")),
             "a range no record of the run names is a stamp from nowhere"
         );
+    }
+
+    #[test]
+    fn the_payload_oracle_checks_the_serving_index_of_a_descriptor_read() {
+        let range = crate::ranges::FIRST_RANGE;
+        for lease in [true, false] {
+            let check = |applied| {
+                let read = TraceEvent::RangeDescriptorRead {
+                    server: 4,
+                    range,
+                    index: 9,
+                    applied,
+                    lease,
+                    generation: Some(3),
+                    voters: vec![1, 4, 5],
+                };
+                payload_is_well_formed(&[record(ms(1), ms(1), Some(4), read)], &[range])
+            };
+            check(9).expect("the engine reached the confirmed index");
+            assert_eq!(
+                check(8).unwrap_err(),
+                format!(
+                    "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
+                )
+            );
+        }
     }
 
     /// A replica's creation on `server`'s node, for the cases below.
