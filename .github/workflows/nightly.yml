@@ -3,15 +3,16 @@ name: Nightly sweep
 # dispatched one gives its tier and ref.
 run-name: "${{ github.event_name == 'workflow_dispatch' && format('tier={0} on {1}', inputs.tier || 'nightly', github.ref_name) || github.workflow }}"
 
-# The full sweep: every simulation scenario over 10 000 seeds, in release mode, the
-# only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge 1000 here
-# or in scripts/premerge.sh). Seeds run in parallel within each sweep, and every
+# The full sweep: every simulation scenario over 10 000 seeds, in the sweep profile
+# (D-197), the only place ten thousand run (D-040: the gate runs 20, CI 100, the premerge
+# 1000 here or in scripts/premerge.sh). Seeds run in parallel within each sweep, and every
 # sweep's catch rates are printed into the job log (`--nocapture`). A failing seed
 # leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
 # studio (sim/lib.rs).
 #
-# PROPOSED(D-156): sixteen simulation groups and the workspace group share sixteen
-# runner slots. Every simulation test runs whole at the full seed count (D-064).
+# Every simulation test runs whole at the full seed count (D-064), in one of the shards of
+# scripts/nightly-shards.txt, which divides the tests by their measured time at 10 000 seeds
+# (D-206). These shards and the workspace's `rest` all run at once.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -67,9 +68,10 @@ jobs:
       # A failing shard does not cancel the others: the night's result is every
       # sweep's verdict, not the first one.
       fail-fast: false
-      max-parallel: 16
       matrix:
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
+        # Every shard of the table, and `rest`. On one line, because
+        # scripts/check-nightly-shards.sh reads it and holds it to the table (D-206).
+        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"]
     steps:
       - uses: actions/checkout@v7
       # A run counts for a head only if every one of its jobs names that head's commit and
@@ -87,10 +89,10 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          # One cache for every shard, since they build the same release target; one
+          # One cache for every shard, since they build the same target/sweep (D-197); one
           # job saves it, so the jobs do not race to write the same key. Every tier
           # builds that target too: the seed counts are read at run time (sim/lib.rs).
-          shared-key: nightly
+          shared-key: nightly-sweep
           save-if: ${{ matrix.shard == 'rest' }}
       - name: Premerge tier, shard ${{ matrix.shard }}
         # scripts/premerge.sh's environment on this shard's whole tests, so the jobs together
