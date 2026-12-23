@@ -12,11 +12,14 @@ use ananke_env::sim::catch_sim_panic;
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
+use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::held::{self, Case};
+use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
-    wal,
+    collection, echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard,
+    split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -51,7 +54,9 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
 
 /// A scenario's seed 42 run alone and the same seed inside the driver beside its
 /// neighbours give one trace, for `trace`, the scenario's trace as text. A panic after the
-/// report then leaves a trace that reads like it (D-198).
+/// report then leaves a trace that reads like it (D-198), in which every packet is shown as
+/// what it is (D-166). The correct system sends nothing that a receiver cannot read, so a
+/// packet that shows as malformed was given to the wrong decoder.
 fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Send) {
     let alone = trace(42);
     let together = sweep(4, |seed| match 40 + seed {
@@ -64,6 +69,8 @@ fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Sen
         reads_like(name, left, own),
         "{name}: a panic after the report leaves a trace that reads otherwise"
     );
+    let unread = left.lines().find(|line| line.contains(r#"malformed""#));
+    assert_eq!(unread, None, "{name}: its decoder does not know a packet");
 }
 
 /// `trace`'s text, and the trace that a panic leaves once it is read.
@@ -106,9 +113,9 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs` and `sim/ranges/placeholder.rs` keep no
-/// moirae header in their reports, so theirs is the records themselves, which is the moirae
-/// export's whole input but for the header.
+/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs`,
+/// `sim/ranges/held.rs` and `sim/ranges/left.rs` keep no moirae header in their reports, so
+/// theirs is the records themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -144,6 +151,18 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     });
     same_inside_the_driver("three streams at two receive slots", |seed| {
         let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        format!("{:?}", run.records)
+    });
+    // D-214
+    for case in [Case::Voter, Case::NonVoter, Case::Part] {
+        same_inside_the_driver("a split beside its right half", |seed| {
+            let run = held::beside(seed, case, range).expect("the split is built");
+            format!("{:?}", run.records)
+        });
+    }
+    // D-211
+    same_inside_the_driver("a split after its right half was left", |seed| {
+        let run = left::split_after(seed, range).expect("the split is built");
         format!("{:?}", run.records)
     });
     same_inside_the_driver("membership on the node", |seed| {
@@ -202,6 +221,12 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("split's late copy", |seed| {
         split::run_late_copy(seed, range).jsonl()
     });
+    // D-166: the collector's directed runs, one shape for each case. They share one fixture.
+    for shape in collection::Shape::ALL {
+        same_inside_the_driver(shape.name(), |seed| {
+            collection::run(seed, shape, range).jsonl()
+        });
+    }
     // D-195: the directed client runs, one shape for each case.
     for (name, case) in [
         (
@@ -243,6 +268,13 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
     });
+    // D-167: a move whose outgoing node crashes at its collection, by both ways to its proof.
+    for leaves in Leaves::ALL {
+        same_inside_the_driver(
+            &format!("the move's crash at a collection, {leaves:?}"),
+            |seed| format!("{:?}", crash_collecting(seed, leaves, range).records),
+        );
+    }
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
