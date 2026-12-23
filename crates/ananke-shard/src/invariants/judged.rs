@@ -4,11 +4,12 @@ use ananke_env::sim::TraceRecord;
 
 use super::Descriptors;
 use super::durable::RemovalDurability;
+use super::installed::{InstallCounts, InstalledStates};
 use super::stated::StartStates;
 
-/// How often checks 21 and 8's start's clause had something to judge, over a run or over the
-/// runs of a sweep added up. A check with nothing to look at passes and its verdict does not
-/// say so, so each sweep of the correct server prints this.
+/// How often check 21, check 8's start's clause and check 24 had something to judge, over a
+/// run or over the runs of a sweep added up. A check with nothing to look at passes and its
+/// verdict does not say so, so each sweep of the correct server prints this.
 // D-216
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Judged {
@@ -20,6 +21,8 @@ pub struct Judged {
     pub starts: usize,
     /// Check 8's start's clause: the replicas that those starts had to name.
     pub replicas: usize,
+    /// Check 24: the takes and the installs.
+    pub installs: InstallCounts,
 }
 
 impl std::ops::AddAssign for Judged {
@@ -28,6 +31,7 @@ impl std::ops::AddAssign for Judged {
         self.returns += other.returns;
         self.starts += other.starts;
         self.replicas += other.replicas;
+        self.installs += other.installs;
     }
 }
 
@@ -36,8 +40,8 @@ impl std::fmt::Display for Judged {
         write!(
             f,
             "check 21 judged {} recoveries after {} removals; check 8's start's clause judged \
-             {} starts after a crash, which had {} replicas to name",
-            self.returns, self.removals, self.starts, self.replicas
+             {} starts after a crash, which had {} replicas to name; {}",
+            self.returns, self.removals, self.starts, self.replicas, self.installs
         )
     }
 }
@@ -50,15 +54,18 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
     let mut descriptors = Descriptors::default();
     let mut durability = RemovalDurability::default();
     let mut starts = StartStates::default();
+    let mut installed = InstalledStates::default();
     for record in records {
         descriptors.push(record);
         durability.push(record, &descriptors);
         starts.push(record);
+        installed.push(record);
     }
     Judged {
         removals: durability.removals,
         returns: durability.returns,
         starts: starts.starts,
         replicas: starts.replicas,
+        installs: installed.counts(),
     }
 }

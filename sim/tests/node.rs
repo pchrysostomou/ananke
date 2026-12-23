@@ -5136,6 +5136,8 @@ fn mechanism(violation: &str) -> &'static str {
         ("client refreshes", "client refreshes"),
         // D-109: check 20.
         ("placeholder grants nothing", "placeholder grants nothing"),
+        // D-216: check 24.
+        ("installed state:", "installed state"),
         ("liveness", "liveness"),
         ("follower log:", "the follower-log bound"),
         ("failed:", "the node failed"),
@@ -7650,6 +7652,120 @@ fn seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_hal
     correct_run
         .check()
         .unwrap_or_else(|violation| panic!("the correct node fails seed 189: {violation}"));
+}
+
+/// Seed 3478 under `SharedSnapshotDir`: **an install puts down an older snapshot's table, and
+/// check 24 alone sees it** (#364, D-216).
+///
+/// 1. Node 2 leads range 2 and streams its snapshot at 30 to node 3. Node 3 crashes with the
+///    stream's table in its staging directory.
+/// 2. Later node 2 leads the range again and takes its snapshot at 36 five times, each time into
+///    the one directory that the variant gives the index. The clean-up after the fourth take
+///    empties that directory while the fifth is writing there, and takes its table away.
+/// 3. The stream that opens then has a manifest and no table. Node 3 writes it into the same
+///    staging directory, beside the table that the first stream left there. That table has the
+///    name which the manifest gives.
+/// 4. The install puts that table down. Node 3 holds the two keys the range had at 30, where it
+///    has none at 36.
+///
+/// The files are no part of the trace ([run
+/// 51406225793](https://github.com/pchrysostomou/ananke/actions/runs/51406225793) printed them).
+/// The test asserts what is: the takes and their one directory, the stream that the crash cut, and
+/// an install that holds what the take at 30 held. With the one record out of the trace that says
+/// what node 3 holds, the run passes every check.
+// D-216
+#[test]
+fn seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it() {
+    const SEED: u64 = 3478;
+    let mut report = buggy(SEED, Variant::SharedSnapshotDir);
+    // The index of the snapshot of range 2 that a record says `node` read back, the user keys it
+    // held, and their digest.
+    let read_back = |record: &TraceRecord, node: u64| match record.event {
+        TraceEvent::RaftSnapshotState {
+            server,
+            range: 2,
+            last_index,
+            user_keys,
+            user_digest,
+            ..
+        } if server == node => Some((last_index, user_keys, user_digest)),
+        _ => None,
+    };
+    let last_read_back = |node: u64, before: usize| {
+        let mut earlier = report.records[..before].iter().rev();
+        earlier.find_map(|record| read_back(record, node))
+    };
+    let last = |before: usize, is: &dyn Fn(&TraceEvent) -> bool| {
+        report.records[..before]
+            .iter()
+            .rposition(|record| is(&record.event))
+            .expect("the record is in the trace")
+    };
+    let opens = |event: &TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::RaftSnapshotStreams {
+                server: 2,
+                range: 2,
+                to: 3,
+                ..
+            }
+        )
+    };
+    let crashes =
+        |event: &TraceEvent| matches!(event, TraceEvent::NodeCrashed { node } if node.get() == 3);
+
+    // The install, the stream that fed it, its node's crash before that, and the stream which
+    // that crash cut.
+    let installed = report
+        .records
+        .iter()
+        .position(|record| read_back(record, 3).is_some_and(|(index, ..)| index == 36))
+        .expect("node 3 installs range 2's snapshot at 36");
+    let opened = last(installed, &opens);
+    let crashed = last(opened, &crashes);
+    let cut = last(crashed, &opens);
+    let takes: Vec<_> = report
+        .snapshot_takes()
+        .into_iter()
+        .filter(|take| (take.server, take.range, take.index) == (2, 2, 36) && take.record < opened)
+        .collect();
+    assert!(
+        takes.len() == 5 && takes.iter().all(|take| take.dir == takes[0].dir),
+        "seed {SEED}: the takes at 36 before the stream: {takes:?}"
+    );
+    let (index, keys, digest) = last_read_back(2, cut).expect("a take before the first stream");
+    assert_eq!(
+        (index, keys),
+        (30, 2),
+        "seed {SEED}: the stream that was cut"
+    );
+    assert_eq!(last_read_back(2, opened), Some((36, 0, 0)), "seed {SEED}");
+    assert_eq!(
+        read_back(&report.records[installed], 3),
+        Some((36, keys, digest)),
+        "seed {SEED}: node 3 holds something else than the snapshot at 30 held"
+    );
+
+    // Check 24 names it, and no other check of the run does.
+    let why = report.check().expect_err("the install is wrong");
+    assert_eq!(mechanism(&why), "installed state", "seed {SEED}: {why}");
+    assert!(
+        why.contains("node 3 installed range 2's snapshot at index 36 of term 12 and holds 2 user"),
+        "{why}"
+    );
+    println!("seed {SEED}: {why}");
+    report.records.remove(installed);
+    report
+        .check()
+        .unwrap_or_else(|violation| panic!("another check sees seed {SEED}: {violation}"));
+
+    // The pair: the correct node on the seed, with installs of its own.
+    let correct_run = correct(SEED);
+    correct_run
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
+    assert!(!invariants::installs_compared(&correct_run.records).is_empty());
 }
 
 /// Seed 32 of the correct node (seed 105 until the Stage C integration): **a half is read
