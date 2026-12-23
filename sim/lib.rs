@@ -31,6 +31,8 @@ pub mod install;
 pub mod lin;
 pub mod membership;
 pub mod parallel;
+#[cfg(test)]
+mod profile;
 pub mod quorum;
 pub mod raft;
 pub mod ranges;
