@@ -35216,6 +35216,45 @@ them, and each stays in its shard: the determinism test at 49.6, the arm of
 check 16 under `MetaOverwritesByArrival` at 52.5, seed 522's pin and that of
 seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
 
+**Beside the checks that a move needs.** D-168, D-174, D-186, D-187 and
+D-107's change to check 8 were written before a node removed a replica. A
+probe that is not in the tree asked them of runs that collect, each at a
+thousand seeds: the 17 directed shapes, the membership scenario on the node
+and D-168's move
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51363063270)).
+
+- Checks 8, 14 and 21 fail on no seed. Check 15 fails on none of the runs
+  that keep three voters. The other shapes take voters off X on purpose.
+- The membership scenario collects 8,660 replicas, and 1,492 of them were
+  voters of their own configuration. No election timer has a gap. With the
+  `RangeRemoved` records left out, the timer check finds a false gap on 719
+  seeds there, and on 321 of the move's.
+- Every range has a majority of its current voters able to serve, and the
+  majority rule names nobody impaired.
+- In D-168's move node 3 collects its replica of X once on every seed, 2.041
+  to 2.092 s after it left the configuration in force.
+
+Three assertions came of it. The move's test asserts node 3's collection,
+which D-168 left to this entry. The shapes of a move that was given up ask
+check 15 too. The node that keeps the left half of a split restarts after it
+collected the right one. It states the left half alone, and check 8 owes it
+nothing. With the removal left out of the trace, the check takes the right
+half for lost.
+
+Two gaps stay open, and no sweep reaches them today. A crash can fall between
+a collection's switch and its `RangeRemoved`. Then check 8 takes a right half
+that the node collected for lost (D-107). Or it can fall between a re-add's
+switch and its `RangeCreated`. Then check 21 fails the next start (D-174). In
+the thousand runs of the membership scenario above the first is at most
+26.4 ms long. In the same runs, done again, the second is at most 12.6 ms
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51365238940)). That scenario
+crashes no node, and the sharded sweep removes no replica. Both gaps have to
+be settled before one sweep does both. The timer check also reads servers 1
+to 3 alone. The probe widened it to five.
+
+A node that collected its replica answers as one that never held the range.
+So D-195's proposer that has lost the range exists in ordinary running now.
+
 ---
 
 _Next entry: D-209. Add one before implementing anything not covered above._

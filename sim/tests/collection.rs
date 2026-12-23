@@ -753,7 +753,10 @@ fn a_change_that_leaves_the_read_it_finds_waiting_is_caught() {
 /// A right half drops a node that keeps the left half. `n` leads the right half and applies
 /// its own removal, so it collects on an answer equal to its own descriptor, or `n` creates the
 /// right half after the range dropped it, so it collects on a later one. Either way it goes on
-/// applying what the left half writes.
+/// applying what the left half writes. Then `n` restarts, and restates the left half and not the
+/// right one. Check 8's clause on the right half (D-107), which no verdict of a run asks, passes:
+/// `n` removed what it owed. With the removal left out of the trace the clause takes the right
+/// half for lost.
 #[test]
 fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
     for (how, own, answered) in [(SplitBorn::LedOut, 3, 3), (SplitBorn::CreatedLate, 2, 3)] {
@@ -774,11 +777,34 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
             }) {
                 return Err("a replica of another range was removed".to_owned());
             }
-            Ok(latency)
+            let restated = &report.records[report.at(Mark::Restarted)].event;
+            if !matches!(restated, TraceEvent::RangesRestated { ranges, .. }
+                if !ranges.contains(&report.range))
+            {
+                return Err(format!("the asker came back with {restated:?}"));
+            }
+            invariants::folded(&report.records).verdict_of(Fold::RightHalf)?;
+            let kept: Vec<_> = report
+                .records
+                .iter()
+                .filter(|record| !matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .cloned()
+                .collect();
+            let lost = format!(
+                "at its restatement it holds no replica of the right half {}",
+                report.range
+            );
+            match invariants::folded(&kept).verdict_of(Fold::RightHalf) {
+                Err(words) if words.contains(&lost) => Ok(latency),
+                other => Err(format!(
+                    "with the removal left out check 8's right half's clause says {other:?}, and \
+                     not that {lost}"
+                )),
+            }
         });
         println!(
             "{}: {} seeds, one collection each of generation {own} on an answer at {answered}, \
-             {} ms after the change that dropped the asker committed",
+             {} ms after the change that dropped the asker committed, and a restart without it",
             shape.name(),
             latencies.len(),
             span_of(latencies.into_iter().flatten())
