@@ -22,8 +22,9 @@ Consensus Algorithm* (USENIX ATC 2014), cited as the paper; Ongaro, *Consensus: 
 Theory and Practice* (PhD thesis, 2014), cited as the thesis, for everything the paper
 defers; moirae's [docs/RAFT.md](https://github.com/pchrysostomou/moirae/blob/main/docs/RAFT.md),
 whose ten rules that are almost always implemented incorrectly apply here word for word
-and are not repeated. Where this document and those disagree, they win. SPEC §3 fixes
-the variant; this document says how.
+and are not repeated. Where this document and those disagree, they win, but for the
+first: a lease needs two exceptions to it (§1, D-028 and D-215). SPEC §3 fixes the
+variant; this document says how.
 
 ## 1. The variant
 
@@ -34,13 +35,15 @@ its source.
 its term. It sends `PreVote { term: current + 1, last_log }` and becomes a candidate
 only on a majority of pre-votes granted. A node grants a pre-vote only if it has not
 heard from a leader within its own minimum election timeout and the candidate's log is
-at least as up to date as its own (the §5.4.1 restriction, applied twice). Terms
-therefore rise only when an election can succeed, and a node rejoining from a partition
-cannot depose a working leader. The same test, "heard from a leader within the timeout",
-is what a leader uses to step down when it loses contact with a majority (check quorum),
-so a leader on the wrong side of a partition stops serving. A server on a store a
-re-seed rebuilt grants no pre-vote and no vote for the rest of its life on that store,
-since the state it lost may have held a vote in a term it cannot know (D-035, §3).
+at least as up to date as its own (the §5.4.1 restriction, applied twice). For one such
+timeout after its start it grants none, since it can have heard from one just before
+(D-215, below). Terms therefore rise only when an election can succeed, and a node
+rejoining from a partition cannot depose a working leader. The same test, "heard from a
+leader within the timeout", is what a leader uses to step down when it loses contact with
+a majority (check quorum), so a leader on the wrong side of a partition stops serving. A
+server on a store a re-seed rebuilt grants no pre-vote and no vote for the rest of its
+life on that store, since the state it lost may have held a vote in a term it cannot know
+(D-035, §3).
 
 **Persistence discipline (paper Figure 2, thesis §3.8).** Current term, the vote and
 the log are durable before any message that depends on them is sent. In ananke that is
@@ -167,6 +170,31 @@ makes no promise (D-035): its responses echo zero, and the leader counts such a
 response for nothing in the lease or a read-index round, since that server grants votes
 to nobody and a vote majority need not cross it. A leader whose followers' latest answers
 leave it no majority refuses the reads no lease covers (above, D-129).
+
+*When a lease ends, and what keeps a promise (D-215).* A lease ends when its time runs
+out, when the guard revokes it, when its leader steps down, and when its leader hands
+over. A leader that has sent `TimeoutNow` has no lease for the rest of its term, since
+its followers vote for the server that it asked, whatever they promised. Its reads take a
+heartbeat round. A promise made later in that term does not bring the lease back, since
+the marked request can be under way for any time. The mark is for the one election that
+the leader asked for. If the server is not elected, its next election is an ordinary one,
+and its voters keep their promises.
+
+A promise is in the memory of the follower's process, and it outlives that process. So a
+server that starts keeps the longest one that it can have made: for one minimum election
+timeout, by its own ticks from its start, it ignores vote requests and refuses pre-votes,
+as if it had just heard its leader. The marked request of a hand-over passes, as it passes
+any promise. A core that takes the place of another one in a running process, as after an
+install, is a start too. Three kinds of server have promised nothing and do not wait: one
+in term 0, which no leader has reached; one on a re-seeded store; and the right half that
+a split has just made, which has never run.
+
+No answer lifts a promise. A follower within its promise ignores a response in a later
+term. It answers what the server sent in an earlier term, as a candidate or a leader, and
+nothing waits for it. With its term the follower would forget its leader and vote for
+anyone. This and the vote request above are the two exceptions to the rule that a higher
+term makes a follower of anyone. What a leader of a later term sends does lift the
+promise: that leader has been elected already, so the lease of the earlier one is over.
 
 **Membership changes by joint consensus (thesis §4.3).** A change from C_old to C_new
 is two log entries: `C_old,new` and, once that is committed, `C_new`. While the joint
@@ -396,7 +424,9 @@ leader whose majority needs it can lose its office in that silence under any cou
 which is the re-seed's own cost (D-049). A server whose timer fires while it cannot lead
 — not a voter of its configuration in force (D-033), or on a re-seeded store (D-035) —
 draws a new timeout and stays a follower. A server that switches to an installed store
-starts its new incarnation with a freshly drawn timeout, as a restart does (D-039).
+starts its new incarnation with a freshly drawn timeout, as a restart does (D-039). No
+timeout is shorter than the time for which a start keeps a promise, so that promise never
+delays an election of the server's own (D-215).
 
 ## 2. The five invariants and how the trace checks each
 
@@ -425,7 +455,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftQuorumLost` | a leader stepped down for want of a majority | `term`, `uncounted`: the refused followers whose rejections went uncounted for want of re-seed progress (D-049) |
 | `RaftReadsConfirmable` | a follower's latest word showed a leader's reads changing sides: it and the followers able to confirm stopped, or started again, to form a majority of every voter set in force, or that word dropped reads with no change of side (D-129). An AppendEntries answer is one such word; a completed install is the other, which forgets what the follower's old store said (D-042) and so can only widen the side to `true` | `term`, `confirmable`, `follower`: whose word showed it, `dropped`: the pending reads it dropped |
 | `RaftReadRefused` | a leader refused a read no round can ever confirm (D-129) | `term` |
-| `RaftTransfer` | a leader sent TimeoutNow | `to` |
+| `RaftTransfer` | a leader sent TimeoutNow. It has no lease from here to the end of its term (D-215) | `to` |
 | `RaftRecovered` | a server starts on what its store held | `term`, `applied`, `last_index`, `incarnation` |
 | `RaftProposed` | a leader made a client's request an entry | `client`, `seq`, `index`, `term` |
 | `RaftRefused` | a server's store lost state, or its staged install is damaged, and it waits to be re-seeded (§3) | `reason` |
