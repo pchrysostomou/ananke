@@ -46,14 +46,17 @@ pub(super) struct ReplicationFactor {
 }
 
 impl ReplicationFactor {
-    /// Judges `size`, in force on the leader `server`, against the configuration before it:
-    /// `previous_full` is that leader's own, and the range's last one is remembered here.
-    fn observe(&mut self, (range, server): Replica, size: Size, previous_full: bool) {
+    /// Judges `size`, now in force on the leader `server`, against the configuration in force
+    /// before it: the last one judged of a leader of the range, or a joint entry's own old
+    /// side. The leader's own earlier one is not asked a second time. It was judged here when
+    /// the replica took office with it or appended it.
+    fn observe(&mut self, (range, server): Replica, size: Size) {
         let was_full = self
             .last_leader_full
             .insert(range, size.full())
             .unwrap_or(false);
-        if (previous_full || was_full) && !size.full() {
+        let old_side_full = size.new.is_some() && size.old >= BOOTSTRAP_NODES;
+        if (was_full || old_side_full) && !size.full() {
             self.error = Some(format!(
                 "replication factor: leader {server} of range {range} holds {} voters, new {:?}, \
                  at index {} after a configuration of at least {BOOTSTRAP_NODES}",
@@ -98,21 +101,16 @@ impl ReplicationFactor {
                     old: voter_count(old),
                     new: joint.then(|| voter_count(new)),
                 };
-                let prior = self.local.insert(key, size);
+                self.local.insert(key, size);
                 if self.leaders.contains(&key) {
-                    // A joint entry's old side is the configuration that was in force.
-                    self.observe(
-                        key,
-                        size,
-                        prior.is_some_and(Size::full) || (*joint && size.old >= BOOTSTRAP_NODES),
-                    );
+                    self.observe(key, size);
                 }
             }
             TraceEvent::RaftLeader { range, server, .. } => {
                 let key = (*range, *server);
                 self.leaders.insert(key);
                 if let Some(size) = self.local.get(&key).copied() {
-                    self.observe(key, size, size.new.is_some() && size.old >= BOOTSTRAP_NODES);
+                    self.observe(key, size);
                 }
             }
             TraceEvent::RaftTerm {
