@@ -1317,6 +1317,7 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
     let (from, to, wire) = walk.wire.remove(at);
     walk.wire.clear();
     walk.deliver(from, to, wire);
+    walk.catch_up(three);
     walk.run(|from, to, _| (from, to) == (three, two));
     walk.catch_up(two);
     if walk.core(two)?.commit() < end || walk.core(three)?.last_index() != end {
@@ -1351,10 +1352,22 @@ fn suspended(seed: u64, rules: Rules) -> Option<(bool, bool, Option<String>)> {
         walk.run(|from, to, _| [two, three].contains(&from) && [two, three].contains(&to));
         walk.back.take()?;
     }
-    // Server 2 is cut off from the rest.
+    // Server 2 is cut off from the rest, and they elect whom they can.
     walk.wire.clear();
-    let led = walk.elect(four, &[one, three, four]);
-    walk.run(within([one, three, four]));
+    let mut led = false;
+    for _ in 0..5 {
+        walk.elect(four, &[one, three, four]);
+        walk.run(within([one, three, four]));
+        led |= [one, three, four].iter().any(|id| {
+            let core = walk.core(*id);
+            core.is_some_and(|core| {
+                core.role() == Role::Leader && core.term() > 2 && core.term_at(end) != Some(2)
+            })
+        });
+        if led {
+            break;
+        }
+    }
     if !led {
         assert!(walk.heal().is_ok(), "seed {seed}: the group comes back");
     }
