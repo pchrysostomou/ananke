@@ -1,0 +1,2069 @@
+//! `sim/collection.rs` (SHARD.md §7, §8, §10; Q27; D-166): directed runs of the collector, on
+//! four nodes, nodes 1 to 3 the bootstrap nodes and node 4 a node that joins and holds nothing.
+//!
+//! A replica that has heard no leader of its range for ten maximum election timeouts asks the
+//! range's leader for its descriptor, and deletes itself on proof that the range dropped it.
+//! While the range adds a node, its leader's own descriptor still leaves that node out, so the
+//! answer that proves one node removed would prove as much to one being added. The leader
+//! refuses a node that its configuration in force names or its change in flight does, and a
+//! change takes back the reads it finds waiting. Each run here is one schedule in which that
+//! refusal, or something check 14 reads, is what stands between a replica and its deletion, or
+//! one in which a replica is rightly collected and has to be.
+//!
+//! X is the first user range, `[k0, k2)`. In every run but [`Shape::HeldSuccess`] and
+//! [`Shape::Unheld`] one node leads X and another every other range, the meta range among
+//! them, so that a cut between X's leader and the node it is asked about leaves the node its
+//! way to the meta range. Which node is which is drawn. The operator writes to X, changes its
+//! voters with a raw `Change`, or moves a replica with the move driver, and the driver acts on
+//! what the trace says, within [`SLICE`] of the record and before anything sent with it
+//! arrives. The network loses nothing but what the driver cuts, so every fault of a run is the
+//! schedule's.
+//!
+//! **The blocked leader** ([`Shape::Blocked`]). `n`, dropped from X, is added back while the
+//! link from X's leader to it is cut, so nothing tells `n` that it is being added and it asks.
+//! Its read arrives, and the answer cannot. First the cut falls on the catch-up round, then on
+//! the joint entry: the leader refuses it `InChange` and then `Named`.
+//!
+//! **A replayed removal** ([`Shape::Replayed`], R1). `n` was dropped from X and collected its
+//! replica. It is added back from a checkpoint of before its removal, and replays the entries
+//! that removed it, so its own descriptor leaves it out, as its leader's does. It is cut off
+//! before the leader hears that it caught up, and the cut heals as its next read leaves for
+//! the leader: the answer races the leader's next append.
+//!
+//! **A learner restarted behind its log** ([`Shape::Restarted`], #312's review). Node 4 is fed
+//! a checkpoint that lies below two changes, neither of which names it. It appends and
+//! acknowledges the joint entry that adds it, and that entry commits on its word. It has
+//! applied the first of the two changes and not the second when it crashes, so its replica
+//! comes back at an earlier generation than its leader's, with a commit index below what it
+//! applied. Its links from the leader stay cut until its read leaves for the leader, and heal
+//! then: the same race.
+//!
+//! **A leader an install took past the change** ([`Shape::Installed`], CE1). `f` holds the
+//! joint entry that drops node 4 and is cut off. It comes back to a leader that compacted past
+//! the end of the change, so a checkpoint takes it there and no entry of its log ever does.
+//! Then it leads X and answers node 4, which it does not name. Check 14 reads what `f`'s
+//! install stated: read off `f`'s log alone, the joint entry would still be in force there.
+//!
+//! **A move given up** ([`Shape::Abandoned`], #309). The move driver moves a replica of X to
+//! node 4, and X's leader loses its office before the change commits. With the joint entry on
+//! the old leader and on node 4 alone, or with none appended and the old leader back in
+//! office, nothing in X names node 4 any more, and it collects what it was given on an answer
+//! equal to its own descriptor. With the joint entry on the next leader the change lives on,
+//! and node 4 is refused.
+//!
+//! **A change that finds a read waiting** ([`Shape::Voided`]). `n`, dropped from X, asks while
+//! X's leader has more committed than applied, so the read waits for its state. The change
+//! that adds `n` back takes the read away.
+//!
+//! **A right half and its own change** ([`Shape::SplitBorn`]). X splits, `n` is a voter of
+//! both halves, and the right half's own change drops it: `n` leads the right half and applies
+//! its own removal, or it was cut off before the split and creates the right half after the
+//! range dropped it. Either way it collects the right half and keeps X.
+//!
+//! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
+//! another while its collection runs, and the sweeps' client is sent there once it is over.
+//! Each gets the refusal of a node with no replica, and the client goes on to the next server.
+//!
+//! **A success of the replica that is gone** ([`Shape::HeldSuccess`]). `n`'s acknowledgement of
+//! the entry that dropped it is lost, `n` collects its replica and is added back by the same
+//! leader in the same term, and then the acknowledgement arrives: the driver sends its bytes
+//! again. It lies below the no-op the change waits for (D-196), so it ends no round, and the
+//! re-add window sees it.
+// D-166
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::moirae::Export;
+use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
+use ananke_env::{
+    ClientOp, Clock, CollectionRefusal, Either, Environment, Instant, MessageId, Network, NodeId,
+    RangeCause, RangeRemovedCause, RebalancePhase, Socket, TraceEvent, race,
+};
+use ananke_raft::ServerId;
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::{Reply, Request};
+use ananke_raft::core::RaftConfig;
+use ananke_raft::invariants;
+use ananke_raft::message::{self, Message};
+use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
+use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::invariants::Fold;
+use ananke_shard::movement::{MoveDriver, MoveStart};
+use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
+use bytes::Bytes;
+
+use crate::raft::{self, ClientStats, admin_addr, election_max, server_addr, spread_addr};
+use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
+use crate::split;
+
+/// The nodes: three bootstrap nodes and one that joins.
+pub const NODES: u64 = split::NODES;
+/// The bootstrap nodes, `1..=BOOTSTRAP`: X's voters at the start.
+pub const BOOTSTRAP: u64 = split::BOOTSTRAP;
+/// The node that joins.
+pub const JOINER: u64 = NODES;
+/// X, the range whose replica is at stake: the first user range, `[k0, k2)`.
+pub const X: u64 = FIRST_RANGE;
+/// How long a replica hears no leader of its range before its collector asks: ten maximum
+/// election timeouts (SHARD.md §7).
+#[must_use]
+pub fn silence() -> Duration {
+    election_max() * 10
+}
+
+/// The key the operator writes in X, and in X's left half once it split.
+const KEY: &str = "k0-operator";
+/// The key X splits at in [`Shape::SplitBorn`], and the operator's key past it.
+const SPLIT_KEY: &str = "k1";
+const RIGHT_KEY: &str = "k1-operator";
+/// The key the sweeps' client writes and reads in [`Shape::Unheld`].
+const CLIENT_KEY: &str = "k0";
+/// The operator's client id, and the prober's of [`Shape::Unheld`].
+const OPERATOR: u64 = 90;
+/// The client id of the requests [`Shape::Unheld`] sends `n` while its collection runs.
+pub const PROBER: u64 = 91;
+/// The sweeps' client in [`Shape::Unheld`].
+pub const CLIENT: u64 = 1;
+
+/// What the driver runs before it looks at the trace again. It is under the network's least
+/// delay, so what the driver does on a record comes before anything sent with that record
+/// arrives.
+pub const SLICE: Duration = Duration::from_micros(250);
+/// How long one step may take before the run is given up as not built.
+const STEP: Duration = Duration::from_secs(3);
+/// Longer than the network holds any frame: what was on its way has arrived or been lost.
+const IN_FLIGHT: Duration = Duration::from_millis(12);
+/// How long the operator waits for the answers to what one socket sent.
+const ANSWER_WAIT: Duration = Duration::from_millis(500);
+
+/// The snapshot threshold of the runs that need a checkpoint of X, and the entries it leaves
+/// for what follows the checkpoint without another.
+const THRESHOLD: u64 = 16;
+/// The snapshot threshold of the runs that need no checkpoint: no leader takes one of its own
+/// accord.
+const NO_CHECKPOINT: u64 = 1 << 20;
+/// The puts between the two changes in [`Shape::Restarted`]: node 4 applies one entry at a
+/// time, each with a synced write, so it is still between the two when the joint entry that
+/// adds it commits.
+const LAG: usize = 48;
+/// The threshold there: the checkpoint is followed by both changes, the lag between them, the
+/// large put and the change that adds node 4.
+const LAG_THRESHOLD: u64 = LAG as u64 + 16;
+/// The value of the large put there, past which [`split::FRAME_LIMIT`] stops a follower.
+const LARGE: usize = 2 * split::FRAME_LIMIT;
+/// The puts X's leader has yet to apply when `n`'s read reaches it in [`Shape::Voided`], and
+/// how long before the read is due they are sent.
+const BACKLOG: usize = 96;
+const BACKLOG_LEAD: Duration = Duration::from_millis(25);
+/// How long the prober asks `n` in [`Shape::Unheld`], and how often.
+const PROBE: Duration = Duration::from_millis(60);
+const PROBE_EVERY: Duration = Duration::from_micros(500);
+/// How long the sweeps' client has there: past its longest deadline.
+const CLIENT_RUN: Duration = Duration::from_millis(800);
+
+/// How a move is given up in [`Shape::Abandoned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Abandoned {
+    /// The joint entry is on the old leader and on node 4 and on no other when the leader
+    /// loses its office. Another node leads X, without it.
+    NewLeader,
+    /// The joint entry is on the next leader too, which takes the change on.
+    JointSurvives,
+    /// The old leader loses its office during node 4's round, before it appends the joint
+    /// entry, and is elected again.
+    OldLeaderAgain,
+}
+
+/// How `n` comes to hold a right half its range dropped it from in [`Shape::SplitBorn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitBorn {
+    /// `n` leads the right half and drives the change that drops it.
+    LedOut,
+    /// `n` was cut off before the split, and creates the right half once the range has
+    /// dropped it.
+    CreatedLate,
+}
+
+/// Which schedule a run is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// The blocked leader.
+    Blocked,
+    /// A replayed removal (R1).
+    Replayed,
+    /// A learner restarted behind its log (#312's review).
+    Restarted,
+    /// A leader an install took past the change that dropped its asker (CE1).
+    Installed,
+    /// A move given up (#309).
+    Abandoned(Abandoned),
+    /// A change that finds a collector's read waiting.
+    Voided,
+    /// A right half and its own change.
+    SplitBorn(SplitBorn),
+    /// A request after a collection (D-195).
+    Unheld,
+    /// A success of the replica that is gone.
+    HeldSuccess,
+}
+
+impl Shape {
+    /// The shape's name: its stream of draws, and its failing seeds' traces.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Blocked => "collection-blocked",
+            Shape::Replayed => "collection-replayed",
+            Shape::Restarted => "collection-restarted",
+            Shape::Installed => "collection-installed",
+            Shape::Abandoned(Abandoned::NewLeader) => "collection-new-leader",
+            Shape::Abandoned(Abandoned::JointSurvives) => "collection-joint-survives",
+            Shape::Abandoned(Abandoned::OldLeaderAgain) => "collection-old-leader-again",
+            Shape::Voided => "collection-voided",
+            Shape::SplitBorn(SplitBorn::LedOut) => "collection-led-out",
+            Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
+            Shape::Unheld => "collection-unheld",
+            Shape::HeldSuccess => "collection-held-success",
+        }
+    }
+
+    fn threshold(self) -> u64 {
+        match self {
+            Shape::Replayed | Shape::Installed => THRESHOLD,
+            Shape::Restarted => LAG_THRESHOLD,
+            _ => NO_CHECKPOINT,
+        }
+    }
+}
+
+/// A point of the schedule the driver reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mark {
+    /// The asker's replica was collected before the schedule began, so it could be added back.
+    Retired,
+    /// X's leader accepted the change that adds the asker.
+    Added,
+    /// The asker's replica was created from its leader's checkpoint.
+    Created,
+    /// The joint entry that adds the asker is on the leader.
+    Joint,
+    /// That joint entry committed.
+    JointCommitted,
+    /// The asker crashed, and came back.
+    Restarted,
+    /// The asker's read of X's descriptor left for X's leader.
+    Asked,
+    /// The cut that kept the leader's frames from the asker healed.
+    Healed,
+    /// The leader an install took past the change took office.
+    Leads,
+    /// The operator asked for the move again.
+    Retried,
+    /// The bytes of the lost success were sent again.
+    Released,
+}
+
+/// One node's replica of a range, as its last statement of its descriptor has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The descriptor's generation.
+    pub generation: u64,
+    /// Its voters.
+    pub voters: Vec<u64>,
+}
+
+/// What a leader made of one read of the asker's collector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ruling {
+    /// The record.
+    pub at: usize,
+    /// The leader.
+    pub server: u64,
+    /// The descriptor it answered, or the cause it refused for.
+    pub ruled: Result<Held, CollectionRefusal>,
+}
+
+/// One collection of the asker's replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collection {
+    /// The record.
+    pub at: usize,
+    /// The generation of the replica's own descriptor.
+    pub generation: u64,
+    /// The collected store's incarnation.
+    pub incarnation: u64,
+}
+
+/// What one run built and traced.
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// The shape.
+    pub shape: Shape,
+    /// The seed.
+    pub seed: u64,
+    /// The range layer's variants the nodes ran.
+    pub range_variants: RangeVariants,
+    /// The run's trace.
+    pub records: Vec<TraceRecord>,
+    /// What the moirae export needs besides the records (D-052).
+    pub run: RunHeader,
+    /// The range whose replica is at stake: X, or the right half.
+    pub range: u64,
+    /// The leader that is asked.
+    pub leader: u64,
+    /// The node that asks.
+    pub asker: u64,
+    /// The points of the schedule the driver reached, each with the record it acted on.
+    pub marks: BTreeMap<Mark, usize>,
+    /// How the operator's moves ended, in order, in [`Shape::Abandoned`].
+    pub moves: Vec<Moved>,
+    /// The value X's key held when it was read back through the asker, and the one last
+    /// written, in [`Shape::Abandoned`].
+    pub read_back: Option<(Option<Bytes>, Bytes)>,
+    /// What the prober's requests were answered, by their number, in [`Shape::Unheld`].
+    pub probes: BTreeMap<u64, Reply>,
+    /// The sweeps' client's counts, in [`Shape::Unheld`].
+    pub client: ClientStats,
+    /// Which step the driver could not take, if one.
+    pub unbuilt: Option<String>,
+}
+
+/// How a move ended, as its driver observed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// The driver saw it done, or gave it up.
+    Ended(RebalancePhase),
+    /// The driver found the source, the destination or the descriptor ineligible.
+    Ineligible,
+    /// The driver could not reach what it had to read.
+    Unavailable,
+}
+
+/// The node of a record, as a server id: a scenario's node ids are its server ids.
+fn node_of(record: &TraceRecord) -> Option<u64> {
+    record.node.map(|node| u64::from(node.get()))
+}
+
+/// What `record` says a leader made of a read of `asker`'s collector for `range`.
+fn ruling(record: &TraceRecord, range: u64, asker: u64) -> Option<(u64, Result<Held, CollectionRefusal>)> {
+    match &record.event {
+        TraceEvent::RangeCollectionAnswered {
+            server,
+            range: of,
+            asker: by,
+            generation,
+            voters,
+            ..
+        } if *of == range && *by == asker => Some((
+            *server,
+            Ok(Held {
+                generation: generation.unwrap_or_default(),
+                voters: voters.clone(),
+            }),
+        )),
+        TraceEvent::RangeCollectionRefused {
+            server,
+            range: of,
+            asker: by,
+            cause,
+        } if *of == range && *by == asker => Some((*server, Err(*cause))),
+        _ => None,
+    }
+}
+
+impl Report {
+    /// The trace as moirae JSONL, written when it is asked for (D-052).
+    ///
+    /// # Panics
+    ///
+    /// If the trace does not export to moirae v2.
+    #[must_use]
+    pub fn jsonl(&self) -> String {
+        self.run
+            .to_moirae(&self.records, &Export::new(&message::studio))
+            .expect("the collection trace exports to moirae v2")
+    }
+
+    /// Whether the driver built the schedule.
+    ///
+    /// # Errors
+    ///
+    /// The step it could not take, with the seed.
+    pub fn built(&self) -> Result<(), String> {
+        match &self.unbuilt {
+            Some(why) => Err(format!(
+                "seed {}: {} was not built: {why}",
+                self.seed,
+                self.shape.name()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The record the driver acted on at `mark`.
+    ///
+    /// # Panics
+    ///
+    /// If the run never reached it, which [`Report::built`] says first.
+    #[must_use]
+    pub fn at(&self, mark: Mark) -> usize {
+        *self
+            .marks
+            .get(&mark)
+            .unwrap_or_else(|| panic!("seed {}: the run reached no {mark:?}", self.seed))
+    }
+
+    /// What leaders made of the asker's reads from record `from` on, in order.
+    #[must_use]
+    pub fn rulings(&self, from: usize) -> Vec<Ruling> {
+        self.records
+            .iter()
+            .enumerate()
+            .skip(from)
+            .filter_map(|(at, record)| {
+                let (server, ruled) = ruling(record, self.range, self.asker)?;
+                Some(Ruling { at, server, ruled })
+            })
+            .collect()
+    }
+
+    /// The asker's collections of its replica from record `from` on, in order.
+    #[must_use]
+    pub fn collections(&self, from: usize) -> Vec<Collection> {
+        self.records
+            .iter()
+            .enumerate()
+            .skip(from)
+            .filter(|(_, record)| node_of(record) == Some(self.asker))
+            .filter_map(|(at, record)| match record.event {
+                TraceEvent::RangeRemoved {
+                    range,
+                    generation,
+                    incarnation,
+                    cause: RangeRemovedCause::Collected,
+                } if range == self.range => Some(Collection {
+                    at,
+                    generation,
+                    incarnation,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The generation the asker was answered before `collection`, the proof it acted on.
+    #[must_use]
+    pub fn proof_of(&self, collection: &Collection) -> Option<u64> {
+        self.rulings(0)
+            .into_iter()
+            .filter(|ruling| ruling.at < collection.at)
+            .filter_map(|ruling| ruling.ruled.ok())
+            .map(|held| held.generation)
+            .next_back()
+    }
+
+    /// How long after the change that dropped the asker committed `collection` was, where the
+    /// trace holds that change: the latency SHARD.md §7 leaves to the replica's silence.
+    #[must_use]
+    pub fn latency_of(&self, collection: &Collection) -> Option<Duration> {
+        let mut dropped = None;
+        let mut leaders: BTreeMap<u64, u64> = BTreeMap::new();
+        for record in &self.records[..collection.at] {
+            match &record.event {
+                TraceEvent::RaftConfig {
+                    server,
+                    range,
+                    index,
+                    old,
+                    joint: false,
+                    ..
+                } if *range == self.range && !old.contains(&self.asker) => {
+                    leaders.insert(*server, *index);
+                }
+                TraceEvent::RaftCommit {
+                    server,
+                    range,
+                    index,
+                    ..
+                } if *range == self.range
+                    && dropped.is_none()
+                    && leaders.get(server).is_some_and(|end| end <= index) =>
+                {
+                    dropped = Some(record.at);
+                }
+                _ => {}
+            }
+        }
+        Some(self.records[collection.at].at.duration_since(dropped?))
+    }
+
+    /// The asker's replica as it last stated it before record `at`.
+    #[must_use]
+    pub fn held_before(&self, at: usize) -> Option<Held> {
+        let mut held = None;
+        for record in self.records[..at]
+            .iter()
+            .filter(|record| node_of(record) == Some(self.asker))
+        {
+            match &record.event {
+                TraceEvent::RangeCreated {
+                    range,
+                    generation,
+                    voters,
+                    ..
+                }
+                | TraceEvent::RangeDescriptor {
+                    range,
+                    generation,
+                    voters,
+                    ..
+                } if *range == self.range => {
+                    held = Some(Held {
+                        generation: *generation,
+                        voters: voters.clone(),
+                    });
+                }
+                TraceEvent::RangeRemoved { range, .. } if *range == self.range => held = None,
+                _ => {}
+            }
+        }
+        held
+    }
+
+    /// Check 14's verdict on what leaders answered and on what a collection rests on.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    pub fn removal_proof(&self) -> Result<(), String> {
+        ananke_shard::invariants::folded(&self.records).verdict_of(Fold::RemovalProof)
+    }
+
+    /// The run's verdict: Raft's checks under membership changes, the range layer's folds with
+    /// check 14 and the re-add window among them, the payload's shape and the first rises of
+    /// a match, and no node stopped or lost its store.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        self.checked_by(ananke_shard::invariants::all)
+    }
+
+    /// [`Report::check`] with the re-add window's verdict left out: [`Shape::HeldSuccess`]
+    /// makes the use that window names, and asks for its violation by itself.
+    ///
+    /// # Errors
+    ///
+    /// The first violation of any other check, with the seed.
+    pub fn check_beside_the_readd_window(&self) -> Result<(), String> {
+        self.checked_by(|records| {
+            let folded = ananke_shard::invariants::folded(records);
+            for fold in Fold::VERDICT {
+                folded.verdict_of(fold)?;
+            }
+            folded.meta().ended()
+        })
+    }
+
+    fn checked_by(&self, ranges: fn(&[TraceRecord]) -> Result<(), String>) -> Result<(), String> {
+        let seed = self.seed;
+        let fail = |what: String| Err(format!("seed {seed}: {what}"));
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RaftServerFailed { server, reason } => {
+                    return fail(format!("server {server} failed: {reason}"));
+                }
+                TraceEvent::RaftRefused { server, reason } => {
+                    return fail(format!("server {server} refused its store: {reason}"));
+                }
+                _ => {}
+            }
+        }
+        let mut checker = invariants::Checker::for_membership(
+            BOOTSTRAP as usize,
+            RaftConfig::default().election_ticks.0,
+        );
+        checker.extend(crate::traced(&self.records));
+        if let Err(violation) = checker.verdict() {
+            return fail(violation);
+        }
+        if let Err(violation) = ranges(&self.records) {
+            return fail(violation);
+        }
+        if let Err(violation) =
+            raft::payload_is_well_formed(&self.records, &raft::Cluster::Node.hosted())
+        {
+            return fail(violation);
+        }
+        if let Err(violation) = raft::match_starts_are_first_rises(&self.records) {
+            return fail(violation);
+        }
+        Ok(())
+    }
+}
+
+/// The simulator: the sweeps' delays, on the network and at the disk, and nothing dropped,
+/// duplicated or rotted. Every fault of a run is the driver's.
+#[must_use]
+pub fn config(seed: u64) -> SimConfig {
+    let mut config = SimConfig::new(seed);
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    config.net.delay_min = Duration::from_millis(1);
+    config.net.delay_max = Duration::from_millis(10);
+    config.fs.p_durable = 1.0;
+    config.fs.p_bitrot = 0.0;
+    config.fs.latency_min = Duration::from_micros(100);
+    config.fs.latency_max = Duration::from_millis(2);
+    config.run_length_hint = SimConfig::run_length_hint_for(
+        u32::try_from(NODES + 1).expect("small"),
+        silence() * 3,
+    );
+    config
+}
+
+/// The answers to what the operator or the prober sent, by the request's number.
+type Replies = Arc<Mutex<BTreeMap<u64, Reply>>>;
+
+/// How a move the operator started ended, once it did.
+type Ending = Arc<Mutex<Option<Moved>>>;
+
+fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sends `requests` from `at` to server `to`, one every `every`, and takes the answers until
+/// each has one or `wait` is over since the last was sent.
+async fn converse<E: Environment>(
+    env: E,
+    at: std::net::SocketAddr,
+    to: u64,
+    requests: Vec<RangedRequest>,
+    (every, wait): (Duration, Duration),
+    replies: Replies,
+) {
+    let Ok(sock) = env.net().bind(at).await else {
+        return;
+    };
+    let mut waiting = requests.len();
+    let mut requests = requests.into_iter().peekable();
+    let mut next = env.clock().now();
+    loop {
+        while requests.peek().is_some() && env.clock().now() >= next {
+            let Some(request) = requests.next() else {
+                break;
+            };
+            if sock.send(server_addr(to), request.encode()).await.is_err() {
+                return;
+            }
+            next = next + every;
+        }
+        let until = if requests.peek().is_some() {
+            next
+        } else {
+            next + wait
+        };
+        let recv = pin!(sock.recv());
+        let timer = pin!(env.clock().sleep_until(until));
+        match race(&env, recv, timer).await {
+            Either::Left(Ok((_, bytes))) => {
+                if let Ok(answer) = RangedResponse::decode(bytes) {
+                    lock(&replies).insert(answer.response.seq, answer.response.reply);
+                    waiting = waiting.saturating_sub(1);
+                    if waiting == 0 {
+                        return;
+                    }
+                }
+            }
+            Either::Left(Err(_)) => return,
+            Either::Right(()) => {
+                if requests.peek().is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Sends `bytes` to server `to` from the `n`th address of its own: a frame the network held.
+async fn release<E: Environment>(env: E, n: u64, to: u64, bytes: Bytes) {
+    if let Ok(sock) = env.net().bind(spread_addr(n)).await {
+        let _ = sock.send(server_addr(to), bytes).await;
+    }
+}
+
+/// The operator's move of a replica of X from node `from` to node `to`, driven to its end by
+/// the move driver on a socket of its own, `n`.
+async fn move_replica<E: Environment>(
+    env: E,
+    n: u64,
+    initial: RangeDescriptor,
+    (from, to): (u64, u64),
+    ending: Ending,
+) {
+    let roots = (1..=BOOTSTRAP)
+        .map(|id| (ServerId(id), server_addr(id)))
+        .collect();
+    let Ok(mut driver) = MoveDriver::bind(
+        env.clone(),
+        admin_addr(n),
+        800 + n,
+        roots,
+        Duration::from_millis(100),
+    )
+    .await
+    else {
+        return;
+    };
+    let started = driver
+        .begin(&initial, ServerId(from), ServerId(to), silence())
+        .await;
+    let mut attempt = match started {
+        Ok(MoveStart::Started(attempt)) => attempt,
+        Ok(MoveStart::Ineligible) => {
+            *lock(&ending) = Some(Moved::Ineligible);
+            return;
+        }
+        Ok(MoveStart::Unavailable) | Err(_) => {
+            *lock(&ending) = Some(Moved::Unavailable);
+            return;
+        }
+    };
+    loop {
+        match driver.poll(&mut attempt).await {
+            Ok(RebalancePhase::Began) => env.clock().sleep(Duration::from_millis(40)).await,
+            Ok(phase) => {
+                *lock(&ending) = Some(Moved::Ended(phase));
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// What the records say so far of who leads, who holds what, and how far each replica applied.
+#[derive(Default)]
+struct Seen {
+    /// Each range's latest leader: its term, and the server.
+    leaders: BTreeMap<u64, (u64, u64)>,
+    /// Each replica, by (server, range), as it last stated its descriptor.
+    held: BTreeMap<(u64, u64), Held>,
+    /// The term and index each replica last committed at, by (server, range).
+    committed: BTreeMap<(u64, u64), (u64, u64)>,
+    /// The last index each replica applied, by (server, range).
+    applied: BTreeMap<(u64, u64), u64>,
+}
+
+impl Seen {
+    fn push(&mut self, record: &TraceRecord) {
+        match &record.event {
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } => {
+                let latest = self.leaders.entry(*range).or_default();
+                *latest = (*latest).max((*term, *server));
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                term,
+                index,
+            } => {
+                self.committed.insert((*server, *range), (*term, *index));
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                ..
+            }
+            | TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index: index,
+                taken: false,
+                ..
+            } => {
+                let applied = self.applied.entry((*server, *range)).or_default();
+                *applied = (*applied).max(*index);
+            }
+            TraceEvent::RangeCreated {
+                range,
+                generation,
+                voters,
+                ..
+            }
+            | TraceEvent::RangeDescriptor {
+                range,
+                generation,
+                voters,
+                ..
+            } => {
+                if let Some(server) = node_of(record) {
+                    self.held.insert(
+                        (server, *range),
+                        Held {
+                            generation: *generation,
+                            voters: voters.clone(),
+                        },
+                    );
+                }
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(server) = node_of(record) {
+                    self.held.remove(&(server, *range));
+                    self.applied.remove(&(server, *range));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The cluster under the driver, and the report it fills.
+struct Bench {
+    sim: Sim,
+    nodes: Vec<NodeId>,
+    operator: NodeId,
+    seen: Seen,
+    draw: moirae_sched::Pcg32,
+    /// The sockets the operator has opened, and the last number it used.
+    sockets: u64,
+    seq: u64,
+    report: Report,
+}
+
+/// Runs `shape` for `seed` under `range_variants`.
+#[must_use]
+pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
+    let mut bench = Bench::new(seed, shape, range_variants);
+    let driven = match shape {
+        Shape::Blocked => bench.blocked(),
+        Shape::Replayed => bench.replayed(),
+        Shape::Restarted => bench.restarted(),
+        Shape::Installed => bench.installed(),
+        Shape::Abandoned(how) => bench.abandoned(how),
+        Shape::Voided => bench.voided(),
+        Shape::SplitBorn(how) => bench.split_born(how),
+        Shape::Unheld => bench.unheld(),
+        Shape::HeldSuccess => bench.held_success(),
+    };
+    bench.pump();
+    bench.report.unbuilt = driven.err();
+    bench.report
+}
+
+/// The fixture: the cluster, the operator and what the driver waits for.
+impl Bench {
+    fn new(seed: u64, shape: Shape, range_variants: RangeVariants) -> Self {
+        let mut sim = Sim::new(config(seed));
+        let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
+        let operator = sim.add_node();
+        let run = sim.run_header();
+        let bench = Self {
+            sim,
+            nodes,
+            operator,
+            seen: Seen::default(),
+            draw: moirae_sched::stream(seed, shape.name()),
+            sockets: 0,
+            seq: 0,
+            report: Report {
+                shape,
+                seed,
+                range_variants,
+                records: Vec::new(),
+                run,
+                range: X,
+                leader: 0,
+                asker: 0,
+                marks: BTreeMap::new(),
+                moves: Vec::new(),
+                read_back: None,
+                probes: BTreeMap::new(),
+                client: ClientStats::default(),
+                unbuilt: None,
+            },
+        };
+        for id in 1..=NODES {
+            bench.start(id);
+        }
+        bench
+    }
+
+    fn node(&self, id: u64) -> NodeId {
+        self.nodes[usize::try_from(id).expect("small") - 1]
+    }
+
+    fn start(&self, id: u64) {
+        let mut config =
+            split::server_config_of(id, self.report.range_variants, split::Shape::Vote);
+        config.raft.snapshot_threshold = self.report.shape.threshold();
+        let env = self.sim.env(self.node(id));
+        let inner = env.clone();
+        env.spawn("node", async move {
+            let _ = ananke_shard::server::run(inner, config).await;
+        });
+    }
+
+    /// Takes what was traced since the last look.
+    fn pump(&mut self) {
+        let fresh = self.sim.trace_from(self.report.records.len());
+        for record in &fresh {
+            self.seen.push(record);
+        }
+        self.report.records.extend(fresh);
+    }
+
+    fn run_for(&mut self, duration: Duration) {
+        self.sim.run_for(duration);
+        self.pump();
+    }
+
+    /// The next record to come.
+    fn now(&mut self) -> usize {
+        self.pump();
+        self.report.records.len()
+    }
+
+    fn mark(&mut self, mark: Mark, at: usize) {
+        self.report.marks.insert(mark, at);
+    }
+
+    /// Runs until a record at or after `from` gives something, and returns the record's index
+    /// and what it gave.
+    fn until<T>(
+        &mut self,
+        from: usize,
+        budget: Duration,
+        what: &str,
+        mut found: impl FnMut(&TraceRecord) -> Option<T>,
+    ) -> Result<(usize, T), String> {
+        let deadline = self.sim.now() + budget;
+        let mut next = from;
+        loop {
+            self.pump();
+            while next < self.report.records.len() {
+                if let Some(hit) = found(&self.report.records[next]) {
+                    return Ok((next, hit));
+                }
+                next += 1;
+            }
+            if self.sim.now() >= deadline {
+                return Err(format!("{what}: not within {budget:?}"));
+            }
+            self.sim.run_for(SLICE);
+        }
+    }
+
+    /// Runs until what the records say satisfies `holds`.
+    fn until_seen(
+        &mut self,
+        budget: Duration,
+        what: &str,
+        mut holds: impl FnMut(&Seen) -> bool,
+    ) -> Result<(), String> {
+        let deadline = self.sim.now() + budget;
+        loop {
+            self.pump();
+            if holds(&self.seen) {
+                return Ok(());
+            }
+            if self.sim.now() >= deadline {
+                return Err(format!("{what}: not within {budget:?}"));
+            }
+            self.sim.run_for(SLICE);
+        }
+    }
+
+    /// The bootstrap nodes in a drawn order.
+    fn bootstrap_drawn(&mut self) -> [u64; 3] {
+        let mut left: Vec<u64> = (1..=BOOTSTRAP).collect();
+        let mut take = || {
+            let at = self.draw.below(left.len() as u64);
+            left.remove(usize::try_from(at).expect("small"))
+        };
+        [take(), take(), take()]
+    }
+
+    /// Whom the shape asks, and who asks.
+    fn cast(&mut self, leader: u64, asker: u64) {
+        self.report.leader = leader;
+        self.report.asker = asker;
+    }
+
+    /// Cuts every link between `a` and `b`, both ways.
+    fn part(&mut self, a: u64, b: &[u64]) {
+        for &b in b {
+            self.sim.block(self.node(a), self.node(b));
+            self.sim.block(self.node(b), self.node(a));
+        }
+    }
+
+    fn block(&mut self, from: u64, to: u64) {
+        self.sim.block(self.node(from), self.node(to));
+    }
+
+    /// Sends `commands` for `range` to server `to` from a socket of the operator's: the first
+    /// one's number, and where the answers go.
+    fn ask(&mut self, range: u64, to: u64, commands: Vec<Command>) -> (u64, Replies) {
+        self.sockets += 1;
+        let first = self.seq + 1;
+        let requests: Vec<RangedRequest> = commands
+            .into_iter()
+            .map(|command| {
+                self.seq += 1;
+                RangedRequest {
+                    range: RangeId(range),
+                    generation: FIRST_GENERATION,
+                    request: Request {
+                        client: OPERATOR,
+                        seq: self.seq,
+                        command,
+                    },
+                }
+            })
+            .collect();
+        let replies = Replies::default();
+        let env = self.sim.env(self.operator);
+        env.clone().spawn(
+            "operator",
+            converse(
+                env,
+                admin_addr(self.sockets),
+                to,
+                requests,
+                (Duration::ZERO, ANSWER_WAIT),
+                replies.clone(),
+            ),
+        );
+        (first, replies)
+    }
+
+    /// The value the operator's one read is answered with.
+    fn read(&mut self, range: u64, to: u64, command: Command) -> Result<Option<Bytes>, String> {
+        let what = format!("node {to}'s answer to {command:?}");
+        let (seq, replies) = self.ask(range, to, vec![command]);
+        self.until_seen(STEP, &what, |_| lock(&replies).contains_key(&seq))?;
+        match lock(&replies).get(&seq) {
+            Some(Reply::Outcome(Outcome::Value(value))) => Ok(value.clone()),
+            other => Err(format!("{what} was {other:?}")),
+        }
+    }
+
+    fn leader_of(&self, range: u64) -> Result<u64, String> {
+        self.seen
+            .leaders
+            .get(&range)
+            .map(|(_, server)| *server)
+            .ok_or_else(|| format!("range {range} has no leader"))
+    }
+
+    /// `server` leads each of `ranges`, with everything it committed there applied, an entry
+    /// of its own term included: a leader takes a change only then.
+    fn settled(seen: &Seen, server: u64, range: u64) -> bool {
+        let at = (server, range);
+        seen.leaders.get(&range).is_some_and(|&(term, leader)| {
+            leader == server
+                && seen.committed.get(&at).is_some_and(|&(of, index)| {
+                    of == term && seen.applied.get(&at).is_some_and(|&applied| applied >= index)
+                })
+        })
+    }
+
+    /// Hands `range`'s leadership to `to`, unless it has it.
+    fn lead(&mut self, range: u64, to: u64) -> Result<(), String> {
+        let from = self.leader_of(range)?;
+        if from != to {
+            let _ = self.ask(range, from, vec![Command::Transfer { to }]);
+        }
+        self.until_seen(STEP, &format!("node {to} leads range {range}"), |seen| {
+            Self::settled(seen, to, range)
+        })
+    }
+
+    /// Every range elects, and then `leader` leads X and `other` every other range, the meta
+    /// range among them: a cut between X's leader and a third node cuts it from nothing else.
+    fn place(&mut self, leader: u64, other: u64) -> Result<(), String> {
+        let ranges: Vec<u64> = (ROOT_RANGE..ROOT_RANGE + HOSTED).collect();
+        self.until_seen(STEP, "a leader for every range", |seen| {
+            ranges.iter().all(|range| {
+                seen.leaders
+                    .get(range)
+                    .is_some_and(|&(_, server)| Self::settled(seen, server, *range))
+            })
+        })?;
+        for &range in &ranges {
+            let to = if range == X { leader } else { other };
+            let from = self.leader_of(range)?;
+            if from != to {
+                let _ = self.ask(range, from, vec![Command::Transfer { to }]);
+            }
+        }
+        for &range in &ranges {
+            self.lead(range, if range == X { leader } else { other })?;
+        }
+        Ok(())
+    }
+
+    /// Asks `range`'s leader for `voters`: the record of its acceptance.
+    fn change(&mut self, range: u64, voters: &[u64]) -> Result<usize, String> {
+        let leader = self.leader_of(range)?;
+        let from = self.now();
+        let mut wanted = voters.to_vec();
+        wanted.sort_unstable();
+        let _ = self.ask(
+            range,
+            leader,
+            vec![Command::Change {
+                voters: wanted.clone(),
+            }],
+        );
+        let what = format!("node {leader} accepts {wanted:?} for range {range}");
+        self.until(from, STEP, &what, |record| match &record.event {
+            TraceEvent::RaftChangeAccepted {
+                range: of, voters, ..
+            } if *of == range && *voters == wanted && node_of(record) == Some(leader) => Some(()),
+            _ => None,
+        })
+        .map(|(at, ())| at)
+    }
+
+    /// Each of `servers` states `range` at `generation`.
+    fn reaches(&mut self, servers: &[u64], range: u64, generation: u64) -> Result<(), String> {
+        let what = format!("range {range} at generation {generation} on {servers:?}");
+        self.until_seen(STEP, &what, |seen| {
+            servers.iter().all(|server| {
+                seen.held
+                    .get(&(*server, range))
+                    .is_some_and(|held| held.generation == generation)
+            })
+        })
+    }
+
+    /// Asks `range`'s leader for `count` puts at once, each of `bytes` or a few, and waits
+    /// until it proposed them all: the last one's index and value.
+    fn puts(&mut self, range: u64, count: usize, bytes: usize) -> Result<(u64, Bytes), String> {
+        let leader = self.leader_of(range)?;
+        let from = self.now();
+        let key = if range == X { KEY } else { RIGHT_KEY };
+        let values: Vec<Bytes> = (0..count)
+            .map(|i| {
+                let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
+                value.resize(value.len().max(bytes), b'.');
+                Bytes::from(value)
+            })
+            .collect();
+        let commands = values
+            .iter()
+            .map(|value| Command::Put {
+                key: Bytes::from_static(key.as_bytes()),
+                value: value.clone(),
+            })
+            .collect();
+        let (first, _) = self.ask(range, leader, commands);
+        let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
+        let mut last = (0, 0);
+        self.until(
+            from,
+            STEP,
+            &format!("node {leader} proposes {count} puts"),
+            |record| match record.event {
+                TraceEvent::RaftProposed {
+                    range: of,
+                    client: OPERATOR,
+                    seq,
+                    index,
+                    ..
+                } if of == range && asked.remove(&seq) => {
+                    last = last.max((index, seq));
+                    asked.is_empty().then_some(())
+                }
+                _ => None,
+            },
+        )?;
+        let (index, seq) = last;
+        let at = usize::try_from(seq - first).expect("small");
+        Ok((index, values[at].clone()))
+    }
+
+    fn applied(&self, server: u64, range: u64) -> u64 {
+        self.seen
+            .applied
+            .get(&(server, range))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Writes to X until its leader has a checkpoint and has compacted its log to it. The
+    /// checkpoint's last index is at or past the threshold, so as many entries again bring no
+    /// other.
+    fn checkpoint(&mut self, leader: u64) -> Result<u64, String> {
+        let from = self.now();
+        let threshold = self.report.shape.threshold();
+        let more = threshold.saturating_sub(self.applied(leader, X));
+        if more > 0 {
+            let (index, _) = self.puts(X, usize::try_from(more).expect("small"), 0)?;
+            self.until_seen(STEP, "the leader applies the puts", |seen| {
+                seen.applied
+                    .get(&(leader, X))
+                    .is_some_and(|&applied| applied >= index)
+            })?;
+        }
+        self.puts(X, 1, 0)?;
+        let (_, last) =
+            self.until(
+                from,
+                STEP,
+                "a checkpoint of X",
+                |record| match record.event {
+                    TraceEvent::RaftSnapshot {
+                        server,
+                        range: X,
+                        last_index,
+                        taken: true,
+                        ..
+                    } if server == leader => Some(last_index),
+                    _ => None,
+                },
+            )?;
+        self.compacted(from, leader, last)?;
+        Ok(last)
+    }
+
+    fn compacted(&mut self, from: usize, leader: u64, past: u64) -> Result<(), String> {
+        self.until(
+            from,
+            STEP,
+            &format!("node {leader} compacts X through {past}"),
+            |record| match record.event {
+                TraceEvent::RaftCompacted {
+                    server,
+                    range: X,
+                    through,
+                } if server == leader && through >= past => Some(()),
+                _ => None,
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// The record at which `server` states a joint configuration of X that names `node`, by
+    /// its log or by an install.
+    fn joint(&mut self, from: usize, server: u64, node: u64) -> Result<(usize, u64), String> {
+        let what = format!("node {server} holds a joint entry that names node {node}");
+        self.until(from, STEP, &what, |record| match &record.event {
+            TraceEvent::RaftConfig {
+                server: on,
+                range: X,
+                index,
+                old,
+                new,
+                joint: true,
+                ..
+            } if *on == server && (old.contains(&node) || new.contains(&node)) => Some(*index),
+            _ => None,
+        })
+    }
+
+    /// The asker's next read of the range's descriptor, as it leaves for the leader.
+    fn asks(&mut self, from: usize, leader: u64) -> Result<usize, String> {
+        let (range, asker) = (self.report.range, self.report.asker);
+        let what = format!("node {asker} asks node {leader} for range {range}'s descriptor");
+        self.until(from, silence() * 2 + STEP, &what, |record| {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = &record.event
+            else {
+                return None;
+            };
+            (*from == server_addr(asker)
+                && *to == server_addr(leader)
+                && is_ranged(payload)
+                && CollectionRead::decode(payload.clone()).is_ok_and(|read| {
+                    read.range == RangeId(range) && read.request.command == Command::DescribeRange
+                }))
+            .then_some(())
+        })
+        .map(|(at, ())| at)
+    }
+
+    /// What a leader makes of the asker's next read to reach one.
+    fn ruled(&mut self, from: usize) -> Result<usize, String> {
+        let (range, asker) = (self.report.range, self.report.asker);
+        let what = format!("a leader rules on node {asker}'s read of range {range}");
+        self.until(from, silence() * 2 + STEP, &what, |record| {
+            ruling(record, range, asker).map(|_| ())
+        })
+        .map(|(at, ())| at)
+    }
+
+    /// The asker collects its replica.
+    fn collects(&mut self, from: usize) -> Result<usize, String> {
+        let (range, asker) = (self.report.range, self.report.asker);
+        let what = format!("node {asker} collects range {range}");
+        self.until(from, silence() * 2 + STEP, &what, |record| {
+            (node_of(record) == Some(asker)
+                && matches!(record.event, TraceEvent::RangeRemoved {
+                    range: of, cause: RangeRemovedCause::Collected, ..
+                } if of == range))
+            .then_some(())
+        })
+        .map(|(at, ())| at)
+    }
+
+    /// The network whole, X at `generation` on each of `voters`, and a put applied on each of
+    /// them: the range serves, and each replica is one of it.
+    fn serves(&mut self, voters: &[u64], generation: u64) -> Result<Bytes, String> {
+        self.sim.heal();
+        self.reaches(voters, X, generation)?;
+        self.writes(X, voters)
+    }
+
+    /// A put to `range`, applied on each of `voters`.
+    fn writes(&mut self, range: u64, voters: &[u64]) -> Result<Bytes, String> {
+        let leader = self.leader_of(range)?;
+        self.lead(range, leader)?;
+        let (index, value) = self.puts(range, 1, 0)?;
+        let what = format!("range {range}'s entry {index} applied on {voters:?}");
+        self.until_seen(STEP, &what, |seen| {
+            voters.iter().all(|server| {
+                seen.applied
+                    .get(&(*server, range))
+                    .is_some_and(|&applied| applied >= index)
+            })
+        })?;
+        Ok(value)
+    }
+
+    /// X's descriptor as the meta range has it.
+    fn located(&mut self) -> Result<RangeDescriptor, String> {
+        let meta = self.leader_of(META_RANGE)?;
+        let key = Bytes::from_static(KEY.as_bytes());
+        let found = self.read(META_RANGE, meta, Command::Lookup { key })?;
+        found
+            .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
+            .ok_or_else(|| "the meta range holds no descriptor of X".to_owned())
+    }
+
+    /// Starts the operator's move of a replica of X from node `from` to node 4.
+    fn moves(&mut self, from: u64) -> Result<Ending, String> {
+        let initial = self.located()?;
+        self.sockets += 1;
+        let ending = Ending::default();
+        let env = self.sim.env(self.operator);
+        env.clone().spawn(
+            "operator move",
+            move_replica(env, self.sockets, initial, (from, JOINER), ending.clone()),
+        );
+        Ok(ending)
+    }
+
+    /// Runs until the move `ending` is for has ended, and takes down how.
+    fn moved(&mut self, ending: &Ending) -> Result<Moved, String> {
+        self.until_seen(silence() + STEP, "the move ends", |_| {
+            lock(ending).is_some()
+        })?;
+        let moved = lock(ending).expect("it ended");
+        self.report.moves.push(moved);
+        Ok(moved)
+    }
+}
+
+/// The schedules.
+impl Bench {
+    /// See [`Shape::Blocked`].
+    fn blocked(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        // Nothing X's leader says reaches n: the change that adds it back waits on a learner
+        // that hears nothing of it.
+        self.block(l, n);
+        let added = self.change(X, &[l, m, n])?;
+        self.mark(Mark::Added, added);
+        let round = self.ruled(added)?;
+        // n catches up, and the cut falls again as the leader appends the joint entry.
+        self.sim.heal();
+        let (joint, _) = self.joint(round, l, n)?;
+        self.block(l, n);
+        self.mark(Mark::Joint, joint);
+        self.ruled(joint)?;
+        self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// See [`Shape::Replayed`].
+    fn replayed(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        // The checkpoint n will be fed: of before the change that drops it.
+        let checkpoint = self.checkpoint(l)?;
+        let dropped = self.change(X, &[l, m])?;
+        let retired = self.collects(dropped)?;
+        self.mark(Mark::Retired, retired);
+        let added = self.change(X, &[l, m, n])?;
+        self.mark(Mark::Added, added);
+        let (created, floor) = self.until(
+            added,
+            STEP,
+            "n's replica comes from a checkpoint",
+            |record| match record.event {
+                TraceEvent::RangeCreated {
+                    range: X,
+                    cause: RangeCause::Snapshot,
+                    floor_index,
+                    ..
+                } if node_of(record) == Some(n) => Some(floor_index),
+                _ => None,
+            },
+        )?;
+        self.mark(Mark::Created, created);
+        if floor != checkpoint {
+            return Err(format!(
+                "n was fed a checkpoint at {floor}, and the one from before its removal is at \
+                 {checkpoint}"
+            ));
+        }
+        // The leader has heard of the install, and sends n the log past the checkpoint. What n
+        // says from here on is lost, so its round never ends.
+        self.until(
+            created,
+            STEP,
+            "the leader hears of the install",
+            |record| match record.event {
+                TraceEvent::RaftMatchStarted {
+                    range: X, follower, ..
+                } if follower == n => Some(()),
+                _ => None,
+            },
+        )?;
+        self.block(n, l);
+        self.reaches(&[n], X, 2)?;
+        self.block(l, n);
+        self.run_for(IN_FLIGHT);
+        // n's words pass again. It has none for the leader until its collector's.
+        self.sim.heal();
+        self.block(l, n);
+        let from = self.now();
+        self.races(from, l, |_| {})?;
+        self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// The asker's read leaves for `l`, and the cut that kept `l`'s frames from it heals at
+    /// that instant, `after` it anything the shape keeps cut: `l`'s answer races its next
+    /// append to the asker. Returns once `l` ruled on the read, and what follows of it is over.
+    fn races(
+        &mut self,
+        from: usize,
+        l: u64,
+        after: impl FnOnce(&mut Self),
+    ) -> Result<(), String> {
+        let asked = self.asks(from, l)?;
+        self.mark(Mark::Asked, asked);
+        self.sim.heal();
+        after(self);
+        let healed = self.now();
+        self.mark(Mark::Healed, healed);
+        self.ruled(asked)?;
+        self.run_for(Duration::from_millis(60));
+        Ok(())
+    }
+
+    /// See [`Shape::Restarted`].
+    fn restarted(&mut self) -> Result<(), String> {
+        let [l, m, o] = self.bootstrap_drawn();
+        let n = JOINER;
+        self.cast(l, n);
+        self.place(l, m)?;
+        // The checkpoint node 4 will be fed, at generation 1, and the two changes above it.
+        let checkpoint = self.checkpoint(l)?;
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        self.puts(X, LAG, 0)?;
+        self.change(X, &[l, m, o])?;
+        self.reaches(&[l], X, 3)?;
+        // `o` goes on answering the leader and gets no entry from the large put on. So the
+        // change that adds node 4 needs node 4's word, once to commit its joint entry and once
+        // more to end.
+        self.sim
+            .limit_frames(self.node(l), self.node(o), split::FRAME_LIMIT);
+        self.puts(X, 1, LARGE)?;
+        let added = self.change(X, &[l, m, o, n])?;
+        self.mark(Mark::Added, added);
+        let (created, floor) = self.until(
+            added,
+            STEP,
+            "node 4's replica comes from a checkpoint",
+            |record| match record.event {
+                TraceEvent::RangeCreated {
+                    range: X,
+                    cause: RangeCause::Snapshot,
+                    floor_index,
+                    ..
+                } if node_of(record) == Some(n) => Some(floor_index),
+                _ => None,
+            },
+        )?;
+        self.mark(Mark::Created, created);
+        if floor != checkpoint {
+            return Err(format!(
+                "node 4 was fed a checkpoint at {floor}, and the one below both changes is at \
+                 {checkpoint}"
+            ));
+        }
+        let (joint, index) = self.joint(added, n, n)?;
+        self.mark(Mark::Joint, joint);
+        // Its acknowledgement goes, and nothing more comes: not the end of the change.
+        self.block(l, n);
+        let (committed, ()) =
+            self.until(
+                joint,
+                STEP,
+                "the joint entry commits",
+                |record| match record.event {
+                    TraceEvent::RaftCommit {
+                        server,
+                        range: X,
+                        index: through,
+                        ..
+                    } if server == l && through >= index => Some(()),
+                    _ => None,
+                },
+            )?;
+        self.mark(Mark::JointCommitted, committed);
+        let generation = self.seen.held.get(&(n, X)).map_or(0, |held| held.generation);
+        if generation != 2 {
+            return Err(format!(
+                "node 4 was at generation {generation} as the joint entry committed, and not \
+                 between the two changes"
+            ));
+        }
+        self.sim.crash(self.node(n));
+        self.sim.restart(self.node(n));
+        self.start(n);
+        let (restarted, ()) =
+            self.until(
+                committed,
+                STEP,
+                "node 4 restates X",
+                |record| match &record.event {
+                    TraceEvent::RangesRestated { ranges, .. }
+                        if node_of(record) == Some(n) && ranges.contains(&X) =>
+                    {
+                        Some(())
+                    }
+                    _ => None,
+                },
+            )?;
+        self.mark(Mark::Restarted, restarted);
+        self.races(restarted, l, |bench| {
+            bench
+                .sim
+                .limit_frames(bench.node(l), bench.node(o), split::FRAME_LIMIT);
+        })?;
+        self.serves(&[l, m, o, n], 4)?;
+        Ok(())
+    }
+
+    /// See [`Shape::Installed`].
+    fn installed(&mut self) -> Result<(), String> {
+        let [l, m, f] = self.bootstrap_drawn();
+        let n = JOINER;
+        self.cast(f, n);
+        self.place(l, m)?;
+        self.change(X, &[l, m, f, n])?;
+        self.reaches(&[l, m, f, n], X, 2)?;
+        let dropped = self.change(X, &[l, m, f])?;
+        let (_, joint) = self.joint(dropped, f, n)?;
+        self.part(f, &[l, m, n]);
+        self.until(
+            dropped,
+            STEP,
+            "the joint entry commits",
+            |record| match record.event {
+                TraceEvent::RaftCommit {
+                    server,
+                    range: X,
+                    index,
+                    ..
+                } if server == l && index >= joint => Some(()),
+                _ => None,
+            },
+        )?;
+        // Node 4 hears no more of X, and asks nobody until `f` leads.
+        self.part(n, &[l, m]);
+        self.reaches(&[l], X, 3)?;
+        // The leader compacts past the change without `f`, which it gives up waiting for.
+        let from = self.now();
+        let past = self.applied(l, X);
+        self.puts(X, usize::try_from(THRESHOLD).expect("small") + 4, 0)?;
+        self.compacted(from, l, past)?;
+        self.sim.heal();
+        self.part(n, &[l, m, f]);
+        self.until(
+            from,
+            STEP,
+            "an install takes f past the change",
+            |record| match record.event {
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range: X,
+                    last_index,
+                    taken: false,
+                    ..
+                } if server == f && last_index >= past => Some(()),
+                _ => None,
+            },
+        )?;
+        self.lead(X, f)?;
+        let leads = self.now();
+        self.mark(Mark::Leads, leads);
+        self.sim.heal();
+        self.collects(leads)?;
+        self.serves(&[l, m, f], 3)?;
+        Ok(())
+    }
+
+    /// See [`Shape::Abandoned`].
+    fn abandoned(&mut self, how: Abandoned) -> Result<(), String> {
+        let [l, m, o] = self.bootstrap_drawn();
+        let n = JOINER;
+        self.cast(l, n);
+        self.place(l, m)?;
+        self.registers(n)?;
+        self.puts(X, 4, 0)?;
+        let from = self.now();
+        let first = self.moves(o)?;
+        let (added, ()) =
+            self.until(
+                from,
+                STEP,
+                "the leader takes the move on",
+                |record| match &record.event {
+                    TraceEvent::RaftChangeAccepted {
+                        range: X, voters, ..
+                    } if voters.contains(&n) => Some(()),
+                    _ => None,
+                },
+            )?;
+        self.mark(Mark::Added, added);
+        let (created, ()) =
+            self.until(
+                added,
+                STEP,
+                "node 4's replica of X",
+                |record| match record.event {
+                    TraceEvent::RangeCreated { range: X, .. } if node_of(record) == Some(n) => {
+                        Some(())
+                    }
+                    _ => None,
+                },
+            )?;
+        self.mark(Mark::Created, created);
+        match how {
+            Abandoned::NewLeader => self.joint_stays_behind([l, m, o], added)?,
+            Abandoned::JointSurvives => {
+                self.joint_survives([l, m, o], added)?;
+                // The next leader is asked, since node 4 hears nothing of it.
+                self.block(m, n);
+                let from = self.now();
+                self.ruled(from)?;
+                self.sim.heal();
+                self.moved(&first)?;
+                self.serves(&[l, m, n], 2)?;
+                return Ok(());
+            }
+            Abandoned::OldLeaderAgain => self.old_leader_again([l, m, o], created)?,
+        }
+        // Nothing in X names node 4: it collects, the move is given up, and the operator moves
+        // the replica again.
+        self.collects(added)?;
+        self.moved(&first)?;
+        let retried = self.now();
+        self.mark(Mark::Retried, retried);
+        let second = self.moves(o)?;
+        self.moved(&second)?;
+        let written = self.serves(&[l, m, n], 2)?;
+        self.lead(X, n)?;
+        let key = Bytes::from_static(KEY.as_bytes());
+        let held = self.read(X, n, Command::Get { key })?;
+        self.report.read_back = Some((held, written));
+        Ok(())
+    }
+
+    /// Registers node `n`, which a move needs (SHARD.md §2, Q8).
+    fn registers(&mut self, n: u64) -> Result<(), String> {
+        let root = self.leader_of(ROOT_RANGE)?;
+        let address = Bytes::from(server_addr(n).to_string());
+        let added = self.read(ROOT_RANGE, root, Command::AddNode { node: n, address })?;
+        added
+            .map(|_| ())
+            .ok_or_else(|| format!("the root did not register node {n}"))
+    }
+
+    /// The joint entry reaches node 4 and no other, and a node without it takes the office.
+    fn joint_stays_behind(&mut self, [l, m, o]: [u64; 3], added: usize) -> Result<(), String> {
+        let (joint, _) = self.joint(added, l, JOINER)?;
+        self.mark(Mark::Joint, joint);
+        self.block(l, m);
+        self.block(l, o);
+        // Node 4 holds the joint entry, and could win with it.
+        self.part(JOINER, &[m, o]);
+        self.joint(added, JOINER, JOINER)?;
+        self.until_seen(STEP, "a node without the joint entry leads X", |seen| {
+            Self::settled(seen, m, X) || Self::settled(seen, o, X)
+        })?;
+        self.sim.heal();
+        Ok(())
+    }
+
+    /// The joint entry reaches `m` too, whose word never gets back, and `m` takes the office.
+    fn joint_survives(&mut self, [l, m, o]: [u64; 3], added: usize) -> Result<(), String> {
+        let (joint, _) = self.joint(added, l, JOINER)?;
+        self.mark(Mark::Joint, joint);
+        self.block(m, l);
+        self.block(o, l);
+        self.block(l, o);
+        // Neither the old leader nor node 4, which hold the entry too, can win: the one is
+        // heard by nobody, and the other not by `o`.
+        self.block(JOINER, o);
+        self.joint(added, m, JOINER)?;
+        self.joint(added, JOINER, JOINER)?;
+        self.block(l, m);
+        self.block(l, JOINER);
+        let from = self.now();
+        self.until(from, STEP, "node m leads X", |record| match record.event {
+            TraceEvent::RaftLeader {
+                server, range: X, ..
+            } if server == m => Some(()),
+            _ => None,
+        })?;
+        self.sim.heal();
+        Ok(())
+    }
+
+    /// Node 4 has its replica and the leader does not hear it, so the round goes on, and the
+    /// leader loses its office with nothing appended and is elected again.
+    fn old_leader_again(&mut self, [l, m, o]: [u64; 3], created: usize) -> Result<(), String> {
+        self.block(JOINER, l);
+        self.block(m, l);
+        self.block(o, l);
+        self.until(created, STEP, "the leader loses its office", |record| {
+            match record.event {
+                TraceEvent::RaftTerm {
+                    server,
+                    range: X,
+                    role: "follower",
+                    ..
+                } if server == l => Some(()),
+                _ => None,
+            }
+        })?;
+        self.sim.heal();
+        // Somebody leads X in a later term, and hands the office back if it is not `l`.
+        let (term, _) = self.seen.leaders.get(&X).copied().unwrap_or_default();
+        self.until_seen(STEP, "X has a leader again", |seen| {
+            seen.leaders
+                .get(&X)
+                .is_some_and(|&(of, server)| of > term && Self::settled(seen, server, X))
+        })?;
+        self.lead(X, l)
+    }
+
+    /// See [`Shape::Voided`].
+    fn voided(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        self.run_for(IN_FLIGHT);
+        // The puts reach the leader just before the read does, commit together and apply one
+        // at a time. The read waits for the last of them.
+        let heard = self
+            .last_heard(n)
+            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
+        let due = heard + silence();
+        let early = Instant::from_nanos(
+            due.as_nanos()
+                .saturating_sub(u64::try_from(BACKLOG_LEAD.as_nanos()).expect("small")),
+        );
+        self.sim.run_until(early);
+        let from = self.now();
+        let commands = (0..BACKLOG)
+            .map(|i| Command::Put {
+                key: Bytes::from_static(KEY.as_bytes()),
+                value: Bytes::from(format!("b{i}")),
+            })
+            .collect();
+        let _ = self.ask(X, l, commands);
+        let asked = self.asks(from, l)?;
+        self.mark(Mark::Asked, asked);
+        let id = match &self.report.records[asked].event {
+            TraceEvent::MessageSent { id, .. } => *id,
+            _ => return Err("the read's record is no send".to_owned()),
+        };
+        self.until(asked, STEP, "the read reaches the leader", |record| {
+            matches!(record.event, TraceEvent::MessageDelivered { id: of, .. } if of == id)
+                .then_some(())
+        })?;
+        let added = self.change(X, &[l, m, n])?;
+        self.mark(Mark::Added, added);
+        self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// When node `n` last had a frame of X that a leader sends: what its collector's clock
+    /// runs from.
+    fn last_heard(&self, n: u64) -> Option<Instant> {
+        let to = server_addr(n);
+        let mut leaders: BTreeSet<MessageId> = BTreeSet::new();
+        let mut last = None;
+        for record in &self.report.records {
+            match &record.event {
+                TraceEvent::MessageSent {
+                    id,
+                    to: at,
+                    payload,
+                    ..
+                } if *at == to && !is_ranged(payload) => {
+                    if raft::messages_of(payload).iter().any(|(range, message)| {
+                        *range == X
+                            && matches!(
+                                message,
+                                Message::AppendEntries { .. }
+                                    | Message::InstallSnapshot { .. }
+                                    | Message::TimeoutNow { .. }
+                            )
+                    }) {
+                        leaders.insert(*id);
+                    }
+                }
+                TraceEvent::MessageDelivered { id, .. } if leaders.contains(id) => {
+                    last = Some(record.at);
+                }
+                _ => {}
+            }
+        }
+        last
+    }
+
+    /// See [`Shape::SplitBorn`].
+    fn split_born(&mut self, how: SplitBorn) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(if how == SplitBorn::LedOut { m } else { l }, n);
+        self.place(l, m)?;
+        self.writes(X, &[l, m, n])?;
+        if how == SplitBorn::CreatedLate {
+            self.part(n, &[l, m]);
+        }
+        let from = self.now();
+        let _ = self.ask(
+            X,
+            l,
+            vec![Command::Split {
+                key: Bytes::from_static(SPLIT_KEY.as_bytes()),
+                right: 0,
+            }],
+        );
+        let (_, right) = self.until(from, STEP, "X splits", |record| match record.event {
+            TraceEvent::RangeSplit {
+                range: X, right, ..
+            } => Some(right),
+            _ => None,
+        })?;
+        self.report.range = right;
+        self.until_seen(STEP, "the right half has a leader", |seen| {
+            [l, m]
+                .iter()
+                .any(|server| Self::settled(seen, *server, right))
+                || Self::settled(seen, n, right)
+        })?;
+        match how {
+            SplitBorn::LedOut => {
+                // `n` leads the right half, and the change it drives is its own removal.
+                self.reaches(&[l, m, n], right, 2)?;
+                self.lead(right, n)?;
+                self.change(right, &[l, m])?;
+                self.reaches(&[n], right, 3)?;
+            }
+            SplitBorn::CreatedLate => {
+                self.lead(right, l)?;
+                self.change(right, &[l, m])?;
+                self.reaches(&[l, m], right, 3)?;
+                // `n` takes the split from X's log, and makes a replica of a range that has
+                // dropped it.
+                self.sim.heal();
+            }
+        }
+        let from = self.now();
+        self.collects(from)?;
+        // `n` is a voter of X still, and applies what X writes.
+        self.writes(X, &[l, m, n])?;
+        self.until_seen(STEP, "the right half has a leader of its own", |seen| {
+            [l, m]
+                .iter()
+                .any(|server| Self::settled(seen, *server, right))
+        })?;
+        self.writes(right, &[l, m])?;
+        Ok(())
+    }
+
+    /// See [`Shape::Unheld`].
+    fn unheld(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        let dropped = self.change(X, &[l, m])?;
+        let asked = self.asks(dropped, l)?;
+        self.mark(Mark::Asked, asked);
+        // From the read on, a request every half millisecond: before the collection, while it
+        // holds the replica, and after it.
+        let probes = Replies::default();
+        let count = PROBE.as_nanos() / PROBE_EVERY.as_nanos();
+        let requests = (0..u64::try_from(count).expect("small"))
+            .map(|seq| RangedRequest {
+                range: RangeId(X),
+                generation: FIRST_GENERATION,
+                request: Request {
+                    client: PROBER,
+                    seq,
+                    command: Command::Put {
+                        key: Bytes::from_static(KEY.as_bytes()),
+                        value: Bytes::from(format!("p{seq}")),
+                    },
+                },
+            })
+            .collect();
+        {
+            let env = self.sim.env(self.operator);
+            env.clone().spawn(
+                "prober",
+                converse(
+                    env,
+                    spread_addr(1),
+                    n,
+                    requests,
+                    (PROBE_EVERY, ANSWER_WAIT),
+                    probes.clone(),
+                ),
+            );
+        }
+        let retired = self.collects(asked)?;
+        self.mark(Mark::Retired, retired);
+        self.run_for(PROBE + IN_FLIGHT * 3);
+        self.report.probes.clone_from(&lock(&probes));
+        // The sweeps' client, whose cache still names `n` for X.
+        let stats = raft::SharedStats::default();
+        let mut cache = Cache::seeded(&raft::node_descriptors());
+        cache.set_hint(RangeId(X), ServerId(n));
+        let key = Bytes::from_static(CLIENT_KEY.as_bytes());
+        let script = vec![
+            raft::Scripted::op(ClientOp::Put {
+                key: key.clone(),
+                value: Bytes::from_static(b"v1"),
+            }),
+            raft::Scripted {
+                op: ClientOp::Get { key },
+                first: Some(n),
+            },
+        ];
+        {
+            let env = self.sim.env(self.operator);
+            env.clone().spawn(
+                "client",
+                raft::client_with(
+                    raft::Cluster::Node,
+                    env,
+                    (CLIENT, BOOTSTRAP),
+                    stats.clone(),
+                    self.report.range_variants,
+                    raft::ClientKeys {
+                        count: 1,
+                        name: |_| Bytes::from_static(CLIENT_KEY.as_bytes()),
+                        fallback: crate::ranges::range_of_key,
+                    },
+                    cache,
+                    Some(script),
+                ),
+            );
+        }
+        self.run_for(CLIENT_RUN);
+        self.report.client = lock(&stats).clone();
+        self.serves(&[l, m], 2)?;
+        Ok(())
+    }
+
+    /// See [`Shape::HeldSuccess`].
+    fn held_success(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        let dropped = self.change(X, &[l, m])?;
+        // The leader's answers go on feeding n, so n holds the entry that dropped it. Its word
+        // that it does is lost, and the leader, hearing nothing more, sends nothing more.
+        let (holds, end) = self.until(
+            dropped,
+            STEP,
+            "n holds the end of the change",
+            |record| match &record.event {
+                TraceEvent::RaftConfig {
+                    server,
+                    range: X,
+                    index,
+                    old,
+                    joint: false,
+                    ..
+                } if *server == n && !old.contains(&n) => Some(*index),
+                _ => None,
+            },
+        )?;
+        self.block(n, l);
+        let (_, held) = self.until(holds, STEP, "n acknowledges it", |record| {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = &record.event
+            else {
+                return None;
+            };
+            (*from == server_addr(n)
+                && *to == server_addr(l)
+                && !is_ranged(payload)
+                && raft::messages_of(payload).iter().any(|(range, message)| {
+                    *range == X
+                        && matches!(message, Message::AppendEntriesResponse {
+                            success: true, match_index, ..
+                        } if *match_index == end)
+                }))
+            .then(|| payload.clone())
+        })?;
+        self.run_for(IN_FLIGHT);
+        self.sim.heal();
+        let retired = self.collects(holds)?;
+        self.mark(Mark::Retired, retired);
+        let added = self.change(X, &[l, m, n])?;
+        self.mark(Mark::Added, added);
+        let released = self.now();
+        self.mark(Mark::Released, released);
+        {
+            let env = self.sim.env(self.operator);
+            env.clone().spawn("relay", release(env, 1, l, held));
+        }
+        self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+}
