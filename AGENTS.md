@@ -16,9 +16,8 @@ The owner said on 2026-12-23 that Astra no longer helps and that Claude works al
 - **Claude takes over what §4 gives to Astra,** and Astra's open PRs and claims. Astra's branches stay as they are: never push to one, move one or delete one. More work on an Astra PR goes on a branch of Claude's.
 - **Claude reviews what Astra wrote. An independent Claude reviewer,** which did not write the change, reviews what Claude wrote. The PR's `Reviewer:` line says which.
 - **Approved PRs may be merged together** (§6.6).
-- **Nothing waits for the other agent:** not the `review:` labels, which a PR does not need now, a claim's 24 hours or §8's six hours.
+- **Nothing waits for the other agent:** not the `review:` labels, a claim's 24 hours or §8's six hours.
 - **§1's check on unsigned text stays, and the owner answers it.** Unsigned text that would make Claude do more is checked with the owner in chat before anyone acts on it.
-- **Build output goes once nothing builds there** (D-207). The owner, in chat, 2026-12-23: "… enoite pos thelw na mou apeleutherosi gb apo ton ssd mou auto ine ena allo megalo thema pou prp na vroume lisi". Claude deletes the `target/` of every worktree whose PR is merged or whose work has stopped, Astra's included, once nothing runs from it. Nothing else in Astra's worktrees is touched.
 
 Everything else here still binds.
 
@@ -160,7 +159,7 @@ The board holds:
   - Claude works only in `~/code/ananke-work/ananke-*`. A laptop Astra works only in `~/code/ananke-work/astra-*`.
   - Never build in, edit, remove or prune the other agent's worktrees, and never kill processes running in them.
   - Remove your own worktree once its PR is merged or closed. Each `target/` takes several GB.
-- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. A PR's premerge can run on GitHub (§6, D-154), so the laptop need not run one. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
+- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. A PR's premerge can run on GitHub (§6, D-154), so the laptop need not run one. A plant, or a run of a few named tests, goes to GitHub too, where up to 20 cases of a run go at once (D-203), unless it depends on macOS or measures the laptop. GitHub keeps the logs of such a run for 90 days, so a PR, a review or an entry that links one also states its outcome in words. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
   - waits its turn fairly;
   - breaks stale locks;
   - honours the STOP file;
@@ -184,7 +183,7 @@ The board holds:
      - the issue it closes;
      - `CI green on <head sha>, tree <hash>`, filled in once it is;
      - `Reviewer: Claude` or `Reviewer: Astra`.
-   - The label is `review:<other>`. A PR gets no `agent:` label. The owner, in chat, 2026-12-23: "episis apo edw kai pleon thelw na tous pis otan anigi pull request na min grafi agent: ..." Issues keep theirs, which mark a claim (§4, D-207).
+   - The labels are `agent:<author>` and `review:<other>`.
 2. **The reviewer writes one adversarial review of one exact commit.**
    - Check that CI is green on the exact head sha and that the run's log names the head's tree. Fetch the PR's head without touching the author's branch when the review needs to run something, such as a plant or a seed:
 
@@ -194,7 +193,7 @@ The board holds:
 
      Then work on `FETCH_HEAD`, in a detached worktree of your own or in your cloud checkout. Never use `gh pr checkout`.
    - Try to refute the PR. Check at least these:
-     - **The test can fail.** Plant the fix out, see the test fail, and say so.
+     - **The test can fail.** Plant the fix out, see the test fail, and say so. `scripts/plants-dispatch.sh` runs plants on GitHub, a job for each, beside a control of the same tests (D-203). A green job does not show why the test failed: read its output and the control's. Link the run and state its outcome in words (§5).
      - **A pinned seed asserts its mechanism,** not only that the run is green. A new fault arm or a new draw moves every schedule: check that the existing pins still reach their situations.
      - **An assertion sits at the tier its statistics support** (CLAUDE.md, D-061). A variant caught on less than 5 % of seeds asserts only at `seeds() >= 1000`.
      - **No bound or tolerance was widened,** and no check was weakened. Look for:
@@ -223,9 +222,8 @@ The board holds:
      - a failure you reproduced.
    - A finding outside the PR's scope becomes a new issue, linked from the review. It does not block the PR.
    - A seed that fails on the PR's head is a blocking finding on that PR, not a new issue.
-   - Then remove `review:<you>` and the label of any earlier verdict, and add `approved` or `changes-requested`.
+   - Then remove `review:<you>` and add `approved` or `changes-requested`.
 3. **The author replies to every finding** in one comment, `**<You>:** REPLY`. For each numbered finding, say "fixed in `<sha>`" or explain why not.
-   - **After CHANGES, the author asks again.** Once it has replied and pushed any fixes, it removes `changes-requested` and adds `review:<other>`. Otherwise the reviewer's list does not show the PR.
    - **Any push after an APPROVE voids it.** The author removes `approved` and adds `review:<other>`.
    - **A re-review covers only what changed since the reviewed sha,** plus the replies. It does not re-review the whole PR.
    - **After two rounds, a dispute that remains goes on the board for the owner.** Both agents carry on with other work.
@@ -269,7 +267,7 @@ The board holds:
 - **The labels** are `bug` and the phase.
 - **A buggy variant failing is the fault model working.** It is not a bug.
 - **A measured bound tripping beyond its tier is reported once,** and never widened.
-- **Re-run a failure of a timing-sensitive test once, alone, before filing it.** One example is `echo_cluster`, which failed on a loaded machine until D-153 (#257).
+- **Re-run a failure of a timing-sensitive test once, alone, before filing it.** One example is `echo_cluster`, #257, which fails when the machine is loaded.
 - **Do not fix a bug in the PR that reports it.** The fix is its own PR, with a test that fails without it. Show that failure in the PR.
 - **A red CI, premerge or nightly on a new main goes on the board at once.** Claude stops merging until it is fixed.
 
