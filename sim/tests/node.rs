@@ -3521,7 +3521,17 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 #[test]
 fn the_range_layers_folds_agree_one_by_one_on_the_correct_node() {
     let compared = range_folds_compared();
-    let found = range_folds_under("the correct node", compared, |seed| node_records(seed, &[]));
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
+    let found = range_folds_under("the correct node", compared, |seed| {
+        let records = node_records(seed, &[]);
+        *tally(&judged) += invariants::judged(&records);
+        records
+    });
+    println!(
+        "range folds, the correct node: {}",
+        judged.into_inner().unwrap()
+    );
     for (seed, outcome) in found.iter().enumerate() {
         let stopping = stopping_folds(outcome);
         assert!(
@@ -5676,18 +5686,22 @@ impl QuorumNodeFigures {
 }
 
 /// The sharded scenario over the tier's seeds under `variants` and `node`: every
-/// seed's outcome and the figures.
+/// seed's outcome, the figures, and how often the checks that can have nothing to judge had
+/// something (D-216).
 fn quorum_node_sweep(
     variants: impl Into<Variants> + Copy + Send + Sync,
     node: NodeVariants,
-) -> (Vec<VariantOutcome>, QuorumNodeFigures) {
+) -> (Vec<VariantOutcome>, QuorumNodeFigures, Judged) {
     let figures = std::sync::Mutex::new(QuorumNodeFigures::default());
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds(), |seed| {
         let report = quorum::node_run(seed, variants, node);
         tally(&figures).add(&report);
+        *tally(&judged) += invariants::judged(&report.records);
         VariantOutcome::reported(report.check())
     });
-    (outcomes, figures.into_inner().unwrap())
+    let (figures, judged) = (figures.into_inner().unwrap(), judged.into_inner().unwrap());
+    (outcomes, figures, judged)
 }
 
 /// The sharded check-quorum scenario's positive control (PROPOSED D-085): **one
@@ -5716,8 +5730,10 @@ fn quorum_node_sweep(
 // D-119: the hold clauses ask the system ranges too.
 #[test]
 fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node() {
-    let (outcomes, figures) = quorum_node_sweep(Variants::default(), NodeVariants::correct());
+    let (outcomes, figures, judged) =
+        quorum_node_sweep(Variants::default(), NodeVariants::correct());
     let violations = violations(&outcomes);
+    eprintln!("sharded quorum, correct: {judged}");
     eprintln!(
         "sharded quorum, correct: {} of {} seeds failed, {figures:?}, first: {}",
         violations.len(),
@@ -5951,7 +5967,7 @@ fn a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario()
 // PROPOSED(D-136): check 20 off group 0 is the fourth.
 #[test]
 fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario() {
-    let (outcomes, figures) = quorum_node_sweep(
+    let (outcomes, figures, _) = quorum_node_sweep(
         Variants::default(),
         NodeVariants::of(&[NodeVariant::RefuseOneRangeOnly]),
     );
@@ -6364,7 +6380,7 @@ fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_ow
     // (D-119).
     let ranges = u64::try_from(Cluster::Node.hosted().len()).expect("small");
     for variant in [Variant::RefusedCountsForQuorum, Variant::RefusedNeverCounts] {
-        let (outcomes, figures) = quorum_node_sweep(variant, NodeVariants::correct());
+        let (outcomes, figures, _) = quorum_node_sweep(variant, NodeVariants::correct());
         let caught = violations(&outcomes);
         eprintln!(
             "sharded quorum, {:?}: caught on {} of {} seeds, {figures:?}",
