@@ -33985,10 +33985,11 @@ leader of its shape refuses 20,405 reads over 200 seeds and holds 10 at most.
 `UninitialisedReplicaVotes` is caught on 93 of 100 seeds of the node sweep and on 100 of 100
 of the sharded sweep, with 13,271 grants over 1000 seeds there and 3,041 on the split.
 `SilentWhileInstalling` is caught on 19 of 32. D-159's four registration tests pass.
-`PlaceholderAcknowledges` came with D-170 and is on the Stage D stack, where its test catches
-it on 1000 of 1000 seeds before and after
+`PlaceholderAcknowledges` is D-170's, which lands after this entry. Its test caught it on 1000
+of 1000 seeds of the Stage D stack before and after
 ([before](https://github.com/pchrysostomou/ananke/actions/runs/51307003232),
-[after](https://github.com/pchrysostomou/ananke/actions/runs/51307050514)).
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51307050514)), and it does so on
+the tree that has both entries ([run](https://github.com/pchrysostomou/ananke/actions/runs/51351469802)).
 
 **Stage D's ordinary sweep.** The driver that draws replica moves is not on main, so these
 are measurements and not tests. The node code of this entry was put on `0694b1a`, the
@@ -34034,16 +34035,15 @@ not fed because range 0 has no leader for the rest of the run.
 **The nightly's rows** (D-206). Each of the eight tests ran alone at 1000 seeds beside the
 fixed test, on three machines
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51347725856)). A test's three
-weights are within 15 % of their mean. The heaviest row went first, and each into the lightest
-shard. The eight are 4,704.9 s together, and the table then has 270 rows in shards of 5,140 to
-7,819 s.
+weights are within 15 % of their mean. The eight are 4,704.9 s together. The heaviest went
+first, and each into the lightest shard. D-170's row then had all rows divided again.
 
-| tests | CPU s at 10 000 seeds | shard |
-|---|---|---|
-| the three streams, and their pair | 1985.8, 206.4 | 5, 8 |
-| the cut, its pair and its control | 1365.1, 136.9, 134.6 | 6, 9, 10 |
-| the lost voter, and its pair | 798.9, 76.7 | 7, 11 |
-| seed 833's pin, which runs one seed at every tier | 0.5 | 12 |
+| tests | CPU s at 10 000 seeds |
+|---|---|
+| the three streams, and their pair | 1985.8, 206.4 |
+| the cut, its pair and its control | 1365.1, 136.9, 134.6 |
+| the lost voter, and its pair | 798.9, 76.7 |
+| seed 833's pin, which runs one seed at every tier | 0.5 |
 
 ### For the PR that brings the moves
 
@@ -34111,6 +34111,390 @@ before it reads any seed's verdict, so seed 833 does not show in it. Both runs l
   reached it. Its election timer had run through all of its own term, so it campaigned at its
   next tick, and it won the lead back. It costs an election and no safety. It is the core's
   behaviour at main and is not changed here.
+
+---
+
+## D-168 — A move keeps three voters, and a range takes a write in the middle of one: check 15, the hold check, `RemoveBeforeCaughtUp` and shape (a) of `sim/move.rs` (SHARD.md §7, §8, §10; Stage D)
+
+SHARD.md §7 makes a move one `Change`. The incoming node joins as a learner, and the joint
+entry that takes the outgoing voter off waits for the learner's catch-up (D-029). Two
+things follow. The range never has fewer than three voters in force: check 15. And in the
+middle of the move it takes writes with one of its nodes down: the hold check. This entry
+builds both checks, the variant that breaks them and the directed run that asks them.
+
+They were first written on a stack of branches above #312's collection. Nothing in them
+needs collection. Claude decided on 2026-12-23 that D-168, D-169 and D-170 land before
+#312 is rebuilt, in that order, so that its rework finds a directed move whose outgoing
+replica stays connected. No figure of the stack is carried over. The ones below are of
+this tree.
+
+### Check 15
+
+- **What it judges.** The configuration in force on a range's leader, which Raft takes
+  from its log as soon as it is appended (RAFT.md §1). Once a range has had three voters,
+  a plain configuration names at least three, and so does each side of a joint one. A
+  voter named twice counts once.
+- **Only a leader is judged.** A follower can hold a configuration that no leader ever
+  takes. Its own is remembered, and judged if it is elected with it. A crash or a refused
+  store ends what the node's replicas held, and a start states it again.
+- **Who asks.** A run that moves or places replicas, by name (`Checker::for_moves`). The
+  membership scenario changes a group's size on purpose and does not ask.
+- **Not asked is not passed.** A fold that a checker does not fold answers `Ok`, having
+  judged nothing. `Checker::asks` tells the two apart. The fold-by-fold comparison (D-106)
+  prints "not asked" for it, where it would have printed a count of no violations.
+- **The whole-run form.** `all_for_moves` is `all` with check 15 asked too. It returns a
+  verdict and not a checker. The first version gave its callers a checker, and
+  `Report::check_with` asked that for `verdict()`. The two were the same until D-192 gave
+  `all` a clause for a run's end. Merged after D-192, that version would have taken the
+  clause out of the node sweep and the sharded sweep, with no conflict in the text.
+  `check_with` now takes a function that returns the verdict, so no caller holds a weaker
+  form: `all` for the node sweep and `all_for_moves` for the sharded sweep.
+
+The sharded sweep draws no move yet. It has no joint configuration, so check 15 has
+nothing there that it could catch. Shape (a) is where it is exercised.
+
+### The variant
+
+`RangeVariant::RemoveBeforeCaughtUp`, bit 17, is a rebalancer's bug, so `MoveDriver` has
+it. It asks the range's leader for the voters without node 3. Once it reads that
+configuration, one generation on, it asks for the voters with node 4. The correct driver
+sends the one `MoveReplica` it always sent.
+
+### Shape (a) and the hold check
+
+X is the first user range, on nodes 1 to 3, and node 4 has joined and holds nothing. X's
+log is compacted, and its state is larger than one frame of the hold, so node 4 can only
+start from a snapshot. Nothing is led from node 3. The operator moves X from node 3 to 4.
+
+- **The hold.** The moment node 3 is out of the configuration in force on X's leader, the
+  three links to node 4 pass only frames of 1,024 bytes or less, the other node that stays
+  crashes, and a client writes to X. After 200 ms the links heal and the node restarts.
+- **What is asserted of the shape, per seed.** The crash comes within a millisecond of
+  that configuration. The three limits are on before it. The node is down for the whole
+  hold. The client writes inside it. The move ends done.
+- **The correct arm.** `HeldMove::check` is the run's one verdict: the range layer with
+  check 15 and the clause for a run's end, and then every Raft check for a group whose
+  voters change, commit by majority and check 13 among them. It passes on every seed, and
+  the write is answered before the hold ends.
+- **The variant's arm.** Check 15 fails first, at the leader's joint entry, on every seed.
+  The write stays unanswered on every seed. SHARD.md §12 asks only that the second be
+  printed. It is asserted, because two voters with one of them down commit nothing.
+- **The client listens for the whole hold.** The first version gave up after 150 ms, so an
+  answer in the hold's last 50 ms would have been read as none. This client listens to the
+  hold's end, and a run whose client stopped before it is an error.
+- **The hold's length.** Q39 asks for a measurement on the correct system first. Under a
+  hold of one second, over a thousand seeds, the write was answered 37.05 ms after the
+  crash at the median and 48.64 ms at most (seed 497). 200 ms is over four times that.
+  Little of it is replication. On seed 0 the write commits 9.7 ms after the crash. The
+  leader's apply task is then writing the snapshot that this run's threshold of four
+  entries asks for, and it applies the write 35 ms later.
+- **The traffic toward node 4.** §10 asks whether, in a variant's run, X's chunks to node 4
+  are dropped while its appends to node 4 are delivered. The test prints on how many seeds.
+  Under this variant neither is sent. [1, 2] cannot commit with one of the two down, so the
+  driver reads no new configuration, and asks for node 4 only after the heal.
+
+### Tests
+
+- `ananke-shard`: `only_a_leaders_configuration_in_force_must_keep_the_factor_on_both_sides`
+  and `check_15_is_asked_only_by_a_checker_for_moves`. The test of D-192's clause,
+  `a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there`, asks `all_for_moves`
+  beside `all`.
+- `sim/raft.rs`: `both_checks_of_a_report_ask_the_clause_for_a_runs_end` leaves a descriptor
+  waiting at the end of a run of each sweep, and both of the report's checks must name it.
+- `sim/move.rs`: `a_moves_check_asks_both_layers_to_the_runs_end` puts one more thing wrong
+  into the correct run's records, three times: two voters on the leader, a second leader of
+  a term, a descriptor that waits at the end.
+  `a_client_that_stops_before_the_holds_end_proves_no_silence` is what its name says.
+- `sim/tests/node.rs`:
+  `replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash`, both
+  arms on every seed of the tier. On the first hundred every fold of the range layer is
+  compared at eight prefixes (D-106), and the folds in violation are check 15 alone under
+  the variant and none under the correct driver.
+- `sim/tests/parallel.rs`: the scenario joins the determinism test.
+- `sim/ranges/fixture.rs`, the node cluster that D-180 took out of the registration tests,
+  now also holds the operator's move that they ran, so that this run can use it. A step of
+  it that fails now names its seed.
+
+### Plants
+
+Each plant is alone on this tree, at the gate's twenty seeds, beside a control that passes
+(GitHub run 51301472291).
+
+| plant | what caught it |
+|---|---|
+| `all_for_moves` asks `verdict()`, and loses the clause for a run's end | the test of D-192's clause, the test of the report's two checks, the move's unit test |
+| the sharded sweep's check asks the weaker form | the test of the report's two checks |
+| the node sweep's check asks the weaker form | the same |
+| `HeldMove::check` drops the range layer's verdict | the move's unit test, and the directed test, where the variant then passes |
+| `HeldMove::check` drops the Raft verdict | the move's unit test |
+| the hold's client gives up after 150 ms | the directed test: the client stopped listening before the hold ended |
+| the same, and the silence is believed | the move's unit test |
+| `RemoveBeforeCaughtUp` without effect | the directed test: the variant asked for [1, 2, 4] at once |
+| check 15 judges nothing | both of its unit tests, and the directed test |
+| check 15 reads one side of a joint entry | its unit test |
+| check 15 judges a follower | its unit test |
+| a fold nobody asked reads as asked | the unit test of who asks |
+| one link to node 4 is not limited | the directed test: only two were |
+
+### Measured
+
+On GitHub's machines, in release, at a thousand seeds.
+
+- The directed test (run 51299764112). The correct move passes every check on all 1,000 and
+  its write is answered on all 1,000, 37.07 ms after the crash at the median and 48.64 ms
+  at most. The variant fails check 15 and leaves the write unanswered on all 1,000.
+- The traffic (run 51302283791). Under the variant no frame of X's snapshot and no append of
+  X goes to node 4 in the hold, on any seed. The addition is accepted after the heal on
+  every seed, and the move ends done 422 ms after the heal at the median and 672 ms at most.
+- The sweeps whose checks changed (runs 51299764112 and 51301574474). The correct node's
+  sweep and the correct sharded sweep pass on all 1,000, the second with check 15 asked.
+- The cost: 149.4 CPU seconds at a thousand seeds. At a hundred, in debug, which was CI's
+  build before D-205, the test alone takes 37 seconds of a runner's four cores. D-170 gives
+  the weight of its row, with all four arms.
+- No trace hash and no pin moved. The four registration tests' whole traces hash the same
+  before and after the fixture moved (runs 51296926421 and 51296947254), and again with the
+  driver's variant in place (51299764112).
+
+### Not here
+
+- Shape (b), X's leader cut off with the last configuration uncommitted, and shape (c), a
+  crash at a collection. Both ask about collection, and need #312.
+- The move bound, and moves in the sharded sweep.
+- Node 3 stays connected here. Once #312's collection is in, node 3 is to collect its
+  replica of X inside this run. That is read from its rule, not run. #312's own change is
+  to assert it.
+- The nightly's ten thousand seeds were not run.
+
+---
+
+## D-169 — A leader that gives the incoming replica its vote before the replica has the log: `JointBeforeCaughtUp` (RAFT.md §1; SHARD.md §8 check 13, §10; Stage D)
+
+The servers a change adds join as learners. The joint entry, which gives them their votes,
+waits until each has ended a round of catch-up shorter than a minimum election timeout
+(D-029). Check 13 asks that of every joint entry a leader appends (D-164). This entry
+builds the variant that breaks the rule, and runs it in shape (a) of `sim/move.rs`
+(D-168) beside the correct move.
+
+### The variant
+
+- **The bug.** A leader appends the joint entry in the step that accepts the change,
+  whatever the change adds. The learner has no round. There is no no-op either: D-196's
+  no-op is the target of a first round, and this change has none.
+- **Where it is.** In the core, which decides when the joint entry is appended. It is a
+  field of the core's configuration, `RaftConfig::joint_before_caught_up`, and no correct
+  server sets it. It is not one of `ananke-raft`'s `Variants`, because Phase 3 leaves that
+  set as Phase 2 had it (Q37). `RangeVariant::JointBeforeCaughtUp`, bit 18, sets the field.
+- **One place sets it.** `server::run` sets the field on the configuration that every core
+  of the node is made from: at a start, at an install, at a placeholder's install and at a
+  split. The first version set it at each of the four places, and its test went through
+  one of them.
+- **Only the vote is early.** The leader feeds the new voter from the joint entry on, as it
+  feeds any voter. In the first version it did not. The leader's record of what a server
+  holds was made for a learner only. The early voter had none, and the leader sent it
+  nothing for the rest of its term. The hold's write then stayed unanswered whatever the
+  hold did: on all of 1,000 seeds with no limit on the links, and on all of 1,000 under a
+  hold of one second (run 51309595637). That is another mistake than the one SHARD.md §10
+  names. `on_change` now makes the record for every server a change adds, before it decides
+  about the joint entry. In a correct leader it is the same record in the same step.
+
+### In shape (a)
+
+- **Check 13.** The driver asks for one change, as it should. The check fails at the joint
+  entry, on every seed: node 4 had no completed round. No other Raft check and no check of
+  the range layer comes before it.
+- **The hold check.** The write is unanswered on every seed. Node 4 has a vote and holds
+  nothing. X's appends reach it and it has no log to put them in. What it needs is X's
+  snapshot, and the hold drops that as too large. The stayer is down, so of the new voters
+  only the leader has the write. The test asserts all of it per seed: a frame of X's
+  snapshot to node 4 dropped, an append of X to it delivered, and no answer. SHARD.md §10's
+  (a) asks for the first two. §12 asks only that the third be printed.
+- **The correct arm** gives its whole Raft verdict, not check 13's alone. It is D-168's
+  `HeldMove::check`. The first version ran check 13 by itself, so another Raft check could
+  have failed on the correct move unseen.
+- **A miss names its seed.** A seed on which the variant passes is an error of that seed,
+  and so is a seed on which another check comes first.
+
+### Tests
+
+- `ananke-raft`: `an_early_joint_entry_has_no_round_and_no_no_op_before_it`, beside D-196's
+  tests, with the field on and off. On, the step that accepts the change appends the joint
+  entry and nothing before it, and the change completes with no round. Off, that step
+  appends D-196's no-op alone, and the joint entry comes after the learner's round to it.
+  Either way the step sends the new server what it appended, and the server ends with the
+  leader's log.
+- `ananke-raft`: `Checker::incoming_voters` is check 13's own verdict, which `verdict()`
+  gives last, behind any other check's. Check 13's tests ask both.
+- `sim/tests/node.rs`: the directed test of D-168 gains the arm, on every seed of the tier,
+  beside the same correct run. On the first hundred the Raft checks are compared as the
+  range layer's folds are (D-106): fed 37 records at a time against folded whole, at eight
+  prefixes, their whole verdict and check 13's own. SHARD.md §12 asks for that with a
+  variant that trips the fold.
+
+### Plants
+
+Each plant is alone on this tree, at the gate's twenty seeds, beside a control that passes
+(GitHub run 51314080328).
+
+| plant | what caught it |
+|---|---|
+| `JointBeforeCaughtUp` does not set the field | the directed test: the variant passed every check |
+| the core does not read the field | the core's test, and the directed test |
+| the core reads the field the wrong way round | the core's test, and twelve beside it |
+| the early joint entry comes behind a no-op | the core's test |
+| the leader keeps no record of the early voter | the core's test, and the directed test: the hold dropped no frame and delivered no append |
+| the correct arm runs the early joint entry | the directed test: check 13, on the correct arm |
+| the hold's limit lets the snapshot's frames through | the directed test: the hold dropped none |
+| `HeldMove::check` asks check 13 alone of the Raft checks | the move's unit test |
+| check 13's own verdict always passes | the directed test, and check 13's two tests in `ananke-raft` |
+| a checker that forgets its rounds between two pieces | the comparison, on the correct arm |
+
+### Measured
+
+On GitHub's machines, in release.
+
+- The directed test at a thousand seeds (run 51314149522). On all 1,000 the variant fails
+  check 13, the write is unanswered, and the hold drops a frame of X's snapshot to node 4
+  and delivers an append of X to it. The first version reported that pair on none.
+- The variant's arm at ten thousand seeds (run 51313649598) is the same on every seed. The
+  first frame of X's snapshot is dropped 19 to 42 ms after the crash, the first append
+  arrives within 18 ms of it, and no frame of the snapshot goes out before it. The 200 ms
+  leave room for all of it.
+- What the limit does to the variant (run 51311251890). Without it node 4 gets its snapshot,
+  and the write is answered within the 200 ms on 416 of 1,000 seeds, and under a hold of one
+  second on 998.
+- The correct move is D-168's, to the nanosecond: every check passes on all 1,000 and the
+  write is answered on all 1,000, 37.07 ms after the crash at the median and 48.64 ms at
+  most.
+- The cost: with its third arm the directed test takes 208 CPU seconds at a thousand seeds
+  on one of GitHub's machines and 323 on another. At a hundred, in debug, which was CI's
+  build before D-205, it takes 85 seconds of the slower one's four cores.
+- No trace hash and no pin moved. The field is false for every other run.
+
+### Not here
+
+- The variant in the sharded sweep, which draws no move yet.
+- The nightly was not run. Only the variant's arm ran at its ten thousand seeds.
+
+---
+
+## D-170 — A placeholder that acknowledges what it does not hold: `PlaceholderAcknowledges` (SHARD.md §5, Q22; §8 checks 3 and 13; §10; Stage D; corrects SHARD.md §10 and §12 under the owner's delegation)
+
+A node that is sent an append for a range it holds nothing of answers as a placeholder
+(D-109). It refuses every append, and the refusal is what asks the leader for the range's
+snapshot (Q22). This entry builds the variant that acknowledges instead, and runs it in
+shape (a) of `sim/move.rs` (D-168) beside the correct move.
+
+### The variant
+
+`RangeVariant::PlaceholderAcknowledges`, bit 19. The placeholder answers an append as
+matched through its last entry, or through its previous index if it carries none. The rest
+of the answer is as the correct one has it: it echoes 0, so it promises no lease, and it
+carries no incarnation, since there is no store. The correct answer did not change.
+
+In shape (a) three things follow from the one false match.
+
+1. The learner's first append carries D-196's no-op. The match covers it, so it ends
+   the learner's round, and the leader appends the joint entry while node 4 holds nothing.
+2. Node 4 counts for X's commits. With the stayer down the hold's write commits with one
+   voter's log behind it, the leader's, and the client is told `Done`.
+3. The leader never sees the refusal, so no frame of X's snapshot goes to node 4. It never
+   gets X, and nothing tells the leader so.
+
+### What catches it
+
+- **Check 3**, commit by majority, at the first commit that counts node 4. On seed 0 it is
+  `leader 1 committed index 13 of group 2 (term 1) in term 1 with it durable on [1, 3] of
+  voters [1, 2, 4]`: node 3 has the entry too, and is no voter any more. The test also asks
+  the trace where that commit came from (`HeldMove::commits_on_node_4s_word`): node 4 had
+  told X's leader, in that term, that it matched through the index check 3 names, and had
+  traced neither a creation of X nor an append to it.
+- **Check 13**, incoming voters are caught up, at the joint entry before it. Node 4 ended a
+  round, and its log never reached the round's target. `JointBeforeCaughtUp` (D-169) fails
+  the check's other half, where there was no round.
+- **Every seed.** The write is answered, check 3 fails for that cause and check 13 fails, on
+  every seed. A seed on which one of them is not so is an error that names the seed. The
+  first version asked for one catch in the whole tier, though the shape leaves the
+  variant's write no other way to commit.
+- **The run is an arm** of D-168's directed test and shares its correct run. The first
+  version simulated the correct move a second time. On the first hundred seeds the range
+  layer's folds and the Raft checks are compared as in the other arms (D-106). That gives
+  check 3 its comparison on the range layer's traces, with a variant that trips it.
+
+### SHARD.md
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Its §12 said that this catch needs node 4's chunks dropped while X's appends to node 4 are
+delivered, and called it a rate until §10's (a) asserts that per seed. The catch does not
+need it: X's leader never sends node 4 a chunk. The variant whose run does reach that state,
+on every seed, is `JointBeforeCaughtUp` (D-169). Three edits, none of which changes the
+number of lines:
+
+- §10, `sim/move.rs` (a): the scenario asserts in `JointBeforeCaughtUp`'s run that node 4's
+  chunks were dropped while X's appends to node 4 were delivered. It said "in a variant's
+  run whether".
+- §10's row of `PlaceholderAcknowledges` names check 13 beside check 3.
+- §12's bullet of `PlaceholderAcknowledges`: *every seed*, by checks 3 and 13, and why no
+  chunk is needed.
+
+### Tests
+
+- `sim/tests/node.rs`: the arm above.
+- `sim/move.rs`: `a_commit_is_on_node_4s_word_only_if_node_4_gave_it_and_held_nothing` asks
+  the reader of the cause on seed 0. It holds of the run, and not of the same records
+  without node 4's answers, or with a creation of X on node 4 or an append to it before.
+
+### Plants
+
+Each plant is alone on this tree, at the gate's twenty seeds, beside a control that passes
+(GitHub run 51316353069).
+
+| plant | what caught it |
+|---|---|
+| `PlaceholderAcknowledges` without effect | the directed test: the variant passed every check; and the move's unit test |
+| check 3 judges nothing | the directed test, and five tests in `ananke-raft` |
+| check 13 does not read the learner's log | the directed test, and its own test in `ananke-raft` |
+| `HeldMove::check` drops the Raft verdict | the directed test, where a variant then passes, and the move's unit test |
+| the cause's reader does not ask for node 4's word | its unit test |
+| the same, a creation of X on node 4 not read | its unit test |
+| the same, an append to X on node 4 not read | its unit test |
+
+### Measured
+
+On GitHub's machines, in release.
+
+- The directed test at a thousand seeds (run 51316314286). Check 3 fails, check 13 fails
+  and the write is answered on all 1,000, 36.38 ms after the crash at the median and
+  51.08 ms at most. The commit that check 3 names is made under the plain [1, 2, 4] on 985
+  seeds and under the joint configuration on 15.
+- On all 1,000 an append of X reaches node 4 in the hold. On none is a frame of X's snapshot
+  sent to it, in the hold or later, and on none does it create X.
+- The same test at the nightly's ten thousand seeds (the same run). Each arm did the same on
+  every seed. The correct move's write was answered 37.32 ms after the crash at the median
+  and 51.68 ms at most. It took 14.6 minutes of an EPYC 9V74's four cores.
+- The cost: with its fourth arm the directed test takes 334 CPU seconds at a thousand seeds
+  on an EPYC 9V74 and 439 on an EPYC 7763, two of the machines GitHub gives, from 256 and
+  323. At a hundred, in debug, which was CI's build before D-205, it takes 51 seconds of an
+  EPYC 9V45's four cores, and the three arms of D-169 took 85 of an EPYC 7763's. No CI shard
+  grows by ten minutes, so no count was cut.
+- The nightly's row (D-206). The test ran alone at a thousand seeds beside the fixed test, on
+  three machines (run 51349443262). It weighs 3,850.1 CPU seconds at ten thousand seeds, and
+  the three weights are within 3 % of their mean. In the lightest shard it would have made
+  that shard the longest. So all 271 rows were divided again, as the table says, and the
+  shards now have 5,821 to 7,819 s. The determinism test ran beside it. With what D-195,
+  D-198, D-180 and D-168 added to it, it weighs 47.2 instead of 39.3, and its row says so.
+- No trace hash and no pin moved. The whole traces of the four registration tests, which add
+  servers to ranges, hash as they did before D-168 (run 51318955705). So D-169's change in
+  the core moved none either.
+
+### Not here
+
+- The nightly was not run. Only the directed test ran at its ten thousand seeds.
+- D-180, how a placeholder's refusal comes back when the node has no address for the
+  leader, is its own change.
 
 ---
 

@@ -1518,6 +1518,7 @@ impl<E: Environment> Host for ServerHost<E> {
     /// never votes, and that is the departure from D-033's usual rules SHARD.md makes
     /// for placeholders (Q22). `UninitialisedReplicaVotes` is the hole: it grants every
     /// vote and pre-vote request, keeping nothing, and traces each grant.
+    /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
     // D-109: the placeholder answers as a refused server does.
     fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
         let mut outputs = Vec::new();
@@ -1538,6 +1539,33 @@ impl<E: Environment> Host for ServerHost<E> {
             outputs.push(Output::Trace(TraceEvent::RangeReplicaCreated {
                 range: range.get(),
             }));
+        }
+        // D-170: the append's entries acknowledged, with nothing here to hold them.
+        if let Message::AppendEntries {
+            term,
+            prev_index,
+            entries,
+            ..
+        } = &message
+            && self
+                .range_variants
+                .contains(RangeVariant::PlaceholderAcknowledges)
+        {
+            outputs.push(Output::Send {
+                to: from,
+                message: Message::AppendEntriesResponse {
+                    term: *term,
+                    success: true,
+                    prev_index: *prev_index,
+                    match_index: entries.last().map_or(*prev_index, |entry| entry.index),
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                },
+            });
+            return outputs;
         }
         let grants = self
             .range_variants
@@ -3835,7 +3863,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         servers,
         ranges,
         bootstrap,
-        raft,
+        mut raft,
         engine,
         inbox_bytes,
         snapshot_cap,
@@ -3844,6 +3872,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
     } = config;
+    // D-169: every core of this server is built from this configuration, at a start, at an
+    // install and at a split.
+    raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A

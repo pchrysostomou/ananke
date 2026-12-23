@@ -15,7 +15,8 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, quorum, raft, ranges, reseed, shard, split, sweep, wal,
+    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
+    wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -237,6 +238,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
         });
     }
+    // D-168: a move with a stayer down.
+    same_inside_the_driver("the move's hold", |seed| {
+        format!("{:?}", r#move::crash_stayer(seed, range).records)
+    });
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()

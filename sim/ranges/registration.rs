@@ -1,6 +1,6 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
-use super::fixture::{Cluster, add, config, start};
+use super::fixture::{Cluster, MoveResult, add, config, start, start_move};
 use super::*;
 
 impl Cluster {
@@ -192,72 +192,6 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     )));
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoveResult {
-    Finished(ananke_env::RebalancePhase),
-    Ineligible,
-}
-
-/// Run the operator on a normal socket. A completed poll is idempotent.
-fn start_move(
-    cluster: &mut Cluster,
-    initial: ananke_shard::descriptor::RangeDescriptor,
-    from: u64,
-    to: u64,
-) -> Arc<Mutex<Option<MoveResult>>> {
-    use ananke_env::RebalancePhase;
-    use ananke_shard::movement::{MoveDriver, MoveStart};
-    cluster.seq += 1;
-    let seq = cluster.seq;
-    let env = cluster.sim.env(cluster.operator);
-    let observed = Arc::new(Mutex::new(None));
-    let finished = observed.clone();
-    env.clone().spawn("operator move", async move {
-        let roots = (1..=NODES)
-            .map(|id| (ServerId(id), server_addr(id)))
-            .collect();
-        let mut driver = MoveDriver::bind(
-            env.clone(),
-            raft::admin_addr(seq),
-            800 + seq,
-            roots,
-            Duration::from_millis(100),
-        )
-        .await
-        .unwrap();
-        let mut attempt = match driver
-            .begin(
-                &initial,
-                ServerId(from),
-                ServerId(to),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap()
-        {
-            MoveStart::Started(attempt) => attempt,
-            MoveStart::Ineligible => {
-                *finished.lock().unwrap() = Some(MoveResult::Ineligible);
-                return;
-            }
-            MoveStart::Unavailable => {
-                panic!("the operator could not reach the range or destination")
-            }
-        };
-        for _ in 0..100 {
-            let phase = driver.poll(&mut attempt).await.unwrap();
-            if phase != RebalancePhase::Began {
-                assert_eq!(driver.poll(&mut attempt).await.unwrap(), phase);
-                *finished.lock().unwrap() = Some(MoveResult::Finished(phase));
-                return;
-            }
-            env.clock().sleep(Duration::from_millis(40)).await;
-        }
-        panic!("no terminal observation for the move");
-    });
-    observed
-}
-
 #[test]
 fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() {
     use ananke_env::RebalancePhase::{Abandoned, Began, Done};
@@ -426,21 +360,8 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         cluster.call(ROOT_RANGE, add(4, server_addr(4))),
         value(server_addr(4))
     );
-    let write = |cluster: &mut Cluster, n: u8| {
-        for i in 0..n {
-            assert_eq!(
-                cluster.call(
-                    FIRST_RANGE,
-                    Command::Put {
-                        key: Bytes::from_static(b"k0"),
-                        value: Bytes::from(vec![i]),
-                    }
-                ),
-                Reply::Outcome(Outcome::Done)
-            );
-        }
-    };
-    write(&mut cluster, 8);
+    let key = Bytes::from_static(b"k0");
+    cluster.write_first_range(&key, 8);
     let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
     let retained = leader % 3 + 1;
     let lagging = cluster.nodes[retained as usize - 1].0;
@@ -464,7 +385,7 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         Reply::Outcome(Outcome::Done)
     );
     cluster.sim.run_for(Duration::from_secs(3));
-    write(&mut cluster, 12);
+    cluster.write_first_range(&key, 12);
     cluster.sim.heal();
     cluster.sim.run_for(Duration::from_secs(2));
 
