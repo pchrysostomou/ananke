@@ -6321,7 +6321,7 @@ pub(crate) mod tests {
                 node: Some(ananke_env::NodeId::new(2)),
                 event: TraceEvent::RangeCreated {
                     range: R12.get(),
-                    cause: RangeCause::Split,
+                    cause: ananke_env::RangeCause::Split,
                     parent: Some(R9.get()),
                     start: key("k7"),
                     end: key("k9"),
