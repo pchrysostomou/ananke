@@ -4495,16 +4495,24 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
         "range folds: AnyFreshNodeBootstraps: check 18's grants clause compared in violation \
          on the pinned seeds {GRANTS_PINNED:?}, each the agreement branch at index 2 of range 0"
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let correct = range_folds_under("the correct membership node", compared, |seed| {
-        membership::run_on_node(
+        let records = membership::run_on_node(
             Cluster::Node,
             seed,
             Variants::default(),
             NodeVariants::correct(),
             RangeVariants::correct(),
         )
-        .records
+        .records;
+        *tally(&judged) += invariants::judged(&records);
+        records
     });
+    println!(
+        "range folds, the correct membership node: {}",
+        judged.into_inner().unwrap()
+    );
     for (seed, outcome) in correct.iter().enumerate() {
         // D-107: check 8's right half's clause is compared and printed above,
         // and not asserted absent on a correct system.
@@ -10373,13 +10381,18 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
             Err(format!("seed {seed}: {system}: in violation: {tripped:?}"))
         };
         let run = r#move::restart_receiver(seed, RangeVariants::correct());
-        run.check()?;
+        let incoming = run.checked()?;
         folds(&run, "the correct node", &[])?;
         let judged = invariants::judged(&run.records);
         let stated = run.stated()?;
         if *stated != [FIRST_RANGE] || (judged.starts, judged.replicas) != (1, 1) {
             return Err(format!(
                 "seed {seed}: node 4's start stated {stated:?}, and {judged}"
+            ));
+        }
+        if incoming.voters != 1 {
+            return Err(format!(
+                "seed {seed}: the move took node 4 on, and {incoming}"
             ));
         }
         let drops = RangeVariants::of(&[RangeVariant::RestartDropsRightHalves]);
