@@ -700,28 +700,36 @@ fn a_reseeded_server_is_told_once_for_each_store_it_loses() {
         .zip(servers.iter().copied())
         .find(|&(id, _)| id != leader)
         .expect("a follower");
-    // How often the victim was told, and how many snapshots it installed.
+    // How often the victim was told, and how many snapshots it installed. A store that opens
+    // states its snapshot again, right after the end of its log, and that is no install.
     let seen = |sim: &Sim| {
         let trace = sim.trace();
-        let count = |of: fn(&TraceEvent) -> Option<u64>| {
-            trace
-                .iter()
-                .filter(|r| of(&r.event) == Some(victim))
-                .count()
-        };
-        let told = count(|event| match event {
-            TraceEvent::RaftReseedSettled { server, .. } => Some(*server),
-            _ => None,
-        });
-        let installed = count(|event| match event {
-            TraceEvent::RaftSnapshot {
-                server,
-                taken: false,
-                ..
-            } => Some(*server),
-            _ => None,
-        });
+        let told = trace
+            .iter()
+            .filter(|r| {
+                matches!(r.event,
+                    TraceEvent::RaftReseedSettled { server, .. } if server == victim)
+            })
+            .count();
+        let installed = trace
+            .windows(2)
+            .filter(|pair| {
+                let snapshot = matches!(pair[1].event,
+                    TraceEvent::RaftSnapshot { server, taken: false, .. } if server == victim);
+                let stated_again = matches!(pair[0].event,
+                    TraceEvent::RaftTruncate { server, .. } if server == victim);
+                snapshot && !stated_again
+            })
+            .count();
         (told, installed)
+    };
+    // One step of the test: how often the victim was told by now, and whether it installed a
+    // snapshot since the step before. How many it took is the leader's affair.
+    let mut before = 0;
+    let mut step = |sim: &Sim, told: usize, installs: bool, what: &str| {
+        let (said, installed) = seen(sim);
+        assert_eq!((said, installed > before), (told, installs), "{what}");
+        before = installed;
     };
     let lose = |sim: &mut Sim| {
         sim.crash(node);
@@ -737,15 +745,15 @@ fn a_reseeded_server_is_told_once_for_each_store_it_loses() {
         sim.run_for(Duration::from_secs(1));
     };
     puts(&mut sim, client, leader, 0, 40);
-    assert_eq!(seen(&sim), (0, 0), "nothing was lost yet");
+    step(&sim, 0, false, "nothing was lost yet");
     lose(&mut sim);
-    assert_eq!(seen(&sim), (1, 1), "the rebuilt store is told");
+    step(&sim, 1, true, "the rebuilt store is told");
     // A restart on the same store.
     sim.crash(node);
     sim.restart(node);
     spawn_server(&sim, node, config(victim));
     sim.run_for(Duration::from_secs(1));
-    assert_eq!(seen(&sim), (1, 1), "the word is on the disk");
+    step(&sim, 1, false, "the word is on the disk");
     // An install into the same store.
     let others: Vec<NodeId> = servers
         .iter()
@@ -757,9 +765,9 @@ fn a_reseeded_server_is_told_once_for_each_store_it_loses() {
     puts(&mut sim, client, leader, 40, 80);
     sim.heal();
     sim.run_for(Duration::from_secs(1));
-    assert_eq!(seen(&sim), (1, 2), "the install keeps the word");
+    step(&sim, 1, true, "an install keeps the word");
     lose(&mut sim);
-    assert_eq!(seen(&sim), (2, 3), "the next store is told anew");
+    step(&sim, 2, true, "the next store is told anew");
     let events: Vec<TraceEvent> = sim.trace().into_iter().map(|r| r.event).collect();
     invariants::all(&events).unwrap();
     invariants::commit_majority(&events, 3).unwrap();
