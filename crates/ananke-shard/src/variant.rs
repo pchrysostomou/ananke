@@ -26,8 +26,9 @@
 //! loses and an `Applied` is superseded by the next one, so the sweep passes it at a
 //! thousand seeds. [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
 //! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
-//! [`NodeVariant::PlaceholderRefusalDropped`] has one as well, and
-//! `sim/ranges/placeholder.rs`'s directed runs catch it on every seed (D-180).
+//! D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
+//! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch both on every seed.
 //! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
@@ -540,6 +541,16 @@ pub enum NodeVariant {
     /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
     // D-180
     PlaceholderRefusalDropped,
+    /// A stream whose sender this node holds no route to takes a slot under the receive
+    /// cap, as it did before D-180. No answer to it ever leaves, so its sender starts it
+    /// again and again and it never ends here, and the slot is held for as long as that
+    /// sender leads. Under D-180 every placeholder without a route draws such a stream, so
+    /// two of them starve the routable streams to a node with a cap of two. Caught by a
+    /// deterministic check in this crate
+    /// (`streams_without_a_route_leave_both_receive_slots_to_one_with`) and, on every seed,
+    /// by `sim/ranges/placeholder.rs`'s three streams.
+    // D-180
+    UnanswerableStreamTakesASlot,
 }
 
 impl NodeVariant {
@@ -603,6 +614,7 @@ impl NodeVariant {
         NodeVariant::SilentWhileInstalling,
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
+        NodeVariant::UnanswerableStreamTakesASlot,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
@@ -840,9 +852,11 @@ impl NodeVariant {
             NodeVariant::SilentWhileInstalling => 1 << 55,
             // D-195: a request for a range with no core dropped, not answered.
             NodeVariant::UnheldLocalDropped => 1 << 56,
-            // D-180: a placeholder's rejection dropped where it has no route. Six bits are
-            // left.
+            // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
+            // D-180: a slot taken by a stream the node has no route to answer. Five bits
+            // are left.
+            NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
         }
     }
 
@@ -908,6 +922,7 @@ impl NodeVariant {
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
+            NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
         }
     }
 }
@@ -1011,8 +1026,9 @@ mod tests {
         // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
         // one is a replica with no descriptor refusing a split its log brings, and D-127's
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
-        // request for a range with no core dropped instead of answered. D-180's one is a
-        // placeholder's rejection dropped where the node has no route to its leader.
+        // request for a range with no core dropped instead of answered. D-180's two are a
+        // placeholder's rejection dropped where the node has no route to its leader, and a
+        // receive slot taken by a stream the node has no route to answer.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1025,7 +1041,7 @@ mod tests {
         // PROPOSED(D-127)
         // D-195
         // D-180
-        assert_eq!(NodeVariant::BUGS.len(), 58);
+        assert_eq!(NodeVariant::BUGS.len(), 59);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

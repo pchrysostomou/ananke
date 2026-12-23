@@ -22,7 +22,8 @@ use crate::{meta, system};
 ///
 /// The three senders that need a route ask here, so none can disagree with another about
 /// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
-/// back to its sender only where there is none (§5; D-180), and the `snapshot` task.
+/// back to its sender only where there is none (§5; D-180), and the `snapshot` task,
+/// which also takes no receive slot for a stream it has no route to answer.
 // D-180
 pub(crate) fn route(
     configured: &BTreeMap<ServerId, SocketAddr>,

@@ -9,6 +9,8 @@
 //!   there, so it holds a placeholder of it, and of another it holds a replica from before.
 //! - [`lost_voter`]: range 0 has no leader, and node 5 has lost the store it was a voter
 //!   with. Clients read at the leader, whose other follower is quarantined (D-129).
+//! - [`three_streams`]: the same outage and loss at a receive cap of two. Two ranges are led
+//!   by node 4 and a third by a bootstrap node, which node 5 has a route to.
 //!
 //! No message is lost at random, as in `reseed::run_unconfirmable_reads` and for its reason:
 //! each state is built on every seed, and what does not arrive was cut or was never sent.
@@ -22,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, TraceRecord};
-use ananke_env::{Environment, Instant, NodeId, RangeCause, TraceEvent};
+use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
@@ -982,5 +984,179 @@ impl LostVoter {
                 "seed {seed}: {refused} reads refused, and not stopped by the bound: {other:?}"
             )),
         }
+    }
+}
+
+/// The two ranges of [`three_streams`] whose streams node 5 cannot answer.
+pub const UNROUTED: [u64; 2] = [FIRST_RANGE, FIRST_RANGE + 1];
+/// The range of [`three_streams`] whose stream it can.
+pub const ROUTED: u64 = FIRST_RANGE + 2;
+/// The bootstrap node that leads [`ROUTED`] and stays up through the outage.
+const STAYS: u64 = 1;
+/// Node 5's cap on the streams it assembles at once in [`three_streams`]: the re-seed
+/// shape's (SHARD.md §12).
+const RECEIVE_CAP: usize = 2;
+/// How long the third stream has to be fed whole once its leader reaches node 5.
+const FEED: Duration = Duration::from_secs(3);
+
+/// One run of [`three_streams`].
+#[derive(Clone, Debug)]
+pub struct ThreeStreams {
+    /// The seed.
+    pub seed: u64,
+    /// The run's trace.
+    pub records: Vec<TraceRecord>,
+    /// Where node 5 starts again, its store lost.
+    pub from: usize,
+    /// Where [`ROUTED`]'s leader reaches it.
+    pub joined: usize,
+}
+
+/// What node 5 did with the three streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slots {
+    /// The chunks that reached it of the two streams it cannot answer.
+    pub unanswerable: usize,
+    /// How often it told [`ROUTED`]'s leader to wait for a slot.
+    pub waits: usize,
+    /// From that leader reaching node 5 to its snapshot's install.
+    pub fed_after: Option<Duration>,
+}
+
+/// Two streams that node 5 cannot answer, and then a third that it can, for `seed`.
+///
+/// The three ranges' voters are node 1 and nodes 4 and 5. Node 4 leads the two of
+/// [`UNROUTED`] and node 1 leads [`ROUTED`]. Nodes 2 and 3 crash, so range 0 answers
+/// nobody. Node 5 loses its store and comes back under a receive cap of two, holding a
+/// placeholder of each range its leaders name. Node 1 cannot reach it until both of node
+/// 4's streams have, so where those take slots they take both.
+///
+/// # Errors
+///
+/// What of this did not come about, with the seed.
+pub fn three_streams(seed: u64, node: NodeVariants) -> Result<ThreeStreams, String> {
+    let mut run = Run::new(seed)?;
+    for range in UNROUTED {
+        run.place(range, STAYS, LEADER)?;
+    }
+    run.place(ROUTED, STAYS, STAYS)?;
+    run.root_outage(STAYS);
+    run.crash(HOLDER);
+    let (holder, stays) = (run.node(HOLDER), run.node(STAYS));
+    run.sim().partition(&[holder], &[stays]);
+    let from = run.restart(HOLDER, true, |config| {
+        config.node = node;
+        config.snapshot_cap = RECEIVE_CAP;
+    });
+    let mut sent = BTreeMap::new();
+    let mut fed = BTreeSet::new();
+    run.until(from, "node 4's streams did not reach node 5", |record| {
+        fed.extend(chunk_of(&mut sent, record, LEADER));
+        UNROUTED.iter().all(|range| fed.contains(range))
+    })?;
+    // For the chunks to be staged, where they are.
+    run.sim().run_for(Duration::from_millis(50));
+    let joined = run.sim().trace_len();
+    run.sim().heal();
+    run.sim().run_for(FEED);
+    Ok(ThreeStreams {
+        seed,
+        records: run.sim().trace(),
+        from,
+        joined,
+    })
+}
+
+/// The range of the snapshot chunk each frame carries.
+type Chunks = BTreeMap<ananke_env::MessageId, u64>;
+
+/// The range of the snapshot chunk `record` delivers to node 5 from server `from`, if it
+/// delivers one. `sent` is what the calls before saw leave.
+fn chunk_of(sent: &mut Chunks, record: &TraceRecord, from: u64) -> Option<u64> {
+    match &record.event {
+        TraceEvent::MessageSent {
+            id,
+            from: source,
+            to,
+            payload,
+        } if (*source, *to) == (server_addr(from), server_addr(HOLDER)) => {
+            // The task puts each chunk in a frame of its own (D-075).
+            if let [(range, Message::InstallSnapshot { .. })] = messages_of(payload)[..] {
+                sent.insert(*id, range);
+            }
+            None
+        }
+        TraceEvent::MessageDelivered { id, .. } => sent.get(id).copied(),
+        _ => None,
+    }
+}
+
+impl ThreeStreams {
+    /// The run's verdict: sound as a whole, both of node 4's streams at node 5 before node
+    /// 1's and neither ever fed, and node 1's fed whole without waiting for a slot.
+    ///
+    /// # Errors
+    ///
+    /// Every clause that does not hold, with the seed.
+    pub fn check(&self) -> Result<Slots, String> {
+        let seed = self.seed;
+        sound(seed, &self.records)?;
+        let slots = self.slots()?;
+        if slots.waits > 0 || slots.fed_after.is_none() {
+            return Err(format!(
+                "seed {seed}: the stream node 5 could answer waited for a slot: {slots:?}"
+            ));
+        }
+        Ok(slots)
+    }
+
+    /// The verdict on [`NodeVariant::UnanswerableStreamTakesASlot`]'s run, `Ok` when it is
+    /// caught: node 1's stream was told to wait and was not fed in the three seconds it had.
+    ///
+    /// # Errors
+    ///
+    /// What else the run did, with the seed.
+    pub fn starved(&self) -> Result<Slots, String> {
+        let seed = self.seed;
+        sound(seed, &self.records)?;
+        let slots = self.slots()?;
+        if slots.waits == 0 || slots.fed_after.is_some() {
+            return Err(format!(
+                "seed {seed}: the two streams left the third a slot: {slots:?}"
+            ));
+        }
+        Ok(slots)
+    }
+
+    /// What node 5 did with the streams, whichever node it is.
+    fn slots(&self) -> Result<Slots, String> {
+        let mut sent = BTreeMap::new();
+        let mut slots = Slots::default();
+        for record in &self.records[self.from..] {
+            slots.unanswerable += usize::from(chunk_of(&mut sent, record, LEADER).is_some());
+            slots.waits += usize::from(matches!(
+                record.event,
+                TraceEvent::RaftSnapshotStartOver {
+                    server: HOLDER,
+                    range: ROUTED,
+                    from: STAYS,
+                    reason: StartOver::Cap,
+                }
+            ));
+        }
+        let records = &self.records[self.from..];
+        if let Some(range) = UNROUTED
+            .into_iter()
+            .find(|range| installed(records, *range).is_some())
+        {
+            return Err(format!(
+                "seed {}: node 5 was fed range {range} with no route to its leader",
+                self.seed
+            ));
+        }
+        let joined = self.records[self.joined].at;
+        slots.fed_after =
+            installed(records, ROUTED).map(|at| records[at].at.duration_since(joined));
+        Ok(slots)
     }
 }

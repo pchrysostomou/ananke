@@ -107,6 +107,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
         format!("{:?}", run.records)
     });
+    same_inside_the_driver("three streams at two receive slots", |seed| {
+        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        format!("{:?}", run.records)
+    });
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });

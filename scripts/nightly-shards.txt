@@ -18,13 +18,15 @@
 # no replica of the system ranges 29.93 + 0.97 = 30.9 and the write every server refuses 20.89 +
 # 0.45 = 21.3 cpu s; placed heaviest first into the lightest nightly group, 15, 16, 1 and 2, and
 # the lightest CI group, 2, 4, 3 and 5.
-# D-180's five `ranges` rows were weighed on its tree on GitHub's 4-core runner, each run alone from
+# D-180's seven `ranges` rows were weighed on its tree on GitHub's 4-core runner, each run alone from
 # the built release binary at ANANKE_SEEDS=1000 and ANANKE_DEEP_SEEDS=100 with ANANKE_RELEASED_SEEDS
 # unset. Five rows of this table were weighed in the same job, for the scale: they came to 403.7 cpu s
-# against the 494.1 of their rows, so each figure below is the runner's times 1.224. The cut
-# 88.47 user + 0.27 sys -> 108.6, its pair 8.77 + 0.15 -> 10.9 and its control 8.49 + 0.16 -> 10.6, the
-# lost voter 49.28 + 0.16 -> 60.5 and its pair 4.69 + 0.12 -> 5.9; placed heaviest first into the
-# lightest nightly group and the lightest CI group.
+# against the 494.1 of their rows, so each figure below is the runner's times 1.224. The three streams
+# 135.70 user + 0.75 sys -> 167.0 and their pair 13.56 + 0.34 -> 17.0, the cut 88.47 + 0.27 -> 108.6,
+# its pair 8.77 + 0.15 -> 10.9 and its control 8.49 + 0.16 -> 10.6, the lost voter 49.28 + 0.16 ->
+# 60.5 and its pair 4.69 + 0.12 -> 5.9; placed heaviest first into the lightest nightly group and the
+# lightest CI group. Their three runs also joined `parallel`'s test of the node scenarios, which came
+# to 25.97 + 2.19 -> 34.5 with them in it, under its row's 45.2, so that row keeps its figure.
 # https://github.com/pchrysostomou/ananke/actions/runs/51305986037
 #
 # Historical six-shard measurements and placement notes through 4df3698.
@@ -954,8 +956,9 @@
 2	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 2	echo	0.1	trace_hash_matches_the_pinned_golden	3
 2	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 3: 930.9 cpu s
+# shard 3: 1097.9 cpu s
 3	node	641.5	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
+3	ranges	167.0	streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can	5
 3	raft	122.6	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 3	node	58.5	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
 3	engine	42.9	a_span_checkpoint_without_syncs_is_caught	6
@@ -1006,7 +1009,7 @@
 5	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1
 5	raft	0.2	the_membership_scenario_has_byte_identical_traces_for_one_seed	3
 5	ranges	0.1	every_frame_between_two_nodes_may_carry_several_ranges	2
-# shard 6: 930.9 cpu s
+# shard 6: 947.9 cpu s
 6	shard	397.8	a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect	3
 6	raft	179.9	the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one	5
 6	engine	137.2	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
@@ -1014,6 +1017,7 @@
 6	node	52.6	a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node	6
 6	node	37.5	the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed	5
 6	split	26.2	a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once	2
+6	ranges	17.0	streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots	2
 6	wal	15.4	a_log_that_skips_the_checksum_is_caught	1
 6	shard	6.5	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
 6	reseed	1.1	seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape	6

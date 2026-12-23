@@ -25,8 +25,8 @@
 //!
 //! A placeholder whose node holds no route to its leader has its runs here too
 //! (`ranges::placeholder`, SHARD.md §5, D-180), each with a pair that is seen to fail: its
-//! rejection reaches the leader and teaches its node no address, and a leader is told by it
-//! that it can confirm no read.
+//! rejection reaches the leader and teaches its node no address, a leader is told by it that
+//! it can confirm no read, and a stream the node cannot answer takes no receive slot.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1210,4 +1210,45 @@ fn a_lost_voters_leader_that_is_told_nothing_keeps_every_read() {
         placeholder::lost_voter(seed, node)?.caught()
     });
     reads("PlaceholderRefusalDropped", &caught);
+}
+
+/// Prints what a node with two receive slots did with two streams it cannot answer and one
+/// it can.
+// D-180
+fn slots(what: &str, slots: &[placeholder::Slots]) {
+    println!(
+        "ranges: two streams no answer leaves for and one with a route, at two receive slots, \
+         {what}, on {} seeds, least and most a seed: {:?} chunks unanswered, {:?} waits, fed \
+         after {:?} ms",
+        slots.len(),
+        spread(slots, |s| s.unanswerable as u64),
+        spread(slots, |s| s.waits as u64),
+        spread(slots, |s| s
+            .fed_after
+            .map_or(0, |after| after.as_millis() as u64)),
+    );
+}
+
+/// A node at a receive cap of two with two streams it has no route to answer, and then one
+/// it has (`placeholder::three_streams`): the third is fed whole and never told to wait for
+/// a slot, since the first two take none. On every seed.
+// D-180
+#[test]
+fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+    let held = each(seeds(), |seed| {
+        placeholder::three_streams(seed, NodeVariants::correct())?.check()
+    });
+    slots("the correct node", &held);
+}
+
+/// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
+/// for as long as the run lasts. On every seed.
+// D-180
+#[test]
+fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
+    let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
+    let caught = each(share(), |seed| {
+        placeholder::three_streams(seed, node)?.starved()
+    });
+    slots("UnanswerableStreamTakesASlot", &caught);
 }

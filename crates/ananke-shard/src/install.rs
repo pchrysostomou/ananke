@@ -1243,8 +1243,8 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        match self.plan.route(range, to, &encoded) {
-            Ok(Route::OwnFrame(frame)) => self.ship(to, frame).await,
+        let frame = match self.plan.route(range, to, &encoded) {
+            Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
                 // no outbox handle here, so what the variant costs is measured where it
@@ -1253,8 +1253,7 @@ impl<E: Environment> Task<E> {
                 // stream still runs and the check reads a count, not a hang.
                 let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
                 builder.push(range, &encoded);
-                let frame = builder.finish();
-                self.ship(to, frame).await;
+                builder.finish()
             }
             Err(_) => {
                 // A chunk that does not fit a frame at all: nothing splits a message
@@ -1264,6 +1263,9 @@ impl<E: Environment> Task<E> {
                 self.plan.sent(range, to);
                 return self.give_up(range, to);
             }
+        };
+        if !self.ship(to, frame).await {
+            self.plan.count_unrouted();
         }
         let timeout = self.chunk_timeout();
         if let Some(out) = self.sending.get_mut(&(range, to)) {
@@ -1309,6 +1311,24 @@ impl<E: Environment> Task<E> {
         let incarnation = || store.as_ref().map_or(0, |store| store.incarnation());
         if term < held_term() {
             // A stale leader's stream: let it time out.
+            return;
+        }
+        if !self
+            .variants
+            .contains(NodeVariant::UnanswerableStreamTakesASlot)
+            && self.route(from).is_none()
+        {
+            // A stream this node has no route to answer (SHARD.md §5, D-180). The
+            // rejection a placeholder sent back starts one, and its leader hears no answer
+            // to it until range 0's record names that leader here. It takes no slot,
+            // because nothing would free the slot while its leader led: the receiver alone
+            // ends an assembly, at the stream's install or its restart, and has no clock
+            // to end one by. Two such streams would keep every routable stream to this
+            // node out of a receive cap of two. The sender gives the stream up as it does
+            // toward a crashed receiver, and what it sends once the lookup is answered is
+            // taken as any stream is.
+            // D-180
+            self.plan.count_unrouted();
             return;
         }
         if store
@@ -2605,6 +2625,8 @@ impl<E: Environment> Task<E> {
             return;
         }
         builder.push(range, &encoded);
+        // An answer always has a route: `chunk` drops a chunk with none before anything is
+        // made of it (D-180), and a node forgets no address while it runs.
         self.ship(to, builder.finish()).await;
     }
 
@@ -2616,11 +2638,14 @@ impl<E: Environment> Task<E> {
         crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
     }
 
-    /// Puts one frame on this task's handle of the node's socket.
-    async fn ship(&self, to: ServerId, frame: Bytes) {
-        if let Some(addr) = self.route(to) {
-            let _ = self.sock.send(addr, frame).await;
-        }
+    /// Puts one frame on this task's handle of the node's socket. `false` is a frame
+    /// dropped for want of a route, as [`crate::node::Host::ship`] drops one.
+    async fn ship(&self, to: ServerId, frame: Bytes) -> bool {
+        let Some(addr) = self.route(to) else {
+            return false;
+        };
+        let _ = self.sock.send(addr, frame).await;
+        true
     }
 
     /// Gives a stream up without asking for a fresh take.
@@ -3907,6 +3932,70 @@ mod tests {
         assert!(
             queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2))).is_none(),
             "an answer is not a chunk, and is not answered"
+        );
+    }
+
+    /// A chunk whose sender this node holds no route to takes no slot under the receive
+    /// cap (SHARD.md §5; D-180). At a cap of two, the first chunks of two such streams,
+    /// each to a placeholder, leave both slots free: neither is staged, both are counted,
+    /// and range 0 is asked for their leader's address. The stream that has a route is then
+    /// taken and answered.
+    ///
+    /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
+    /// it has no route to answer by, and tells the stream it could answer to wait for a
+    /// slot nothing here frees.
+    // D-180
+    #[test]
+    fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
+        const UNROUTED: ServerId = ServerId(4);
+        /// The slots the two unanswerable streams hold, the slots once the routable one
+        /// has asked, what it was answered, the chunks dropped, and the lookups made.
+        type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
+        let run = |variants: NodeVariants| -> Seen {
+            let (seen, _) = on_a_node(move |env| async move {
+                let (mut task, _store, _local, follower) = task_on(&env, R2, &[]).await;
+                let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
+                task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
+                task.plan.host(R2, spans);
+                task.variants = variants;
+                let lookups = Queue::new();
+                let (lookup, _answers) =
+                    crate::registry::PeerLookup::new(lookups.clone(), Duration::from_secs(1));
+                task.peer_lookup = Some(lookup);
+                let first_chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset: 0,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                for range in [RangeId(8), RangeId(9)] {
+                    lock(&task.placeholders).insert(range);
+                    task.chunk(range, UNROUTED, first_chunk.clone()).await;
+                }
+                let held = task.plan.meters().receiving;
+                task.chunk(R2, FOLLOWER, first_chunk).await;
+                let reply = answered(&env, &follower).await;
+                let meters = task.plan.meters();
+                let asked = lookups.count(|job| {
+                    matches!(job, crate::server::MetaJob::LookupNode(node) if *node == UNROUTED)
+                });
+                (held, meters.receiving, reply, meters.unrouted, asked)
+            });
+            seen
+        };
+        assert_eq!(
+            run(NodeVariants::correct()),
+            (0, 1, Some(SnapshotStatus::More), 2, 1)
+        );
+        assert_eq!(
+            run(NodeVariants::of(&[
+                NodeVariant::UnanswerableStreamTakesASlot
+            ])),
+            (2, 2, Some(SnapshotStatus::Waiting), 0, 1)
         );
     }
 
