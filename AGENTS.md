@@ -96,7 +96,7 @@ The board holds:
   - the merges, which the owner granted to Claude only.
 - **Astra owns three things, in this order of priority:**
   1. **Review** every PR labelled `review:astra`.
-  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there, as the nightly workflow's `premerge` tier on GitHub (D-154). Its jobs print the commit and tree they tested. Until D-152's CI change is in, a run on a main sha that a later push cancelled is re-run (`gh run rerun <id>`) so that it finishes.
+  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there, as the nightly workflow's `premerge` tier on GitHub (D-154). Its jobs print the commit and tree they tested.
 
      ```
      gh workflow run nightly.yml -R pchrysostomou/ananke --ref main -f tier=premerge
@@ -230,7 +230,7 @@ The board holds:
    - **A re-review covers only what changed since the reviewed sha,** plus the replies. It does not re-review the whole PR.
    - **After two rounds, a dispute that remains goes on the board for the owner.** Both agents carry on with other work.
 4. **Bringing a PR up to date.** A force-push is never allowed, so when main moves the author merges `origin/main` into the branch.
-   - The author pushes the merge, and CI on the new head is its gate. The `_Next entry_` footer and the headers of `scripts/nightly-shards.txt` are recomputed in that merge.
+   - The author pushes the merge, and CI on the new head is its gate. The `_Next entry_` footer and the headers of `scripts/nightly-shards.txt` are recomputed in that merge. Rows that the branch weighed before D-206 are weighed again there, as the table's first lines say.
    - The reviewer then checks only the merge's delta, and re-approves the new sha.
 5. **Claude merges** only when all of these hold:
    - the APPROVE names the current head;

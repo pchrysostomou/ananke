@@ -32246,7 +32246,9 @@ checks.
 `scripts/nightly.sh`, `sim/tests/node.rs` for item 6, the new `.github/workflows/nightly-dev.yml`
 for item 7, and one comment of `.github/workflows/ci.yml`, since AGENTS.md §5 lets no agent change
 the workflows except as an entry names. README.md and CONTRIBUTING.md no longer give a number of
-groups.
+groups. CLAUDE.md points to the table's own recipe for a new test. AGENTS.md §6 says that a branch
+whose rows were weighed before this entry weighs them again, and §4 loses a sentence that ended
+with D-152's change of CI.
 
 1. **The weight is the test's CPU time at 10 000 seeds:** user plus system, alone, in the `sweep`
    profile, on the mean of GitHub's machines. CPU time adds up, because the tests of one binary

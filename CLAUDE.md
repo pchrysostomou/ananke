@@ -137,8 +137,9 @@ git log --format='%an %cn' main..HEAD | sort -u   # before any push: one line, p
 The gate runs, in order: `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets --all-features -- -D warnings`, `scripts/check-direct-io.sh`, `cargo doc
 --workspace --no-deps` with warnings as errors, `cargo test --profile sweep --workspace
---all-targets`, `scripts/check-nightly-shards.sh` and the doctests. A new sweep in `sim/tests` names its
-nightly shard in `scripts/nightly-shards.txt` in the commit that adds it (D-064). The sweeps' four tiers (D-040): 20 seeds at the gate, 100 in CI,
+--all-targets`, `scripts/check-nightly-shards.sh` and the doctests. A new test in `sim/tests` gets
+its row in `scripts/nightly-shards.txt` in the commit that adds it; the table's first lines say
+how to weigh and place it (D-064, D-206). The sweeps' four tiers (D-040): 20 seeds at the gate, 100 in CI,
 1000 at the premerge, which runs on GitHub in the nightly workflow's own jobs (`tier=premerge`,
 or `tier=both` on a PR's head before its merge, D-154) and locally as `scripts/premerge.sh`,
 10 000 in the nightly workflow on GitHub — the only place ten thousand run. All four build in the
