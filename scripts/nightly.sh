@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One job of the nightly (D-064). `scripts/nightly.sh <1-16>` runs one shard: the tests of
+# One job of the nightly (D-064). `scripts/nightly.sh <number>` runs one shard: the tests of
 # ananke-sim's integration binaries (sim/tests/*.rs) that scripts/nightly-shards.txt assigns
 # to it, binary by binary. `scripts/nightly.sh rest` runs every other test in the workspace,
 # skipping the table's by exact name, so all jobs together run each test once. The
