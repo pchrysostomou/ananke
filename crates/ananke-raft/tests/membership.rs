@@ -2313,7 +2313,8 @@ fn who_stays_silent_outside_its_configuration() {
 /// learner with the whole log, and no configuration in it names server 4. The leader goes
 /// silent. From the first time that server 4's timer runs out, it says yes to every pre-vote.
 /// A server that keeps the leader's name says no for a minimum election timeout after each
-/// time, which is most of the time.
+/// time, which is most of the time. A re-seeded server grants nothing, so nobody waits for
+/// its answer, and it keeps the name.
 #[test]
 fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
     for variant in [Variant::Correct, Variant::SilentServerKeepsItsLeader] {
@@ -2362,6 +2363,36 @@ fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
             assert_eq!(refused, 0, "it vouches for nobody");
         }
     }
+    let mut reseeded = Raft::restore_compacted(
+        s(3),
+        Configuration::of(&ids(&[1, 2, 3])),
+        config(Variant::Correct),
+        3,
+        0,
+        None,
+        0,
+        0,
+        None,
+        vec![],
+        true,
+    );
+    reseeded.step(Input::Message {
+        from: s(1),
+        message: Message::AppendEntries {
+            term: 1,
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![],
+            commit: 0,
+            sent: 0,
+        },
+        now: 0,
+    });
+    for _ in 0..2 * TIMEOUT {
+        let silent = reseeded.step(Input::Tick);
+        assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
+    }
+    assert_eq!(reseeded.leader(), Some(s(1)));
 }
 
 /// Server 1 has led {1, 2, 3} for longer than its election timeout and hands the lead to

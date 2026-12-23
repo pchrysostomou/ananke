@@ -1919,11 +1919,13 @@ impl Raft {
                         // without it. A learner, a server with no configuration yet and
                         // a server whose removal is committed would only knock. It has
                         // heard no leader for a whole timeout and does not vouch for one
-                        // any more: the servers that stand may need its vote.
-                        if !self
-                            .config
-                            .variants
-                            .contains(Variant::SilentServerKeepsItsLeader)
+                        // any more: the servers that stand may need its vote. Nobody
+                        // needs a quarantined server's, which it never gives.
+                        if !self.quarantined
+                            && !self
+                                .config
+                                .variants
+                                .contains(Variant::SilentServerKeepsItsLeader)
                         {
                             self.leader = None;
                         }
