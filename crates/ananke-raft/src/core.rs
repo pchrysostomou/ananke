@@ -702,6 +702,8 @@ struct Ack {
     /// The refused mark the answer carried (D-049, PROPOSED D-087): the answerer
     /// holds nothing of this log and can commit nothing until its re-seed does.
     refused: bool,
+    /// The lost mark the answer carried: the answerer's store was rebuilt after a loss.
+    lost: bool,
     now: u64,
 }
 
@@ -856,6 +858,22 @@ struct Progress {
     /// measured over.
     // D-129: a leader refuses a read it can never confirm.
     echoed_zero: bool,
+    /// Set by the first answer that carried the lost mark: the first index past this
+    /// leader's log at that moment. The follower's old store is gone by then, so a
+    /// candidate that still holds its vote has a log without this entry. Kept for the
+    /// leader's term, whatever store the follower answers from later.
+    barrier: Option<Index>,
+    /// Whether a follower with a `barrier` counts, for commits and for check quorum: half
+    /// of each voter set in force, without it, is past voting for a log that lacks the
+    /// barrier's entry ([`Raft::clear_lost`]).
+    counts: bool,
+}
+
+impl Progress {
+    /// Whether the follower's acknowledgements count for a commit.
+    fn commits(&self) -> bool {
+        self.barrier.is_none() || self.counts
+    }
 }
 
 /// One server's protocol state.
@@ -1874,9 +1892,10 @@ impl Raft {
             } else {
                 progress.refused_answered && progress.stream_acked
             };
-            if progress.active || refused_counts {
+            // A follower that cannot commit for this leader yet does not keep it in office.
+            if progress.commits() && (progress.active || refused_counts) {
                 heard.push(follower);
-            } else if progress.refused_answered {
+            } else if progress.refused_answered || (progress.active && !progress.commits()) {
                 uncounted.push(follower.0);
             }
         }
@@ -1966,6 +1985,8 @@ impl Raft {
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
+                        barrier: None,
+                        counts: false,
                     },
                 )
             })
@@ -2133,6 +2154,76 @@ impl Raft {
             incarnation,
         });
         true
+    }
+
+    /// The first answer that says `from` lost its store. The store may have voted, in a
+    /// term this leader has not heard of, for a candidate that has not taken office yet,
+    /// and what `from` runs on now does not know. That candidate's log was complete before
+    /// the store was lost, so it lacks every entry this leader appends from here on. One is
+    /// appended now, unless `from` is only a learner, whose joint entry will do, and `from`
+    /// counts once enough others hold it ([`Raft::clear_lost`]).
+    fn note_lost(&mut self, from: ServerId) {
+        let next = self.last_index() + 1;
+        let Some(progress) = self.progress.get_mut(&from) else {
+            return;
+        };
+        if progress.barrier.is_some() {
+            return;
+        }
+        progress.barrier = Some(next);
+        self.clear_lost();
+        if self.membership.is_voter(from) && self.progress.get(&from).is_some_and(|p| !p.commits()) {
+            self.append_local(vec![Entry {
+                term: self.term,
+                index: next,
+                payload: Payload::Noop,
+            }]);
+            // `from` gets it at the end of this answer's handling, which first needs to
+            // know where its log ends.
+            for peer in self.replication_peers() {
+                if peer != from {
+                    self.replicate(peer, false);
+                }
+            }
+        }
+    }
+
+    /// Lets each follower that lost its store count from the moment no candidate can win
+    /// with the vote that store cast: at least half of each voter set in force, without the
+    /// follower, will not vote for a log that lacks the entry at its barrier. Those are
+    /// this leader, which is in office; the followers that never lost a store and have
+    /// acknowledged that entry; and those that lost one and count already. While a change
+    /// is joint by an entry of this leader's own, the old set alone is asked: nobody else
+    /// can have a C_new after that entry, so no candidate does without the old set.
+    fn clear_lost(&mut self) {
+        loop {
+            let ready = self.progress.iter().find_map(|(&follower, progress)| {
+                let barrier = progress.barrier.filter(|_| !progress.counts)?;
+                let mut past: Vec<ServerId> = self
+                    .progress
+                    .iter()
+                    .filter(|&(&other, p)| {
+                        other != follower
+                            && if p.barrier.is_some() {
+                                p.counts
+                            } else {
+                                p.matched >= barrier
+                            }
+                    })
+                    .map(|(&other, _)| other)
+                    .collect();
+                past.push(self.id);
+                self.membership
+                    .has_half(&past, self.membership_index >= self.first_of_term)
+                    .then_some(follower)
+            });
+            let Some(follower) = ready else {
+                return;
+            };
+            if let Some(progress) = self.progress.get_mut(&follower) {
+                progress.counts = true;
+            }
+        }
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
@@ -2393,6 +2484,8 @@ impl Raft {
                             incarnation: None,
                             match_started: false,
                             echoed_zero: false,
+                            barrier: None,
+                            counts: false,
                         },
                     );
                     tracked.insert(
@@ -2731,6 +2824,7 @@ impl Raft {
                                     local: 0,
                                     incarnation: 0,
                                     refused: self.refused(),
+                                    lost: self.quarantined,
                                 },
                             );
                         }
@@ -2775,6 +2869,7 @@ impl Raft {
                 local,
                 incarnation,
                 refused,
+                lost,
                 ..
             } => self.on_append_entries_response(
                 from,
@@ -2787,6 +2882,7 @@ impl Raft {
                     local,
                     incarnation,
                     refused,
+                    lost,
                     now,
                 },
             ),
@@ -2950,6 +3046,7 @@ impl Raft {
                         local: 0,
                         incarnation: 0,
                         refused: false,
+                        lost: self.quarantined,
                     },
                 );
                 return;
@@ -2994,6 +3091,7 @@ impl Raft {
                     local: 0,
                     incarnation: 0,
                     refused: self.refused(),
+                    lost: self.quarantined,
                 },
             );
             return;
@@ -3050,6 +3148,7 @@ impl Raft {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                lost: self.quarantined,
             },
         );
     }
@@ -3072,6 +3171,7 @@ impl Raft {
             local,
             incarnation,
             refused,
+            lost,
             now,
         } = ack;
         // An answer from a store other than the one recorded: what was known of
@@ -3080,6 +3180,9 @@ impl Raft {
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
+        if lost {
+            self.note_lost(from);
+        }
         let Some(progress) = self.progress.get_mut(&from) else {
             return;
         };
@@ -3197,6 +3300,7 @@ impl Raft {
     /// set: a leader outside `C_new` does not count itself for the majorities
     /// that commit it (thesis §4.3).
     fn maybe_commit(&mut self) {
+        self.clear_lost();
         let last = self.last_index();
         let mut index = last;
         while index > self.commit {
@@ -3209,7 +3313,7 @@ impl Raft {
                 let mut on: Vec<ServerId> = self
                     .progress
                     .iter()
-                    .filter(|(_, p)| p.matched >= index)
+                    .filter(|(_, p)| p.matched >= index && p.commits())
                     .map(|(&s, _)| s)
                     .collect();
                 on.push(self.id);

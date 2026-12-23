@@ -1471,6 +1471,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    lost: self.on_a_reseed,
                 },
             }),
             Message::PreVote { term, .. } if grants => {
@@ -6294,6 +6295,7 @@ mod tests {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    lost: false,
                 },
                 now: 0,
             });
