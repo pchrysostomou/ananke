@@ -1790,9 +1790,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 - `sim/move.rs`, directed, every seed: range X, its log compacted, on nodes 1, 2 and 3,
   moved from 3 to 4, in three shapes: (a) the moment node 3 leaves the configuration in
   force on X's leader, a stayer crashes and a frame-length limit toward node 4 holds
-  snapshot chunks, over a hold in which a client writes to X; the scenario asserts per
-  seed that the limit and the crash were in place, that the stayer stayed down and that
-  the client listened for the whole hold; (b) X's leader cut off with `C_new` appended on
+  snapshot chunks, over a hold; the scenario asserts per seed that the limit and the crash
+  were in place, and in `JointBeforeCaughtUp`'s run that node 4's chunks were dropped while
+  X's appends to node 4 were delivered; (b) X's leader cut off with `C_new` appended on
   node 3 and not committed, and a new leader elected without it, as the membership
   scenario's partition phase is built (sim/membership.rs:565-614); (c) the move
   completed and no range on node 3 taking writes around its collection, so no later

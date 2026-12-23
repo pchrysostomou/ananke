@@ -9792,13 +9792,11 @@ fn took_node_4_on(run: &HeldMove) -> String {
 }
 
 /// The early-joint move of shape (a) on one seed: one change, and check 13 at its joint
-/// entry, which takes node 4 on with no round behind it. X's traffic toward node 4 in the
-/// hold, and whether the hold's write was answered.
+/// entry, which takes node 4 on with no round behind it. X's leader feeds node 4 as it does
+/// any voter that lags. In the hold its appends arrive and the snapshot node 4 needs is
+/// dropped as too large, so node 4 holds nothing and the hold's write is unanswered.
 // D-169
-fn the_early_joint_move_is_caught(
-    seed: u64,
-    compare: bool,
-) -> Result<((usize, usize), bool), String> {
+fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String> {
     let system = "JointBeforeCaughtUp";
     let run = r#move::crash_stayer(
         seed,
@@ -9813,7 +9811,19 @@ fn the_early_joint_move_is_caught(
         compare_moves_folds(system, &run, None)?;
         compare_moves_raft_checks(system, &run, [Err(words.clone()), Err(words)])?;
     }
-    Ok((run.incoming_traffic()?, run.hold_write()?.is_some()))
+    let (dropped, delivered) = run.incoming_traffic()?;
+    if dropped == 0 || delivered == 0 {
+        return Err(format!(
+            "seed {seed}: under {system} the hold dropped {dropped} frames of X's snapshot to \
+             node 4 and delivered {delivered} appends"
+        ));
+    }
+    match run.hold_write()? {
+        None => Ok(()),
+        Some(after) => Err(format!(
+            "seed {seed}: under {system} the hold's write was answered after {after:?}"
+        )),
+    }
 }
 
 /// The move of shape (a) under `PlaceholderAcknowledges` on one seed: node 4 acknowledges
@@ -9867,7 +9877,6 @@ fn the_acknowledging_placeholder_is_caught(
 struct HeldArms {
     latency: Duration,
     removal_first: (usize, usize),
-    early_joint: ((usize, usize), bool),
     placeholder: (String, String),
 }
 
@@ -9876,11 +9885,11 @@ struct HeldArms {
 /// write through its leader and node 4 before the hold ends. `RemoveBeforeCaughtUp` removes
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
 /// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
-/// at the joint entry, and on how many seeds the write waits is printed.
-/// `PlaceholderAcknowledges` has node 4 acknowledge what it does not hold: the write is
-/// answered, and checks 3 and 13 see why it should not be. On the seeds the tier compares,
-/// every arm compares every fold of the range layer at eight prefixes, and every arm but the
-/// removal-first one the Raft checks too.
+/// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
+/// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
+/// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
+/// seeds the tier compares, every arm compares every fold of the range layer at eight
+/// prefixes, and every arm but the removal-first one the Raft checks too.
 // D-168
 // D-169: the arm of `JointBeforeCaughtUp`.
 // D-170: the arm of `PlaceholderAcknowledges`.
@@ -9890,10 +9899,12 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     let compared = range_folds_compared();
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
+        let latency = the_correct_move_holds(seed, compare)?;
+        let removal_first = the_removal_first_move_is_caught(seed, compare)?;
+        the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
-            latency: the_correct_move_holds(seed, compare)?,
-            removal_first: the_removal_first_move_is_caught(seed, compare)?,
-            early_joint: the_early_joint_move_is_caught(seed, compare)?,
+            latency,
+            removal_first,
             placeholder: the_acknowledging_placeholder_is_caught(seed, compare)?,
         })
     });
@@ -9921,11 +9932,8 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         both_ways(arms.iter().map(|arm| arm.removal_first))
     );
     println!(
-        "move (a): JointBeforeCaughtUp: check 13 on {seeds} seeds; the hold's write unanswered on \
-         {}; both a snapshot frame of X dropped and an append of X delivered toward node 4 in the \
-         hold on {}",
-        arms.iter().filter(|arm| !arm.early_joint.1).count(),
-        both_ways(arms.iter().map(|arm| arm.early_joint.0))
+        "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
+         X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
     );
     println!(
         "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \

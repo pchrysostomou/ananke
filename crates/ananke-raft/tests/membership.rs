@@ -1200,7 +1200,8 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
 /// of {1, 2, 3} is asked to add 4, whose log is empty. On, the step that accepts the
 /// change appends the joint entry and nothing before it, and the change completes with no
 /// round of 4's. Off, that step appends D-196's no-op alone, the joint entry comes after
-/// it, and 4's round to the no-op is what brings it.
+/// it, and 4's round to the no-op is what brings it. Either way the step sends 4 what it
+/// appended, and 4 ends with the leader's log: what is early is the vote alone.
 // D-169
 #[test]
 fn an_early_joint_entry_has_no_round_and_no_no_op_before_it() {
@@ -1240,6 +1241,13 @@ fn an_early_joint_entry_has_no_round_and_no_no_op_before_it() {
             std::slice::from_ref(first),
             "early {early}: what the accepting step appended"
         );
+        assert!(
+            outputs.iter().any(|output| matches!(output,
+                Output::Send { to, message: Message::AppendEntries { prev_index, entries, .. } }
+                    if *to == s(4) && *prev_index == before
+                        && entries.iter().any(|entry| entry.payload == *first))),
+            "early {early}: the accepting step sends it to 4: {outputs:?}"
+        );
         assert_eq!(
             group.membership(s(1)).new_voters.is_some(),
             early,
@@ -1265,6 +1273,11 @@ fn an_early_joint_entry_has_no_round_and_no_no_op_before_it() {
             group.membership(s(1)),
             &Configuration::of(&new),
             "early {early}: the change completed"
+        );
+        assert_eq!(
+            group.cores[&s(4)].log(),
+            group.cores[&s(1)].log(),
+            "early {early}: 4 holds the leader's log"
         );
     }
 }
