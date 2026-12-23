@@ -214,6 +214,7 @@ fn runs_on(
     let Some(known) = known else { return false };
     let from = known.max(since);
     let mut has = false;
+    let (mut starting, mut stated) = (false, false);
     for record in records.iter().filter(|record| record.node == one) {
         if record.at > from && ended.is_some_and(|ended| record.at >= ended) {
             return has;
@@ -221,18 +222,37 @@ fn runs_on(
         if record.at > from && has {
             return true;
         }
-        match &record.event {
-            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. }
-                if *range == right =>
-            {
-                if !has && record.at < known {
-                    return false;
-                }
-                has = true;
+        let gives = match &record.event {
+            TraceEvent::NodeCrashed { .. } => {
+                (starting, stated) = (true, false);
+                false
             }
-            TraceEvent::RangeRemoved { range, .. } if *range == right => has = false,
-            TraceEvent::RaftRefused { .. } => has = false,
-            _ => {}
+            TraceEvent::RangeDescriptor { range, .. } if *range == right && starting => {
+                stated = true;
+                false
+            }
+            TraceEvent::RangesRestated { .. } => {
+                starting = false;
+                std::mem::take(&mut stated)
+            }
+            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
+                *range == right
+            }
+            TraceEvent::RangeRemoved { range, .. } if *range == right => {
+                has = false;
+                false
+            }
+            TraceEvent::RaftRefused { .. } => {
+                has = false;
+                false
+            }
+            _ => false,
+        };
+        if gives {
+            if !has && record.at < known {
+                return false;
+            }
+            has = true;
         }
     }
     has
@@ -483,6 +503,9 @@ impl World {
             self.goes_back();
         }
         loop {
+            if self.rng.chance(30) {
+                self.another_applies();
+            }
             let unopened = std::mem::take(&mut self.unopened);
             self.disk.extend(unopened);
             if self.rng.chance(5) {
@@ -518,6 +541,9 @@ impl World {
                     self.read_back(*range, *at);
                 }
                 self.states(*range, *at);
+                if self.rng.chance(10) {
+                    self.another_applies();
+                }
             }
             if cut.is_some() {
                 self.cut_starts += 1;

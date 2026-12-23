@@ -206,3 +206,15 @@ fn waits_of_ten_thousand_sharded_seeds() {
     worst.reverse();
     println!("ten thousand: the branch alone has {only:?} waits, on {} seeds; the longest {:?}", seeds_with.len(), &worst[..worst.len().min(12)]);
 }
+
+#[test]
+fn waits_of_seed_3942() {
+    let run = shard::run(3942);
+    let waits = by_each(run.records());
+    for (i, name) in ["the branch", "fixed", "main"].into_iter().enumerate() {
+        for wait in waits[i].iter().filter(|wait| (wait.node, wait.right) == (1, 35)) {
+            println!("waits seed 3942, {name}: {wait:?}");
+        }
+    }
+    told(run.records(), 1, 2, 35);
+}
