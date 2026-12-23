@@ -5136,6 +5136,8 @@ fn mechanism(violation: &str) -> &'static str {
         ("client refreshes", "client refreshes"),
         // D-109: check 20.
         ("placeholder grants nothing", "placeholder grants nothing"),
+        // D-216: check 24.
+        ("installed state:", "installed state"),
         ("liveness", "liveness"),
         ("follower log:", "the follower-log bound"),
         ("failed:", "the node failed"),
@@ -10492,4 +10494,45 @@ fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
     traffic
         .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
         .count()
+}
+
+#[test]
+fn probe_wrong_installs_under_a_shared_directory() {
+    for seed in [2047, 3478] {
+        let report = buggy_as_found(seed, Variant::SharedSnapshotDir);
+        let checker = invariants::folded(&report.records);
+        println!("PROBE seed {seed}: check 24 {:?}", checker.verdict_of(Fold::InstalledState));
+        println!("PROBE seed {seed}: folds in violation {:?}", checker.verdicts().iter().filter(|(_, v)| v.is_err()).map(|(f, _)| *f).collect::<Vec<_>>());
+        println!("PROBE seed {seed}: verdict {:?}", checker.verdict());
+        println!("PROBE seed {seed}: check() {:?}", report.check());
+        println!("PROBE seed {seed}: checked() {:?}", checked(&report));
+        println!("PROBE seed {seed}: {}", invariants::judged(&report.records));
+        let now = buggy(seed, Variant::SharedSnapshotDir);
+        println!("PROBE seed {seed} as the node stands: check 24 {:?}", invariants::folded(&now.records).verdict_of(Fold::InstalledState));
+        let Err(words) = checker.verdict_of(Fold::InstalledState) else { continue };
+        let number = |after: &str| -> u64 {
+            let rest = &words[words.find(after).expect(after) + after.len()..];
+            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a number")
+        };
+        let range = number(" range ");
+        for (n, record) in report.records.iter().enumerate() {
+            let show = match &record.event {
+                TraceEvent::RaftSnapshot { range: r, .. }
+                | TraceEvent::RaftSnapshotState { range: r, .. }
+                | TraceEvent::RaftSnapshotStartOver { range: r, .. }
+                | TraceEvent::RaftSnapshotGaveUp { range: r, .. }
+                | TraceEvent::RangeCreated { range: r, .. }
+                | TraceEvent::RaftRecovered { range: r, .. } => *r == range,
+                TraceEvent::CheckpointWritten { .. } | TraceEvent::RaftSnapshotDeleted { .. } | TraceEvent::RaftSnapshotReused { .. } => format!("{:?}", record.event).contains(&format!("snap-r{range}-")),
+                TraceEvent::NodeCrashed { .. } | TraceEvent::NodeRestarted { .. } => true,
+                TraceEvent::SpanInstalled { .. } => true,
+                _ => false,
+            };
+            if show {
+                let mut text = format!("{:?}", record.event);
+                text.truncate(420);
+                println!("PROBE {n} {:?} {:?} {text}", record.at, record.node);
+            }
+        }
+    }
 }

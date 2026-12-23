@@ -318,6 +318,8 @@ fn judged_counts_the_starts_after_a_crash_and_the_replicas_they_had_to_name() {
         states(4, 2),
         states(4, 6),
         restated(4, &[2, 6]),
+        // With no crash before it, this ends no start.
+        restated(4, &[2, 6]),
     ];
     let judged = judged(&records);
     assert_eq!((judged.starts, judged.replicas), (2, 4));
