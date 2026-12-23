@@ -51,6 +51,8 @@
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
+//! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
+//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -1444,6 +1446,23 @@ fn convert(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
         ),
+        // D-180
+        TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            term,
+            prev_index,
+        } => log(
+            "ananke.range.refusal-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("leader", int(*leader)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("prev_index", int(*prev_index)),
+            ])),
+        ),
         TraceEvent::RangeSplit {
             range,
             right,
@@ -1565,6 +1584,35 @@ fn convert(
                 ("client", int(*client)),
                 ("seq", int(*seq)),
                 ("at", Json::str(at.as_str())),
+                (
+                    "descriptors",
+                    Json::Array(
+                        descriptors
+                            .iter()
+                            .map(|(range, generation)| {
+                                Json::obj(vec![
+                                    ("range", int(*range)),
+                                    ("generation", int(*generation)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])),
+        ),
+        TraceEvent::RangeUnheldAnswered {
+            range,
+            client,
+            seq,
+            creating,
+            descriptors,
+        } => log(
+            "ananke.range.unheld-answered",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("client", int(*client)),
+                ("seq", int(*seq)),
+                ("creating", Json::Bool(*creating)),
                 (
                     "descriptors",
                     Json::Array(
