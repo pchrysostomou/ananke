@@ -32374,8 +32374,14 @@ this tree.
   a plain configuration names at least three, and so does each side of a joint one. A
   voter named twice counts once.
 - **Only a leader is judged.** A follower can hold a configuration that no leader ever
-  takes. Its own is remembered, and judged if it is elected with it. A crash or a refused
-  store ends what the node's replicas held, and a start states it again.
+  takes. Its own is remembered, and judged if it is elected with it. A step down, a start,
+  a removal, a crash and a refused store each end a replica's office. The last three also
+  end what it held, and a start or a new creation states it again.
+- **What it is judged against.** The last configuration in force on a leader of the range,
+  or a joint entry's own old side. The first version also asked for the leader's own
+  earlier configuration. The fold had judged that one already, when the replica took office
+  with it or appended it, so the question changed no verdict that a run can reach. It is
+  out.
 - **Who asks.** A run that moves or places replicas, by name (`Checker::for_moves`). The
   membership scenario changes a group's size on purpose and does not ask.
 - **Not asked is not passed.** A fold that a checker does not fold answers `Ok`, having
@@ -32438,8 +32444,18 @@ start from a snapshot. Nothing is led from node 3. The operator moves X from nod
   and `check_15_is_asked_only_by_a_checker_for_moves`. The test of D-192's clause,
   `a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there`, asks `all_for_moves`
   beside `all`.
+- `ananke-shard`, for the parts of check 15's fold:
+  `check_15_judges_each_range_by_its_own_leader_and_its_own_history`,
+  `check_15_judges_a_replica_for_as_long_as_it_is_in_office`,
+  `check_15_judges_a_replica_made_again_by_its_new_creation` and
+  `check_15_reads_the_three_voters_off_a_joint_entrys_old_side`. The review had taken six
+  parts out, one at a time, and no test failed (run 51329682702).
 - `sim/raft.rs`: `both_checks_of_a_report_ask_the_clause_for_a_runs_end` leaves a descriptor
   waiting at the end of a run of each sweep, and both of the report's checks must name it.
+  It then leaves two voters in force on a leader at the end of the sharded run, and that
+  sweep's check must name them.
+- `sim/shard.rs`: `the_watch_stops_a_run_whose_leader_is_left_with_two_voters` asks check 15
+  of the watch that stops a sharded run at its first violation.
 - `sim/move.rs`: `a_moves_check_asks_both_layers_to_the_runs_end` puts one more thing wrong
   into the correct run's records, three times: two voters on the leader, a second leader of
   a term, a descriptor that waits at the end.
@@ -32474,6 +32490,31 @@ Each plant is alone on this tree, at the gate's twenty seeds, beside a control t
 | a fold nobody asked reads as asked | the unit test of who asks |
 | one link to node 4 is not limited | the directed test: only two were |
 
+Check 15 has six unit tests: of its shapes, of who asks, of a range's own leader and
+history, of the office, of a replica made again and of a joint entry's old side. The parts
+of its fold, each taken out or changed alone (run 51349466226), and who asks it of the
+sharded sweep (run 51347336126):
+
+| plant | what caught it |
+|---|---|
+| a step down, a start or a removal does not end the office | the unit test of the office |
+| any term record ends it | the same |
+| neither a crash nor a refused store ends it | the same |
+| either ends every node's office | the same |
+| a removal does not end what was held | the unit test of the replica made again |
+| neither a crash nor a refused store ends that | the same |
+| either ends what every node held | the same |
+| a crash ends nothing, or a refused store ends nothing | both of these |
+| a joint entry's old side is not read | its unit test |
+| the range's last configuration is not read | four of the six, that of the shapes among them |
+| a leader's new configuration is not judged | four of the six, that of the shapes among them |
+| an election is not judged, or two voters are enough | all but that of a range's own |
+| one history for every range, or a leader of one range in office in all | the unit test of a range's own |
+| a repeated voter counts twice, or a later violation replaces the first | the unit test of the shapes |
+| the sharded sweep's check asks the form without check 15, or asks the node sweep's check | the test of the report's two checks |
+| the sharded sweep's watch does not ask check 15, or folds nothing of the range layer | the unit test of the watch |
+| `HeldMove::check` asks the form without check 15 | the move's unit test |
+
 ### Measured
 
 On GitHub's machines, in release, at a thousand seeds.
@@ -32486,6 +32527,16 @@ On GitHub's machines, in release, at a thousand seeds.
   every seed, and the move ends done 422 ms after the heal at the median and 672 ms at most.
 - The sweeps whose checks changed (runs 51299764112 and 51301574474). The correct node's
   sweep and the correct sharded sweep pass on all 1,000, the second with check 15 asked.
+- The fold against a second reader (run 51347336126). The review read the rule off the trace
+  apart from the fold, on a thousand random runs of a correct node: writes, changes of X to
+  two to five of five nodes, transfers, crashes and cuts. The two agree on every run, 684 of
+  them short. With the crash taken out of the fold they part on seed 688.
+- The fold without the question it no longer asks (run 51347996519). On four million random
+  sequences of the records it reads, it gives after every record the verdict it gave before,
+  in the same words, unless a replica is created while it is in office. No run has that: a
+  node traces the creation of a replica before that replica can lead.
+- The directed test and the correct sharded sweep on all 1,000 again, with the fold as it is
+  now (run 51347336126). Both pass, and the write's times are the same to the nanosecond.
 - The cost: 149.4 CPU seconds at a thousand seeds. At CI's hundred, in debug, the test alone
   takes 37 seconds of a runner's four cores.
 - No trace hash and no pin moved. The four registration tests' whole traces hash the same
@@ -32610,6 +32661,15 @@ On GitHub's machines, in release.
 ### Not here
 
 - The variant in the sharded sweep, which draws no move yet.
+- Check 13 can fail a correct run. It asks that the learner's log still cover the round's
+  target when the leader appends the joint entry (D-164). A leader that was replaced and
+  does not know it can end the round on an answer that was already on the wire. By then the
+  next leader's entries can have cut the learner's log below the target. The review built
+  that run with a node 4 that already had some of X's log: check 13 alone failed, on 15 of
+  20,000 correct runs (run 51342332512). On bare cores the tree before this change does the
+  same (run 51335854593). Shape (a) cannot reach it, since nothing is cut off or crashed
+  before node 3 is out. The rule is D-164's and SHARD.md §8's and stays as it is here. It has
+  to be settled in a change of its own before moves join the sharded sweep.
 - The nightly was not run. Only the variant's arm ran at its ten thousand seeds.
 
 ---
