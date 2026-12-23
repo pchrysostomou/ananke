@@ -101,11 +101,14 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174).** The election timer
-check asks only a replica that may campaign under its own configuration in force,
-and none whose node removed it. The sharded and node sweeps print how many it
-skipped for either reason. Both counts are zero on main. The sharded sweep will
-have non-voters once it draws moves, and removals with #312.
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. No run on main reaches any of this yet.
+The sharded sweep will have non-voters once it draws moves, and removals with
+#312.
 
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The

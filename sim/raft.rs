@@ -3447,6 +3447,48 @@ pub fn match_starts_are_first_rises(records: &[TraceRecord]) -> Result<(), Strin
     Ok(())
 }
 
+/// The voters of a configuration in force: its one set, and while it is joint the new
+/// side's beside it.
+// D-186: the majority is the configuration in force's, as an election counts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Voters {
+    old: BTreeSet<u64>,
+    new: Option<BTreeSet<u64>>,
+}
+
+impl Voters {
+    /// One set, as a descriptor or a creation names it.
+    fn of(voters: &[u64]) -> Self {
+        Self {
+            old: voters.iter().copied().collect(),
+            new: None,
+        }
+    }
+
+    /// Every voter, on either side.
+    fn all(&self) -> BTreeSet<u64> {
+        let new = self.new.iter().flatten();
+        self.old.iter().chain(new).copied().collect()
+    }
+
+    /// Whether the voters `counts` accepts are a majority on each side.
+    fn majority(&self, counts: impl Fn(u64) -> bool) -> bool {
+        let of = |side: &BTreeSet<u64>| {
+            side.iter().filter(|&&voter| counts(voter)).count() * 2 > side.len()
+        };
+        of(&self.old) && self.new.as_ref().is_none_or(of)
+    }
+}
+
+/// What the majority rule finds of one range ([`Report::ranges_with_a_majority_up`]).
+// D-186: the majority is the configuration in force's, as an election counts it.
+struct Electorate {
+    /// Whether some server leads the voters it needs, or could be elected by them.
+    live: bool,
+    /// The voters that could neither be elected nor help elect.
+    impaired: BTreeSet<u64>,
+}
+
 /// What one replica's log looks like as the trace tells it, and whether the
 /// replica was leading when it looked that way.
 ///
@@ -3768,37 +3810,111 @@ impl Report {
     /// are all it knows before it opens its store, so a right half on a refused node is
     /// named by no `RaftReplicaRefused` (#178). §8 is plain about it: every replica on a
     /// refused node counts as refused in this rule. So a `RaftRefused` takes down every
-    /// range outside configuration that its node traced a `RangeCreated` of since its
-    /// last refusal, until that replica's `RaftRecovered`; and a voter of such a range on
-    /// an engine a re-seed built, holding nothing of it, counts as impaired too, since a
-    /// placeholder grants no vote (Q22) and the install that ends it quarantines
-    /// (D-109). Configuration's ranges are read as they were, from the events
+    /// replica outside configuration that its node traced a `RangeCreated` of since its
+    /// last refusal, until that replica's `RaftRecovered`; and a voter outside
+    /// configuration on an engine a re-seed built, holding nothing of the range, counts as
+    /// impaired too, since a placeholder grants no vote (Q22) and the install that ends it
+    /// quarantines (D-109). Configuration's replicas are read as they were, from the events
     /// the node traces of them: `RefuseOneRangeOnly` is the node naming too few, which
     /// this must not paper over.
+    ///
+    /// **Configuration places a range on nodes, not everywhere** (D-187). A range that a
+    /// bootstrap made on nodes 1 to 3 is outside configuration on node 4, where a move put
+    /// it and no refusal names it. So what configuration placed is read by range and node,
+    /// from each node's own `RangeCreated { cause: bootstrap }`. A `RangeRemoved` ends that
+    /// and everything else read of the replica, so one that a later move puts back on the
+    /// node is outside configuration there too. Until then the node holds nothing of the
+    /// range and grants nothing, so a configuration that still names it does not make it
+    /// able.
+    ///
+    /// **The voters are those of the configuration in force** (D-186). A move changes them,
+    /// so a former voter's refusal costs the range nothing and a new voter's does. The
+    /// record read is `RaftConfig`, the latest one each server traced of its own replica. A
+    /// server traces it at the append of a configuration entry, at a truncation that takes
+    /// one back, at a start and at an install. A split's right half traces none until its
+    /// first change or its node's next start, and starts under the voters its
+    /// `RangeCreated` names. A server that has stated neither holds nothing of the range
+    /// yet, and is read under the range's latest descriptor. It counts as able, as it did
+    /// before, unless a re-seed built its engine: the split's apply or an install will make
+    /// the replica there. While a configuration is joint an election needs a majority on
+    /// each side (thesis §4.3), and so does this rule. The descriptor alone will not do: it
+    /// changes where `C_new` applies, so through the whole joint phase it names the old
+    /// side only.
+    ///
+    /// **Servers can disagree about it.** A configuration is in force on a server from its
+    /// append, so one can hold the joint entry and another not. The rule takes no single
+    /// server's word for the range. It asks what an election asks. The range is live, in the
+    /// state its trace ends in, exactly where some able server has, on each side of its own
+    /// configuration, a majority of voters that are able and whose logs are no more up to date
+    /// than its own, and is itself a voter of that configuration or still leads one of that
+    /// majority. The second is the leader of a change that leaves it out. It has appended the
+    /// configuration the change ends in and not yet committed it.
+    ///
+    /// - It never calls a range live that could elect nobody. A voter it finds wins: its timer
+    ///   fires, and each of those voters grants, since a vote looks at the log and never at
+    ///   who is a member. The same voters then acknowledge its entries. A leader it finds
+    ///   outside its own configuration sends that entry to the voter it still leads, and with
+    ///   the entry that voter wins.
+    /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
+    ///   that is down or removed does not answer, a quarantined one refuses, one with a more
+    ///   up-to-date log refuses, and a server that is no voter of its own configuration never
+    ///   asks. A sitting leader without such a majority commits only by what a quarantined
+    ///   replica acknowledges, which does not count, as before (D-035). With no leader no log
+    ///   changes, and so no configuration, and the range stays as it is.
+    ///
+    /// The range's latest `RaftConfig`, whoever traced it, would fail both ways. A server
+    /// that lags restates an older configuration at its restart, after everyone else. And a
+    /// joint entry that only a lost leader held asks for a side that no server left knows
+    /// of. Where every able server has one and the same configuration, as on a range that
+    /// never moves, its able voter with the most up-to-date log has every other's vote. The
+    /// rule is then a majority of able voters on each side, and no log is read for it.
     // PROPOSED(D-071): the checks about time are asked per range.
     // PROPOSED(D-077): a refusal marks down the ranges its node held, which its
     // per-replica refusal events name, and not every range in the run.
+    // D-186: the majority is the configuration in force's, as an election counts it.
+    // D-187: a placement is a range's on a node.
     #[must_use]
     pub fn ranges_with_a_majority_up(&self) -> BTreeSet<u64> {
-        self.impaired_voters()
+        self.electorates()
             .into_iter()
-            .filter(|(_, impaired)| (impaired.len() as u64) * 2 < SERVERS)
+            .filter(|(_, electorate)| electorate.live)
             .map(|(range, _)| range)
             .collect()
     }
 
     /// Per range of the run, the voters [`Report::ranges_with_a_majority_up`] counts as neither
-    /// up nor able to help elect: refused, quarantined, or holding nothing of a right half on an
-    /// engine a re-seed built. That rule's reading, and nothing else.
+    /// up nor able to help elect: refused, quarantined, removed, or holding nothing of a range
+    /// configuration did not place there on an engine a re-seed built. They are voters, on
+    /// either side, of the configuration that rule judged the range by: the one of the server it
+    /// found, or, where it found none, of the able server whose log is the most up to date.
+    /// That rule's reading, and nothing else.
     // D-113: §6 reads the sets as well as their sizes.
+    // D-186: a server the range moved away from is no voter of it.
     #[must_use]
     pub fn impaired_voters(&self) -> BTreeMap<u64, BTreeSet<u64>> {
+        self.electorates()
+            .into_iter()
+            .map(|(range, electorate)| (range, electorate.impaired))
+            .collect()
+    }
+
+    /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
+    /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
+    fn electorates(&self) -> BTreeMap<u64, Electorate> {
         let ranges = self.ranges();
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut configured: BTreeSet<u64> = BTreeSet::new();
+        // D-187: by range and node, since a move places a range configuration made on
+        // some nodes on another.
+        let mut configured: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // D-187: the replicas their node removed and does not hold again.
+        let mut removed: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut on_a_reseed: BTreeSet<u64> = BTreeSet::new();
+        // D-186: each replica's own configuration in force.
+        let mut in_force: BTreeMap<(u64, u64), Voters> = BTreeMap::new();
+        // D-186: each replica's term, and whether it leads in it.
+        let mut terms: BTreeMap<(u64, u64), (u64, bool)> = BTreeMap::new();
         let mut voters: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
         let mut state = |range: u64, generation: u64, named: &[u64]| {
             let latest = voters.entry(range).or_insert((generation, named.to_vec()));
@@ -3813,9 +3929,40 @@ impl Report {
                 }
                 TraceEvent::RaftRecovered { server, range, .. } => {
                     down.remove(&(*range, *server));
+                    // D-187: the node holds it, whatever became of its `RangeCreated`, which
+                    // a crash after the install's switch can cut.
+                    removed.remove(&(*range, *server));
                 }
                 TraceEvent::RaftReseeded { server, range } => {
                     quarantined.insert((*range, *server));
+                }
+                TraceEvent::RaftConfig {
+                    server,
+                    range,
+                    old,
+                    new,
+                    joint,
+                    ..
+                } => {
+                    let stated = Voters {
+                        old: old.iter().copied().collect(),
+                        new: joint.then(|| new.iter().copied().collect()),
+                    };
+                    in_force.insert((*range, *server), stated);
+                }
+                TraceEvent::RaftTerm {
+                    server,
+                    range,
+                    term,
+                    role,
+                    ..
+                } => {
+                    terms.insert((*range, *server), (*term, *role == "leader"));
+                }
+                // A process that ends leads nothing. The next one states its terms again.
+                TraceEvent::NodeCrashed { node } => {
+                    let crashed = u64::from(node.get());
+                    terms.retain(|&(_, server), _| server != crashed);
                 }
                 // D-113: the node's refusal, for the replicas no per-replica
                 // refusal can name (#178).
@@ -3827,7 +3974,7 @@ impl Report {
                         .collect();
                     for range in lost {
                         held.remove(&(range, *server));
-                        if !configured.contains(&range) {
+                        if !configured.contains(&(range, *server)) {
                             down.insert((range, *server));
                         }
                     }
@@ -3840,13 +3987,31 @@ impl Report {
                     voters: named,
                     ..
                 } => {
-                    if *cause == ananke_env::RangeCause::Bootstrap {
-                        configured.insert(*range);
-                    }
                     if let Some(node) = record.node {
-                        held.insert((*range, u64::from(node.get())));
+                        let replica = (*range, u64::from(node.get()));
+                        held.insert(replica);
+                        removed.remove(&replica);
+                        if *cause == ananke_env::RangeCause::Bootstrap {
+                            configured.insert(replica);
+                        }
+                        // D-186: what the replica starts under. A split is refused while
+                        // its parent's configuration is joint, so one set says it all.
+                        in_force.insert(replica, Voters::of(named));
                     }
                     state(*range, *generation, named);
+                }
+                // D-187: the node deleted the replica, and with it what the rule read of it.
+                TraceEvent::RangeRemoved { range, .. } => {
+                    if let Some(node) = record.node {
+                        let replica = (*range, u64::from(node.get()));
+                        configured.remove(&replica);
+                        held.remove(&replica);
+                        down.remove(&replica);
+                        quarantined.remove(&replica);
+                        in_force.remove(&replica);
+                        terms.remove(&replica);
+                        removed.insert(replica);
+                    }
                 }
                 TraceEvent::RangeDescriptor {
                     range,
@@ -3857,28 +4022,176 @@ impl Report {
                 _ => {}
             }
         }
-        // A voter on an engine a re-seed built that holds nothing of a range configuration
-        // never named: it grants no vote from a placeholder, and the install that ends the
-        // placeholder quarantines it (D-109), so it helps elect nobody either way.
-        for (range, (_, named)) in &voters {
-            if configured.contains(range) {
-                continue;
-            }
-            for server in named {
-                if on_a_reseed.contains(server) && !held.contains(&(*range, *server)) {
-                    down.insert((*range, *server));
-                }
-            }
-        }
-        ranges
+        let able = |range: u64, server: u64| {
+            let replica = (range, server);
+            // A voter on an engine a re-seed built that holds nothing of a range
+            // configuration did not place there: it grants no vote from a placeholder, and
+            // the install that ends the placeholder quarantines it (D-109), so it helps
+            // elect nobody either way.
+            let never_to_vote = voters.contains_key(&range)
+                && on_a_reseed.contains(&server)
+                && !configured.contains(&replica)
+                && !held.contains(&replica);
+            !(never_to_vote
+                || down.contains(&replica)
+                || quarantined.contains(&replica)
+                || removed.contains(&replica))
+        };
+        // The voters a server that has stated none is read under: the latest descriptor's,
+        // and the cluster's where the trace holds no descriptor, as one group's does not.
+        let unstated = |range: u64| {
+            voters.get(&range).map_or_else(
+                || Voters {
+                    old: (1..=SERVERS).collect(),
+                    new: None,
+                },
+                |(_, named)| Voters::of(named),
+            )
+        };
+        // Per range, every able server the trace places there, each with its own
+        // configuration in force.
+        let standing: BTreeMap<u64, Vec<(u64, Voters)>> = ranges
             .into_iter()
             .map(|range| {
-                let impaired: BTreeSet<u64> = down
-                    .union(&quarantined)
-                    .filter(|(g, _)| *g == range)
-                    .map(|&(_, server)| server)
+                let unstated = unstated(range);
+                let mut servers = unstated.all();
+                servers.extend(
+                    in_force
+                        .range((range, 0)..=(range, u64::MAX))
+                        .map(|(&(_, server), _)| server),
+                );
+                let standing = servers
+                    .into_iter()
+                    .filter(|&server| able(range, server))
+                    .map(|server| {
+                        let own = in_force.get(&(range, server)).unwrap_or(&unstated);
+                        (server, own.clone())
+                    })
                     .collect();
-                (range, impaired)
+                (range, standing)
+            })
+            .collect();
+        // Which log is ahead matters only where able servers disagree about the voters.
+        let disputed: BTreeSet<u64> = standing
+            .iter()
+            .filter(|(_, servers)| servers.windows(2).any(|pair| pair[0].1 != pair[1].1))
+            .map(|(&range, _)| range)
+            .collect();
+        let ends = self.log_ends(&disputed);
+        standing
+            .into_iter()
+            .map(|(range, servers)| {
+                let end = |server: u64| ends.get(&(range, server)).copied().unwrap_or_default();
+                let term = |server: u64| terms.get(&(range, server)).copied().unwrap_or_default();
+                let serves = |(server, voters): &(u64, Voters)| {
+                    let grants = |voter: u64| able(range, voter) && end(voter) <= end(*server);
+                    let (of, leads) = term(*server);
+                    let all = voters.all();
+                    // A voter in a later term takes nothing from this leader.
+                    let still_leads = leads
+                        && all
+                            .iter()
+                            .any(|&voter| grants(voter) && term(voter).0 <= of);
+                    (all.contains(server) || still_leads) && voters.majority(grants)
+                };
+                // The server that serves the range or could, or where there is none the one
+                // whose log is the most up to date.
+                let first = servers
+                    .iter()
+                    .max_by_key(|standing| (serves(standing), end(standing.0)));
+                let live = first.is_some_and(serves);
+                let mut impaired =
+                    first.map_or_else(|| unstated(range).all(), |(_, voters)| voters.all());
+                impaired.retain(|&voter| !able(range, voter));
+                (range, Electorate { live, impaired })
+            })
+            .collect()
+    }
+
+    /// Where each replica's log of `ranges` ends when the trace stops, as the term and the
+    /// index of its last entry, in the order a voter compares them before it grants (RAFT.md
+    /// §1). An empty log has no entry here.
+    ///
+    /// A creation starts a log at its floor. An install keeps what follows its snapshot only
+    /// where the log held the snapshot's own last entry, which a snapshot the server took
+    /// itself always finds. The restatement after an install, as at a start, says where the
+    /// log ends. A compaction drops a prefix and moves no end.
+    // D-186: the majority is the configuration in force's, as an election counts it.
+    fn log_ends(&self, ranges: &BTreeSet<u64>) -> BTreeMap<(u64, u64), (u64, u64)> {
+        if ranges.is_empty() {
+            return BTreeMap::new();
+        }
+        // Each replica's entries: their terms, by index.
+        let mut logs: BTreeMap<(u64, u64), BTreeMap<u64, u64>> = BTreeMap::new();
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RaftAppend {
+                    server,
+                    range,
+                    index,
+                    entry_term,
+                    ..
+                } if ranges.contains(range) => {
+                    logs.entry((*range, *server))
+                        .or_default()
+                        .insert(*index, *entry_term);
+                }
+                TraceEvent::RaftTruncate {
+                    server,
+                    range,
+                    from_index,
+                } if ranges.contains(range) => {
+                    logs.entry((*range, *server))
+                        .or_default()
+                        .retain(|index, _| index < from_index);
+                }
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    last_index,
+                    ..
+                } if ranges.contains(range) => {
+                    logs.entry((*range, *server))
+                        .or_default()
+                        .retain(|index, _| index <= last_index);
+                }
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    last_term,
+                    ..
+                } if ranges.contains(range) => {
+                    let log = logs.entry((*range, *server)).or_default();
+                    if log.get(last_index) != Some(last_term) {
+                        *log = BTreeMap::from([(*last_index, *last_term)]);
+                    }
+                }
+                TraceEvent::RangeCreated {
+                    range,
+                    floor_index,
+                    floor_term,
+                    ..
+                } if ranges.contains(range) => {
+                    if let Some(node) = record.node {
+                        logs.insert(
+                            (*range, u64::from(node.get())),
+                            BTreeMap::from([(*floor_index, *floor_term)]),
+                        );
+                    }
+                }
+                TraceEvent::RangeRemoved { range, .. } if ranges.contains(range) => {
+                    if let Some(node) = record.node {
+                        logs.remove(&(*range, u64::from(node.get())));
+                    }
+                }
+                _ => {}
+            }
+        }
+        logs.into_iter()
+            .filter_map(|(replica, log)| {
+                let (&index, &term) = log.last_key_value()?;
+                Some((replica, (term, index)))
             })
             .collect()
     }
@@ -10490,6 +10803,8 @@ mod tests {
     use ananke_env::Decision;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
+    use ananke_raft::{Configuration, Entry, Input, Output, Payload, Raft, Role};
+    use std::collections::VecDeque;
 
     fn ms(n: u64) -> Instant {
         Instant::from_nanos(n * 1_000_000)
@@ -14013,6 +14328,597 @@ mod tests {
                 incarnation: 2,
             },
         )
+    }
+
+    /// The one range's descriptor of `voters`, as a move leaves it.
+    // D-186
+    fn placement(generation: u64, voters: &[u64]) -> TraceEvent {
+        TraceEvent::RangeDescriptor {
+            range: SINGLE_GROUP,
+            index: generation,
+            applied: generation,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        }
+    }
+
+    /// `server`'s append of the one range's entry at `index`, in term 1.
+    // D-186
+    fn appended(server: u64, index: u64) -> TraceEvent {
+        TraceEvent::RaftAppend {
+            server,
+            range: SINGLE_GROUP,
+            index,
+            entry_term: 1,
+            hash: index,
+        }
+    }
+
+    /// A move of the one range from `old` to `new` as its servers trace it: the joint entry
+    /// at `index` on every voter of either side, then the final one on the new side's, the
+    /// only ones a leader still sends it to.
+    // D-186
+    fn moved(index: u64, old: &[u64], new: &[u64]) -> Vec<(u64, TraceEvent)> {
+        let either: BTreeSet<u64> = old.iter().chain(new).copied().collect();
+        let mut events = Vec::new();
+        for server in either {
+            events.push((server, appended(server, index)));
+            events.push((server, config_of(server, old, new)));
+        }
+        for &server in new {
+            events.push((server, appended(server, index + 1)));
+            events.push((server, config_of(server, new, &[])));
+        }
+        events
+    }
+
+    /// What the majority rule finds of the one range of `events`: its impaired voters, and
+    /// whether it is live.
+    // D-186
+    fn electorate_of(events: &[(u64, TraceEvent)]) -> (BTreeSet<u64>, bool) {
+        let run = report(traced_by(events.to_vec()), Vec::new());
+        (
+            run.impaired_voters()[&SINGLE_GROUP].clone(),
+            run.ranges_with_a_majority_up().contains(&SINGLE_GROUP),
+        )
+    }
+
+    /// A range that moved is read by the voters it has now. The refusal of the server it
+    /// left costs it nothing, whatever older configuration that server states afterwards,
+    /// and the refusal of the one it went to does.
+    // D-186
+    #[test]
+    fn a_moved_ranges_majority_uses_its_latest_voters() {
+        let mut events = vec![
+            (1, replica_refused(1, SINGLE_GROUP)),
+            (3, replica_refused(3, SINGLE_GROUP)),
+        ];
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([1, 3]), false),
+            "a trace that states no voters is read under the cluster's"
+        );
+        events = (1..=3)
+            .map(|server| (server, config_of(server, &[1, 2, 3], &[])))
+            .collect();
+        events.push((1, replica_refused(1, SINGLE_GROUP)));
+        events.extend(
+            moved(1, &[1, 2, 3], &[2, 3, 4])
+                .into_iter()
+                .filter(|e| e.0 != 1),
+        );
+        events.push((2, placement(2, &[2, 3, 4])));
+        events.push((3, replica_refused(3, SINGLE_GROUP)));
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([3]), true),
+            "a former voter's refusal excuses nothing"
+        );
+        // The former voter comes back on a re-seeded engine, with the voters its node's own
+        // configuration names.
+        events.extend([
+            (
+                1,
+                TraceEvent::RaftReseeded {
+                    server: 1,
+                    range: SINGLE_GROUP,
+                },
+            ),
+            (1, config_of(1, &[1, 2, 3], &[])),
+            (1, placement(1, &[1, 2, 3])),
+        ]);
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([3]), true),
+            "the last configuration traced is not the range's"
+        );
+        events.push((4, replica_refused(4, SINGLE_GROUP)));
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([3, 4]), false),
+            "two of its voters are refused"
+        );
+    }
+
+    /// While a configuration is joint an election needs a majority on each side, and so does
+    /// a live range. The joint entry of a move from {1, 2, 3} to {1, 2, 4} is in force
+    /// everywhere when servers 2 and 4 lose their stores and are quarantined, and the range
+    /// has no leader. Servers 1 and 3 are two of the old three, but 1 is alone of the new
+    /// three, so nobody can be elected. The descriptor names the old side until `C_new`
+    /// applies, and read by it alone the range is live and is asked for writes nobody can
+    /// take. With 3 and 4 lost each side keeps two of its three.
+    // D-186
+    #[test]
+    fn a_joint_configurations_range_needs_a_majority_on_each_side() {
+        let without = |lost: [u64; 2]| {
+            let mut events = vec![(1, placement(1, &[1, 2, 3]))];
+            for server in 1..=4 {
+                events.push((server, appended(server, 1)));
+                events.push((server, config_of(server, &[1, 2, 3], &[1, 2, 4])));
+            }
+            for server in lost {
+                let range = SINGLE_GROUP;
+                events.push((server, refused(server)));
+                events.push((server, replica_refused(server, range)));
+                events.push((server, TraceEvent::RaftReseeded { server, range }));
+            }
+            electorate_of(&events)
+        };
+        assert_eq!(
+            without([2, 4]),
+            (BTreeSet::from([2, 4]), false),
+            "one voter of three on the new side"
+        );
+        assert_eq!(
+            without([3, 4]),
+            (BTreeSet::from([3, 4]), true),
+            "two voters of three on each side"
+        );
+    }
+
+    /// Servers can hold different configurations, since one is in force from its append. The
+    /// same move, each server's log given by how many of three entries it holds: a no-op,
+    /// the joint entry and the final one.
+    // D-186
+    #[test]
+    fn a_range_whose_servers_disagree_on_its_voters_is_read_as_an_election_reads_it() {
+        let judge = |held: [u64; 4], lost: [u64; 2]| {
+            let mut events = vec![(1, placement(1, &[1, 2, 3]))];
+            for (server, held) in (1..).zip(held) {
+                events.push((server, config_of(server, &[1, 2, 3], &[])));
+                events.extend((1..=held).map(|index| (server, appended(server, index))));
+                match held {
+                    2 => events.push((server, config_of(server, &[1, 2, 3], &[1, 2, 4]))),
+                    3 => events.push((server, config_of(server, &[1, 2, 4], &[]))),
+                    _ => {}
+                }
+            }
+            for server in lost {
+                events.push((server, replica_refused(server, SINGLE_GROUP)));
+            }
+            electorate_of(&events)
+        };
+        assert_eq!(
+            judge([2, 1, 1, 1], [2, 4]),
+            (BTreeSet::from([2, 4]), false),
+            "server 1 is alone on the new side, and its log is ahead of server 3's, whom \
+             the old side would do"
+        );
+        assert_eq!(
+            judge([1, 2, 1, 2], [2, 4]),
+            (BTreeSet::from([2]), true),
+            "the joint entry was lost with the servers that had it, and 1 and 3 are two of \
+             the old three"
+        );
+        assert_eq!(
+            judge([2, 3, 2, 2], [2, 3]),
+            (BTreeSet::from([2, 3]), false),
+            "the final entry was lost with the server that had it, and the joint one wants \
+             the old side too"
+        );
+        assert_eq!(
+            judge([3, 2, 2, 2], [2, 3]),
+            (BTreeSet::from([2]), true),
+            "server 1 has the final entry, and with server 4 two of the new three"
+        );
+        // A split's right half states no configuration before its first change, and starts
+        // under the voters its creation names. Server 3 heard nothing of the move, and is
+        // the one left: the voters it asks are those, whatever the descriptor names since.
+        let split = ananke_env::RangeCause::Split;
+        let made = |node| (node, created_on(node, 0, SINGLE_GROUP, split).event);
+        let mut events: Vec<_> = (1..=3).map(made).collect();
+        let change = moved(1, &[1, 2, 3], &[1, 2, 4]);
+        events.extend(change.into_iter().filter(|event| event.0 != 3));
+        events.push((1, placement(3, &[1, 2, 4])));
+        for server in [1, 2, 4] {
+            events.push((server, replica_refused(server, SINGLE_GROUP)));
+        }
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([1, 2]), false),
+            "server 3 asks the voters its creation named"
+        );
+    }
+
+    /// The configuration in force while a range moves from `old` to `new`.
+    // D-186
+    fn joint(old: [u64; 3], new: [u64; 3]) -> Configuration {
+        Configuration {
+            new_voters: Some(new.map(ServerId).to_vec()),
+            ..Configuration::of(&old.map(ServerId))
+        }
+    }
+
+    // D-186
+    fn entry(term: u64, index: u64, payload: Payload) -> Entry {
+        Entry {
+            term,
+            index,
+            payload,
+        }
+    }
+
+    /// The core of `server` as a start finds it: in `term`, with `log`, in a group whose
+    /// bootstrap made it of servers 1 to 3.
+    // D-186
+    fn core_on(server: u64, term: u64, log: Vec<Entry>, quarantined: bool) -> Raft {
+        Raft::restore_compacted(
+            ServerId(server),
+            Configuration::of(&[1, 2, 3].map(ServerId)),
+            RaftConfig::default(),
+            server,
+            term,
+            None,
+            0,
+            0,
+            None,
+            log,
+            quarantined,
+        )
+    }
+
+    /// The records that leave a replica of `range` where `core` is: its log, its
+    /// configuration in force, and its term and role.
+    // D-186
+    fn stated_by(core: &Raft, range: u64) -> Vec<(u64, TraceEvent)> {
+        let server = core.id().0;
+        let ids = |set: &[ServerId]| set.iter().map(|id| id.0).collect::<Vec<_>>();
+        let in_force = core.membership();
+        let new = ids(in_force.new_voters.as_deref().unwrap_or_default());
+        let role = match core.role() {
+            Role::Leader => "leader",
+            _ => "follower",
+        };
+        let appended = core.log().iter().map(|entry| TraceEvent::RaftAppend {
+            server,
+            range,
+            index: entry.index,
+            entry_term: entry.term,
+            hash: entry.payload.hash(),
+        });
+        appended
+            .chain([
+                config_in(range, server, &ids(&in_force.voters), &new),
+                term_of(server, range, core.term(), role),
+            ])
+            .map(|event| (server, event))
+            .collect()
+    }
+
+    /// Steps `server`'s core with `input`, and puts what it sends to another of `cores` in
+    /// `inbox`. What it sends to any other server is lost.
+    // D-186
+    fn step(
+        cores: &mut BTreeMap<u64, Raft>,
+        inbox: &mut VecDeque<(u64, Input)>,
+        server: u64,
+        input: Input,
+    ) {
+        let from = ServerId(server);
+        for output in cores.get_mut(&server).expect("a core").step(input) {
+            if let Output::Send { to, message } = output
+                && cores.contains_key(&to.0)
+            {
+                let now = 0;
+                inbox.push_back((to.0, Input::Message { from, message, now }));
+            }
+        }
+    }
+
+    /// The rule against the core itself. Four servers of a range that moves from {1, 2, 3}
+    /// to {1, 2, 4}, each with one of four logs, and every set of them lost: 4,096 states.
+    /// In each the range is live exactly where one of the cores can be elected, which is
+    /// asked by starting its election and carrying the messages until it leads or none is
+    /// left. A lost server of an even number answers nothing, and one of an odd number is up
+    /// on a re-seeded store.
+    // D-186
+    #[test]
+    fn a_range_is_live_exactly_where_a_core_can_still_be_elected() {
+        let first = entry(1, 1, Payload::Noop);
+        let second = entry(1, 2, Payload::Config(joint([1, 2, 3], [1, 2, 4])));
+        let new = Configuration::of(&[1, 2, 4].map(ServerId));
+        let logs = [
+            vec![first.clone()],
+            vec![first.clone(), second.clone()],
+            vec![first.clone(), second, entry(1, 3, Payload::Config(new))],
+            vec![first, entry(2, 2, Payload::Noop)],
+        ];
+        // A state is two bits a server for its log, then one a server for whether it is lost.
+        let held = |state: u64, server: u64| ((state >> (2 * server - 2)) & 3) as usize;
+        let lost = |state: u64, server: u64| (state >> (7 + server)) & 1 == 1;
+        let silent = |state: u64, server: u64| server.is_multiple_of(2) && lost(state, server);
+        let core = |state: u64, server: u64| {
+            let log = logs[held(state, server)].clone();
+            core_on(server, 2, log, lost(state, server))
+        };
+        let elected = |state: u64, candidate: u64| {
+            let mut cores: BTreeMap<u64, Raft> = (1..=4)
+                .filter(|&server| !silent(state, server))
+                .map(|server| (server, core(state, server)))
+                .collect();
+            let mut inbox = VecDeque::from([(candidate, Input::Campaign)]);
+            while let Some((server, input)) = inbox.pop_front() {
+                step(&mut cores, &mut inbox, server, input);
+                if cores[&candidate].role() == Role::Leader {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Each state is a range of its own, and its records are a start's of each server.
+        let states = 0..4_096_u64;
+        let mut events = Vec::new();
+        for state in states.clone() {
+            let range = state + 1;
+            for server in 1..=4 {
+                events.extend(stated_by(&core(state, server), range));
+                if silent(state, server) {
+                    events.push((server, replica_refused(server, range)));
+                } else if lost(state, server) {
+                    events.push((server, TraceEvent::RaftReseeded { server, range }));
+                }
+            }
+        }
+        let live = report(traced_by(events), Vec::new()).ranges_with_a_majority_up();
+        for state in states {
+            let servers: Vec<_> = (1..=4)
+                .map(|server| (server, held(state, server), lost(state, server)))
+                .collect();
+            assert_eq!(
+                live.contains(&(state + 1)),
+                (1..=4).any(|server| !silent(state, server) && elected(state, server)),
+                "live, against whether a core is elected, with each server's log of the four \
+                 and whether it is lost: {servers:?}"
+            );
+        }
+        assert_eq!(live.len(), 1_856, "live, of 4,096 states");
+    }
+
+    /// The rule against the core where a leader's own configuration leaves it out. Server 1
+    /// leads its range's move from {1, 2, 3} to {2, 3, 4} with server 3 lost. It has
+    /// committed the joint entry and appended the final one, which no other server has yet.
+    /// Its log is then ahead of every other, so nobody is elected without its vote, and it
+    /// may not campaign (D-033). But while it leads it hands the entry on, and one voter that
+    /// takes it is enough. So the range is live until server 1 crashes, or until both of the
+    /// voters left are in a later term.
+    // D-186
+    #[test]
+    fn a_leader_its_new_configuration_leaves_out_still_hands_it_on() {
+        let log = vec![
+            entry(1, 1, Payload::Noop),
+            entry(1, 2, Payload::Config(joint([1, 2, 3], [2, 3, 4]))),
+        ];
+        let mut cores: BTreeMap<u64, Raft> = [1, 2, 4]
+            .map(|server| (server, core_on(server, 1, log.clone(), false)))
+            .into();
+        let mut inbox = VecDeque::from([(1, Input::Campaign)]);
+        let moving = |core: &Raft| core.membership().new_voters.is_some();
+        while moving(&cores[&1]) {
+            let (server, input) = inbox.pop_front().expect("the change goes on");
+            step(&mut cores, &mut inbox, server, input);
+        }
+        assert_eq!(cores[&1].role(), Role::Leader);
+        assert!(moving(&cores[&2]) && moving(&cores[&4]));
+
+        // Runs the cores on for twenty election timeouts, every message carried within its
+        // tick, and says whether a voter of its own configuration came to lead.
+        let served = |mut cores: BTreeMap<u64, Raft>, mut inbox: VecDeque<(u64, Input)>| {
+            for _ in 0..20 * RaftConfig::default().election_ticks.1 {
+                while let Some((server, input)) = inbox.pop_front() {
+                    step(&mut cores, &mut inbox, server, input);
+                }
+                let leads = |core: &Raft| {
+                    core.role() == Role::Leader && core.membership().is_voter(core.id())
+                };
+                if cores.values().any(leads) {
+                    return true;
+                }
+                inbox.extend(cores.keys().map(|&server| (server, Input::Tick)));
+            }
+            false
+        };
+        let term = cores[&1].term();
+        for (why, later, crashed, live) in [
+            ("server 1 leads", vec![], false, true),
+            ("server 4 is in a later term", vec![4], false, true),
+            ("both voters are in a later term", vec![2, 4], false, false),
+            ("server 1 has crashed", vec![], true, false),
+        ] {
+            let (mut cores, mut inbox) = (cores.clone(), inbox.clone());
+            for server in later {
+                let log = cores[&server].log().to_vec();
+                cores.insert(server, core_on(server, term + 1, log, false));
+            }
+            let mut events = vec![(3, replica_refused(3, SINGLE_GROUP))];
+            for core in cores.values() {
+                events.extend(stated_by(core, SINGLE_GROUP));
+            }
+            if crashed {
+                let node = NodeId::new(1);
+                events.push((1, TraceEvent::NodeCrashed { node }));
+                let log = cores[&1].log().to_vec();
+                cores.insert(1, core_on(1, term, log, false));
+                inbox.clear();
+            }
+            assert_eq!(
+                electorate_of(&events),
+                (BTreeSet::from([3]), live),
+                "the rule, where {why}"
+            );
+            assert_eq!(served(cores, inbox), live, "the cores, where {why}");
+        }
+    }
+
+    /// A log's end is folded from the records that move it: an append, a truncation, a start's
+    /// restatement, an install over a log that holds the snapshot's last entry and over one
+    /// that does not, a creation and a removal.
+    // D-186
+    #[test]
+    fn a_replicas_log_ends_where_its_records_leave_it() {
+        let (server, range) = (1, SINGLE_GROUP);
+        let append = |index, entry_term| TraceEvent::RaftAppend {
+            server,
+            range,
+            index,
+            entry_term,
+            hash: index,
+        };
+        let installed = |last_index, last_term| TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index,
+            last_term,
+            taken: false,
+        };
+        let restated = |last_index| TraceEvent::RaftRecovered {
+            server,
+            range,
+            term: 3,
+            applied: 0,
+            last_index,
+            incarnation: 1,
+            state: ananke_env::RecoveredAs::Neither,
+        };
+        let truncated = |from_index| TraceEvent::RaftTruncate {
+            server,
+            range,
+            from_index,
+        };
+        // Each record, and the term and index of the last entry after it.
+        let steps = [
+            (append(1, 1), Some((1, 1))),
+            (append(2, 1), Some((1, 2))),
+            (append(3, 1), Some((1, 3))),
+            (truncated(2), Some((1, 1))),
+            (append(2, 2), Some((2, 2))),
+            (append(3, 2), Some((2, 3))),
+            (installed(2, 2), Some((2, 3))),
+            (restated(2), Some((2, 2))),
+            (installed(9, 3), Some((3, 9))),
+            (append(10, 3), Some((3, 10))),
+            (range_removed(range), None),
+            (range_created(range, 4), Some((4, 0))),
+            (append(1, 5), Some((5, 1))),
+        ];
+        let mut events = Vec::new();
+        for (step, (event, end)) in steps.into_iter().enumerate() {
+            events.push((server, event));
+            let run = report(traced_by(events.clone()), Vec::new());
+            let ends = run.log_ends(&BTreeSet::from([range]));
+            assert_eq!(ends.get(&(range, server)).copied(), end, "step {step}");
+        }
+    }
+
+    /// Configuration's placement of a replica ends when its node removes it (D-187). A range
+    /// the bootstrap made on nodes 1 to 3 moves to {2, 3, 4}, node 1 collects its replica,
+    /// and a later move puts the range back there. No refusal names that replica, so node 1's
+    /// alone takes it down. Node 2 still holds the bootstrap's, which its refusal names: one
+    /// that names nothing must stay visible (`RefuseOneRangeOnly`).
+    // D-187
+    #[test]
+    fn collection_ends_a_replicas_bootstrap_placement_on_that_node() {
+        use ananke_env::RangeCause::{Bootstrap, Snapshot};
+        let made = |node, cause| (node, created_on(node, 0, SINGLE_GROUP, cause).event);
+        let mut events: Vec<_> = (1..=3).map(|node| made(node, Bootstrap)).collect();
+        events.push(made(4, Snapshot));
+        events.extend(moved(1, &[1, 2, 3], &[2, 3, 4]));
+        events.push((1, range_removed(SINGLE_GROUP)));
+        events.push(made(1, Snapshot));
+        events.extend(moved(3, &[2, 3, 4], &[1, 2, 3]));
+        assert_eq!(electorate_of(&events), (BTreeSet::new(), true));
+        events.push((1, refused(1)));
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([1]), true),
+            "the replica the move put back is down with its node's store"
+        );
+        events.push((2, refused(2)));
+        assert_eq!(
+            electorate_of(&events),
+            (BTreeSet::from([1]), true),
+            "the bootstrap's is read from the node's own record of it"
+        );
+        events.push((2, replica_refused(2, SINGLE_GROUP)));
+        assert_eq!(electorate_of(&events), (BTreeSet::from([1, 2]), false));
+    }
+
+    /// A replica a move put on a node is not configuration's there, though the bootstrap made
+    /// the range on other nodes, and its node's refusal names no such replica (D-187). Read by
+    /// range alone it stayed up, and the range was live with one voter of three left.
+    // D-187
+    #[test]
+    fn a_replica_a_move_placed_is_down_when_its_node_loses_its_store() {
+        use ananke_env::RangeCause::{Bootstrap, Snapshot};
+        let made = |node, cause| (node, created_on(node, 0, SINGLE_GROUP, cause).event);
+        let mut events: Vec<_> = (1..=3).map(|node| made(node, Bootstrap)).collect();
+        events.push(made(4, Snapshot));
+        events.extend(moved(1, &[1, 2, 3], &[1, 2, 4]));
+        events.push((2, refused(2)));
+        events.push((2, replica_refused(2, SINGLE_GROUP)));
+        assert_eq!(electorate_of(&events), (BTreeSet::from([2]), true));
+        events.push((4, refused(4)));
+        assert_eq!(electorate_of(&events), (BTreeSet::from([2, 4]), false));
+    }
+
+    /// A node that removed its replica grants nothing for the range, though a server that has
+    /// not heard of the move still counts it a voter (D-187). Servers 1, 3 and 4 moved the
+    /// range off node 3 while server 2 heard nothing. Node 3 collected its replica, and 1 and
+    /// 4 lose their stores. Server 2 asks 1 and 3, and neither grants. Once node 3 holds a
+    /// replica again its vote counts, and a restatement says so where a crash cut the record
+    /// of its creation.
+    // D-187
+    #[test]
+    fn a_replica_its_node_removed_helps_elect_nobody() {
+        use ananke_env::RangeCause::{Bootstrap, Snapshot};
+        let made = |node, cause| (node, created_on(node, 0, SINGLE_GROUP, cause).event);
+        let mut events: Vec<_> = (1..=3).map(|node| made(node, Bootstrap)).collect();
+        events.push(made(4, Snapshot));
+        events.extend(
+            moved(1, &[1, 2, 3], &[1, 2, 4])
+                .into_iter()
+                .filter(|e| e.0 != 2),
+        );
+        events.push((3, range_removed(SINGLE_GROUP)));
+        events.push((1, replica_refused(1, SINGLE_GROUP)));
+        events.push((4, refused(4)));
+        assert_eq!(electorate_of(&events), (BTreeSet::from([1, 3]), false));
+        events.push((
+            3,
+            TraceEvent::RaftRecovered {
+                server: 3,
+                range: SINGLE_GROUP,
+                term: 1,
+                applied: 0,
+                last_index: 0,
+                incarnation: 3,
+                state: ananke_env::RecoveredAs::Neither,
+            },
+        ));
+        assert_eq!(electorate_of(&events), (BTreeSet::from([1]), true));
     }
 
     /// SHARD.md §8: every replica on a refused node counts as refused in the per-range
