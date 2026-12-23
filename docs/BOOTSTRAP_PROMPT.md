@@ -101,7 +101,21 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
+store lost the votes it gave, and one of them could elect a leader that lacks a
+committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
+no-op, the fence, and counts it for nothing until the others have committed that.
+Then the leader tells it so, and no later leader needs a fence for that store. It
+still never votes. A change of the voters that brings such a server in waits for its
+fence. A re-seed marks its directory whole at its end, and a start opens a re-seed's
+directory only with that mark (#99). The commit check asks which stores hold an
+entry, and two new checks ask that a refused server votes no more and that a store is
+told once. `sim/cores.rs` runs the real cores on random schedules. Every run that
+loses a store moves. A pin found before this turns the variants on with
+`raft_as_found` and `node_as_found`. The pins that moved are repaired by the batch's
+one audit.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +128,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
