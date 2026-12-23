@@ -1,7 +1,9 @@
 //! `sim/split.rs` (SHARD.md §10): directed shapes about a split, on four nodes, nodes 1
 //! to 3 the bootstrap nodes and node 4 a node that joins and holds nothing (SHARD.md §2).
-//! This file builds shape (i), *overlap*, and shape (ii), *vote*; (iii), *crash*, is
-//! Stage D's.
+//! Shapes (i) and (ii) exercise snapshot overlap and placeholder voting. In shape (iii),
+//! [`crash_splitting`] moves the parent to nodes 2–4 and crashes node 4 at the first WAL
+//! sync after it commits the split. The first restart inventory and subsequent client
+//! reads establish whether both halves survived.
 //!
 //! **Shape (i)** (SHARD.md:1615-1622): P on nodes 1 to 3, and the same cut-off follower
 //! `x` as (ii), its cut lasting until P's leader and R have compacted past `s`. P's left
@@ -96,6 +98,12 @@ use bytes::Bytes;
 
 use crate::raft::{TICK, admin_addr, client_addr, election_max, server_addr};
 use crate::ranges::{DIR, ID_BLOCK, INBOX_BYTES, REFILL_AT, SNAPSHOT_CAP};
+
+mod crash;
+pub use crash::{Fault, SplitCrash, crash_splitting};
+
+mod restated;
+pub use restated::restart_before_first_split_trace;
 
 /// The nodes: three bootstrap nodes and one that joins (SHARD.md §2, §10).
 pub const NODES: u64 = 4;
@@ -2244,6 +2252,17 @@ async fn operate<E: Environment>(
     op: ClientOp,
     first: Option<u64>,
 ) -> Result<(), String> {
+    operate_as(env, sock, shared, LATE_COPY_CLIENT, op, first).await
+}
+
+async fn operate_as<E: Environment>(
+    env: &E,
+    sock: &<E::Net as Network>::Socket,
+    shared: &SharedClient,
+    client: u64,
+    op: ClientOp,
+    first: Option<u64>,
+) -> Result<(), String> {
     let key = op.key().clone();
     let encoded = user_key(&key);
     let command = crate::raft::to_command(&op);
@@ -2264,7 +2283,7 @@ async fn operate<E: Environment>(
         (state.seq, (range, generation), target)
     };
     env.trace(TraceEvent::ClientInvoke {
-        client: LATE_COPY_CLIENT,
+        client,
         seq: invoked,
         op: op.clone(),
     });
@@ -2272,7 +2291,7 @@ async fn operate<E: Environment>(
     loop {
         let seq = lock(shared).seq;
         env.trace(TraceEvent::ClientSend {
-            client: LATE_COPY_CLIENT,
+            client,
             seq,
             range,
             generation,
@@ -2283,7 +2302,7 @@ async fn operate<E: Environment>(
             range: RangeId(range),
             generation,
             request: Request {
-                client: LATE_COPY_CLIENT,
+                client,
                 seq,
                 command: command.clone(),
             },
@@ -2309,7 +2328,7 @@ async fn operate<E: Environment>(
             match race(env, recv, timer).await {
                 Either::Left(Ok((_, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
-                        && answer.response.client == LATE_COPY_CLIENT
+                        && answer.response.client == client
                         && answer.response.seq == seq
                     {
                         break Some(answer.response.reply);
@@ -2335,7 +2354,7 @@ async fn operate<E: Environment>(
                 state.seq = seq + 1;
                 drop(state);
                 env.trace(TraceEvent::ClientReturn {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq: invoked,
                     result: crate::raft::to_result(outcome),
                 });
@@ -2352,7 +2371,7 @@ async fn operate<E: Environment>(
                     .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
                     .collect();
                 env.trace(TraceEvent::ClientMismatch {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq,
                     descriptors: decoded
                         .iter()

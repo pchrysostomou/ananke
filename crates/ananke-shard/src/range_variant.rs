@@ -18,18 +18,24 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Eight are built:
+//!   rule with a reference, built by the stage §12 assigns it. Fourteen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
 //!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
-//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110). The
+//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110), and
+//!   [`RangeVariant::RemovalNotDurable`] (collection, D-167) and
+//!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168) and
+//!   [`RangeVariant::JointBeforeCaughtUp`] (learner rounds, D-169) and
+//!   [`RangeVariant::PlaceholderAcknowledges`] (placeholder appends, D-170) and
+//!   [`RangeVariant::GcBeforeRemovalCommitted`] (collection on append, D-171) and
+//!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (split on a learner, D-173). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
-//!   §8 has something that trips it where no protocol mistake of §10 does. Six are
+//!   §8 has something that trips it where no protocol mistake of §10 does. Seven are
 //!   built. Two were moved here from the node's set by PROPOSED D-108 because each
 //!   breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
@@ -46,10 +52,9 @@
 //!   check 19's instrument under the per-fold equivalence test, as the owner ruled on
 //!   D-093 (PROPOSED D-140).
 //!   [`RangeVariant::RestartDropsRightHalves`] is check 8's right half's clause's,
-//!   under the owner's reading R of D-107 (PROPOSED D-141). One more is proposed and not
-//!   built: Stage D's variant for the re-add window assertion (§12, Stage D's question
-//!   1), which needs a stream derived anew at each creation and so is not
-//!   `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
+//!   under the owner's reading R of D-107 (PROPOSED D-141). Stage D's
+//!   [`RangeVariant::IncarnationFromRangeStream`] restarts the same draw at each
+//!   creation and trips the re-add window assertion (D-149, D-165).
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -227,6 +232,23 @@ pub enum RangeVariant {
     /// At each creation, derive this node and range's protocol stream anew.
     /// Re-creating a replica then repeats its collected incarnation (Q26).
     IncarnationFromRangeStream,
+    /// The range deletion becomes visible before its WAL record is synced (Q27).
+    RemovalNotDurable,
+    /// Replace a voter through a removal followed by a separate addition (§7).
+    RemoveBeforeCaughtUp,
+    /// Append the joint configuration before the incoming learner completes its round.
+    JointBeforeCaughtUp,
+    /// A placeholder acknowledges a log match without storing the entries (Q22).
+    PlaceholderAcknowledges,
+    /// Collect on a locally appended final configuration excluding this node.
+    GcBeforeRemovalCommitted,
+    /// Create a split right half while replaying the parent on a non-voter.
+    SplitCreatesRightOnNonVoter,
+    /// Keep a move in flight after a new leader confirms its original placement past the deadline.
+    MoveNeverRetried,
+    /// A voter persists the parent's applied index before it writes either
+    /// descriptor or the right replica's Raft state (SHARD.md §10).
+    SplitNotAtomicWithDescriptor,
 }
 
 impl RangeVariant {
@@ -247,6 +269,14 @@ impl RangeVariant {
         RangeVariant::SplitLeavesGap,
         RangeVariant::RestartDropsRightHalves,
         RangeVariant::IncarnationFromRangeStream,
+        RangeVariant::RemovalNotDurable,
+        RangeVariant::RemoveBeforeCaughtUp,
+        RangeVariant::JointBeforeCaughtUp,
+        RangeVariant::PlaceholderAcknowledges,
+        RangeVariant::GcBeforeRemovalCommitted,
+        RangeVariant::SplitCreatesRightOnNonVoter,
+        RangeVariant::MoveNeverRetried,
+        RangeVariant::SplitNotAtomicWithDescriptor,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -285,6 +315,14 @@ impl RangeVariant {
             // D-140's at 12, and was renumbered at the Stage C integration.
             RangeVariant::RestartDropsRightHalves => 1 << 13,
             RangeVariant::IncarnationFromRangeStream => 1 << 14,
+            RangeVariant::RemovalNotDurable => 1 << 15,
+            RangeVariant::RemoveBeforeCaughtUp => 1 << 16,
+            RangeVariant::JointBeforeCaughtUp => 1 << 17,
+            RangeVariant::PlaceholderAcknowledges => 1 << 18,
+            RangeVariant::GcBeforeRemovalCommitted => 1 << 19,
+            RangeVariant::SplitCreatesRightOnNonVoter => 1 << 20,
+            RangeVariant::MoveNeverRetried => 1 << 21,
+            RangeVariant::SplitNotAtomicWithDescriptor => 1 << 22,
         }
     }
 
@@ -301,7 +339,15 @@ impl RangeVariant {
             | RangeVariant::MetaOverwritesByArrival
             | RangeVariant::IdBlockResumed
             | RangeVariant::UninitialisedReplicaVotes
-            | RangeVariant::SnapshotOverlapsReplica => true,
+            | RangeVariant::SnapshotOverlapsReplica
+            | RangeVariant::RemovalNotDurable
+            | RangeVariant::RemoveBeforeCaughtUp
+            | RangeVariant::JointBeforeCaughtUp
+            | RangeVariant::PlaceholderAcknowledges
+            | RangeVariant::GcBeforeRemovalCommitted
+            | RangeVariant::SplitCreatesRightOnNonVoter
+            | RangeVariant::MoveNeverRetried
+            | RangeVariant::SplitNotAtomicWithDescriptor => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -331,6 +377,14 @@ impl RangeVariant {
             RangeVariant::SplitLeavesGap => "SplitLeavesGap",
             RangeVariant::RestartDropsRightHalves => "RestartDropsRightHalves",
             RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
+            RangeVariant::RemovalNotDurable => "RemovalNotDurable",
+            RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
+            RangeVariant::JointBeforeCaughtUp => "JointBeforeCaughtUp",
+            RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
+            RangeVariant::GcBeforeRemovalCommitted => "GcBeforeRemovalCommitted",
+            RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
+            RangeVariant::MoveNeverRetried => "MoveNeverRetried",
+            RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
         }
     }
 }
@@ -465,7 +519,7 @@ mod tests {
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 15);
+        assert_eq!(RangeVariant::BUGS.len(), 23);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -478,7 +532,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 8, "§10's eight built so far");
+        assert_eq!(counted, 16, "§10's sixteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
