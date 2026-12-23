@@ -1023,24 +1023,27 @@ fn a_core_that_asks_for_a_snapshot_action_fails_the_run() {
 fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     let seeds = seeds();
     let results: Vec<(bool, bool, u64, u64)> = sweep(seeds, |seed| {
-        let leaking = ranges::run(
-            seed,
-            Variants::default(),
-            NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
-        );
-        let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
-        let verdict = leaking.check();
-        let named = verdict
-            .as_ref()
-            .err()
-            .is_some_and(|violation| violation.contains("registered reads"));
         let worst = |report: &ranges::Report| {
             report
                 .checked
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (verdict.is_err(), named, worst(&leaking), worst(&correct))
+        let leaking = ranges::run(
+            seed,
+            Variants::default(),
+            NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
+        );
+        // Checked before the correct node runs, since a panic in the check leaves the last
+        // run's trace (D-198).
+        let verdict = leaking.check();
+        let named = verdict
+            .as_ref()
+            .err()
+            .is_some_and(|violation| violation.contains("registered reads"));
+        let leaking_worst = worst(&leaking);
+        let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
+        (verdict.is_err(), named, leaking_worst, worst(&correct))
     });
     let caught = results.iter().filter(|(failed, _, _, _)| *failed).count();
     let named = results.iter().filter(|(_, named, _, _)| *named).count();
