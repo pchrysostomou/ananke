@@ -535,8 +535,8 @@ pub enum Input {
     /// A client proposes a command.
     Propose(Bytes),
     /// An operator asks the leader to hand leadership to a follower (thesis
-    /// §3.10): the leader sends it TimeoutNow once its log is caught up, and serves no
-    /// read by its lease from then on (D-215).
+    /// §3.10): the leader sends it TimeoutNow once its log is caught up. From then on it has
+    /// no lease for the rest of its term, unless it is the only voter (D-215).
     Transfer(ServerId),
     /// A client asks for a linearizable read (RAFT.md §1), answered with
     /// [`Output::ReadReady`] once the state to read is applied.

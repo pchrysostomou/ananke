@@ -1075,9 +1075,10 @@ the last check. A refused server's rejection, stamped store incarnation 0, count
 only in a window in which a chunk of the leader's re-seed stream to that server was
 acknowledged; every other response counts as above.
 
-**Amended by D-215.** A lease also ends when its leader sends `TimeoutNow`, and the mark on a
-vote request is for the one election that the leader asked for. A server that starts keeps the
-longest promise it can have made, and no answer in a later term lifts one.
+**Amended by D-215.** A leader that has sent `TimeoutNow` has no lease for the rest of its term,
+unless it is the only voter. The mark on a vote request is for the one election that the leader
+asked for. A server that starts keeps the longest promise it can have made, and no answer in a
+later term lifts one.
 
 ---
 
