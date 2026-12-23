@@ -2173,6 +2173,10 @@ fn a_left_out_server_counts_no_vote_of_its_own() {
     }
 }
 
+/// A server outside its configuration: what it is, its checkpoint's index and term, the log
+/// past that, its applied index, whether its store was re-seeded, and whether it is silent.
+type Outsider = (&'static str, (Index, u64), Vec<Entry>, Index, bool, bool);
+
 /// Who stays silent (RAFT.md §1): a server with no configuration, a learner that is up to
 /// date, a replica made again from a checkpoint that leaves it out, a server that knows its
 /// removal is committed, before and after a restart, and a re-seeded server even where its
@@ -2191,8 +2195,7 @@ fn who_stays_silent_outside_its_configuration() {
         payload: Payload::Config(Configuration::of(&ids(&[1, 2, 3]))),
     };
     let checkpoint = Some(Configuration::of(&ids(&[1, 2, 3])));
-    // The checkpoint's index and term, the log past it, the applied index, quarantined, silent.
-    let cases: Vec<(&str, (Index, u64), Vec<Entry>, Index, bool, bool)> = vec![
+    let cases: Vec<Outsider> = vec![
         (
             "no configuration and no log",
             (0, 0),
