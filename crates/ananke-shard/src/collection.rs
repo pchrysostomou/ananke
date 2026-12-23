@@ -952,6 +952,29 @@ mod tests {
         }
     }
 
+    /// Two files of one range of which neither says all. [`Marks::raise`] leaves no such pair,
+    /// since what it writes says both. A start that finds one all the same leaves one file, and
+    /// that says both.
+    // D-211
+    #[test]
+    fn a_start_makes_one_file_of_two_marks_that_each_say_a_part() {
+        let base = Path::new("/n1/store");
+        let two = RangeId(2);
+        let ((marks, left), _) = on_a_node(move |env| async move {
+            env.fs()
+                .create_dir_all(Path::new("/n1"))
+                .await
+                .expect("a directory");
+            for part in [mark(6, 7, Some(1)), mark(4, 9, Some(2))] {
+                write_mark(&env, base, two, part).await.expect("a mark");
+            }
+            read_back(&env, base).await
+        });
+        let both = mark(6, 9, Some(2));
+        assert_eq!(marks.of(two), Some(both));
+        assert_eq!(left, [PathBuf::from(mark_name(base, two, both))]);
+    }
+
     /// A node that asks its marks for nothing makes the file calls of before D-211 at a second
     /// removal: it opens the file that is there, and none is made or removed. Under one of the
     /// two variants alone the numbers are still asked for, and so written.
