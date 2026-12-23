@@ -36,6 +36,9 @@ use crate::range::RangeId;
 pub const RANGED_REQUEST_TAG: u8 = 0x50;
 /// The first byte of a ranged response.
 pub const RANGED_RESPONSE_TAG: u8 = 0x51;
+/// A collection inquiry uses the same envelope as a read, with a tag that
+/// permits the receiver to discard superseding polls while one is outstanding.
+pub(crate) const COLLECTION_READ_TAG: u8 = 0x52;
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
@@ -47,7 +50,7 @@ fn bad(what: &str) -> io::Error {
 pub fn is_ranged(payload: &[u8]) -> bool {
     matches!(
         payload.first(),
-        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG)
+        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG | &COLLECTION_READ_TAG)
     )
 }
 
@@ -88,9 +91,17 @@ impl RangedRequest {
     /// The wire form.
     #[must_use]
     pub fn encode(&self) -> Bytes {
+        self.encode_with_tag(RANGED_REQUEST_TAG)
+    }
+
+    pub(crate) fn encode_collection_read(&self) -> Bytes {
+        self.encode_with_tag(COLLECTION_READ_TAG)
+    }
+
+    fn encode_with_tag(&self, tag: u8) -> Bytes {
         let inner = self.request.encode();
         let mut out = BytesMut::with_capacity(17 + inner.len());
-        out.put_u8(RANGED_REQUEST_TAG);
+        out.put_u8(tag);
         out.put_u64_le(self.range.get());
         out.put_u64_le(self.generation);
         out.put_slice(&inner);
@@ -103,15 +114,33 @@ impl RangedRequest {
     ///
     /// `InvalidData` for anything [`encode`](Self::encode) did not produce.
     pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
-        let range = header(&mut bytes, RANGED_REQUEST_TAG)?;
+        let collection = bytes.first() == Some(&COLLECTION_READ_TAG);
+        let tag = if collection {
+            COLLECTION_READ_TAG
+        } else {
+            RANGED_REQUEST_TAG
+        };
+        let range = header(&mut bytes, tag)?;
         if bytes.len() < 8 {
             return Err(bad("ranged client packet too short"));
         }
         let generation = bytes.get_u64_le();
+        let request = Request::decode(bytes)?;
+        if collection
+            && !matches!(
+                &request.command,
+                ananke_raft::apply::Command::Lookup { .. }
+                    | ananke_raft::apply::Command::DescribeRange
+            )
+        {
+            return Err(bad(
+                "collection inquiry needs a location or descriptor read",
+            ));
+        }
         Ok(Self {
             range,
             generation,
-            request: Request::decode(bytes)?,
+            request,
         })
     }
 }
@@ -356,6 +385,21 @@ mod tests {
         // the first byte, which is what the node's `net` task reads.
         assert!(!is_client(&wire));
         assert_eq!(RangedRequest::decode(wire).unwrap(), ranged);
+
+        assert!(RangedRequest::decode(ranged.encode_collection_read()).is_err());
+        let mut probe = ranged;
+        for command in [
+            Command::Lookup {
+                key: Bytes::from_static(b"k"),
+            },
+            Command::DescribeRange,
+        ] {
+            probe.request.command = command;
+            let wire = probe.encode_collection_read();
+            assert!(is_ranged(&wire));
+            assert_ne!(wire[0], probe.encode()[0]);
+            assert_eq!(RangedRequest::decode(wire).unwrap(), probe);
+        }
     }
 
     #[test]
