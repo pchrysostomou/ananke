@@ -85,7 +85,8 @@ fn a_campaign_does_nothing_for_a_server_that_knows_a_leader_or_cannot_win() {
         0,
         "a leader is known"
     );
-    // A learner is not a voter and campaigns for nothing.
+    // Its configuration leaves this server out, and nothing in its log is uncommitted, so it
+    // campaigns for nothing (D-213).
     let mut learner = Raft::new(ServerId(9), members, config(), 7);
     assert_eq!(pre_votes(&learner.step(Input::Campaign)), 0);
     assert_eq!(learner.role(), Role::Follower);
