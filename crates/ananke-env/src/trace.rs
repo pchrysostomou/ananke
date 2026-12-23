@@ -1112,8 +1112,9 @@ pub enum TraceEvent {
         /// The match index the rise reached.
         matched: u64,
     },
-    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). No
-    /// round ends while the learner's fence is open (D-212). The leader is the record's node.
+    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). An
+    /// answer with the re-seeded mark ends none, and none ends while the learner's fence is
+    /// open (D-212). The leader is the record's node.
     // PROPOSED(D-069): SHARD.md §8's event, emitted here; the core already does
     // the work it reports.
     RaftLearnerRound {
@@ -1123,12 +1124,13 @@ pub enum TraceEvent {
         learner: u64,
         /// Where the round started from: 0 for the first round, and for a later one
         /// the match index of the answer that ended the round before it (D-196). 0 again
-        /// for a learner that had caught up and lost its store (D-212).
+        /// where the learner lost its store and its catch-up started over (D-212).
         from_index: u64,
         /// The index the round ran to, which the answer that ends the round
         /// acknowledges: for the first round, the no-op the leader appended when it
         /// accepted the change; for a later one, the leader's last index when the
-        /// round started (D-196).
+        /// round started (D-196). For a catch-up that started over, the no-op that the
+        /// leader appended for it (D-212).
         to_index: u64,
         /// How many of the leader's ticks the round took.
         ticks: u64,

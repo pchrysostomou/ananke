@@ -8,8 +8,8 @@
 //! seven hundred commits two entries at one index under the leader before D-212.
 //!
 //! - no schedule commits two entries at one index, serves a read that misses a commit, fails a
-//!   check that every trace is asked, or has a joint entry bring in a server whose fence is not
-//!   committed;
+//!   check that every trace is asked, or has a joint entry bring in a server whose loss is not
+//!   settled, or which has not been told so;
 //! - a leader that counts a re-seeded follower at once ([`Variant::ReseededCountsAtOnce`], the
 //!   leader before D-212) is caught, and so is one that tells the follower before its fence is
 //!   committed ([`Variant::ReseededToldAtOnce`]);

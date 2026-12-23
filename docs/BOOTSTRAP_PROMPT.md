@@ -106,9 +106,9 @@ store lost the votes it gave, and one of them could elect a leader that lacks a
 committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
 no-op, the fence, and counts it for nothing until the others have committed that.
 Then the leader tells it so, and no later leader needs a fence for that store. It
-still never votes. A change of the voters that brings such a server in waits for its
-fence. A re-seed marks its directory whole at its end, and a start opens a re-seed's
-directory only with that mark (#99). The commit check asks which stores hold an
+still never votes. A change of the voters that brings such a server in waits until it
+has been told. A re-seed marks its directory whole at its end, and a start opens a
+re-seed's directory only with that mark (#99). The commit check asks which stores hold an
 entry, and two new checks ask that a refused server votes no more and that a store is
 told once. `sim/cores.rs` runs the real cores on random schedules. Every run that
 loses a store moves. A pin found before this turns the variants on with

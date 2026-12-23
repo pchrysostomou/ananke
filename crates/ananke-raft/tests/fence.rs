@@ -1,8 +1,8 @@
 //! A re-seeded follower counts behind a fence (RAFT.md §1, D-212), on one core and answers
 //! written by hand: which answers carry the re-seeded mark, what a leader does at the first
 //! of them, what counts before the fence is committed and after it, how long a change of the
-//! voters waits for it, and how the word that the loss is settled ends the mark. The schedules
-//! that need several servers are in `sim/cores.rs`.
+//! voters waits, and how the word that the loss is settled ends the mark. The schedules that
+//! need several servers are in `sim/cores.rs`.
 // D-212: a re-seeded follower counts behind a fence.
 
 use ananke_env::TraceEvent;
@@ -126,6 +126,14 @@ fn rebuilt(at: Index) -> Answer {
         store: 7,
         reseeded: true,
         ..holds(at)
+    }
+}
+
+/// The same store once it has the word that its loss is settled.
+fn told(at: Index) -> Answer {
+    Answer {
+        reseeded: false,
+        ..rebuilt(at)
     }
 }
 
@@ -338,9 +346,9 @@ fn every_answer_of_a_reseeded_store_carries_the_mark_until_it_is_told() {
     assert_eq!(asked(true, false, before), [false; 4], "before D-212");
 }
 
-/// The first marked answer puts a no-op behind the loss before the leader takes anything else
-/// from it. Here the answer says that the follower holds everything, and nothing is committed
-/// by it. The other follower is asked for the fence at once. When it holds it the fence is
+/// The first marked answer puts a no-op behind the loss before the leader counts anything of
+/// it. Here the answer says that the follower holds everything, and nothing is committed by
+/// it. The other follower is asked for the fence at once. When it holds it the fence is
 /// committed, and from then on the re-seeded follower is in a majority like any other, marked
 /// or not. The leader before D-212 commits at the first answer.
 #[test]
@@ -436,11 +444,7 @@ fn a_new_term_starts_without_a_fence() {
     assert_eq!(fences(&outputs), [(3, last + 1)], "marked again");
     deposed(&mut core);
     let last = core.last_index();
-    let told = Answer {
-        reseeded: false,
-        ..rebuilt(last)
-    };
-    assert!(fences(&answer(&mut core, 3, told)).is_empty());
+    assert!(fences(&answer(&mut core, 3, told(last))).is_empty());
     assert_eq!(core.commit(), last, "a told follower counts at once");
 }
 
@@ -561,23 +565,28 @@ fn a_leader_alone_commits_a_learners_fence_on_the_same_step() {
     assert_eq!(appends(&outputs, 2), [(2, true)]);
 }
 
-/// No answer of a learner behind an open fence ends its round. Server 4 comes on a store that a
-/// re-seed built, and it holds the log before its fence is committed. A joint entry would bring
-/// the new voters in force, and the fence would need a majority of them too. So it waits until
-/// the old ones have committed the fence, and the learner's next answer brings it. The leader
-/// before D-212 appends it at the first success.
+/// A learner on a re-seeded store ends no round before its leader has committed the fence and
+/// the store has the word. Server 4 comes on such a store, and it holds the log before the
+/// fence is committed. A joint entry would bring the new voters in force, and the fence would
+/// need a majority of them too. With the commit alone a later leader would still find the
+/// mark, and need a fence of its own. So the first answer without the mark starts the catch-up
+/// over behind a new no-op, and the answer that acknowledges that one brings the joint entry.
+/// The leader before D-212 appends it at the first success.
 #[test]
-fn a_learner_behind_an_open_fence_ends_no_round() {
+fn a_learner_ends_no_round_before_it_has_the_word() {
     let new = [1, 2, 4];
     let mut core = asked_to_change(&new, Variants::default());
     assert_eq!(fences(&answer(&mut core, 4, empty(1))), [(4, 3)]);
     assert!(rounds(&answer(&mut core, 4, rebuilt(3))).is_empty());
     answer(&mut core, 3, holds(3));
     assert_eq!(core.commit(), 3, "servers 1 and 3 have committed the fence");
-    answer(&mut core, 3, holds(3));
-    assert!(!joint(&core), "server 4 has not answered since");
-    assert_eq!(rounds(&answer(&mut core, 4, rebuilt(3))), [(4, 0, 2, true)]);
-    assert!(joint(&core) && core.last_index() == 4);
+    assert!(rounds(&answer(&mut core, 4, rebuilt(3))).is_empty());
+    assert_eq!(core.last_index(), 3, "server 4 has not been told");
+    let outputs = answer(&mut core, 4, told(3));
+    assert!(rounds(&outputs).is_empty() && !joint(&core));
+    assert_eq!(appends(&outputs, 4), [(4, true)], "the new no-op");
+    assert_eq!(rounds(&answer(&mut core, 4, told(4))), [(4, 0, 4, true)]);
+    assert!(joint(&core) && core.last_index() == 5);
 
     let mut before = asked_to_change(&new, Variants::of(&[Variant::ReseededCountsAtOnce]));
     answer(&mut before, 4, empty(1));
@@ -585,53 +594,129 @@ fn a_learner_behind_an_open_fence_ends_no_round() {
     assert!(joint(&before) && before.last_index() == 3);
 }
 
-/// A fence may come after the round. Server 4 is a voter that a change took out and that this
-/// one brings back in the same term. Its loss was settled, and the leader has forgotten that
-/// fence. An answer that server 4 gave before it was told comes late, after server 4 has
-/// caught up, and raises another. The joint entry waits for that one too.
+/// An answer without the mark may be late. The store that gave it had the word, and has been
+/// lost since, and the leader has the mark of the next one already. That answer ends no round,
+/// however far it reaches and however often it comes: it only starts the catch-up over, behind
+/// a no-op that no lost store has seen. No second fence is needed for it.
 #[test]
-fn a_learner_that_is_fenced_after_its_round_holds_the_joint_entry() {
+fn a_late_answer_of_a_learners_lost_store_ends_no_round() {
+    let mut core = asked_to_change(&[1, 2, 4], Variants::default());
+    let next = |answer: Answer| Answer { store: 8, ..answer };
+    answer(&mut core, 4, empty(1));
+    answer(&mut core, 3, holds(3));
+    answer(&mut core, 4, told(3));
+    assert_eq!(
+        core.last_index(),
+        4,
+        "the no-op that server 4 is to acknowledge"
+    );
+    assert!(fences(&answer(&mut core, 4, next(empty(4)))).is_empty());
+    for _ in 0..2 {
+        assert!(rounds(&answer(&mut core, 4, told(4))).is_empty());
+        assert!(!joint(&core), "the store that holds entry 4 is gone");
+        assert_eq!(core.last_index(), 5);
+    }
+    let outputs = answer(&mut core, 4, next(told(5)));
+    assert_eq!(rounds(&outputs), [(4, 0, 5, true)]);
+    assert!(joint(&core) && core.last_index() == 6);
+}
+
+/// The mark may come after the round. Server 4 is a voter that a change took out and that this
+/// one brings back in the same term. Its loss was settled, and the leader has forgotten that
+/// fence. An answer that server 4 gave before it was told comes late, after server 4 has caught
+/// up, and raises another. It takes back what the catch-up came to: the joint entry waits for
+/// the new fence, and for server 4 to acknowledge a new no-op. An older leader may have told a
+/// store, so an answer without the mark starts nothing while the fence is open.
+#[test]
+fn a_mark_takes_back_what_the_catch_up_came_to() {
     let mut core = asked_to_change(&[1, 4, 5], Variants::default());
-    let told = Answer {
-        reseeded: false,
-        ..rebuilt(2)
-    };
-    answer(&mut core, 4, told);
+    assert_eq!(rounds(&answer(&mut core, 4, told(2))), [(4, 0, 2, true)]);
     assert_eq!(fences(&answer(&mut core, 4, rebuilt(1))), [(4, 3)]);
-    answer(&mut core, 5, holds(3));
-    assert!(!joint(&core), "server 4 does not count");
+    assert_eq!(rounds(&answer(&mut core, 5, holds(3))), [(5, 0, 2, true)]);
+    answer(&mut core, 4, told(3));
+    assert_eq!(core.last_index(), 3, "server 4 does not count");
     answer(&mut core, 2, holds(3));
     assert_eq!(core.commit(), 3, "the fence is committed");
     answer(&mut core, 5, holds(3));
-    assert!(joint(&core) && core.last_index() == 4);
+    assert!(!joint(&core), "server 4 has not answered since");
+    answer(&mut core, 4, told(3));
+    assert!(!joint(&core) && core.last_index() == 4);
+    assert_eq!(rounds(&answer(&mut core, 4, told(4))), [(4, 0, 4, true)]);
+    assert!(joint(&core) && core.last_index() == 5);
 }
 
 /// Where a change brings in two servers, the first may have caught up and lose its store while
 /// the second still copies the log. The leader held it for caught up on the store that is gone,
-/// so its catch-up starts over: at the first loss, which raises a fence, and at the next, which
-/// needs none. The leader before D-212 goes on with a voter that holds nothing.
+/// so its catch-up starts over: whether the next store gives the mark, or an older leader has
+/// told it already and it gives none. The leader before D-212 goes on with a voter that holds
+/// nothing.
 #[test]
 fn a_learner_that_loses_the_store_it_had_caught_up_on_starts_over() {
     let new = [1, 4, 5];
-    let mut core = asked_to_change(&new, Variants::default());
-    answer(&mut core, 4, holds(2));
-    assert_eq!(fences(&answer(&mut core, 4, empty(2))), [(4, 3)]);
-    answer(&mut core, 2, holds(3));
-    assert_eq!(core.commit(), 3, "the fence is committed");
-    answer(&mut core, 4, rebuilt(3));
-    let again = |answer: Answer| Answer { store: 8, ..answer };
-    assert!(fences(&answer(&mut core, 4, again(empty(3)))).is_empty());
-    answer(&mut core, 5, holds(3));
-    assert!(!joint(&core), "server 4 holds nothing");
-    let caught_up = rounds(&answer(&mut core, 4, again(rebuilt(3))));
-    assert_eq!(caught_up, [(4, 0, 3, true)]);
-    assert!(joint(&core) && core.last_index() == 4);
+    let refuses = Answer {
+        success: false,
+        ..told(2)
+    };
+    for (lost, fenced) in [(empty(2), true), (refuses, false)] {
+        let mut core = asked_to_change(&new, Variants::default());
+        assert_eq!(rounds(&answer(&mut core, 4, holds(2))), [(4, 0, 2, true)]);
+        assert_eq!(
+            fences(&answer(&mut core, 4, lost)).len(),
+            usize::from(fenced)
+        );
+        let last = core.last_index();
+        answer(&mut core, 2, holds(last));
+        assert_eq!(core.commit(), last);
+        assert_eq!(
+            rounds(&answer(&mut core, 5, holds(last))),
+            [(5, 0, 2, true)]
+        );
+        assert!(!joint(&core), "server 4 holds nothing");
+        answer(&mut core, 4, told(last));
+        assert!(!joint(&core) && core.last_index() == last + 1);
+        let outputs = answer(&mut core, 4, told(last + 1));
+        assert_eq!(rounds(&outputs), [(4, 0, last + 1, true)]);
+        assert!(joint(&core) && core.last_index() == last + 2);
+    }
 
     let mut before = asked_to_change(&new, Variants::of(&[Variant::ReseededCountsAtOnce]));
     answer(&mut before, 4, holds(2));
     answer(&mut before, 4, empty(2));
     answer(&mut before, 5, holds(2));
     assert!(joint(&before));
+}
+
+/// The round after a loss is a first round again: it runs from 0, and it is timed from its own
+/// start. Server 4 has copied the log in one slow round when it loses its store. The wait for the
+/// word says nothing of how fast it copies the log now, so a wait longer than a minimum election
+/// timeout does not make a fast round a slow one.
+#[test]
+fn a_catch_up_that_starts_over_is_a_first_round_again() {
+    let mut core = asked_to_change(&[1, 2, 4], Variants::default());
+    let slow = core.config().election_ticks.0;
+    let wait = |core: &mut Raft, others: &[(u64, Answer)]| {
+        for _ in 0..slow {
+            core.step(Input::Tick);
+            for &(from, with) in others {
+                answer(core, from, with);
+            }
+        }
+        assert_eq!(core.role(), Role::Leader);
+    };
+    wait(&mut core, &[(3, holds(2))]);
+    assert_eq!(rounds(&answer(&mut core, 4, holds(2))), [(4, 0, 2, false)]);
+    assert_eq!(fences(&answer(&mut core, 4, empty(2))), [(4, 3)]);
+    wait(&mut core, &[(3, holds(3)), (4, rebuilt(3))]);
+    assert_eq!(core.commit(), 3, "the fence is committed");
+    answer(&mut core, 4, told(3));
+    core.step(Input::Tick);
+    let outputs = answer(&mut core, 4, told(4));
+    assert_eq!(rounds(&outputs), [(4, 0, 4, true)]);
+    let ticks = outputs.iter().find_map(|output| match output {
+        Output::Trace(TraceEvent::RaftLearnerRound { ticks, .. }) => Some(*ticks),
+        _ => None,
+    });
+    assert_eq!(ticks, Some(1));
 }
 
 /// The leader says the word once the fence is committed, in every append from then on, and to

@@ -791,10 +791,10 @@ impl Guard {
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
 /// (thesis §4.2.1). The state is leader-local and volatile: a leadership change or
 /// a step-down abandons the change, the operator sees no joint entry in the trace
-/// and asks again. D-032: the catch-up phase is not replicated. Its one mark on the
-/// log is the no-op the leader appends when it accepts the change, the learners'
-/// first round's target (D-196); the learners, their rounds and the target voters
-/// stay here.
+/// and asks again. D-032: the catch-up phase is not replicated. All it leaves on the
+/// log is no-ops: the one the leader appends when it accepts the change, the learners'
+/// first round's target (D-196), and one for each catch-up that starts over (D-212);
+/// the learners, their rounds and the target voters stay here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     /// The voters the operator asked for.
@@ -807,23 +807,25 @@ struct Change {
 /// runs from its start to an answer acknowledging its target, and a round shorter
 /// than the minimum election timeout ends the catch-up. The first round's target is
 /// the no-op the leader appended when it accepted the change, and a later round's
-/// the leader's last index when that round started (D-196). A learner behind an open
-/// fence ends no round, and one that loses the store it had caught up on starts over
-/// (D-212). So no joint entry brings in a server that its leader does not count.
+/// the leader's last index when that round started (D-196). An answer with the re-seeded
+/// mark takes back what the catch-up came to, and the first one without it starts the
+/// catch-up over, behind a new no-op (D-212). So the joint entry waits until a loss that
+/// the leader has heard of is settled, and the learner has been told so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
     round_start: u64,
     /// Where the round under way started from: 0 for the first round, and for a
     /// later one the match index of the answer that ended the round before it
-    /// (D-196). 0 again on a store that takes the place of one that had caught up
-    /// (D-212). The round's `from_index` in the trace (SHARD.md §8).
+    /// (D-196). 0 again where the catch-up starts over (D-212). The round's
+    /// `from_index` in the trace (SHARD.md §8).
     // PROPOSED(D-069): `RaftLearnerRound`.
     from_index: Index,
     /// The index an answer must acknowledge to end the round: the change's no-op
     /// for the first round, the leader's last index when it started for a later one
-    /// (D-196).
-    target: Index,
+    /// (D-196). None while no round is under way: the learner's store was lost, and no
+    /// answer without the re-seeded mark has come since (D-212).
+    target: Option<Index>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
 }
@@ -2205,7 +2207,8 @@ impl Raft {
     /// is then processed as usual and the normal probe walks back from its hint.
     /// A stream in flight is left to the snapshot task, which ends it either way.
     /// A learner that had caught up was caught up on the store it lost, so its
-    /// catch-up starts over as well (D-212). The first answer seen only records.
+    /// catch-up starts over as well, even where the new store gives no mark: an older
+    /// leader may have told it (D-212). The first answer seen only records.
     /// Returns whether progress was reset.
     /// [`Variant::IgnoreIncarnation`] records and never resets: the leader as
     /// built before this rule.
@@ -2235,19 +2238,12 @@ impl Raft {
         progress.inflight.clear();
         progress.probe = None;
         progress.needs_snapshot = false;
-        // D-212: where a change brings in several servers, the joint entry waits for one
-        // that lost the store it had caught up on. The leader before D-212 goes on.
+        // D-212: where a change brings in several servers, one that has caught up may lose
+        // its store while the others have not. The leader before D-212 goes on.
         if !self.config.variants.contains(Variant::ReseededCountsAtOnce)
-            && let Some(change) = &mut self.change
-            && let Some(learner) = change.learners.get_mut(&from)
-            && learner.caught_up
+            && self.learner(from).is_some_and(|learner| learner.caught_up)
         {
-            *learner = Learner {
-                round_start: self.ticks,
-                from_index: 0,
-                target: last,
-                caught_up: false,
-            };
+            self.take_back_catch_up(from);
         }
         self.trace(TraceEvent::RaftProgressReset {
             server: self.id.0,
@@ -2260,9 +2256,7 @@ impl Raft {
 
     /// Puts a fence behind the loss of `from`, which answered with the re-seeded mark: a
     /// no-op of this term at the end of the log. The follower is in no majority until the
-    /// commit index has reached it ([`Raft::counts`]). The other followers are asked for it
-    /// at once, so where one of them is up the wait is one round trip. The follower itself
-    /// gets the no-op with what it is due.
+    /// commit index has reached it ([`Raft::counts`]).
     ///
     /// The store that `from` lost may have voted for a candidate that has not taken office
     /// yet. That vote was given before this leader heard of the loss, on a log that the
@@ -2271,13 +2265,8 @@ impl Raft {
     /// (RAFT.md §1). One fence is enough for a leader and a follower, however often that
     /// follower loses a store: no later store votes (D-035), so only the first can have
     /// given such a vote.
-    ///
-    /// [`Variant::ReseededCountsAtOnce`] puts none.
     // D-212: a re-seeded follower counts behind a fence.
     fn fence(&mut self, from: ServerId) {
-        if self.config.variants.contains(Variant::ReseededCountsAtOnce) {
-            return;
-        }
         let index = self.last_index() + 1;
         match self.progress.get_mut(&from) {
             Some(progress) if progress.fence.is_none() => progress.fence = Some(index),
@@ -2290,9 +2279,17 @@ impl Raft {
             follower: from.0,
             index,
         });
+        self.append_noop_for(from);
+    }
+
+    /// Appends a no-op of this term that an answer of `from` calls for. The other followers
+    /// are asked for it at once, so where one of them is up its commit is one round trip
+    /// away. `from` gets it at the end of the step, with what else its answer makes due.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn append_noop_for(&mut self, from: ServerId) {
         self.append_local(vec![Entry {
             term: self.term,
-            index,
+            index: self.last_index() + 1,
             payload: Payload::Noop,
         }]);
         for peer in self.replication_peers() {
@@ -2301,7 +2298,7 @@ impl Raft {
             }
         }
         // A leader that is a majority alone, as with one voter and a learner that lost its
-        // store, commits the fence on this step.
+        // store, commits it on this step.
         if self.membership.has_majority(&[self.id]) {
             self.maybe_commit();
         }
@@ -2586,7 +2583,7 @@ impl Raft {
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target: noop,
+                            target: Some(noop),
                             caught_up: false,
                         },
                     );
@@ -2653,25 +2650,45 @@ impl Raft {
         self.maybe_commit();
     }
 
-    /// Advances the catch-up of learner `from`, whose answer just acknowledged its
-    /// log through `matched` (thesis §4.2.1). `matched` is that answer's own match
-    /// index, not the leader's running `matched`, which an earlier answer, one from
-    /// another store or an install may have raised (D-196). The round under way ends
-    /// at an answer acknowledging its target — the change's no-op for the first
-    /// round, the leader's last index when it started for a later one — a round
+    /// The catch-up of `from`, where it is a learner of the change under way.
+    fn learner(&mut self, from: ServerId) -> Option<&mut Learner> {
+        self.change.as_mut()?.learners.get_mut(&from)
+    }
+
+    /// Takes back what the catch-up of `from` came to, where it is a learner. Its first
+    /// answer without the re-seeded mark starts it over ([`Raft::note_learner_round`]).
+    // D-212: the joint entry waits for the word.
+    fn take_back_catch_up(&mut self, from: ServerId) {
+        if let Some(learner) = self.learner(from) {
+            learner.caught_up = false;
+            learner.target = None;
+        }
+    }
+
+    /// Advances the catch-up of learner `from`, whose answer without the re-seeded mark
+    /// just acknowledged its log through `matched` (thesis §4.2.1). `matched` is that
+    /// answer's own match index, not the leader's running `matched`, which an earlier
+    /// answer, one from another store or an install may have raised (D-196). The round
+    /// under way ends at an answer acknowledging its target — the change's no-op for the
+    /// first round, the leader's last index when it started for a later one — a round
     /// shorter than the minimum election timeout ends the catch-up, and a longer one
     /// starts the next from this answer's match to the leader's current last index.
-    /// Once every learner is caught up and none is behind an open fence, the joint entry
-    /// is proposed.
+    /// Once every learner is caught up the joint entry is proposed.
     ///
     /// The joint entry brings the new voters in force, and a fence that is open then needs
     /// a majority of them as well, which the learner is not in. Where a voter that stays is
     /// away there may be none, and the range would wait for that voter with no leader. In
     /// the log before the joint entry, the voters in force settle the loss among themselves.
-    /// So no answer ends a round while the learner's fence is open, and the first success
-    /// after its commit does (D-212). A fence may also come after the round: where a change
-    /// took a server out and brought it back in one term, an answer that it gave before it
-    /// had the leader's word may be late. So every learner is asked again here.
+    /// So a learner on a re-seeded store ends no round until this leader's fence is
+    /// committed and the store has the word. The commit alone is not enough: a later leader
+    /// knows of no fence, and would have to put one behind a store that still gives the mark,
+    /// with the new voters in force (D-212).
+    ///
+    /// An answer without the mark may come late, from a store that has been lost since, and
+    /// the leader cannot tell: incarnations have no order. So the first one after a mark only
+    /// starts the catch-up over, behind a new no-op. Whoever acknowledges that no-op gave its
+    /// answer after the last mark had arrived. It is the store that gave the mark, which has
+    /// been told since, or a later one.
     fn note_learner_round(&mut self, from: ServerId, matched: Index) {
         let last = self.last_index();
         // D-212: a re-seeded follower counts behind a fence.
@@ -2691,34 +2708,41 @@ impl Raft {
         if let Some(learner) = change.learners.get_mut(&from)
             && !learner.caught_up
             && counts
-            && matched >= learner.target
         {
-            let caught_up = ticks - learner.round_start < min;
-            round = Some(TraceEvent::RaftLearnerRound {
-                range,
-                learner: from.0,
-                from_index: learner.from_index,
-                to_index: learner.target,
-                ticks: ticks - learner.round_start,
-                caught_up,
-            });
-            if caught_up {
-                learner.caught_up = true;
-            } else {
-                learner.round_start = ticks;
-                learner.from_index = matched;
-                learner.target = last;
+            let Some(target) = learner.target else {
+                *learner = Learner {
+                    round_start: ticks,
+                    from_index: 0,
+                    target: Some(last + 1),
+                    caught_up: false,
+                };
+                self.append_noop_for(from);
+                return;
+            };
+            if matched >= target {
+                let caught_up = ticks - learner.round_start < min;
+                round = Some(TraceEvent::RaftLearnerRound {
+                    range,
+                    learner: from.0,
+                    from_index: learner.from_index,
+                    to_index: target,
+                    ticks: ticks - learner.round_start,
+                    caught_up,
+                });
+                if caught_up {
+                    learner.caught_up = true;
+                } else {
+                    learner.round_start = ticks;
+                    learner.from_index = matched;
+                    learner.target = Some(last);
+                }
             }
         }
+        let done = change.learners.values().all(|l| l.caught_up);
         if let Some(round) = round {
             self.trace(round);
         }
-        let ready = self.change.as_ref().filter(|change| {
-            change.learners.iter().all(|(id, learner)| {
-                learner.caught_up && self.progress.get(id).is_some_and(|p| self.counts(p))
-            })
-        });
-        if let Some(target) = ready.map(|change| change.new_voters.clone()) {
+        if done && let Some(target) = self.change.as_ref().map(|change| change.new_voters.clone()) {
             self.append_joint(target);
         }
     }
@@ -3334,9 +3358,12 @@ impl Raft {
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
         // D-212: the store that answers was built by a re-seed, and nobody has told it that
-        // its loss is settled. The fence comes before anything else of the answer is taken,
-        // so nothing it says is counted before the fence is committed.
+        // its loss is settled. The fence comes before anything of the answer is counted, so
+        // nothing it says counts before the fence is committed. The leader before D-212 does
+        // not look at the mark.
+        let reseeded = reseeded && !self.config.variants.contains(Variant::ReseededCountsAtOnce);
         if reseeded {
+            self.take_back_catch_up(from);
             self.fence(from);
         }
         let Some(progress) = self.progress.get_mut(&from) else {
@@ -3419,7 +3446,10 @@ impl Raft {
             // D-196: a learner's round is judged on what this answer itself
             // acknowledged, not on `matched`, which an answer from before a reset
             // to fresh progress can have raised.
-            self.note_learner_round(from, match_index);
+            // D-212: and only on an answer without the mark.
+            if !reseeded {
+                self.note_learner_round(from, match_index);
+            }
             self.maybe_commit();
             self.maybe_compact();
             self.serve_reads();

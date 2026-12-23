@@ -96,7 +96,7 @@ heard of, and the store that the re-seed built (§3) cannot know it. So it says 
 knows: each of its `AppendEntriesResponse`s carries the *re-seeded mark*. A leader that
 gets the mark in an answer of its own term, from a voter or a learner for which it has no
 fence in this term, appends a no-op, the follower's fence, and traces `RaftFenced`. Only
-then does it take anything else from the answer. Until its commit index reaches the fence,
+then does it count anything of the answer. Until its commit index reaches the fence,
 the follower is in no majority of this leader, neither for a commit nor for check quorum,
 and it helps no other follower's fence. Once the fence is committed without the follower, a
 majority holds an entry that is younger than the loss. Every candidate that the lost store
@@ -209,11 +209,11 @@ to it: only an answer to an append sent after the acceptance acknowledges it, so
 answer sent before, such as one a removed server's old store sent and the wire held
 until the server was added back on a new store, ends no round; a later round runs to
 the leader's last index when it starts (D-196). Each round is judged on the match index
-of the answer itself. The no-op is the catch-up's one mark on the log, and the catch-up
-is otherwise the leader's alone and volatile (D-032): the learners, their rounds and the
-target voters live in the core of the leader that accepted the change and reach neither
-the log nor the store, and a leader that steps down, or a new one taking office, starts
-with none.
+of the answer itself. The no-op is the catch-up's one mark on the log, but for a learner
+that lost its store (below), and the catch-up is otherwise the leader's alone and volatile
+(D-032): the learners, their rounds and the target voters live in the core of the leader
+that accepted the change and reach neither the log nor the store, and a leader that steps
+down, or a new one taking office, starts with none.
 A leadership change before the joint entry exists therefore abandons the change, and
 the operator asks again, which a request for the same voters makes harmless (D-029);
 from the joint entry on, the change is in the log and drives itself on whichever
@@ -229,14 +229,19 @@ between completed client operations, partition windows taken out, is longer than
 maximum election timeouts (D-029). The worst gap at 10 000 seeds was 549.359683 ms before D-058.
 
 A learner that lost its store holds the joint entry back until its fence (above) is committed
-(D-212). With the joint entry in the log the fence would need a majority of the new voters
-too, and the learner is in none of those. Where a voter that stays is away, or behind a fence
-of its own, there may be none, and the range would stop. So no answer ends a round while the
-learner's fence is open. The voters in force commit the fence, and the learner's next answer
-ends the round. A learner that loses the store it had caught up on starts over, from 0 to the
-leader's last index. So no joint entry brings in a server that its leader does not count. If
-an arriving server loses its store only after the joint entry, the range does wait for a voter
-that stays and is away.
+and it has the leader's word of that (D-212). With the joint entry in the log the fence would
+need a majority of the new voters too, and the learner is in none of those. Where a voter
+that stays is away, or behind a fence of its own, there may be none, and the range would
+stop. So the voters in force commit the fence before it. The commit alone is not enough: a
+later leader knows of no fence, and would put one behind a learner that still gives the mark,
+with the new voters in force. So an answer with the mark ends no round, and it takes back what
+the learner's catch-up came to. The first answer without the mark comes once the learner has
+the word. But it may be late, from a store that is lost by then. So the leader appends another
+no-op on it, and the catch-up starts over with a round from 0 to that no-op. An answer that
+acknowledges it was sent after the last mark had arrived. A learner that had caught up and
+then answers from another store starts over in the same way, whether it gives the mark or not.
+If an arriving server loses its store only after the joint entry, the range does wait for a
+voter that stays and is away.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
@@ -480,7 +485,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftSnapshotReused` | a take answered with the recorded version (D-043) | `last_index`, `take` |
 | `RaftSnapshotDeleted` | a checkpoint version nothing reads was deleted (D-043) | `last_index`, `take` |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the incarnation the follower's answer carried (D-042, D-069) | `follower`, `incarnation`, `matched` |
-| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up`: the first round runs from 0 to the no-op the leader appended on accepting the change, a later one from the match the answer ending the round before it acknowledged to the leader's last index when it started (D-196). A learner that had caught up and lost its store starts again from 0, to the leader's last index then (D-212) |
+| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up`: the first round runs from 0 to the no-op the leader appended on accepting the change, a later one from the match the answer ending the round before it acknowledged to the leader's last index when it started (D-196). Where a learner lost its store and its catch-up starts over, the first round runs from 0 to the no-op that the leader appends for it (D-212) |
 | `RaftChangeAccepted` | a leader accepted a `Change`, holding none in flight (D-029, D-069) | `voters`, `applied`, `term` |
 | `ClientInvoke` | a client operation starts | `client`, `seq`, `op` |
 | `ClientReturn` | it returns | `client`, `seq`, `result` |
