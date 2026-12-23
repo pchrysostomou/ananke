@@ -1052,8 +1052,8 @@ fn a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_sharded_sweep()
 /// copy.
 ///
 /// The correct client holds several writes a seed to a wait here, so the catch is common: 16 of the
-/// gate's twenty seeds. It is asserted above zero at every tier (D-061). The figure over the
-/// hundred seeds of the premerge tier is still to be filled in from GitHub's run.
+/// gate's twenty seeds, and 78 of the hundred that the premerge tier runs. It is asserted above
+/// zero at every tier (D-061).
 // D-195
 #[test]
 fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_on_the_sharded_sweep()
@@ -1823,15 +1823,19 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
 /// says "took no effect"; the reading that took any answer but `NoRangeId` for an effect, asked of
 /// the same askers (each read as though its split applied as its answer came), passes every one.
 ///
-/// Measured over seeds 0 to 999: an asker refused `NoRangeId` and then `NotLive` on 43, one the
-/// check asks of (still asking at the last fault's heal, on a uniform seed with its ranges live) on
-/// 7, and all 7 caught, in those words and in no others, each one the reading as first written
-/// passes. 7 of 1 000 and 43 of 1 000 are under D-061's 5 %, so both are asserted over the thousand
-/// and printed below it, where it sweeps `share()`, the same twenty at the gate and in CI (1 fires,
-/// none asked), as D-113 §8 placed `NoRangeId`'s own count. Seed 992's pin asserts the catch at
-/// every tier, as found: with a node with no replica of a range silent, as before D-195, since
-/// D-195 moved that seed off it. On the node as it stands the catch is asserted over the thousand
-/// alone. On D-143's tree, over the thousand: 45, 7 and 7 (44, 8 and 8 on #259's tip).
+/// Measured over seeds 0 to 999 on D-195's tree: an asker refused `NoRangeId` and then `NotLive`
+/// on 47, one the check asks of (still asking at the last fault's heal, on a uniform seed with its
+/// ranges live) on 2, and both caught, in those words and in no others, each one the reading as
+/// first written passes. 2 of 1 000 and 47 of 1 000 are under D-061's 5 %, so both are asserted over
+/// the thousand and printed below it, where it sweeps `share()`, the same twenty at the gate and in
+/// CI (1 fires, and the check asks of it and catches it), as D-113 §8 placed `NoRangeId`'s own count.
+/// Seed 992's pin asserts the catch at every tier, as found: with a node with no replica of a range
+/// silent, as before D-195, since D-195 moved that seed off it. Over the thousand it was 43, 7 and 7
+/// on D-137's tree and 45, 7 and 7 on D-143's (44, 8 and 8 on #259's tip).
+///
+/// **On the node as it stands the catch rests on two seeds of the thousand** (D-195; #342). If a
+/// later change leaves none, find a seed that carries it by CLAUDE.md's pin rule. Do not lower the
+/// assertion.
 // PROPOSED(D-137): the retry takes effect, not only gets an answer.
 #[test]
 fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect() {

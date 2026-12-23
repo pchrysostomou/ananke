@@ -2019,6 +2019,13 @@ fn twice_with_the_late_copy(report: &split::UnheldClient) -> Result<bool, String
 /// - `UnheldLocalDropped`, the node as built: node 4 is silent, the writer waits out its
 ///   deadline, and on every seed the write takes effect exactly once, as it did before
 ///   D-195.
+///
+/// **This goes red the same day as T7**, when sessions (#21) land: the copy is under the write's
+/// own number, so a record of the client's writes that travels with the range drops it, and
+/// `ClientKeepsSeqPastPending`'s write takes effect once on every seed. Then assert that, in the
+/// change that sets T7 right; the K3 check still fails the variant on every seed here. The two
+/// effects under `ClientRetriesRefuser` stay, since a fresh number is another write to such a
+/// record.
 // D-195
 #[test]
 fn a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once()
@@ -2116,7 +2123,8 @@ fn a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_w
     ] {
         assert!(
             caught > 0,
-            "T6: {variant}'s write took effect twice on no seed of the tier"
+            "T6: {variant}'s write took effect twice on no seed of the tier; if sessions (#21) \
+             have landed, this test's doc says what changes here"
         );
         if seeds >= 1000 {
             assert!(

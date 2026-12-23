@@ -9500,10 +9500,11 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
 ///
 /// Its Phase 2 test asserts exactly this and no more — caught on some seed, at every
 /// tier — and that is what is asserted here (§10, Q39). Its **measured** rate on the
-/// node was 14 of 100 seeds on D-084's tree, against the one-group server's 19 of 100, above
-/// D-061's five per cent, so the tier it keeps is the tier it has. At the gate's twenty seeds
-/// the catch is deterministic and not a coin: seeds 7 and 16 of the first twenty catch it on
-/// D-195's tree, so a green gate here is a gate that injected the fault. The seeds are printed.
+/// node is 232 of 1 000 seeds on D-195's tree, 16 of them in the first hundred, where D-084's
+/// had 14, against the one-group server's 19 of 100. That is above D-061's five per cent, so the
+/// tier it keeps is the tier it has. At the gate's twenty seeds the catch is deterministic and not
+/// a coin: seeds 7 and 16 of the first twenty catch it on D-195's tree, so a green gate here is a
+/// gate that injected the fault. The seeds are printed.
 // PROPOSED(D-084): Phase 2's variant re-asserted on the node, at the tier it uses today.
 #[test]
 fn a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node() {
