@@ -106,6 +106,11 @@ struct Seen {
     drawn: [bool; 4],
     /// The holds an install let go with no replica restored (PROPOSED D-134).
     released: Released,
+    /// The replicas the timer check asked no election of, since they may hold none (D-174).
+    timer_skips: raft::TimerSkips,
+    /// The ranges the majority rule excused with a majority of voters able on each side
+    /// (D-186, #349).
+    dead_ends: usize,
     /// Whether this seed drew `Fault::MetaReorder` (PROPOSED D-135).
     reorder_drawn: bool,
     /// What each reorder arm that found a range came to (PROPOSED D-135).
@@ -364,6 +369,8 @@ fn seen_of(seed: u64) -> Seen {
         lease_reads: count(|e| matches!(e, TraceEvent::RaftRead { lease: true, .. })),
         placeholders: count(|e| matches!(e, TraceEvent::RangeReplicaCreated { .. })),
         released: released_of(&report),
+        timer_skips: checked.timer_skips(),
+        dead_ends: checked.dead_ends().len(),
         shapes: report.shapes(),
         drawn: [
             report
@@ -637,8 +644,9 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         "shard: installed voters (PROPOSED D-141), measured and not asserted: {} on {} seeds, {} \
          given their right half by its creation, median {:?}, p99 {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{count} \
-         seeds {:?}, first: {}",
+         run's end, the longest {:?}, and a voter whose right half moved off before it held it \
+         is one of them; late against the candidate bound of {:?} on {}/{count} seeds {:?}, \
+         first: {}",
         waits.len()
             + restated.len()
             + open.len()
@@ -667,6 +675,29 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     );
     // PROPOSED(D-134): how often an install lets a hold go with no replica restored.
     print_released("the correct node", seen.iter().map(|s| &s.released));
+    // D-174: how many replicas the timer check asked no election of, and why. A sweep that
+    // moves no range and collects no replica has none of either. Printed, not asserted: a
+    // count of a correct system's events is no property.
+    let non_voters = |s: &Seen| s.timer_skips.non_voters.len();
+    let removed = |s: &Seen| s.timer_skips.removed.len();
+    println!(
+        "shard: the timer check, asked on {} uniform seeds, skipped {} replicas as non-voters of \
+         their own configuration in force, on {} seeds, and {} as removed, on {} seeds (D-174)",
+        seen.iter().filter(|s| s.uniform).count(),
+        seen.iter().map(non_voters).sum::<usize>(),
+        seen.iter().filter(|s| non_voters(s) > 0).count(),
+        seen.iter().map(removed).sum::<usize>(),
+        seen.iter().filter(|s| removed(s) > 0).count(),
+    );
+    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes no
+    // fault. A sweep that moves no range has none. Printed, not asserted: whether the core may
+    // end so is open, and until it is settled no check asks those ranges anything.
+    println!(
+        "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
+         on {} seeds (D-186, #349)",
+        seen.iter().map(|s| s.dead_ends).sum::<usize>(),
+        seen.iter().filter(|s| s.dead_ends > 0).count(),
+    );
 
     // D-131: each shape, seeds that drew it and seeds that reached its window, each
     // reached well above D-061's 5 % over the seeds that draw it.
