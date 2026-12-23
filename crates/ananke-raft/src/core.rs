@@ -183,6 +183,33 @@ pub enum Variant {
     /// other: the second of the two ranges where the cluster's routing lives.
     // D-119: the hold clauses ask the system ranges too.
     ReseededMetaReplicaVotes,
+    /// A server that its latest configuration leaves out never starts an election, whether
+    /// that entry is committed or not: D-033 as it was. After a change that did not finish,
+    /// such a server can hold the best log. The others lose to its log and it may not stand,
+    /// so the range has no leader although a majority of each side of the change is up.
+    // D-213: a server that its configuration leaves out stands until it knows it is out.
+    LeftOutNeverStands,
+    /// A server that its latest configuration leaves out counts its own vote on each side of
+    /// it. The thesis has it count no vote of its own (§4.2.2): with one, two servers can win
+    /// the same term.
+    // D-213: a server that its configuration leaves out stands until it knows it is out.
+    LeftOutCountsItself,
+    /// A server that its latest configuration leaves out stops standing once it knows that
+    /// entry to be committed, whatever follows it in its log. A tail of a newer term that
+    /// nobody else has then beats every voter's log and no server may stand with it.
+    // D-213: a server that its configuration leaves out stands until it knows it is out.
+    LeftOutForgetsItsTail,
+    /// A leader that learns of a newer term from an answer keeps the election timer it had in
+    /// office, which ran out long ago: it stands at its next tick, and can win the lead back
+    /// before the new leader's first append arrives.
+    // D-213: a leader that an answer deposes waits an election timeout.
+    DeposedLeaderStandsAtOnce,
+    /// A server that may not stand keeps the name of its leader when its election timer runs
+    /// out, and starts the timer again. So it goes on answering as if it had just heard from
+    /// that leader, and refuses its vote for a minimum election timeout after each time. An
+    /// election that needs several such servers can wait for many timeouts.
+    // D-213: a server that may not stand forgets a leader it no longer hears.
+    SilentServerKeepsItsLeader,
 }
 
 impl Variant {
@@ -211,6 +238,11 @@ impl Variant {
         Variant::UnconfirmableReadKept,
         Variant::ReseededRootReplicaVotes,
         Variant::ReseededMetaReplicaVotes,
+        Variant::LeftOutNeverStands,
+        Variant::LeftOutCountsItself,
+        Variant::LeftOutForgetsItsTail,
+        Variant::DeposedLeaderStandsAtOnce,
+        Variant::SilentServerKeepsItsLeader,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -240,6 +272,11 @@ impl Variant {
             Variant::UnconfirmableReadKept => 1 << 17,
             Variant::ReseededRootReplicaVotes => 1 << 18,
             Variant::ReseededMetaReplicaVotes => 1 << 19,
+            Variant::LeftOutNeverStands => 1 << 25,
+            Variant::LeftOutCountsItself => 1 << 26,
+            Variant::LeftOutForgetsItsTail => 1 << 27,
+            Variant::DeposedLeaderStandsAtOnce => 1 << 28,
+            Variant::SilentServerKeepsItsLeader => 1 << 29,
         }
     }
 }
@@ -414,6 +451,15 @@ pub struct RaftConfig {
     /// [`SINGLE_GROUP`]: crate::node::SINGLE_GROUP
     // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
     pub range: u64,
+    /// Whether a leader appends the joint entry in the step that accepts a change, before
+    /// the servers it adds have caught up: the mistake of a leader without RAFT.md §1's
+    /// learners-first rule (D-029). Such a change has neither a learner's round nor the
+    /// no-op that D-196 gives the first round as its target. The leader feeds the servers it
+    /// adds from the joint entry on, as it feeds any voter. No correct server sets this. The
+    /// range layer's `JointBeforeCaughtUp` does (SHARD.md §10), and it is not one of
+    /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
+    // D-169
+    pub joint_before_caught_up: bool,
 }
 
 impl Default for RaftConfig {
@@ -431,6 +477,7 @@ impl Default for RaftConfig {
             snapshot_chunk: 256 * 1024,
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
+            joint_before_caught_up: false,
         }
     }
 }
@@ -1686,12 +1733,46 @@ impl Raft {
             let count = merged.iter().filter(|s| granted.contains(s)).count();
             return count * 2 > merged.len();
         }
+        if self.config.variants.contains(Variant::LeftOutCountsItself)
+            && matches!(self.role, Role::PreCandidate | Role::Candidate)
+            && !self.membership.is_voter(self.id)
+        {
+            let side = |set: &[ServerId]| {
+                (set.iter().filter(|s| granted.contains(s)).count() + 1) * 2 > set.len()
+            };
+            let new = self.membership.new_voters.as_deref();
+            return side(&self.membership.voters) && new.is_none_or(side);
+        }
         self.membership.has_majority(granted)
     }
 
-    /// Whether this server may start an election: a voter, not quarantined.
+    /// Whether this server starts an election when its timer fires, or when the range layer
+    /// asks for one: not on a re-seeded store (D-035), and otherwise if it is a voter of its
+    /// latest configuration, or if that configuration leaves it out and it does not yet know
+    /// that the range can do without it (thesis §4.2.2). Its own vote counts only where it is
+    /// a member ([`Configuration::has_majority`]).
+    // D-213: a server that its configuration leaves out stands until it knows it is out.
     fn may_campaign(&self) -> bool {
-        !self.quarantined && self.membership.is_voter(self.id)
+        !self.quarantined
+            && (self.membership.is_voter(self.id)
+                || (!self.config.variants.contains(Variant::LeftOutNeverStands)
+                    && !self.knows_it_is_out()))
+    }
+
+    /// Whether this server knows two entries of its log to be committed: the one of its
+    /// latest configuration, and one of the last term it holds. Then every majority of that
+    /// configuration has a voter whose log agrees with this one through both, and such a
+    /// voter can lead where this server's log is the best. A restart forgets the commit index
+    /// and keeps the applied index, so the larger of the two is what it knows.
+    // D-213: a server that its configuration leaves out stands until it knows it is out.
+    fn knows_it_is_out(&self) -> bool {
+        let known = self.commit.max(self.applied);
+        self.membership_index <= known
+            && (self
+                .config
+                .variants
+                .contains(Variant::LeftOutForgetsItsTail)
+                || self.term_at(known) == Some(self.last_term()))
     }
 
     /// [`Input::Campaign`]: the pre-vote now, and the hurry set until a leader is
@@ -1832,11 +1913,20 @@ impl Raft {
                     self.hurry = false;
                     // A quarantined server never campaigns: leading takes a vote
                     // for itself, and it grants none (RAFT.md §3).
-                    if self.quarantined || !self.membership.is_voter(self.id) {
-                        // D-033: a server that is not a voter of the
-                        // configuration in force does not campaign. A learner, a
-                        // server with no configuration yet, and a removed server
-                        // cannot win (thesis §4.2.1) and would only knock.
+                    if !self.may_campaign() {
+                        // D-033, D-213: nor does a server that is no voter of the
+                        // configuration in force once it knows that the range can do
+                        // without it. A learner, a server with no configuration yet and
+                        // a server whose removal is committed would only knock. It has
+                        // heard no leader for a whole timeout and does not vouch for one
+                        // any more: the servers that stand may need its vote.
+                        if !self
+                            .config
+                            .variants
+                            .contains(Variant::SilentServerKeepsItsLeader)
+                        {
+                            self.leader = None;
+                        }
                         self.reset_election_timer();
                     } else if self.config.variants.contains(Variant::NoPreVote) {
                         self.become_candidate();
@@ -2360,7 +2450,32 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            for &learner in &learners {
+                self.progress.insert(
+                    learner,
+                    Progress {
+                        // D-196: the learner's first append carries the no-op, or the
+                        // early joint entry where that comes first (D-169).
+                        next: self.last_index() + 1,
+                        matched: 0,
+                        inflight: VecDeque::new(),
+                        probe: None,
+                        promise: None,
+                        active: false,
+                        refused_answered: false,
+                        stream_acked: false,
+                        guard: Guard::default(),
+                        installing: false,
+                        needs_snapshot: false,
+                        quiet_ticks: 0,
+                        incarnation: None,
+                        match_started: false,
+                        echoed_zero: false,
+                    },
+                );
+            }
+            // D-169: the early joint entry waits for no learner.
+            if learners.is_empty() || self.config.joint_before_caught_up {
                 self.append_joint(target);
             } else {
                 // D-196: the learners' first round runs to a no-op of this term,
@@ -2374,27 +2489,6 @@ impl Raft {
                 let noop = self.last_index() + 1;
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
-                    self.progress.insert(
-                        learner,
-                        Progress {
-                            // D-196: the learner's first append carries the no-op.
-                            next: noop,
-                            matched: 0,
-                            inflight: VecDeque::new(),
-                            probe: None,
-                            promise: None,
-                            active: false,
-                            refused_answered: false,
-                            stream_acked: false,
-                            guard: Guard::default(),
-                            installing: false,
-                            needs_snapshot: false,
-                            quiet_ticks: 0,
-                            incarnation: None,
-                            match_started: false,
-                            echoed_zero: false,
-                        },
-                    );
                     tracked.insert(
                         learner,
                         Learner {
@@ -2701,7 +2795,23 @@ impl Raft {
             _ => {
                 if term > self.term {
                     let leader = matches!(message, Message::AppendEntries { .. }).then_some(from);
+                    let led = self.role == Role::Leader;
                     self.become_follower(term, leader);
+                    // An answer in a newer term means that some server has stood in that term,
+                    // and the sender may have given it its vote: that server gets the time an
+                    // election takes. A leader's own timer ran out long ago. A vote request
+                    // is not that: granted, it resets the timer, and refused, this log is the
+                    // better one and the range may need this server at once.
+                    // D-213: a leader that an answer deposes waits an election timeout.
+                    if led
+                        && !matches!(message, Message::RequestVote { .. })
+                        && !self
+                            .config
+                            .variants
+                            .contains(Variant::DeposedLeaderStandsAtOnce)
+                    {
+                        self.election_elapsed = 0;
+                    }
                 } else if term < self.term {
                     // Stale: a request gets our term back so the sender steps down;
                     // a response is ignored (moirae rule 6).
