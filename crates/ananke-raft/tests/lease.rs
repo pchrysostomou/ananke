@@ -1396,24 +1396,33 @@ impl Dice {
 }
 
 /// Where random schedules run: the voters, and the servers that a change may bring in. Without
-/// any there are no changes.
+/// any there are no changes. A change leaves as many voters as there were, or if the world
+/// `shrinks`, that many at most and maybe one.
 #[derive(Clone, Copy, Debug)]
 struct World {
     voters: &'static [u64],
     spares: &'static [u64],
+    shrinks: bool,
 }
 
 const THREE: World = World {
     voters: &[1, 2, 3],
     spares: &[],
+    shrinks: false,
 };
 const FIVE: World = World {
     voters: &[1, 2, 3, 4, 5],
     spares: &[],
+    shrinks: false,
 };
 const CHANGING: World = World {
     voters: &[1, 2, 3],
     spares: &[4, 5],
+    shrinks: false,
+};
+const SHRINKING: World = World {
+    shrinks: true,
+    ..CHANGING
 };
 
 /// How many random schedules each world gets under the correct core.
@@ -1434,6 +1443,8 @@ struct Tally {
     by_a_round: usize,
     /// Servers that took on the voters in which a change ended.
     changes: usize,
+    /// Reads that were asked of the only voter in a term in which it had handed over.
+    alone: usize,
 }
 
 /// How a message from one server to another fares while time passes.
@@ -1649,6 +1660,28 @@ fn random_schedule(
                 group.step(leader, Input::Transfer(ServerId(any)));
                 format!("server {leader} is asked to hand over to {any}")
             }
+            (16..=17, Some(leader)) if world.shrinks => {
+                // As often as not it hands over just before, and half of that comes to nothing.
+                // Mostly it stays, and as often as not it is alone then.
+                let mut others = group.core(leader).membership().members();
+                others.retain(|id| id.0 != leader);
+                let successor = dice.one_of(&others).filter(|_| dice.one_in(2));
+                if let Some(to) = successor {
+                    group.step(leader, Input::Transfer(to));
+                    if dice.one_in(2) {
+                        group.take(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+                    }
+                }
+                let stays = (!dice.one_in(4)).then_some(leader);
+                let left = if dice.one_in(2) { 1 } else { 2 + dice.below(2) };
+                let mut voters = all.clone();
+                while voters.len() as u64 > left {
+                    let gone = dice.one_of(&voters);
+                    voters.retain(|&id| Some(id) != gone || Some(id) == stays);
+                }
+                group.step(leader, Input::Change(ids(&voters)));
+                format!("server {leader} hands over to {successor:?}, for the voters {voters:?}")
+            }
             (16, Some(leader)) if !world.spares.is_empty() => {
                 let mut voters = all.clone();
                 while voters.len() > world.voters.len() {
@@ -1677,6 +1710,10 @@ fn random_schedule(
             (16..=19, Some(leader)) => {
                 asked.push(group.committed);
                 let read = asked.len() as u64 - 1;
+                let core = group.core(leader);
+                let alone = core.membership().members() == [core.id()];
+                let handed_over = group.handed_over.contains(&(leader, core.term()));
+                tally.alone += usize::from(alone && handed_over);
                 group.read(leader, read);
                 format!("server {leader} is asked for read {read}")
             }
@@ -1748,8 +1785,9 @@ fn random_schedules(world: World, variant: Variant, count: u64) -> (Tally, Vec<(
     (tally, wrong)
 }
 
-/// Random schedules on three voters, on five, and on three that change: links that hold or
-/// lose what is sent, slow servers, restarts, hand-overs, writes and reads. No server votes
+/// Random schedules on three voters, on five, on three that change, and on three that can
+/// shrink to one. Links hold or lose what is sent, servers are slow or restart, leaders hand
+/// over, and clients write and read. This must hold in every schedule: no server votes
 /// within its promise, no lease holds against a commit that its leader lacks, and no read
 /// misses one. The same schedules find the lease that outlived a hand-over, the promise that a
 /// start forgot, and the leader that counts an answer to an earlier office. What the other two
@@ -1758,7 +1796,7 @@ fn random_schedules(world: World, variant: Variant, count: u64) -> (Tally, Vec<(
 // D-215
 #[test]
 fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
-    for world in [THREE, FIVE, CHANGING] {
+    for world in [THREE, FIVE, CHANGING, SHRINKING] {
         let (tally, wrong) = random_schedules(world, Variant::Correct, SCHEDULES);
         println!("{world:?}: {tally:?}");
         if let Some((number, wrong)) = wrong.first() {
@@ -1775,6 +1813,7 @@ fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
         assert!(tally.late_answers > 0);
         assert!(tally.by_a_lease > 0 && tally.by_a_round > 0);
         assert_eq!(tally.changes > 0, !world.spares.is_empty());
+        assert_eq!(tally.alone > 0, world.shrinks);
     }
     for variant in [
         Variant::LeaseOutlivesHandOver,
