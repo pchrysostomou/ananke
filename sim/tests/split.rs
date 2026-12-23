@@ -83,12 +83,31 @@ fn created_after_heal(report: &split::Report) -> Option<u64> {
     )
 }
 
+/// How long the right half had two replicas and no leader, in milliseconds, if both came to be.
+// D-215
+fn first_election_of_the_right_half(report: &split::Report) -> Option<u64> {
+    let (_, right) = report.split?;
+    let mut made = report.records.iter().filter(
+        |record| matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right),
+    );
+    let second = made.nth(1)?.at;
+    let elected = report.records.iter().find(
+        |record| matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right),
+    )?;
+    let waited = elected.at.duration_since(second);
+    Some(waited.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
 /// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
 /// the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
 /// the heal, past the ten maximum election timeouts the crashed node is down for.
+///
+/// The right half has its first leader before a minimum election timeout has passed since its
+/// second replica was made (Q21). Its replicas start in term 1, and they have promised nothing,
+/// so they do not wait as a server that starts does (D-215).
 #[test]
 fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let seeds = seeds();
@@ -108,9 +127,10 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
         }
-        (outcome, created_after_heal(&report))
+        let first = first_election_of_the_right_half(&report);
+        (outcome, created_after_heal(&report), first)
     });
-    let created: Vec<u64> = outcomes.iter().filter_map(|(_, at)| *at).collect();
+    let created: Vec<u64> = outcomes.iter().filter_map(|(_, at, _)| *at).collect();
     println!(
         "split (ii): {seeds} seeds, x created the right half on {} of them, {} to {} ms after \
          the heal",
@@ -118,8 +138,17 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
         created.iter().min().copied().unwrap_or(0),
         created.iter().max().copied().unwrap_or(0)
     );
+    let mut first: Vec<u64> = outcomes.iter().filter_map(|(_, _, first)| *first).collect();
+    first.sort_unstable();
+    println!(
+        "split (ii): the right half had its first leader on {} seeds, {} ms after its second \
+         replica in the middle and {} ms at most",
+        first.len(),
+        first.get(first.len() / 2).copied().unwrap_or(0),
+        first.last().copied().unwrap_or(0)
+    );
     let verdicts: Vec<Result<(), String>> =
-        outcomes.into_iter().map(|(outcome, _)| outcome).collect();
+        outcomes.into_iter().map(|(outcome, ..)| outcome).collect();
     verdict(&verdicts).expect("the correct node passes every seed of shape (ii)");
 }
 
