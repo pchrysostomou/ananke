@@ -29,6 +29,7 @@ pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 pub mod quorum;
 pub mod raft;
@@ -38,7 +39,7 @@ pub mod shard;
 pub mod split;
 pub mod wal;
 
-pub use parallel::{sweep, verdict};
+pub use parallel::{VariantOutcome, sweep, variant_violation, verdict};
 
 /// The records as the log invariants read them: each event with the node that
 /// traced it ([`Traced`]). Every `Raft*` event about a replica names its server,
