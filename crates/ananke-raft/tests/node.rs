@@ -3,14 +3,12 @@
 //! in re-seed mode (RAFT.md §3): it has no core to step, grants nothing, and asks
 //! every AppendEntries to feed it from index 1, the snapshot ask.
 
-mod support;
-
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::on_node;
 
-use ananke_env::sim::{Sim, SimConfig};
+use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Clock, Environment, FileSystem, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
@@ -62,6 +60,27 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
     env.spawn("raft", async move {
         let _ = run(inner, config).await;
     });
+}
+
+type Out<T> = Arc<Mutex<Option<T>>>;
+
+/// Runs `f` on `node` until it finishes and returns what it produced.
+fn on_node<T: Send + 'static>(
+    sim: &mut Sim,
+    node: NodeId,
+    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
+) -> T {
+    let out: Out<T> = Arc::default();
+    let o = out.clone();
+    let env = sim.env(node);
+    let fut = f(env.clone());
+    env.spawn("test", async move {
+        *o.lock().unwrap() = Some(fut.await);
+    });
+    while out.lock().unwrap().is_none() {
+        sim.run_for(Duration::from_millis(1));
+    }
+    out.lock().unwrap().take().expect("the task finished")
 }
 
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers

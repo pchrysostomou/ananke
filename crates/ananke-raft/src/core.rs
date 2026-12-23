@@ -750,10 +750,7 @@ impl Guard {
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
 /// (thesis §4.2.1). The state is leader-local and volatile: a leadership change or
 /// a step-down abandons the change, the operator sees no joint entry in the trace
-/// and asks again. D-032: the catch-up phase is not replicated. Its one mark on the
-/// log is the no-op the leader appends when it accepts the change, the learners'
-/// first round's target (D-196); the learners, their rounds and the target voters
-/// stay here.
+/// and asks again. D-032: the catch-up phase is not replicated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     /// The voters the operator asked for.
@@ -763,22 +760,18 @@ struct Change {
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
-/// runs from its start to an answer acknowledging its target, and a round shorter
-/// than the minimum election timeout ends the catch-up. The first round's target is
-/// the no-op the leader appended when it accepted the change, and a later round's
-/// the leader's last index when that round started (D-196).
+/// runs from its start to the acknowledgement covering the leader's then-last
+/// index, and a round shorter than the minimum election timeout ends the catch-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
     round_start: u64,
-    /// Where the round under way started from: 0 for the first round, and for a
-    /// later one the match index of the answer that ended the round before it
-    /// (D-196). The round's `from_index` in the trace (SHARD.md §8).
+    /// The learner's match index when the round under way started: the round's
+    /// `from_index` in the trace (SHARD.md §8).
     // PROPOSED(D-069): `RaftLearnerRound`.
     from_index: Index,
-    /// The index an answer must acknowledge to end the round: the change's no-op
-    /// for the first round, the leader's last index when it started for a later one
-    /// (D-196).
+    /// The leader's last index when it started: the acknowledgement that covers it
+    /// ends the round.
     target: Index,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
@@ -875,6 +868,7 @@ pub struct Raft {
     ticks: u64,
     /// The change under way on a leader while its servers catch up as learners.
     change: Option<Change>,
+    joint_before_caught_up: bool,
     term: Term,
     vote: Option<ServerId>,
     role: Role,
@@ -1037,6 +1031,7 @@ impl Raft {
             membership_index,
             ticks: 0,
             change: None,
+            joint_before_caught_up: false,
             term,
             vote,
             role: Role::Follower,
@@ -1264,6 +1259,14 @@ impl Raft {
     #[must_use]
     pub fn config(&self) -> &RaftConfig {
         &self.config
+    }
+
+    /// Configure the range layer's early-joint fault for this core. Ordinary
+    /// starts require a completed round for each incoming voter (D-029).
+    #[must_use]
+    pub fn with_joint_before_caught_up(mut self, enabled: bool) -> Self {
+        self.joint_before_caught_up = enabled;
+        self
     }
 
     /// Steps the core with `input`; the outputs to execute, in order.
@@ -2317,14 +2320,13 @@ impl Raft {
     }
 
     /// A membership change (RAFT.md §1, thesis §4.3). The servers to add catch up
-    /// as learners first, behind a no-op of this term that the leader appends as it
-    /// accepts the change and that is their first round's target (D-196); a change
-    /// that only removes proposes the joint entry at once. One change is in flight
-    /// at a time, the catch-up phase included: a request for different voters while
-    /// one is under way, or while the latest configuration entry is uncommitted, is
-    /// refused the way a proposal to a non-leader is; a request for the voters of
-    /// the change under way, or for the voters already in force, asks for what is
-    /// already true and changes nothing, no-op included (D-029).
+    /// as learners first; a change that only removes proposes the joint entry at
+    /// once. One change is in flight at a time, the catch-up phase included: a
+    /// request for different voters while one is under way, or while the latest
+    /// configuration entry is uncommitted, is refused the way a proposal to a
+    /// non-leader is; a request for the voters of the change under way, or for
+    /// the voters already in force, asks for what is already true and changes
+    /// nothing (D-029).
     fn on_change(&mut self, voters: Vec<ServerId>) {
         // Q23 also covers retries and requests for the voters already in force.
         if self.role != Role::Leader || self.applied < self.first_of_term {
@@ -2360,25 +2362,16 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            if learners.is_empty() || self.joint_before_caught_up {
                 self.append_joint(target);
             } else {
-                // D-196: the learners' first round runs to a no-op of this term,
-                // appended now, and not to the last index. Within this term only
-                // this leader makes entries, so an answer acknowledging the no-op
-                // answers an append sent after this acceptance. A success sent
-                // before it cannot end the round: one held on the wire from a
-                // removed replica that the answer path kept feeding, since
-                // collected and now re-added, acknowledges at most the index before
-                // the no-op.
-                let noop = self.last_index() + 1;
+                let last = self.last_index();
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
                     self.progress.insert(
                         learner,
                         Progress {
-                            // D-196: the learner's first append carries the no-op.
-                            next: noop,
+                            next: last + 1,
                             matched: 0,
                             inflight: VecDeque::new(),
                             probe: None,
@@ -2400,7 +2393,7 @@ impl Raft {
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target: noop,
+                            target: last,
                             caught_up: false,
                         },
                     );
@@ -2409,21 +2402,8 @@ impl Raft {
                     new_voters: target,
                     learners: tracked,
                 });
-                self.append_local(vec![Entry {
-                    term: self.term,
-                    index: noop,
-                    payload: Payload::Noop,
-                }]);
-                // D-196: the no-op goes out at once, as every entry a leader
-                // appends does: the learners' first appends carry it, and the
-                // voters take it behind whatever they have in flight. A leader that
-                // is a quorum alone commits it on this step, as `become_leader`
-                // commits its own.
-                for peer in self.replication_peers() {
-                    self.replicate(peer, false);
-                }
-                if self.membership.has_majority(&[self.id]) {
-                    self.maybe_commit();
+                for learner in learners {
+                    self.replicate(learner, true);
                 }
             }
             false
@@ -2467,15 +2447,12 @@ impl Raft {
         self.maybe_commit();
     }
 
-    /// Advances the catch-up of learner `from`, whose answer just acknowledged its
-    /// log through `matched` (thesis §4.2.1). `matched` is that answer's own match
-    /// index, not the leader's running `matched`, which an earlier answer, one from
-    /// another store or an install may have raised (D-196). The round under way ends
-    /// at an answer acknowledging its target — the change's no-op for the first
-    /// round, the leader's last index when it started for a later one — a round
-    /// shorter than the minimum election timeout ends the catch-up, and a longer one
-    /// starts the next from this answer's match to the leader's current last index.
-    /// Once every learner is caught up the joint entry is proposed.
+    /// Advances the catch-up of learner `from`, whose acknowledgements now cover
+    /// `matched` (thesis §4.2.1): the round under way ends at the acknowledgement
+    /// covering the leader's last index when it started, a round shorter than the
+    /// minimum election timeout ends the catch-up, and a longer one starts the
+    /// next at the leader's current last index. Once every learner is caught up
+    /// the joint entry is proposed.
     fn note_learner_round(&mut self, from: ServerId, matched: Index) {
         let last = self.last_index();
         let ticks = self.ticks;
@@ -3157,10 +3134,7 @@ impl Raft {
             // PROPOSED(D-069): the first rise of `matched` under the incarnation
             // this answer carried, recorded just above by `note_incarnation`.
             self.note_match_started(from, before);
-            // D-196: a learner's round is judged on what this answer itself
-            // acknowledged, not on `matched`, which an answer from before a reset
-            // to fresh progress can have raised.
-            self.note_learner_round(from, match_index);
+            self.note_learner_round(from, matched);
             self.maybe_commit();
             self.maybe_compact();
             self.serve_reads();
