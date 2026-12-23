@@ -1408,8 +1408,9 @@ pub enum TraceEvent {
     ClientSend {
         /// The client process.
         client: u64,
-        /// The number this send carries, which a resend after a definite
-        /// `RangeMismatch` raises (Q10, SHARD.md §9).
+        /// The number this send carries. A resend after a replica's `RangeMismatch` raises
+        /// it, and so does a get's resend after any; a write's resend after a node with no
+        /// replica of the range refused it keeps it (Q10, SHARD.md §9; D-195).
         seq: u64,
         /// The range it is addressed to.
         range: u64,
@@ -1417,7 +1418,8 @@ pub enum TraceEvent {
         generation: u64,
         /// The server it is sent to.
         to: u64,
-        /// The `seq` of the operation's `ClientInvoke`.
+        /// The `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend
+        /// that raised the number.
         invoked: u64,
     },
     /// A client received `RangeMismatch` (SHARD.md §8).

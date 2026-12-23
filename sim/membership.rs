@@ -2394,29 +2394,30 @@ mod tests {
     /// liveness clause called it wedged because no write of it completed.
     const SEED_1969: u64 = 1969;
 
-    /// The run seed 1969's shape is built from: seed 1969's own, a range of it asked reads,
-    /// each answered, before its first write after the heal. PROPOSED D-127 moved seed 1969
-    /// off it, and the shape was built on seed 1972, the first seed after 1969 with such a
-    /// range, until D-195 moved seed 1972 off it too: three of its clients' writes, each
-    /// refused by a node with no replica after a send answered otherwise, sent nothing more
-    /// and waited out their deadlines (K3, as amended), and the draws after the heal moved
-    /// with them. On D-195's tree seed 1969's own run has such a range again.
+    /// The seed whose run seed 1969's shape is built from: the first from 1969 on with a range
+    /// asked reads, each answered, before its first write after the heal, and with no other
+    /// range owed a write where the shape is cut, just before that write. It was 1969 itself
+    /// until PROPOSED D-127 moved its schedule off the shape, and then 1972 until D-195 did
+    /// the same to that one. On D-195's tree seed 1969's run has such a range again, range 2,
+    /// cut 1.234 s after the heal, but range 5 returns the first write it was asked 1.257 s
+    /// after it, so there range 5 fails the clause for itself.
     // PROPOSED(D-127)
-    // D-195: seed 1969's own run again.
-    const SHAPE_SEED: u64 = SEED_1969;
+    // D-195: from seed 1972.
+    const SHAPE_SEED: u64 = 1973;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
     /// absent, and this asserts the absence rather than a bare green.
     ///
-    /// The reason is a moved schedule and not a changed reading. Its heal is still at
-    /// 2.95 s and its run still ends at 5.35 s, but PRs #134 to #136 (the meta range, the
-    /// range ids and the split's arms, D-098 to D-100) moved every node schedule, and the
-    /// clients' draws after the heal moved with them: range 5 is asked for eight writes
-    /// after the heal here and the first returns 376 ms after it. The day a schedule move
+    /// The reason is a moved schedule and not a changed reading. PRs #134 to #136 (the meta
+    /// range, the range ids and the split's arms, D-098 to D-100) moved every node schedule,
+    /// and the clients' draws after the heal moved with them; later changes moved it again.
+    /// On D-195's tree the last heal is at 3.35 s, where it was at 2.95 s, and the last record
+    /// at 5.75 s. Range 5 is asked for ten writes after the heal, and the first returns
+    /// 1.257 s after it. The print below says what it does today. The day a schedule move
     /// brings a range of this seed back to no write asked, this fails, and the pin is
     /// upgraded to its mechanism — the run passes, and that range answered what it was
-    /// asked — which the test below builds from this run's own records meanwhile.
+    /// asked — which the test below builds from another run's records meanwhile.
     // D-103: a range not asked for a write after the heal is no evidence.
     #[test]
     fn seed_1969_no_longer_leaves_a_range_unasked_for_a_write_after_the_heal() {
@@ -2432,8 +2433,25 @@ mod tests {
                 report.last_heal
             );
         }
+        let key_range = Cluster::Node.key_range();
+        let asked = |record: &&TraceRecord| {
+            record.at >= report.last_heal
+                && matches!(
+                    &record.event,
+                    TraceEvent::ClientInvoke { op, .. }
+                        if op.is_write() && key_range(op.key()) == 5
+                )
+        };
+        let first = report.time_to_write_after_heal_of(5);
+        eprintln!(
+            "seed 1969: healed at {:?}, its last record at {:?}; range 5 was asked for {} writes \
+             after the heal, and the first to return did so {first:?} after it",
+            report.last_heal,
+            report.records.last().map(|record| record.at),
+            report.records.iter().filter(asked).count()
+        );
         assert!(
-            report.time_to_write_after_heal_of(5).is_some(),
+            first.is_some(),
             "seed 1969's range 5 completed a write after the heal"
         );
     }
@@ -2444,9 +2462,8 @@ mod tests {
     ///
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
-    /// after the heal any more, and seed 1972's, the first seed after 1969 whose run had such
-    /// a range, until D-195 moved seed 1972's schedule off it. On D-195's tree seed 1969's own
-    /// run has such a range again, and it is the run again ([`SHAPE_SEED`]).
+    /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
+    /// shape. It is seed 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2467,7 +2484,7 @@ mod tests {
     // D-103: a range not asked for a write after the heal is no evidence; one
     // asked for anything and answering nothing still is.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
-    // D-195: built on seed 1969 again, since D-195 moved seed 1972 off it and 1969 back.
+    // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);

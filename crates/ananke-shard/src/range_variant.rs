@@ -30,7 +30,7 @@
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Eight are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
@@ -52,10 +52,10 @@
 //!   a refusal from a node with no replica of the range, the instrument of D-195's
 //!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
 //!   write's number past such a refusal whatever its earlier sends were answered, the
-//!   instrument of D-195's T6. One more is proposed and not
-//!   built: Stage D's variant for the re-add window assertion (§12, Stage D's question
-//!   1), which needs a stream derived anew at each creation and so is not
-//!   `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
+//!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep. One more
+//!   is proposed and not built: Stage D's variant for the re-add window assertion (§12,
+//!   Stage D's question 1), which needs a stream derived anew at each creation and so is
+//!   not `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -248,7 +248,7 @@ pub enum RangeVariant {
     /// deadline. A send a replica answered `NotLeader` can be pending then: the network
     /// can bring that replica a copy of the request once it leads, which it proposes
     /// beside the kept number's proposal elsewhere. A test instrument outside §10's
-    /// count: D-195's T6 catches it.
+    /// count: D-195's T6 catches it, and the trace check of K3 on the sharded sweep.
     // D-195
     ClientKeepsSeqPastPending,
 }

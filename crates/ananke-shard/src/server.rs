@@ -968,6 +968,11 @@ impl<E: Environment> ServerHost<E> {
     /// with no leader for a range it no longer holds, for as long as either stays, and a
     /// client bars no server for a `NotLeader` (D-195, K4). No path removes a replica
     /// yet; the rule binds collection (issue #312), moves (Stage D) and merges (Stage E).
+    ///
+    /// Two failures leave the window open, each traced `RaftServerFailed`: an install whose
+    /// store does not open after its switch, and a split whose right half's store does not
+    /// open. Each keeps the descriptor, and the node answers `NotLeader` with no leader for
+    /// the range until a restart opens the replica from its keys.
     // D-195: a node without the range answers a client.
     fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
         let key = request.command.key().map(|key| user_key(key));
