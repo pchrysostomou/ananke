@@ -261,11 +261,18 @@ pub struct Violation {
     pub exhausted: bool,
 }
 
+pub(crate) const UNDECIDED: &str = "undecided: ";
+
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "linearizability: key {:?}: {} of {} operations placed{}; could not place",
+            "{}key {:?}: {} of {} operations placed{}; could not place",
+            if self.exhausted && std::env::var_os("PLANT_OLD").is_none() {
+                UNDECIDED
+            } else {
+                "linearizability: "
+            },
             String::from_utf8_lossy(&self.key),
             self.deepest,
             self.ops,
@@ -411,6 +418,17 @@ fn set(mask: &mut [u64], i: usize, on: bool) {
     }
 }
 
+/// PLANT (review of #92): `PLANT_BUDGET`, or the tree's own budget.
+fn plant_budget() -> usize {
+    static BUDGET_READ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET_READ.get_or_init(|| {
+        std::env::var("PLANT_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(BUDGET)
+    })
+}
+
 /// Where a failed search got to.
 struct Stuck {
     deepest: usize,
@@ -522,7 +540,7 @@ fn linearize(ops: &[&Op]) -> Result<Vec<usize>, Stuck> {
         value: None,
         order: Vec::new(),
         seen: BTreeSet::new(),
-        budget: BUDGET,
+        budget: plant_budget(),
         deepest: 0,
         stuck: Vec::new(),
     };
