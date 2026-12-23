@@ -13,9 +13,8 @@ order, before doing anything:
 
 Deferred ideas are GitHub issues labelled by phase; [docs/BACKLOG.md](docs/BACKLOG.md) says how.
 
-Two agents, Claude and Astra (Codex), worked on this repository at once until 2026-12-23. Since
-then Claude works alone (D-202). [AGENTS.md](AGENTS.md)
-says how agents share the work, sign what they write and review each other, and it binds every
+Two agents, Claude and Astra (Codex), work on this repository at once. [AGENTS.md](AGENTS.md)
+says how they share the work, sign what they write and review each other, and it binds every
 agent session alongside this file. Where it narrows a rule here (the authorship check, the next
 DECISIONS.md number), it says so.
 
@@ -129,25 +128,18 @@ clippy.toml            Banned I/O paths (disallowed-methods / disallowed-types)
 ## Verification commands
 
 ```
-scripts/gate.sh          # CI's checks as one local command: 20 seeds, in the sweep profile (D-205); CI on the exact head is the gate
-scripts/premerge.sh      # the premerge as one local command: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), in the sweep profile (D-197); on a PR's head GitHub runs the same tier (nightly.yml, tier=premerge or both, D-154)
-scripts/plants-dispatch.sh MANIFEST REF   # plants and directed tests on GitHub, a job for each case (D-203)
+scripts/gate.sh          # CI's checks as one local command: 20 seeds, debug (CI on the exact head is the gate)
+scripts/premerge.sh      # before asking for a merge: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), release, ~15 min
 git log --format='%an %cn' main..HEAD | sort -u   # before any push: one line, pchrysostomou pchrysostomou
 ```
 
 The gate runs, in order: `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets --all-features -- -D warnings`, `scripts/check-direct-io.sh`, `cargo doc
---workspace --no-deps` with warnings as errors, `cargo test --profile sweep --workspace
---all-targets`, `scripts/check-nightly-shards.sh` and the doctests. A new test in `sim/tests` gets
-its row in `scripts/nightly-shards.txt` in the commit that adds it; the table's first lines say
-how to weigh and place it (D-064, D-206). The sweeps' four tiers (D-040): 20 seeds at the gate, 100 in CI,
-1000 at the premerge, which runs on GitHub in the nightly workflow's own jobs (`tier=premerge`,
-or `tier=both` on a PR's head before its merge, D-154) and locally as `scripts/premerge.sh`,
-10 000 in the nightly workflow on GitHub — the only place ten thousand run. All four build in the
-`sweep` profile, release with debug assertions and overflow checks on (D-197, D-205). Only CI's
-workspace job builds tests in the dev profile: it builds every test target, and runs the tests
-outside `sim/tests` and the doctests. Once a day `nightly-dev.yml` runs the gate's 20 seeds
-in that profile, on main (D-206). A sweep of a released
+--workspace --no-deps` with warnings as errors, `cargo test --workspace --all-targets`,
+`scripts/check-nightly-shards.sh` and the doctests. A new sweep in `sim/tests` names its
+nightly shard in `scripts/nightly-shards.txt` in the commit that adds it (D-064). The sweeps' four tiers (D-040): 20 seeds at the gate, 100 in CI,
+1000 under `scripts/premerge.sh` on the machine in front of you, 10 000 in the
+nightly workflow on GitHub — the only place ten thousand run. A sweep of a released
 phase's system, Phase 1's storage sweeps and Phase 2's one-group Raft sweeps, runs
 `released_seeds()`, which only the premerge lowers, to CI's hundred, so the premerge's
 thousand is the current phase's and those sweeps' thousand-seed assertions run in the

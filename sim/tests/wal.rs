@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ananke_env::{TraceEvent, WalStopReason};
 use ananke_sim::wal::{self, Excuse};
-use ananke_sim::{released_seeds, sweep, tally, verdict, write_trace};
+use ananke_sim::{released_seeds, sweep, verdict, write_trace};
 use ananke_storage::Variant;
 
 /// Two runs with the same seed produce byte-identical traces.
@@ -36,7 +36,7 @@ fn the_correct_log_passes_every_seed() {
     let coverage = Mutex::new(Coverage::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = wal::run(seed, Variant::Correct);
-        tally(&coverage).add(&report);
+        coverage.lock().unwrap().add(&report);
         report.check().map_err(|violation| {
             write_trace(&format!("wal-{seed}"), &report.jsonl);
             format!("seed {seed}: {violation}")

@@ -9,7 +9,7 @@
 //! sends them anything, so they never hold even a placeholder (Q22), and the sweep
 //! asserts that on every seed. They are there for Stage D's moves, and until then they
 //! answer every request with a `RangeMismatch` that names nothing (§3), and a client that
-//! tries one passes it over for the cached voters, then every other server (D-195).
+//! tries one passes it over for another of the range's servers (D-195).
 //!
 //! **The driver** (SHARD.md §10; Q18), on stream `shard`, draws its actions before the
 //! run starts and resolves each against the trace when it fires, so the stream's
@@ -1778,7 +1778,7 @@ fn run_watched(
     range_variants: RangeVariants,
     mut watch: Watch,
 ) -> Report {
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::new(config(seed, &schedule));
     let nodes: Vec<NodeId> = (0..NODES as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();

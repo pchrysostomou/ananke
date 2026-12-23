@@ -3,7 +3,7 @@
 //! A node is configured with three sets of known bugs, one per layer.
 //! [`ananke_raft::Variant`] is the Raft core's: a protocol bug beside the correct
 //! protocol, caught by the sweeps. [`RangeVariant`](crate::range_variant::RangeVariant)
-//! is the range layer's: SHARD.md §10's twenty-four as the stages build them, and the
+//! is the range layer's: SHARD.md §10's twenty-five as the stages build them, and the
 //! test instruments its checks need beside them (Q37, D-105). These are the
 //! *node's* (SHARD.md §4): each is a plausible way to get Q41's round, the node's wire,
 //! its `snapshot` or `apply` task, Q15's whole-node refusal or the node's start wrong,
