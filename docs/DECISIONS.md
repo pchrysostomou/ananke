@@ -32504,4 +32504,114 @@ On GitHub's machines, in release, at a thousand seeds.
 
 ---
 
+## D-169 — A leader that gives the incoming replica its vote before the replica has the log: `JointBeforeCaughtUp` (RAFT.md §1; SHARD.md §8 check 13, §10; Stage D)
+
+The servers a change adds join as learners. The joint entry, which gives them their votes,
+waits until each has ended a round of catch-up shorter than a minimum election timeout
+(D-029). Check 13 asks that of every joint entry a leader appends (D-164). This entry
+builds the variant that breaks the rule, and runs it in shape (a) of `sim/move.rs`
+(D-168) beside the correct move.
+
+### The variant
+
+- **The bug.** A leader appends the joint entry in the step that accepts the change,
+  whatever the change adds. The learner has no round. There is no no-op either: D-196's
+  no-op is the target of a first round, and this change has none.
+- **Where it is.** In the core, which decides when the joint entry is appended. It is a
+  field of the core's configuration, `RaftConfig::joint_before_caught_up`, and no correct
+  server sets it. It is not one of `ananke-raft`'s `Variants`, because Phase 3 leaves that
+  set as Phase 2 had it (Q37). `RangeVariant::JointBeforeCaughtUp`, bit 18, sets the field.
+- **One place sets it.** `server::run` sets the field on the configuration that every core
+  of the node is made from: at a start, at an install, at a placeholder's install and at a
+  split. The first version set it at each of the four places, and its test went through
+  one of them.
+- **Only the vote is early.** The leader feeds the new voter from the joint entry on, as it
+  feeds any voter. In the first version it did not. The leader's record of what a server
+  holds was made for a learner only. The early voter had none, and the leader sent it
+  nothing for the rest of its term. The hold's write then stayed unanswered whatever the
+  hold did: on all of 1,000 seeds with no limit on the links, and on all of 1,000 under a
+  hold of one second (run 51309595637). That is another mistake than the one SHARD.md §10
+  names. `on_change` now makes the record for every server a change adds, before it decides
+  about the joint entry. In a correct leader it is the same record in the same step.
+
+### In shape (a)
+
+- **Check 13.** The driver asks for one change, as it should. The check fails at the joint
+  entry, on every seed: node 4 had no completed round. No other Raft check and no check of
+  the range layer comes before it.
+- **The hold check.** The write is unanswered on every seed. Node 4 has a vote and holds
+  nothing. X's appends reach it and it has no log to put them in. What it needs is X's
+  snapshot, and the hold drops that as too large. The stayer is down, so of the new voters
+  only the leader has the write. The test asserts all of it per seed: a frame of X's
+  snapshot to node 4 dropped, an append of X to it delivered, and no answer. SHARD.md §10's
+  (a) asks for the first two. §12 asks only that the third be printed.
+- **The correct arm** gives its whole Raft verdict, not check 13's alone. It is D-168's
+  `HeldMove::check`. The first version ran check 13 by itself, so another Raft check could
+  have failed on the correct move unseen.
+- **A miss names its seed.** A seed on which the variant passes is an error of that seed,
+  and so is a seed on which another check comes first.
+
+### Tests
+
+- `ananke-raft`: `an_early_joint_entry_has_no_round_and_no_no_op_before_it`, beside D-196's
+  tests, with the field on and off. On, the step that accepts the change appends the joint
+  entry and nothing before it, and the change completes with no round. Off, that step
+  appends D-196's no-op alone, and the joint entry comes after the learner's round to it.
+  Either way the step sends the new server what it appended, and the server ends with the
+  leader's log.
+- `ananke-raft`: `Checker::incoming_voters` is check 13's own verdict, which `verdict()`
+  gives last, behind any other check's. Check 13's tests ask both.
+- `sim/tests/node.rs`: the directed test of D-168 gains the arm, on every seed of the tier,
+  beside the same correct run. On the first hundred the Raft checks are compared as the
+  range layer's folds are (D-106): fed 37 records at a time against folded whole, at eight
+  prefixes, their whole verdict and check 13's own. SHARD.md §12 asks for that with a
+  variant that trips the fold.
+
+### Plants
+
+Each plant is alone on this tree, at the gate's twenty seeds, beside a control that passes
+(GitHub run 51314080328).
+
+| plant | what caught it |
+|---|---|
+| `JointBeforeCaughtUp` does not set the field | the directed test: the variant passed every check |
+| the core does not read the field | the core's test, and the directed test |
+| the core reads the field the wrong way round | the core's test, and twelve beside it |
+| the early joint entry comes behind a no-op | the core's test |
+| the leader keeps no record of the early voter | the core's test, and the directed test: the hold dropped no frame and delivered no append |
+| the correct arm runs the early joint entry | the directed test: check 13, on the correct arm |
+| the hold's limit lets the snapshot's frames through | the directed test: the hold dropped none |
+| `HeldMove::check` asks check 13 alone of the Raft checks | the move's unit test |
+| check 13's own verdict always passes | the directed test, and check 13's two tests in `ananke-raft` |
+| a checker that forgets its rounds between two pieces | the comparison, on the correct arm |
+
+### Measured
+
+On GitHub's machines, in release.
+
+- The directed test at a thousand seeds (run 51314149522). On all 1,000 the variant fails
+  check 13, the write is unanswered, and the hold drops a frame of X's snapshot to node 4
+  and delivers an append of X to it. The first version reported that pair on none.
+- The variant's arm at ten thousand seeds (run 51313649598) is the same on every seed. The
+  first frame of X's snapshot is dropped 19 to 42 ms after the crash, the first append
+  arrives within 18 ms of it, and no frame of the snapshot goes out before it. The 200 ms
+  leave room for all of it.
+- What the limit does to the variant (run 51311251890). Without it node 4 gets its snapshot,
+  and the write is answered within the 200 ms on 416 of 1,000 seeds, and under a hold of one
+  second on 998.
+- The correct move is D-168's, to the nanosecond: every check passes on all 1,000 and the
+  write is answered on all 1,000, 37.07 ms after the crash at the median and 48.64 ms at
+  most.
+- The cost: with its third arm the directed test takes 208 CPU seconds at a thousand seeds
+  on one of GitHub's machines and 323 on another. At CI's hundred, in debug, it takes 85
+  seconds of the slower one's four cores.
+- No trace hash and no pin moved. The field is false for every other run.
+
+### Not here
+
+- The variant in the sharded sweep, which draws no move yet.
+- The nightly was not run. Only the variant's arm ran at its ten thousand seeds.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
