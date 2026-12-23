@@ -1,4 +1,5 @@
-//! A change of the voters that stops half way (D-213): `ananke_sim::left_out`.
+//! A change of the voters that stops half way (D-213), and a leader that an answer deposes
+//! (D-219): `ananke_sim::left_out`.
 //!
 //! - A random world gets a leader exactly where the majority rule calls it live (D-186), and
 //!   breaks no check of Raft's. A server that never stands outside its configuration leaves
@@ -8,9 +9,13 @@
 //!   bound.
 //! - The dead end built on purpose, on both clusters: the change ends without its leader on
 //!   every seed, and under `LeftOutNeverStands` on no seed.
+//! - The lead handed over with the new leader unheard, on both clusters: it stays where it was
+//!   handed on every seed, and under `DeposedLeaderStandsAtOnce` on no seed.
 
 use ananke_raft::core::{Variant, Variants};
-use ananke_sim::left_out::{AWAY, PATIENCE, Report, WORLDS, unfinished, worlds};
+use ananke_sim::left_out::{
+    AWAY, PATIENCE, Report, UNHEARD, WORLDS, handed_over, unfinished, worlds,
+};
 use ananke_sim::raft::Cluster;
 use ananke_sim::{seeds, sweep, verdict, write_trace};
 
@@ -172,6 +177,40 @@ fn a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves() {
              the crash; under LeftOutNeverStands no leader for {AWAY:?} on {caught}",
             results.len(),
             results.iter().filter_map(|(_, waited, ..)| *waited).max()
+        );
+        assert_eq!(caught, results.len(), "{cluster:?}: caught on every seed");
+    }
+}
+
+/// The lead handed over with the new leader unheard for a while: it stays there on every seed,
+/// and a deposed leader that keeps its timer takes it back on every seed.
+// D-219
+#[test]
+fn a_leader_that_an_answer_deposes_leaves_the_lead_where_it_was_handed() {
+    for cluster in CLUSTERS {
+        let results = sweep(seeds(), |seed| {
+            let report = handed_over(cluster, seed, Variants::default());
+            let correct = kept("left-out-handed-over", &report, report.check_handed_over());
+            let report = handed_over(cluster, seed, Variant::DeposedLeaderStandsAtOnce);
+            let built = kept("left-out-at-once", &report, report.handed_over_was_built());
+            let back = report
+                .led()
+                .iter()
+                .any(|&(server, term)| server == report.cast.leader && term > report.mark);
+            (correct, built, back)
+        });
+        let correct: Vec<_> = results
+            .iter()
+            .map(|(verdict, ..)| verdict.clone())
+            .collect();
+        verdict(&correct).unwrap_or_else(|why| panic!("{cluster:?}: {why}"));
+        let built: Vec<_> = results.iter().map(|(_, built, _)| built.clone()).collect();
+        verdict(&built).unwrap_or_else(|why| panic!("{cluster:?}, at once: {why}"));
+        let caught = results.iter().filter(|(.., back)| *back).count();
+        println!(
+            "handed over on {cluster:?}, unheard for {UNHEARD:?}: {} seeds; under \
+             DeposedLeaderStandsAtOnce the old leader leads again on {caught}",
+            results.len()
         );
         assert_eq!(caught, results.len(), "{cluster:?}: caught on every seed");
     }

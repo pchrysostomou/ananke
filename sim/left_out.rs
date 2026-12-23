@@ -1,4 +1,5 @@
-//! A change of the voters that stops half way (D-213).
+//! A change of the voters that stops half way (D-213), and a leader that an answer deposes
+//! (D-219).
 //!
 //! **The unfinished change (#349, D-213).** A server uses the latest configuration in its log,
 //! committed or not. A leader that goes away in the middle of a change can leave the best log
@@ -27,6 +28,11 @@
 //! leader that it has not heard for [`NAMED_UNHEARD`] (#368). `Variant::SilentServerKeepsItsLeader`
 //! does. It refuses most pre-votes, and makes a few worlds wait for longer than [`PATIENCE`].
 //!
+//! **The deposed leader (#353, D-219).** [`handed_over`] hands the lead over and keeps the old
+//! leader from hearing its successor: the third server, which has voted, tells it of the new
+//! term. The correct leader then waits an election timeout. `Variant::DeposedLeaderStandsAtOnce`
+//! stands at its next tick, with the timer it had in office, and takes the lead back.
+//!
 //! The directed runs lose no message at random, rot no bit and are scheduled uniformly, since
 //! each is a claim about time (D-016). Delays, reordering, duplicates and clocks that differ
 //! stay.
@@ -51,7 +57,7 @@ use ananke_shard::variant::NodeVariants;
 use moirae_sched::{Pcg32, Policy};
 
 use crate::membership::{self, INITIAL_VOTERS, SERVERS};
-use crate::raft::{Cluster, admin_addr, leader_of_range, server_addr};
+use crate::raft::{Cluster, ELECTION_MIN, admin_addr, leader_of_range, server_addr};
 
 // ------------------------------------------------------------------ worlds of bare cores
 
@@ -569,7 +575,7 @@ fn log_end(core: &Raft) -> (Term, Index) {
     (core.last_term(), core.last_index())
 }
 
-// --------------------------------------------------------------------- the directed shape
+// ----------------------------------------------------------------- the two directed shapes
 
 /// How long the cluster runs before the scenario starts: every range has a leader that has
 /// been in office for several election timeouts.
@@ -588,6 +594,12 @@ const DISK_MAX: Duration = Duration::from_micros(500);
 const LOOK: Duration = Duration::from_micros(250);
 /// How long the leader of the unfinished change stays away: fifteen maximum election timeouts.
 pub const AWAY: Duration = Duration::from_millis(3000);
+/// How long the new leader goes unheard after the old one is deposed. A timer that had run out
+/// already fires within a tick, and the two round trips of an election with their writes take
+/// at most 17 ms more. And the new leader must be heard again within its first window of check
+/// quorum, 90 ms from its election at the least: the old leader is deposed at most 24 ms after
+/// the vote, and a heartbeat and its answer take up to 28 ms.
+pub const UNHEARD: Duration = Duration::from_millis(30);
 /// How long the run goes on after its situation is over.
 const AFTER: Duration = Duration::from_millis(1000);
 /// The operator's client id.
@@ -598,11 +610,11 @@ const ADMIN: u64 = 97 << 32;
 pub struct Cast {
     /// The leader when the scenario starts.
     pub leader: u64,
-    /// The voter that stays.
+    /// In [`unfinished`] the voter that stays; in [`handed_over`] the third server.
     pub third: u64,
-    /// The voter that leaves.
+    /// In [`unfinished`] the voter that leaves; in [`handed_over`] the one that is to lead.
     pub other: u64,
-    /// The server that joins.
+    /// In [`unfinished`] the server that joins; in [`handed_over`] nobody, 0.
     pub joins: u64,
 }
 
@@ -621,9 +633,10 @@ pub struct Report {
     pub cast: Cast,
     /// The step of the setup that did not happen in time, if one did not.
     pub missed: Option<&'static str>,
-    /// The index of the last configuration's entry.
+    /// The index of the last configuration's entry in [`unfinished`]; the term the lead was
+    /// handed over in, in [`handed_over`].
     pub mark: u64,
-    /// The hold: while the leader is away.
+    /// The hold: while the leader is away, or from the vote to the end of the run.
     pub hold: (Instant, Instant),
     /// The trace as records.
     pub records: Vec<TraceRecord>,
@@ -906,6 +919,65 @@ pub fn unfinished(cluster: Cluster, seed: u64, variants: impl Into<Variants>) ->
     stage.report(cast, last, None, gone, back)
 }
 
+/// The leader hands the lead over and hears nothing of its successor.
+///
+/// Nothing of the server that is to lead reaches the old leader. The third server votes for
+/// it, and from that instant hears nothing of it either. So the old leader learns of the new
+/// term from the third server's answer to its next heartbeat. The new leader is heard again
+/// [`UNHEARD`] later.
+#[must_use]
+pub fn handed_over(cluster: Cluster, seed: u64, variants: impl Into<Variants>) -> Report {
+    let mut stage = Stage::new(cluster, seed, variants.into(), INITIAL_VOTERS);
+    stage.sim.run_for(WARMUP);
+    let range = stage.range;
+    let leader = leader_of_range(&stage.sim, range);
+    let (third, other) = followers(seed, leader);
+    let cast = Cast {
+        leader,
+        third,
+        other,
+        joins: 0,
+    };
+    let start = stage.sim.now();
+    stage.read = stage.sim.trace_len();
+    stage.hold(other, leader);
+    stage.ask(leader, Command::Transfer { to: other });
+    let voted = stage.until(SETUP, |event| match event {
+        TraceEvent::RaftVote {
+            server,
+            range: of,
+            term,
+            candidate,
+            granted: true,
+            pre: false,
+        } if (*server, *of, *candidate) == (third, range, other) => Some(*term),
+        _ => None,
+    });
+    let Some(term) = voted else {
+        return stage.report(cast, 0, Some("the third server's vote"), start, start);
+    };
+    let from = stage.sim.now();
+    stage.hold(other, third);
+    let deposed = stage.until(ELECTION_MIN, |event| match event {
+        TraceEvent::RaftTerm {
+            server,
+            range: of,
+            term: new,
+            role: "follower",
+            ..
+        } if (*server, *of) == (leader, range) && *new >= term => Some(*new),
+        _ => None,
+    });
+    if deposed != Some(term) {
+        return stage.report(cast, term, Some("the old leader's step-down"), from, from);
+    }
+    stage.sim.run_for(UNHEARD);
+    stage.release(|_, _| true);
+    stage.sim.run_for(AFTER);
+    let to = stage.sim.now();
+    stage.report(cast, term, None, from, to)
+}
+
 impl Report {
     /// The trace as moirae JSONL (D-052).
     ///
@@ -1061,6 +1133,48 @@ impl Report {
         let last = led.last().map_or(0, |&(server, _)| server);
         if ![self.cast.third, self.cast.joins].contains(&last) {
             return Err(self.no(format_args!("no voter leads after it: {led:?}")));
+        }
+        Ok(())
+    }
+
+    /// Whether [`handed_over`] built its situation: the old leader left office in the new term
+    /// while nothing of the new leader reached it.
+    ///
+    /// # Errors
+    ///
+    /// What is missing.
+    pub fn handed_over_was_built(&self) -> Result<(), String> {
+        match self.missed {
+            Some(step) => Err(self.no(format_args!("setup: {step} did not come"))),
+            None if !self.led().contains(&(self.cast.other, self.mark)) => {
+                Err(self.no("setup: the server that was to lead never led"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// [`handed_over`]: Raft's checks, and the lead stays where it was handed. The old leader
+    /// asks for no vote in the hold and nobody leads a newer term.
+    ///
+    /// # Errors
+    ///
+    /// The first of these that does not hold.
+    pub fn check_handed_over(&self) -> Result<(), String> {
+        self.handed_over_was_built()?;
+        self.invariants()?;
+        let led = self.led();
+        if let Some(&(server, term)) = led.iter().find(|&&(_, term)| term > self.mark) {
+            return Err(self.no(format_args!(
+                "server {server} took the lead in term {term} from server {}, which got it in \
+                 term {}",
+                self.cast.other, self.mark
+            )));
+        }
+        if let Some(at) = self.stood(self.cast.leader).first() {
+            return Err(self.no(format_args!(
+                "the old leader asked for votes at {at:?}, {:?} after the vote",
+                at.duration_since(self.hold.0)
+            )));
         }
         Ok(())
     }

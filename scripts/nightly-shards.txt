@@ -48,8 +48,9 @@
 2	shard	0.4	seed_1248_a_retry_answered_done_is_read_on_the_askers_clock	6
 2	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 2	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
-# shard 3: 5821.0 cpu s
+# shard 3: 6240.5 cpu s
 3	node	5683.6	a_server_that_installs_without_current_last_is_caught_on_the_node	3
+3	left_out	419.5	a_leader_that_an_answer_deposes_leaves_the_lead_where_it_was_handed	6
 3	node	60.0	the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps	6
 3	node	48.3	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span	4
 3	node	22.9	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span	5
