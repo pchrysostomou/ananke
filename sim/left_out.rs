@@ -21,9 +21,9 @@
 //!   `Variant::LeftOutCountsItself`, a left-out server that counts its own vote, elects two
 //!   leaders of one term in some of the worlds.
 //!
-//! A server that may not stand is still needed for its vote. `Variant::SilentServerKeepsItsLeader`
-//! vouches for the leader it last heard, refuses most pre-votes, and makes a few worlds wait
-//! for longer than [`PATIENCE`].
+//! A server that may not stand is still needed for its vote, so no server goes on naming a leader
+//! that it has not heard for [`NAMED_UNHEARD`]. `Variant::SilentServerKeepsItsLeader` does. It
+//! refuses most pre-votes, and makes a few worlds wait for longer than [`PATIENCE`].
 //!
 //! **The deposed leader (#353, D-213).** [`handed_over`] hands the lead over and keeps the old
 //! leader from hearing its successor: the third server, which has voted, tells it of the new
@@ -68,6 +68,10 @@ const MEMBERS: u64 = 6;
 pub const PATIENCE: u64 = 200;
 /// Two windows of check quorum, in ticks.
 const WINDOWS: u64 = 20;
+/// For how long a server may name a leader that it does not hear, in ticks: two maximum election
+/// timeouts. Its timer runs out after one at the most, and a vote it gives in that leader's own
+/// term starts the timer once more.
+pub const NAMED_UNHEARD: u64 = 40;
 /// The most steps a world takes between the change's request and the stop. A change of three
 /// voters takes about thirty deliveries.
 const STEPS: u64 = 60;
@@ -88,6 +92,8 @@ pub struct World {
     pub left_out_ahead: bool,
     /// The elections that a server won which its configuration left out.
     pub left_out_led: usize,
+    /// The first server that named a leader it had not heard for [`NAMED_UNHEARD`], if one did.
+    pub vouched: Option<u64>,
     /// Ticks from the end of the faults to a leader that is a voter of a plain configuration
     /// and has committed its whole log.
     pub settled_in: Option<u64>,
@@ -103,7 +109,8 @@ impl World {
         self.verdict.is_ok() && self.live && self.settled_in.is_none()
     }
 
-    /// Raft's own checks, and a leader exactly where the majority rule asks for one.
+    /// Raft's own checks, a leader exactly where the majority rule asks for one, and nobody who
+    /// goes on naming a leader that it no longer hears.
     ///
     /// # Errors
     ///
@@ -122,6 +129,12 @@ impl World {
         if !self.live && self.settled_in.is_some() {
             return Err(format!(
                 "world {number}: a leader, although the majority rule finds nobody to elect"
+            ));
+        }
+        if let Some(server) = self.vouched {
+            return Err(format!(
+                "world {number}: server {server} names a leader that it has not heard for \
+                 {NAMED_UNHEARD} ticks"
             ));
         }
         Ok(())
@@ -161,6 +174,7 @@ pub fn world(number: u64, variants: impl Into<Variants>) -> World {
         live: bench.live(),
         left_out_ahead,
         left_out_led: bench.left_out_led,
+        vouched: bench.vouched,
         settled_in,
         verdict: bench.checker.verdict(),
     }
@@ -180,6 +194,9 @@ struct Bench {
     cut: BTreeSet<(u64, u64)>,
     checker: Checker,
     left_out_led: usize,
+    /// For how many ticks each server has not heard the leader it names.
+    unheard: BTreeMap<u64, u64>,
+    vouched: Option<u64>,
 }
 
 impl Bench {
@@ -197,6 +214,8 @@ impl Bench {
                 RaftConfig::default().election_ticks.0,
             ),
             left_out_led: 0,
+            unheard: BTreeMap::new(),
+            vouched: None,
         };
         for id in 1..=MEMBERS {
             bench.start(id, None);
@@ -251,6 +270,15 @@ impl Bench {
         let Some(core) = self.up.get_mut(&id) else {
             return;
         };
+        let ticks = u64::from(matches!(input, Input::Tick));
+        let hears = match &input {
+            Input::Message {
+                from,
+                message: Message::AppendEntries { .. },
+                ..
+            } => Some(*from),
+            _ => None,
+        };
         for output in core.step(input) {
             match output {
                 Output::Send { to, message } => self.mail.push((id, to.0, message)),
@@ -264,6 +292,16 @@ impl Bench {
                 }
                 _ => {}
             }
+        }
+        let names = core.leader();
+        let unheard = self.unheard.entry(id).or_default();
+        *unheard = if hears.is_some() && hears == names {
+            0
+        } else {
+            *unheard + ticks
+        };
+        if *unheard > NAMED_UNHEARD && names.is_some_and(|leader| leader.0 != id) {
+            self.vouched.get_or_insert(id);
         }
     }
 
