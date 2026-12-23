@@ -618,6 +618,13 @@ impl Snapshots {
         self.hosted.get(&range).map(Vec::as_slice)
     }
 
+    pub(crate) fn forget(&mut self, range: RangeId) {
+        self.hosted.remove(&range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.waiting.retain(|&(r, _)| r != range);
+    }
+
     /// What the task is carrying.
     #[must_use]
     pub fn meters(&self) -> Streams {
