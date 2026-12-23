@@ -32445,6 +32445,7 @@ start from a snapshot. Nothing is led from node 3. The operator moves X from nod
   `a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there`, asks `all_for_moves`
   beside `all`.
 - `ananke-shard`, for the parts of check 15's fold:
+  `check_15_judges_each_range_by_its_own_leader_and_its_own_history`,
   `check_15_judges_a_replica_for_as_long_as_it_is_in_office`,
   `check_15_judges_a_replica_made_again_by_its_new_creation` and
   `check_15_reads_the_three_voters_off_a_joint_entrys_old_side`. The review had taken six
@@ -32489,9 +32490,10 @@ Each plant is alone on this tree, at the gate's twenty seeds, beside a control t
 | a fold nobody asked reads as asked | the unit test of who asks |
 | one link to node 4 is not limited | the directed test: only two were |
 
-Check 15 has five unit tests: of its shapes, of who asks, of the office, of a replica made
-again and of a joint entry's old side. The parts of its fold, each taken out alone (run
-51347308681), and who asks it of the sharded sweep (run 51347336126):
+Check 15 has six unit tests: of its shapes, of who asks, of a range's own leader and
+history, of the office, of a replica made again and of a joint entry's old side. The parts
+of its fold, each taken out or changed alone (run 51349466226), and who asks it of the
+sharded sweep (run 51347336126):
 
 | plant | what caught it |
 |---|---|
@@ -32504,10 +32506,11 @@ again and of a joint entry's old side. The parts of its fold, each taken out alo
 | either ends what every node held | the same |
 | a crash ends nothing, or a refused store ends nothing | both of these |
 | a joint entry's old side is not read | its unit test |
-| the range's last configuration is not read | four of the five, that of the shapes among them |
-| a leader's new configuration is not judged | the same |
-| an election is not judged, or two voters are enough | all five |
-| a repeated voter counts twice | the unit test of the shapes |
+| the range's last configuration is not read | four of the six, that of the shapes among them |
+| a leader's new configuration is not judged | four of the six, that of the shapes among them |
+| an election is not judged, or two voters are enough | all but that of a range's own |
+| one history for every range, or a leader of one range in office in all | the unit test of a range's own |
+| a repeated voter counts twice, or a later violation replaces the first | the unit test of the shapes |
 | the sharded sweep's check asks the form without check 15, or asks the node sweep's check | the test of the report's two checks |
 | the sharded sweep's watch does not ask check 15, or folds nothing of the range layer | the unit test of the watch |
 | `HeldMove::check` asks the form without check 15 | the move's unit test |

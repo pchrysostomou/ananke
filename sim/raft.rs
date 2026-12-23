@@ -10550,9 +10550,9 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, 15 only in a watch
-    /// [`Watch::for_moves`] — fed the same records at the same looks (Q40). Inactive on one
-    /// group.
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, of them 15 only in a
+    /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
+    /// Inactive on one group.
     // D-097
     shard: ananke_shard::invariants::Checker,
     /// How many trace records the checker has been fed.
@@ -15881,7 +15881,7 @@ pub(crate) mod run_end {
 
     /// The node sweep's check and the sharded sweep's both ask the clause: each passes its
     /// own run, and fails it with a descriptor left waiting, in the clause's words. The
-    /// sharded sweep's asks check 15 too, since its driver places the replicas.
+    /// sharded sweep's asks check 15 too, and fails its run with two voters in force.
     #[test]
     fn both_checks_of_a_report_ask_the_clause_for_a_runs_end() {
         let mut node = run_on_the_node(

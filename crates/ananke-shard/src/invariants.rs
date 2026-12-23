@@ -6972,8 +6972,9 @@ mod tests {
             let error = observed.verdict_of(Fold::ReplicationFactor).unwrap_err();
             assert!(error.contains("of range 2"), "{error}");
             assert_eq!(observed.verdict(), Err(error.clone()));
-            // Latched: a later full configuration does not take it back.
+            // Latched: neither a full configuration after it nor another short one changes it.
             observed.push(&configured(1, 2, &full, None));
+            observed.push(&configured(1, 2, &[1], None));
             assert_eq!(observed.verdict_of(Fold::ReplicationFactor), Err(error));
         }
         // The leader crashes, and node 2 states two voters at its start and is elected:
@@ -6995,10 +6996,29 @@ mod tests {
         assert_eq!(factor_kept(&growing), Ok(()));
     }
 
+    /// Office and history are a range's own. Node 1 leads range 2 with three voters. It also
+    /// leads range 9 with two, and range 9 never had three. In range 5, which node 2 leads with
+    /// three, node 1 only holds two. None of that is a violation.
+    // D-168
+    #[test]
+    fn check_15_judges_each_range_by_its_own_leader_and_its_own_history() {
+        let records = [
+            configured(1, 2, &[1, 2, 3], None),
+            readd_leader(1, 2, 3),
+            configured(1, 9, &[1, 2], None),
+            readd_leader(1, 9, 3),
+            configured(2, 5, &[1, 2, 3], None),
+            readd_leader(2, 5, 3),
+            configured(1, 5, &[1, 2], None),
+        ];
+        assert_eq!(factor_kept(&records), Ok(()));
+    }
+
     /// Node 1 leads range 2 with three voters, and then holds two. In office that is a
     /// violation. Once it has stepped down, started again, lost its replica, crashed or had its
     /// store refused, the two are only its own, and a violation if it is elected with them.
-    /// The same events of another node, or of node 1 in another range, end nothing here.
+    /// The same events of another node, or of node 1 in another range, end nothing here, and
+    /// neither does node 1's own term record as leader.
     // D-168
     #[test]
     fn check_15_judges_a_replica_for_as_long_as_it_is_in_office() {
