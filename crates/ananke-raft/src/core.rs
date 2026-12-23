@@ -248,7 +248,7 @@ impl Variant {
     /// bit: the correct server is the empty set. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit.
     // D-045: a variant is a set.
-    const fn bit(self) -> u32 {
+    const fn bit(self) -> u64 {
         match self {
             Variant::Correct => 0,
             Variant::SendBeforePersist => 1 << 0,
@@ -284,6 +284,10 @@ impl Variant {
 /// [`Variant`]s, held as a bitmask so it is `Copy`, cheap and deterministic —
 /// no hashing and no allocation on a path every step of the core walks.
 ///
+/// The bits are of the running process alone. No message, no file and no trace event
+/// carries them, so a wider mask changes none of those, and no variant's bit is a promise
+/// to a later build.
+///
 /// The empty set is the correct server, so [`Variants::default`] is correct and
 /// [`Variants::is_correct`] asks whether the set is empty. The set exists so the
 /// sweep can run a server carrying two bugs at once, which a single-enum
@@ -318,7 +322,7 @@ impl Variant {
 /// ```
 // D-045: a variant is a set.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Variants(u32);
+pub struct Variants(u64);
 
 impl Variants {
     /// The correct server: no bug at all.
@@ -3395,7 +3399,7 @@ mod tests {
     #[test]
     fn every_bug_has_its_own_bit_and_correct_has_none() {
         assert_eq!(Variant::Correct.bit(), 0);
-        let mut seen = 0u32;
+        let mut seen = 0u64;
         for &variant in Variant::BUGS {
             let bit = variant.bit();
             assert_ne!(bit, 0, "{variant:?} owns no bit");
