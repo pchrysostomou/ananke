@@ -34991,13 +34991,14 @@ for each:
    of the errand goes out again.
 3. The errand ticks once a period, counted on the node's own clock from the request that began
    it, for as long as one of its requests is outstanding. Nothing sent or heard in between puts
-   a tick off.
+   a tick off. The target stays when the errand ends, and the next one begins with it.
 4. A request handed over between two ticks goes out at once, to the target of that moment. A
    name counts at once.
 
 So one failed attempt moves the target once, and a server that says nothing for a whole period
 is left at its end. There is one exception. The late answer of a server asked before can name
-this one, or be an outcome. It says who leads, so the target stays for one period more.
+this one, or be an outcome. It says who leads, so each such answer keeps the target for one
+period more.
 
 A name does not change the turn, and the turn passes over no voter but the one just asked. So
 whatever names come between, every voter has been asked once three ticks have moved the target.
@@ -35060,21 +35061,25 @@ every request that was outstanding then, and it had a whole period to answer. Tw
   is silence, and the next tick drops the name.
 - **The server that gave the answer.** A server names itself only while it leads, and a server
   that leads takes the request and does not refuse it.
-- **Two servers that name each other.** They cannot for long. A server names the leader of its
-  own term (`Raft::leader`), a term has one leader, and while a server keeps its store its term
-  never falls. So the server named has been in that term, and is in it still or in a later one.
-  If it is still in it, it leads, or it stepped down and names nobody. Each name in a chain is
-  therefore of a later term than the one before, and the chain goes on only while elections do.
-  Only a server that lost its store can fall behind its own term, and then a late message can
-  make it name an old leader. The other server of such a pair kept its store, hears from no
-  leader, and forgets the name at its election timeout. The rule needs no guard for it.
+- **Two servers that name each other.** The task would go from one to the other and never ask the
+  third. That cannot last while the third leads. A leader keeps its office only while a majority
+  answers it (check quorum, RAFT.md §1), so one of the other two hears from it and names it. If
+  one of the two leads, it takes the request. So such a pair can stay only where nobody leads, and
+  then no server would take the request. The rule needs no guard for it.
+- **A server that leads no more.** A server keeps a name until it campaigns, or hears of another
+  leader or of a later term. One that lost its store never campaigns again (D-035), and can keep a
+  name for as long as nobody leads. On seed 900 of the sharded sweep, with four ids a block, one
+  still named its leader 7.6 s after that had crashed
+  ([51432286406](https://github.com/pchrysostomou/ananke/actions/runs/51432286406)). Such a name
+  costs a question each time. It hides no voter, since a name does not change the turn.
 
 ### Cost
 
 No new timer, no new record and no new kind of message. A leader that takes longer than a period to
-apply a request is left too. The next voter asked names it again, so while it is slow it is
-asked every second period and not every period. Its answer counts whenever it comes. The
-schedules of the sweeps move, below.
+apply a request is left too. The next voter asked names it again. So while it is slow it is asked
+every second period and not every period, if the voters answer within a period. One that answers
+later can make that three periods in five (D-210, Cost). The leader's answer counts whenever it
+comes. The schedules of the sweeps move, below.
 
 ### Not chosen
 
@@ -35141,56 +35146,76 @@ The others hold one point each:
 `a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is`,
 `a_server_that_an_answer_named_since_the_last_tick_is_not_passed_over`,
 `an_answer_that_names_nobody_moves_the_target_once_and_at_the_tick`,
-`updates_share_one_target_and_one_tick`, `an_answer_moves_the_target_of_its_own_errand_alone`,
+`updates_share_one_target_and_one_tick`, `two_errands_outstanding_together_tick_apart`,
+`an_answer_moves_the_target_of_its_own_errand_alone`,
 `a_second_copy_of_the_last_grant_does_not_end_the_next_refill` and
-`a_grant_read_back_a_second_time_does_not_end_the_refill_that_followed_it`.
+`a_grant_read_back_a_second_time_does_not_end_the_refill_that_followed_it`. And
+`a_leader_whose_answers_are_lost_or_late_is_asked_three_periods_in_five_at_most` holds the numbers
+of D-210's Cost.
 
 **Each line of the rule and of the points above was changed**, one at a time, beside a control that
-passed ([51402428914](https://github.com/pchrysostomou/ananke/actions/runs/51402428914),
-[51408728703](https://github.com/pchrysostomou/ananke/actions/runs/51408728703),
-[51409608179](https://github.com/pchrysostomou/ananke/actions/runs/51409608179)). Every change was
-caught. The first run is red for its case 08, which is the eighth row here. Five tests caught it, but
-not all of those that the run had listed. The second run is that case again, with the five listed.
-The table gives the tests by their first words.
+passed ([51436620696](https://github.com/pchrysostomou/ananke/actions/runs/51436620696),
+[51438703533](https://github.com/pchrysostomou/ananke/actions/runs/51438703533)). Every change was
+caught. The table gives the tests by their first words. The last five rows change the task that the
+two variants together keep.
 
 | Changed | Tests that failed |
 |---|---|
-| a silent server keeps its name | `a_server_that_answers_nothing_…`, `a_refill_leaves_…`, `an_update_leaves_…`, and 5 more |
-| an answer that names nobody moves the turn, and the tick moves it again | `an_answer_that_names_nobody_…`, `a_refill_answered_…`, and 5 more |
-| an answer that names nobody keeps the target | the same two, and 6 more |
+| a silent server keeps its name | `a_server_that_answers_nothing_…`, `a_refill_leaves_…`, `an_update_leaves_…`, and 6 more |
+| an answer that names nobody moves the turn, and the tick moves it again | `an_answer_that_names_nobody_…`, `a_refill_answered_…`, and 6 more |
+| an answer that names nobody keeps the target | `an_answer_that_names_nobody_…`, `a_refill_answered_…`, and 7 more |
 | a `RangeMismatch` is not heard | `a_tick_goes_by_…`, `with_both_…` |
 | an outcome keeps a server that an answer named, and no other | `updates_share_…`, `a_second_copy_…`, `a_tick_goes_by_…` |
 | an answer that names nobody drops the name at once | `a_server_that_an_answer_named_…`, `a_request_reaches_…`, `a_tick_goes_by_…` |
 | a name outlasts a later answer that names nobody | `a_tick_goes_by_…`, `a_silent_server_…` |
-| a name counts for the next request and not at the tick | `updates_share_…`, `a_tick_goes_by_…`, and 3 more |
-| a name counts from the next tick on, for the requests too | the same two, and 2 more |
-| the turn stays when a name is dropped | `a_silent_server_…`, `an_answer_that_names_nobody_…`, and 8 more |
-| the turn passes over nobody | `a_silent_server_…`, `a_refill_leaves_…`, and 2 more |
+| the first answer of a period counts, and not the last | `a_tick_goes_by_…`, and 2 more |
+| what was heard counts from the last send | `updates_share_…`, `a_tick_goes_by_…` |
+| a name counts for the next request and not at the tick | `updates_share_…`, `a_tick_goes_by_…`, and 4 more |
+| a name counts from the next tick on, for the requests too | `updates_share_…`, `a_tick_goes_by_…`, and 2 more |
+| a name is followed at once | `a_server_that_answers_nothing_…`, `updates_share_…`, and 6 more |
+| a name moves the turn | `a_silent_server_…`, `a_refill_reaches_…`, and 6 more |
+| a refill for a server with no address goes to another | `a_server_that_answers_nothing_…` |
+| the turn stays when a name is dropped | `a_silent_server_…`, `an_answer_that_names_nobody_…`, and 10 more |
+| the turn passes over nobody | `a_silent_server_…`, `a_refill_leaves_…`, and 3 more |
 | it passes over a server only if that said nothing | `a_tick_goes_by_…` |
 | it passes over the target of the moment | `a_refill_reaches_…`, `a_server_that_an_answer_named_…`, and 3 more |
 | it passes over the server of the last request | `a_request_reaches_…`, `a_server_that_an_answer_named_…`, `a_tick_goes_by_…` |
 | the server that the errand began with is not noted | `a_tick_goes_by_…` |
-| the server that a tick asks is not noted | `a_request_reaches_…`, `a_silent_server_…`, and 4 more |
-| the two variants together pass a server over | `with_both_…` |
+| the server that a tick asks is not noted | `a_request_reaches_…`, `a_silent_server_…`, and 6 more |
 | a request begins the period again | `updates_share_…`, and 2 more |
-| so does every event | `a_server_that_answers_nothing_…`, and 6 more |
+| so does every event | `a_server_that_answers_nothing_…`, and 8 more |
 | an errand begins with what the last one heard | `a_grant_read_back_…`, `a_tick_goes_by_…` |
-| a tick forgets nothing that was heard | `a_server_that_answers_nothing_…`, and 9 more |
-| the two errands tick together | `an_answer_moves_…` |
+| an errand begins with no name | `an_update_leaves_…`, `a_tick_goes_by_…` |
+| an errand begins with the first voter | `an_update_leaves_…`, `updates_share_…`, and 3 more |
+| a tick forgets nothing that was heard | `a_server_that_answers_nothing_…`, and 10 more |
+| the task sleeps until the later of the two ticks | `two_errands_…` |
+| the updates tick at the refill's tick too, while both wait | `two_errands_…` |
+| the refill ticks at the updates' tick too | `two_errands_…` |
+| the two errands tick together | `an_answer_moves_…`, `two_errands_…` |
 | an errand with nothing outstanding ticks | `updates_share_…`, `an_update_leaves_…` |
 | a tick sends one update of several | `updates_share_…`, and 2 more |
-| a tick sends no refill | `a_refill_leaves_…`, `a_server_that_answers_nothing_…`, and 11 more |
-| an update handed over waits for the tick | `updates_share_…`, `an_answer_moves_…`, and 3 more |
+| a tick sends no refill | `a_refill_leaves_…`, `a_server_that_answers_nothing_…`, and 13 more |
+| an update handed over waits for the tick | `updates_share_…`, `an_answer_moves_…`, and 5 more |
+| a refill handed over waits for the tick | `a_server_that_answers_nothing_…`, `two_errands_…`, and 9 more |
+| a refill goes to the updates' target | `an_answer_moves_…`, `a_refill_leaves_…`, and 13 more |
+| an update goes to the refill's target | `an_answer_moves_…`, `an_update_leaves_…`, and 6 more |
 | an answer counts for an errand by its number | `an_answer_moves_…`, `a_second_copy_…` |
 | any outcome of range 0 ends the refill | `a_second_copy_…` |
 | an outcome ends updates of other numbers too | `updates_share_…`, `a_request_reaches_…` |
 | any grant read back ends the refill | `a_grant_read_back_…`, `a_second_refill_…` |
 | no grant is read back | `a_grant_read_back_…` |
+| the turn passes a server over | `with_both_…` |
+| no event begins the period again | `a_server_that_answers_nothing_…`, `two_errands_…`, and 1 more |
+| each errand ticks by its own period | `an_answer_moves_…` |
+| an answer counts for the errand of its range | `an_answer_moves_…` |
+| a grant read back ends the refill only if it is adopted | `a_grant_read_back_…`, `a_second_refill_…` |
 
 **The second refill, on the sharded sweep.** With eight ids a block no split of the sweep finds a
-spent one, before or after (D-113 §8). With four ids and a refill at one, over 1,000 seeds:
+spent one, before (D-113 §8) or after
+([51431460660](https://github.com/pchrysostomou/ananke/actions/runs/51431460660)). With four ids and
+a refill at one, over 1,000 seeds:
 
-| The task | Splits refused `NoRangeId` | of them, the node had been granted a block since its start | Seeds that failed |
+| The task | Splits refused `NoRangeId` | of them, with a grant to the node traced since its start | Seeds that failed |
 |---|---|---|---|
 | as it was | 1,260 on 117 seeds | 1,190 | 201, 265, 568, 841 |
 | as it stands, with the old read-back | 916 on 89 | 891 | 152, 201, 753 |
@@ -35200,8 +35225,14 @@ Each seed that failed has a split that was refused until its asker gave up
 ([51369716358](https://github.com/pchrysostomou/ananke/actions/runs/51369716358),
 [51404617952](https://github.com/pchrysostomou/ananke/actions/runs/51404617952),
 [51404580869](https://github.com/pchrysostomou/ananke/actions/runs/51404580869)). D-113 §8 measured
-this pair with the defect in it, and counted 580 of its 587 refusals on such nodes. The choice of
-eight and two stands: at four, 48 splits still find a spent block.
+this pair with the defect in it, and counted 580 of its 587 refusals by the same measure.
+
+The third column counts more than spent blocks. As the task stands, the node had used up its block
+in 13 of the 48. In 25 the grant was to an earlier run of the node, and a replica of range 0 applied
+it after the node's start. In 6 the answer had not come, and in 4 it came less than 50 ms before the
+asker had the refusal
+([51431460660](https://github.com/pchrysostomou/ananke/actions/runs/51431460660)). The choice of
+eight and two stands: at four, 13 splits still find a spent block.
 
 **The node as it was.** With D-209's two variants and D-210's `AppliedCopyDropped` on, a node is
 the one before the two decisions.
@@ -35211,9 +35242,9 @@ then set beside the tree before these decisions. It left out the directed tests,
 new behaviour. The suite at 1,000 seeds printed the same lines on both
 ([51361010134](https://github.com/pchrysostomou/ananke/actions/runs/51361010134) before,
 [51402497211](https://github.com/pchrysostomou/ananke/actions/runs/51402497211) with the patch).
-Only the twelve new unit tests, the counts of tests, and a line number of `sim/lib.rs` in the text
-of eight panics differ. And the traces of 4,100 runs of the node's scenarios, 488 million records,
-were the same record for record
+Only the new unit tests, which were twelve then, the counts of tests, and a line number of
+`sim/lib.rs` in the text of eight panics differ. And the traces of 4,100 runs of the node's
+scenarios, 488 million records, were the same record for record
 ([51392571530](https://github.com/pchrysostomou/ananke/actions/runs/51392571530),
 [51402589265](https://github.com/pchrysostomou/ananke/actions/runs/51402589265)).
 
@@ -35247,18 +35278,18 @@ Replay with `cargo test -p ananke-sim --lib -- ranges::meta_task` and
 
 A leader keeps the number of every request it proposed, and drops a copy for as long as the
 entry is in its log (D-026). The entry gives one answer, when it applies. A client's write needs
-that, since a second entry would be a second write. The two requests that a node itself sends to
-ranges 0 and 1 need something else. The node sends each under one number until it is answered.
-If the network loses the one answer, the leader drops every copy that follows, and the node hears
+that, since a second entry would be a second write. The two commands that a node itself has ranges
+0 and 1 apply need something else. The node sends each under one number until it is answered. If
+the network loses the one answer, the leader drops every copy that follows, and the node hears
 nothing.
 
 **The schedule.** Node 4 joined, so it holds no replica of range 0. It asks for a block of ids.
 The entry applies at the leader, and the network loses the answer. Node 4 asks again once a
 period, over a network that is whole again, and the leader drops each copy. Node 4 gets no block
-until that leader loses its office or compacts past the entry, and until then it refuses every
-split of a range it leads. A node with a replica of range 0 finds the grant in its lease record
-(D-099). An update of the meta range has no such way out on any node: when its `Done` is lost, the
-node sends it until that leader goes or compacts past the entry.
+until that leader loses its office or forgets the request, and until then it refuses every split
+of a range it leads. A node with a replica of range 0 finds the grant in its lease record (D-099).
+An update of the meta range has no such way out on any node: when its `Done` is lost, the node
+sends it until that leader goes or forgets it.
 
 Commit 21e1e11 repaired the refill. Its review found that the update has the same defect.
 
@@ -35296,19 +35327,36 @@ The other commands may not. A client's write that applies twice is two writes, a
 ### Cost
 
 One entry in the range's log for each copy that reaches the leader after the last entry
-applied, and for a refill a block of ids too. That happens in three cases:
+applied, and for a refill a block of ids too. That happens in four cases:
 
 - One answer is lost. The next copy costs one entry, and its answer ends it.
-- The link from the leader to the node is cut, and the link from the node to the leader is not.
-  The task leaves a silent server (D-209) and the next voter names it again, so a copy arrives
-  every second period: one for the refill, and one for each update outstanding. A node that is a
-  voter of the range hears no leader in such a cut. It names nobody when its turn comes to itself,
-  so a copy arrives every third period there. The first answer that gets through ends it.
+- An answer takes longer than a period, and nothing is lost. The task has left the leader by then
+  (D-209), and the next voter names it again. At the simulator's period of 100 ms, a leader whose
+  answer takes 250 ms is asked a second time after 200 ms.
 - A copy was on its way when the answer left, or the network made one. Each costs one entry.
+- The link from the leader to the node is cut, and the link from the node to the leader is not.
+  Copies arrive for as long as the cut lasts. The first answer that gets through ends it.
 
-So what bounds it is the length of the cut over two periods. The leader's log is compacted as
-always. The ids are 64 bits wide: a cut that lasts a year at the simulator's timing spends
-about 1.3 thousand million of them.
+In such a cut the task asks the leader after each answer that names it, and in the leader's own
+turn unless the tick before asked it. How often that is depends on the other two voters:
+
+- If both name the leader within a period, a copy arrives every second period.
+- A node that is itself a voter of the range hears no leader in the cut. After its election timeout
+  it names nobody when its turn comes to itself. Then a copy arrives every third period if the voter
+  that names the leader comes just before the leader in the turn, and every second one if not.
+- A voter that answers later than a period can make it three periods in five. The answers to
+  several updates can come in different periods, and make it more.
+
+A tick sends each request that is outstanding once, to one server. So what bounds the cost is the
+length of the cut over one period, for the refill and for each update outstanding. The leader's log
+is compacted as always. The ids are 64 bits wide. At the simulator's timing a cut that lasts a year
+costs a node about 2.5 thousand million of them at the most.
+
+A unit test holds these numbers for one request (D-209, Checked). On a cluster, a cut of 4 s was run
+for every leader and every other voter as the asker
+([51426069685](https://github.com/pchrysostomou/ananke/actions/runs/51426069685)). Of the 41 sends
+of a refill 13 or 14 reached the leader where every third is expected, and 20 or 21 where every
+second is. Of the 43 sends of an update 15 did, and 21 or 22.
 
 ### Not chosen
 
@@ -35318,7 +35366,7 @@ about 1.3 thousand million of them.
   that a lost answer costs.
 - **A fresh number at every resend.** The leader would know no copy, and need no exception. But
   a copy that arrives before the first entry has applied would be an entry as well. A range
-  that is slow to commit would get another entry a period from every node that waits for it.
+  that is slow to commit would get another entry with every request that reaches it.
 - **Proposing a copy of any applied command again.** It is the duplicate that D-026 found.
 
 ### What a second apply shows
@@ -35329,10 +35377,15 @@ because each take of an index writes the same directory. On seed 17 of the node 
 takes index 33 of the meta range again and again. The clean-up that follows one take finds the table
 that the next take has just written, and removes it. That take completes without it, so the stream
 that opens then carries no table. Server 3 has restarted, and still has the table of an older
-stream, of index 26, under the same name. It installs those records as index 33's. Entry 34 is a
-copy of entry 32's update, and wins on server 3 alone
+stream, of index 26, under the same name. It installs those records as index 33's. Entry 32 is
+node 3's update of range 2. Entry 34 is node 1's own update of the same descriptor, sent when it
+took office of the range (D-098), and it wins on server 3 alone
 ([51404706476](https://github.com/pchrysostomou/ananke/actions/runs/51404706476),
-[51404737275](https://github.com/pchrysostomou/ananke/actions/runs/51404737275)).
+[51404737275](https://github.com/pchrysostomou/ananke/actions/runs/51404737275),
+[51426769107](https://github.com/pchrysostomou/ananke/actions/runs/51426769107)). Each of the two was
+proposed once. So this second apply comes from two nodes that each sent the descriptor, and not from
+a copy proposed again. The copies that this entry lets through can show such a replica in the same
+way.
 
 `the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset`
 asserts that nothing but liveness catches this variant. So it fails there, and the batch's audit
@@ -35381,11 +35434,13 @@ with `AppliedCopyDropped` (bit 24), which drops the copy as before:
   variant node 3 still sends it two seconds after the cut.
 
 `a_copy_of_an_applied_refill_or_meta_update_is_proposed_again_and_of_no_other_command`, a unit test,
-holds the rule for every command, before and after its entry applies, and at a server that proposed
-the request and leads no more.
+holds the rule for every command that a leader proposes as an entry, before and after its entry
+applies, and at a server that proposed the request and leads no more. The sweeps cannot stand in for
+it. Over 1,000 seeds of the node sweep, of the sharded one and of the `ranges` family, a `Cas`
+proposed again fails one seed, and a `Delete` none
+([51427832613](https://github.com/pchrysostomou/ananke/actions/runs/51427832613)).
 
-**Each line changed**, in the first run of D-209's table
-([51402428914](https://github.com/pchrysostomou/ananke/actions/runs/51402428914)):
+**Each line changed**, in the runs of D-209's table:
 
 | Changed | Tests that failed |
 |---|---|
@@ -35394,6 +35449,7 @@ the request and leads no more.
 | the new entry does not take the old one's place | the unit test |
 | a server that leads no more drops the copy | the unit test |
 | a copy of every command is proposed again | the unit test |
+| a copy of a `Put`, a `Delete`, a `Cas`, an `AddNode`, a `RemoveNode` or a `Split`, one of the six each time | the unit test, each time |
 | a refill's copy alone | the unit test, both tests of an update |
 | an update's copy alone | the unit test, both tests of a refill |
 | no copy | all five |
