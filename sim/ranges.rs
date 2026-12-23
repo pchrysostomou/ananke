@@ -47,12 +47,12 @@ use ananke_env::{ClientOp, ClientResult, FileSystem};
 use ananke_env::{
     Clock, Either, Environment, Instant, Network, NodeId, Rng, Socket, TraceEvent, race,
 };
+use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::store::{KeyPrefix, is_marked_lost, mark_store_lost};
-use ananke_raft::{ServerId, invariants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
@@ -1028,9 +1028,9 @@ pub fn refused_whole_dirs(
 /// of directory is made in the run above and read off the names it leaves; which
 /// directory a later start then opens is a second decision, made in `server::run`
 /// before any store opens, and until a node here is restarted nothing in the simulator
-/// asked it — `newest_not_lost` was exercised only by `reseed::tests` calling it
-/// directly, so a `run` that ignored it and opened the configured directory every time
-/// passed the whole tree. A restart is what binds the two: the configured directory is
+/// asked it — the choice (`start_dir` since D-212) was exercised only by `reseed::tests`
+/// calling it directly, so a `run` that ignored it and opened the configured directory every
+/// time passed the whole tree. A restart is what binds the two: the configured directory is
 /// marked lost, so a node that opens it is refused a second time and re-seeds again,
 /// and both the second refusal and the third generation it would build are visible
 /// here.
@@ -1574,17 +1574,8 @@ pub fn run_with_of(
     }
 }
 
-/// The checker's verdict on a run, for a test that wants it apart from the rest.
-///
-/// # Errors
-///
-/// The first violation of checks 1 to 4, keyed by range.
-pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
-    invariants::all(crate::traced(records))?;
-    invariants::commit_majority(crate::traced(records), NODES as usize)
-}
-
 pub(crate) mod fixture;
+pub mod held;
 pub mod placeholder;
 
 #[cfg(test)]
@@ -1633,6 +1624,7 @@ mod tests {
                         entries: Vec::new(),
                         commit: 0,
                         sent: 0,
+                        settled: false,
                     },
                 };
                 let mut batch = ananke_shard::frame::Builder::new(1024);

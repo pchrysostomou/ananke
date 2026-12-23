@@ -13,10 +13,11 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::held::{self, Case};
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
-    wal,
+    echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges, reseed,
+    shard, split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -47,6 +48,30 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("one group's quorum", |seed| {
         quorum::run(seed, RaftVariant::Correct, quorum::Half::Open).jsonl()
     });
+    the_shapes_of_a_lease_inside_the_driver(Cluster::OneGroup);
+    // D-213: a change whose leader is gone, and a leader that an answer deposes.
+    same_inside_the_driver("one group's unfinished change", |seed| {
+        left_out::unfinished(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
+    });
+    same_inside_the_driver("one group's lead handed over", |seed| {
+        left_out::handed_over(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
+    });
+}
+
+/// The three shapes of `sim/lease.rs`, each a scenario of its own.
+// D-215
+fn the_shapes_of_a_lease_inside_the_driver(cluster: Cluster) {
+    type Shape = fn(Cluster, u64, Variants) -> lease::Report;
+    let shapes: [(&str, Shape); 3] = [
+        ("a read at a leader that handed over", lease::hand_over),
+        ("a read after a follower's restart", lease::restart),
+        ("a hand-over that is lost", lease::lost_hand_over),
+    ];
+    for (name, shape) in shapes {
+        same_inside_the_driver(&format!("{name}, {cluster:?}"), |seed| {
+            shape(cluster, seed, Variants::default()).checked.jsonl()
+        });
+    }
 }
 
 /// A scenario's seed 42 run alone and the same seed inside the driver beside its
@@ -106,9 +131,9 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs` and `sim/ranges/placeholder.rs` keep no
-/// moirae header in their reports, so theirs is the records themselves, which is the moirae
-/// export's whole input but for the header.
+/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs` and
+/// `sim/ranges/held.rs` keep no moirae header in their reports, so theirs is the records
+/// themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -146,11 +171,25 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         let run = placeholder::three_streams(seed, node).expect("the streams are opened");
         format!("{:?}", run.records)
     });
+    // D-214
+    for case in [Case::Voter, Case::NonVoter, Case::Part] {
+        same_inside_the_driver("a split beside its right half", |seed| {
+            let run = held::beside(seed, case, range).expect("the split is built");
+            format!("{:?}", run.records)
+        });
+    }
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });
     same_inside_the_driver("quorum on the node", |seed| {
         quorum::node_run(seed, cores, node).jsonl()
+    });
+    // D-213: a change whose leader is gone, and a leader that an answer deposes.
+    same_inside_the_driver("the unfinished change on the node", |seed| {
+        left_out::unfinished(Cluster::Node, seed, cores).jsonl()
+    });
+    same_inside_the_driver("the lead handed over on the node", |seed| {
+        left_out::handed_over(Cluster::Node, seed, cores).jsonl()
     });
     same_inside_the_driver("the install scenario", |seed| {
         format!("{:?}", install::run(seed, cores, node).records)
@@ -202,6 +241,12 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("split's late copy", |seed| {
         split::run_late_copy(seed, range).jsonl()
     });
+    // D-166: the collector's directed runs, one shape for each case. They share one fixture.
+    for shape in collection::Shape::ALL {
+        same_inside_the_driver(shape.name(), |seed| {
+            collection::run(seed, shape, range).jsonl()
+        });
+    }
     // D-195: the directed client runs, one shape for each case.
     for (name, case) in [
         (
@@ -239,6 +284,8 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
         });
     }
+    // D-215
+    the_shapes_of_a_lease_inside_the_driver(Cluster::Node);
     // D-168: a move with a stayer down.
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)

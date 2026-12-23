@@ -1398,7 +1398,7 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        let mut checker = membership_checker();
+        let mut checker = membership_checker(self.variants);
         checker.extend(crate::traced(&self.records));
         if let Err(violation) = checker.verdict() {
             return fail(violation);
@@ -1583,7 +1583,9 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        invariants::settled_once(crate::traced(&self.records)).or_else(fail)?;
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 }
 
@@ -1669,19 +1671,24 @@ struct Leadership {
     waited: Duration,
 }
 
-fn membership_checker() -> invariants::Checker {
-    invariants::Checker::for_membership(
-        INITIAL_VOTERS as usize,
-        RaftConfig::default().election_ticks.0,
+/// The Raft checks of a run whose cores carry `variants` ([`crate::judging`]).
+fn membership_checker(variants: Variants) -> invariants::Checker {
+    crate::judging(
+        invariants::Checker::for_membership(
+            INITIAL_VOTERS as usize,
+            RaftConfig::default().election_ticks.0,
+        ),
+        variants,
     )
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`.
+    fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
-            checker: membership_checker(),
+            checker: membership_checker(variants),
             checked: 0,
         }
     }
@@ -2176,7 +2183,7 @@ pub fn run_on_with_node(
     let mut driver = Driver {
         cluster,
         sim,
-        watch: Watch::default(),
+        watch: Watch::of(variants),
         servers,
         clients,
         admin,
@@ -2395,15 +2402,19 @@ mod tests {
     const SEED_1969: u64 = 1969;
 
     /// The seed whose run seed 1969's shape is built from: the first from 1969 on with a range
-    /// asked reads, each answered, before its first write after the heal, and with no other
-    /// range owed a write where the shape is cut, just before that write. It was 1969 itself
-    /// until PROPOSED D-127 moved its schedule off the shape, and then 1972 until D-195 did
-    /// the same to that one. On D-195's tree seed 1969's run has such a range again, range 2,
-    /// cut 1.234 s after the heal, but range 5 returns the first write it was asked 1.257 s
-    /// after it, so there range 5 fails the clause for itself.
+    /// asked reads, each answered, before its first write after the heal, with no other range
+    /// owed a write where the shape is cut, just before that write, and with none of those reads
+    /// answered by a write asked after the cut. It was 1969 itself until PROPOSED D-127 moved its
+    /// schedule off the shape, then 1972 until D-195 did the same to that one, and then 1973
+    /// until D-166. There client 1's read of `k3`, asked 150 ms after the heal, returns what
+    /// client 2 put 113 ms later, and that put is the range's first write: cut before it, the
+    /// history has an answer that nothing in it wrote. Seed 1972 has the whole shape again. On
+    /// D-195's tree seed 1969's run has such a range again, range 2, cut 1.234 s after the heal,
+    /// but range 5 returns the first write it was asked 1.257 s after it, so there range 5 fails
+    /// the clause for itself, and it does so on D-166's.
     // PROPOSED(D-127)
-    // D-195: from seed 1972.
-    const SHAPE_SEED: u64 = 1973;
+    // D-195: from seed 1972. D-166: back to it from seed 1973.
+    const SHAPE_SEED: u64 = 1972;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2463,7 +2474,8 @@ mod tests {
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
-    /// shape. It is seed 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
+    /// shape. Then it was seed 1973's until D-166, and it is seed 1972's again, the first from
+    /// 1969 on that carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2485,6 +2497,7 @@ mod tests {
     // asked for anything and answering nothing still is.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
+    // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);

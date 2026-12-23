@@ -16,7 +16,8 @@
 //! as long as the hold lasted, so that a write it reports unanswered was unanswered
 //! ([`HeldMove::hold_write`]). The verdict is [`HeldMove::check`]: every check of the range
 //! layer, check 15 among them, with check 16's clause for a run's end, and then every Raft
-//! check for a group whose voters change.
+//! check for a group whose voters change. Node 3 stays connected, so it collects the replica
+//! it lost before the run ends ([`HeldMove::outgoing_collected`]).
 //!
 //! Shapes (b), X's leader cut off with the last configuration uncommitted, and (c), a crash
 //! at the collection of node 3's replica, are not built here yet.
@@ -36,7 +37,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::RaftConfig;
-use ananke_raft::invariants::Checker;
+use ananke_raft::invariants::{Checker, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
@@ -97,7 +98,8 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`Self::raft_checks`]).
+    /// change, check 13 among them ([`Self::raft_checks`]), that no store was told twice that
+    /// its loss is settled, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
@@ -105,6 +107,8 @@ impl HeldMove {
     pub fn check(&self) -> Result<(), String> {
         invariants::all_for_moves(&self.records)
             .and_then(|()| self.raft_checks().verdict())
+            .and_then(|()| settled_once(traced(&self.records)))
+            .and_then(|()| no_vote_after_a_loss(traced(&self.records)))
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
@@ -254,6 +258,36 @@ impl HeldMove {
             }
         }
         lost("the leader made none")
+    }
+
+    /// How long after it left the configuration in force on X's leader node 3 collected its
+    /// replica of X (SHARD.md §7, Q27). Node 3 stays connected and hears no leader of X any
+    /// more, so its collector asks, and X's leader, which names it in nothing, answers. That
+    /// the removal follows that answer is check 14's, which [`Self::check`] asks.
+    ///
+    /// # Errors
+    ///
+    /// Node 3 did not collect X once after it left, or a node collected something else.
+    // D-166
+    pub fn outgoing_collected(&self) -> Result<Duration, String> {
+        let left = self.records[self.departure].at;
+        let removed: Vec<(Option<u64>, u64, Instant)> = self
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeRemoved { range, .. } => {
+                    Some((record.node.map(id), range, record.at))
+                }
+                _ => None,
+            })
+            .collect();
+        match removed[..] {
+            [(Some(OUTGOING), FIRST_RANGE, at)] if at > left => Ok(at.duration_since(left)),
+            _ => Err(self.lost(&format!(
+                "node 3 left X at {left:?} and was to collect it once, and the removals are \
+                 {removed:?}"
+            ))),
+        }
     }
 
     /// Where the hold lies, once its shape is read off the trace.
