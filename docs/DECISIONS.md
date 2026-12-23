@@ -32206,7 +32206,7 @@ dev. There they would keep no pull request waiting.
 
 ---
 
-## D-206 — The nightly's tests are divided by their measured time at 10 000 seeds, into 24 shards that all run at once (on the owner's word of 2026-12-23, item 6 decided under the owner's delegation; amends D-064, D-154, D-156 and D-205)
+## D-206 — The nightly's tests are divided by their measured time at 10 000 seeds, into 24 shards that all run at once (on the owner's word of 2026-12-23, items 6 and 7 decided under the owner's delegation; amends D-064, D-154, D-156 and D-205)
 
 **Question.** A pull request merges after its head has run the premerge's 1000 seeds and the
 nightly's 10 000 (D-154). That run has 17 jobs, and the longest one decides how long the merge
@@ -32236,14 +32236,15 @@ checks.
 
 - **The owner was shown** that the nightly would run in more, smaller parts. Claude's answer in
   that comment puts a better division first.
-- **Claude added** the change to one test, item 6 below. It is decided under the owner's delegation
-  of 2026-12-10
+- **Claude added** the change to one test, item 6 below, and the daily run without optimization,
+  item 7. Both are decided under the owner's delegation of 2026-12-10
   ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
   "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
 
 **Decided 2026-12-23** by Claude, and assigned to Claude. It names `scripts/nightly-shards.txt`,
 `scripts/check-nightly-shards.sh`, `.github/workflows/nightly.yml`, the header of
-`scripts/nightly.sh`, and `sim/tests/node.rs` for item 6, since AGENTS.md §5 lets no agent change
+`scripts/nightly.sh`, `sim/tests/node.rs` for item 6, the new `.github/workflows/nightly-dev.yml`
+for item 7, and one comment of `.github/workflows/ci.yml`, since AGENTS.md §5 lets no agent change
 the workflows except as an entry names. README.md and CONTRIBUTING.md no longer give a number of
 groups.
 
@@ -32271,6 +32272,11 @@ groups.
    field, so a field that someone adds and forgets there does not compile. The test that compares
    one worker with four now goes through `merge` too. It holds the merged record against one that
    reads the same runs one after another.
+7. **Once a day the gate's tests also run without optimization.**
+   `.github/workflows/nightly-dev.yml` runs them on main at 20 seeds, in the dev profile. Since
+   D-205 no other job runs a sweep in that build. D-205 named this as the way back, and the review
+   of its pull request, #351, asked for it. No pull request waits for it. A red one is a red nightly
+   (AGENTS.md §7).
 
 **What this amends.**
 
@@ -32279,11 +32285,27 @@ groups.
 - D-064: the unit of the weights.
 - D-154, design item 2: the jobs are now shards 1 to 24 and `rest`.
 - D-205, item 2: one CI run and one nightly now hold 33 jobs together, not 24. The nightly's
-  limit of sixteen, which D-205 kept, is gone.
+  limit of sixteen, which D-205 kept, is gone. And its "No sweep runs unoptimized any more" holds
+  for pull requests, and no longer for main (item 7).
 - The notes above the table's rows are gone. They were 908 of its 1176 lines, and they explained
   weights and shards that no longer exist. D-085, D-086, D-088, D-117, D-127, D-138, D-140, D-147
   and D-148 speak of them. `git show e6c0737:scripts/nightly-shards.txt` still shows them. From
   now on, how a row was weighed belongs in the entry that adds the row.
+
+**Three corrections to D-205,** which the review of #351 found. An entry on main is not edited, so
+they stand here.
+
+- D-205 gives the tree of its comparison as that of `384a278`, a commit that is not on GitHub. The
+  trial commits there are `244f700` and `7d6213e`. That tree also held #92's change, which was not
+  on main. So the reviewer compared the two builds again on the code that merged. All 412 tests of
+  `ananke-sim` at 20 seeds print the same text and the same 5,437 numbers in both
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51325472245)).
+- D-205 cites run 51318814694 for a sweep that hangs. That run shows the cause: a probe in the
+  socket's destructor finds the simulator's lock held, and ends the process. The hang itself was in
+  [run 51303654288](https://github.com/pchrysostomou/ananke/actions/runs/51303654288), in `sweep`
+  only. #352 has both.
+- D-205's change of `ci.yml` took away the marker `PROPOSED(D-156)` from a choice of D-156 that
+  still stands: the groups run even if a short check fails. The marker is back.
 
 **Measured 2026-12-23,** on GitHub.
 
@@ -32359,7 +32381,9 @@ groups.
 
 **What is not lost.** Every test runs whole in one job, at the seeds it ran at, with the same
 assertions. The check finds all 252 simulation tests, none missing and none twice. The limits of
-60, 150 and 210 minutes stay. On the slowest machine that the nights had, the longest job should
+60, 150 and 210 minutes stay. D-154 left the 210 to the first runs of both tiers. On the heads of
+#347 and #351, with the old table, the longest job took 61 and 59 minutes, and the longest premerge
+step 362 and 386 seconds. On the slowest machine that the nights had, the longest job should now
 take 54 minutes in the nightly and 60 with both tiers. In the new run it took 46.
 
 **What is not done.** No sweep is split over jobs by seeds, since some assertions hold only over a

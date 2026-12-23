@@ -401,7 +401,8 @@ sim/                 scenarios, sweeps, the linearizability checker, trace folds
   tests/             the tiered sweeps, variant pairs and pinned seeds
 docs/                SPEC, RAFT, SHARD, DECISIONS, the devlogs
 scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table and its check
-.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds, or the premerge's 1 000, in parallel jobs)
+.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds, or the premerge's 1 000, in parallel jobs),
+                     nightly-dev.yml (the gate's 20 seeds without optimization, once a day)
 ```
 
 ---

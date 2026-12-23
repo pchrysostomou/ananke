@@ -144,7 +144,8 @@ or `tier=both` on a PR's head before its merge, D-154) and locally as `scripts/p
 10 000 in the nightly workflow on GitHub — the only place ten thousand run. All four build in the
 `sweep` profile, release with debug assertions and overflow checks on (D-197, D-205). Only CI's
 workspace job builds tests in the dev profile: it builds every test target, and runs the tests
-outside `sim/tests` and the doctests. A sweep of a released
+outside `sim/tests` and the doctests. Once a day `nightly-dev.yml` runs the gate's 20 seeds
+in that profile, on main (D-206). A sweep of a released
 phase's system, Phase 1's storage sweeps and Phase 2's one-group Raft sweeps, runs
 `released_seeds()`, which only the premerge lowers, to CI's hundred, so the premerge's
 thousand is the current phase's and those sweeps' thousand-seed assertions run in the
