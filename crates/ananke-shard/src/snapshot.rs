@@ -623,6 +623,13 @@ impl Snapshots {
         self.hosted.get(&range).map(Vec::as_slice)
     }
 
+    pub(crate) fn forget(&mut self, range: RangeId) {
+        self.hosted.remove(&range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.waiting.retain(|&(r, _)| r != range);
+    }
+
     /// Counts a frame the task dropped for want of a route ([`Streams::unrouted`]).
     // D-180
     pub fn count_unrouted(&mut self) {
