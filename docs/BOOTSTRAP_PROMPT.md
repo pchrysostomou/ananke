@@ -139,8 +139,9 @@ the sharded sweep.
 moment node 3 is out, and on every seed the range still takes a write through
 node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
 write unanswered on every seed. The sharded sweep folds check 15 too, but it
-draws no move yet, so shape (a) is where the check is exercised. D-168, D-169
-and D-170 land before #312 is rebuilt.
+draws no move yet. The directed runs that place replicas ask it as well, D-180's
+and the install scenario's among them. D-168, D-169 and D-170 land before #312
+is rebuilt.
 
 **2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
 a range and no address for its leader sends its rejection back to the sender of the

@@ -34046,8 +34046,9 @@ here, as `RangeUnheldAnswered` is in D-195.
 
 The directed runs are in `sim/ranges/placeholder.rs`, on five nodes whose network drops no
 message at random. Each builds its state on every seed. Every verdict covers the whole run:
-checks 1 to 4, the range layer's folds and the payloads. The correct arms run every seed of
-the tier, and the pairs a tenth of them and never fewer than twenty.
+checks 1 to 4, the range layer's folds and the payloads. The runs place replicas, so check 15
+is asked among the folds (D-168). The correct arms run every seed of the tier, and the pairs a
+tenth of them and never fewer than twenty.
 
 - **The cut** (`cut`). Node 5 starts again cut off from nodes 1 to 3, and node 4 takes it
   into a range as a learner. Node 5 also holds a replica of another range that node 4 leads.
@@ -34087,8 +34088,13 @@ the tier, and the pairs a tenth of them and never fewer than twenty.
   asked. With a configured or a registered address nothing goes back.
   `streams_without_a_route_leave_both_receive_slots_to_one_with` holds point 6 for streams
   to placeholders, and for streams to replicas the node holds.
+  `a_placeholder_changes_no_answer_to_a_client_or_to_a_probe` holds this entry beside D-195.
+  A client and an operator ask one node for a range, before it has a placeholder of the range
+  and after. Each gets the same answer both times, and gets it once.
 - **The driver.** `sim/tests/parallel.rs` holds the three runs to the same trace inside the
-  parallel driver as outside it.
+  parallel driver as outside it. They keep no moirae header, so it compares their records. Of
+  the trace that a panic leaves it holds only that the messages are decoded. Both are as for
+  the install and re-seed scenarios (D-198).
 
 ### Plants
 
@@ -34123,6 +34129,13 @@ The last four came with the review of this change, and each was caught
 simulation library's and the `ranges` suite
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51323653671)), and the frame
 passed over got past the lost voter. The checks are sharper now.
+
+Three more break what a node with a placeholder tells anybody but the leader. It is silent to
+a client. It answers a client `NotLeader`, as if it were creating the range. It answers an
+operator's probe twice. `a_placeholder_changes_no_answer_to_a_client_or_to_a_probe` caught
+each ([run](https://github.com/pchrysostomou/ananke/actions/runs/51373128597)). Before that
+test, only pins of seeds whose schedule had moved saw the first two, and nothing saw the third
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51358988395)).
 
 ### Measured
 
@@ -34355,8 +34368,11 @@ this tree.
   earlier configuration. The fold had judged that one already, when the replica took office
   with it or appended it, so the question changed no verdict that a run can reach. It is
   out.
-- **Who asks.** A run that moves or places replicas, by name (`Checker::for_moves`). The
-  membership scenario changes a group's size on purpose and does not ask.
+- **Who asks.** A run that moves or places replicas, by name (`Checker::for_moves`). That is
+  the move, D-180's three runs, the two runs of `sim/install.rs` and the registration tests
+  whose operator changes voters. The sharded sweep asks for the moves it will draw. The move
+  and the sharded sweep asked from the first, and the others ask since this entry and D-180
+  met in one tree. The membership scenario changes a group's size on purpose and does not ask.
 - **Not asked is not passed.** A fold that a checker does not fold answers `Ok`, having
   judged nothing. `Checker::asks` tells the two apart. The fold-by-fold comparison (D-106)
   prints "not asked" for it, where it would have printed a count of no violations.
@@ -34369,7 +34385,8 @@ this tree.
   form: `all` for the node sweep and `all_for_moves` for the sharded sweep.
 
 The sharded sweep draws no move yet. It has no joint configuration, so check 15 has
-nothing there that it could catch. Shape (a) is where it is exercised.
+nothing there that it could catch. The directed runs have joint configurations, and shape (a)
+is where a variant fails the check.
 
 ### The variant
 
@@ -34427,12 +34444,19 @@ start from a snapshot. Nothing is led from node 3. The operator moves X from nod
   waiting at the end of a run of each sweep, and both of the report's checks must name it.
   It then leaves two voters in force on a leader at the end of the sharded run, and that
   sweep's check must name them.
+  `each_check_of_a_report_asks_its_own_reading_of_the_write_bound` holds the other thing that
+  the two checks hand to `check_with`. The node sweep's bound is read for the ranges the run
+  started with, and the sharded sweep's for the ranges it ended with (D-113).
 - `sim/shard.rs`: `the_watch_stops_a_run_whose_leader_is_left_with_two_voters` asks check 15
   of the watch that stops a sharded run at its first violation.
 - `sim/move.rs`: `a_moves_check_asks_both_layers_to_the_runs_end` puts one more thing wrong
   into the correct run's records, three times: two voters on the leader, a second leader of
   a term, a descriptor that waits at the end.
   `a_client_that_stops_before_the_holds_end_proves_no_silence` is what its name says.
+- `sim/ranges/placeholder.rs` and `sim/install.rs`:
+  `a_runs_verdict_asks_for_the_replication_factor` and
+  `both_checks_ask_for_the_replication_factor` leave two voters in force on a leader at the
+  end of a correct run, and the run's check must name them.
 - `sim/tests/node.rs`:
   `replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash`, both
   arms on every seed of the tier. With the arms of D-169 and D-170 an input starts four
@@ -34441,6 +34465,9 @@ start from a snapshot. Nothing is led from node 3. The operator moves X from nod
   layer is compared at eight prefixes (D-106), and the folds in violation are check 15 alone
   under the variant and none under the correct driver.
 - `sim/tests/parallel.rs`: the scenario joins the determinism test.
+  It keeps no moirae header, so the test compares its records. Of the trace that a panic
+  leaves it holds only that the messages are decoded. Both are as for the install and re-seed
+  scenarios (D-198).
 - `sim/ranges/fixture.rs`, the node cluster that D-180 took out of the registration tests,
   now also holds the operator's move that they ran, so that this run can use it. A step of
   it that fails now names its seed.
@@ -34491,6 +34518,15 @@ sharded sweep (run 51347336126):
 | the sharded sweep's watch does not ask check 15, or folds nothing of the range layer | the unit test of the watch |
 | `HeldMove::check` asks the form without check 15 | the move's unit test |
 
+The other runs that ask it, and the reading of the write bound (run 51372490920):
+
+| plant | what caught it |
+|---|---|
+| D-180's runs take a range through a configuration of two voters | six of D-180's seven tests, by check 15. The seventh expects its node to stop, and that is reported first |
+| D-180's runs ask the form without check 15 | the unit test of their verdict |
+| the install scenario's check asks that form, or its joiner's re-seed's does | the unit test of the two |
+| the sharded sweep's check is handed the node sweep's reading of the write bound, or the node sweep's check the sharded sweep's | the test of the two readings |
+
 ### Measured
 
 On GitHub's machines, in release, at a thousand seeds.
@@ -34513,6 +34549,10 @@ On GitHub's machines, in release, at a thousand seeds.
   node traces the creation of a replica before that replica can lead.
 - The directed test and the correct sharded sweep on all 1,000 again, with the fold as it is
   now (run 51347336126). Both pass, and the write's times are the same to the nanosecond.
+- The other runs that ask check 15 (run 51372490920). D-180's tests pass, its correct arms on
+  all 1,000 and the others on the hundred that they run at that tier. The install scenario's
+  pass on their 32 seeds, and the joiner's re-seed on its 200. The registration tests pass
+  too (run 51370725457).
 - The cost: 149.4 CPU seconds at a thousand seeds. At a hundred, in debug, which was CI's
   build before D-205, the test alone takes 37 seconds of a runner's four cores. D-170 gives
   the weight of its row, with all four arms.
