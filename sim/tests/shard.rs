@@ -27,7 +27,7 @@ use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, Fold};
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
@@ -41,6 +41,8 @@ struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
+    // D-216
+    judged: Judged,
     uniform: bool,
     drift_exceeded: bool,
     splits: usize,
@@ -303,6 +305,7 @@ fn seen_of(seed: u64) -> Seen {
         raft::RIGHT_HALF_ARRIVAL,
     );
     Seen {
+        judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
         splits: report.splits(),
@@ -476,6 +479,12 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             .sum::<usize>(),
         seen.iter().map(|s| s.placeholders).sum::<usize>(),
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let mut judged = Judged::default();
+    for s in &seen {
+        judged += s.judged;
+    }
+    println!("shard: {judged}");
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();

@@ -75,8 +75,11 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
-//! **Checks 14 and 21** require evidence for each collection or removal by merge.
-//! Recovery and restatement can only report a removed replica after a new creation.
+//! **Check 14** requires evidence for each collection or removal by merge.
+//!
+//! **Check 21** holds a removal durable: no start states the incarnation its node removed.
+//! A start that states another one has a new replica, whose creation a crash can cut from the
+//! trace (D-216).
 //!
 //! **Check 15** holds every configuration in force on a range's leader, both sides of a
 //! joint one, to the replication factor once the range has had it. A scenario that moves
@@ -106,9 +109,13 @@
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
 // D-168: check 15.
+// D-216: check 21 by the incarnation.
 
+mod durable;
 mod factor;
+mod judged;
 mod readd;
+pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -3019,14 +3026,11 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// SHARD.md §8, checks 14 and 21. A removal stays in force across crashes until
-/// the trace records a fresh creation of that range on that node.
+/// SHARD.md §8, check 14: each removal follows its evidence.
 #[derive(Clone, Debug, Default)]
 struct Removals {
-    removed: BTreeSet<(u64, u64)>,
     merged_right: BTreeMap<u64, u64>,
     proof_error: Option<String>,
-    durable_error: Option<String>,
 }
 
 impl Removals {
@@ -3057,7 +3061,6 @@ impl Removals {
                     });
                     return;
                 };
-                self.removed.insert((node, *range));
                 if self.proof_error.is_some() {
                     return;
                 }
@@ -3079,33 +3082,7 @@ impl Removals {
                     ));
                 }
             }
-            TraceEvent::RangeCreated { range, .. } => {
-                if let Some(node) = node {
-                    self.removed.remove(&(node, *range));
-                }
-            }
-            TraceEvent::RaftRecovered { server, range, .. } => self.check_absent(*server, *range),
-            TraceEvent::RangeDescriptor { range, applied, .. } => {
-                if let Some(node) = node
-                    && self.removed.contains(&(node, *range))
-                    && !descriptors.restated.contains(&node)
-                    && descriptors
-                        .applied
-                        .get(&(node, *range))
-                        .is_some_and(|known| applied <= known)
-                {
-                    self.check_absent(node, *range);
-                }
-            }
             _ => {}
-        }
-    }
-
-    fn check_absent(&mut self, node: u64, range: u64) {
-        if self.durable_error.is_none() && self.removed.contains(&(node, range)) {
-            self.durable_error = Some(format!(
-                "removal durability: node {node} recovered or restated range {range} after removal without a new creation"
-            ));
         }
     }
 }
@@ -3165,7 +3142,8 @@ pub enum Fold {
     /// [`Checker::for_moves`] asks it ([`Checker::asks`]).
     // D-168
     ReplicationFactor,
-    /// Check 21, a removed replica stays absent until a new creation.
+    /// Check 21, a removal is durable: no start states the incarnation its node removed.
+    // D-216: the incarnation decides.
     RemovalDurability,
 }
 
@@ -3315,6 +3293,8 @@ pub struct Checker {
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
     removals: Removals,
+    // D-216
+    durability: durable::RemovalDurability,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
@@ -3369,6 +3349,7 @@ impl Checker {
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
         self.removals.push(record, &self.descriptors);
+        self.durability.push(record, &self.descriptors);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
@@ -3437,7 +3418,7 @@ impl Checker {
                 .as_ref()
                 .and_then(|factor| factor.error.clone())
                 .map_or(Ok(()), Err),
-            Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
+            Fold::RemovalDurability => self.durability.verdict(),
         }
     }
 
@@ -3542,6 +3523,8 @@ mod tests {
     use ananke_env::{ClientOp, Instant, NodeId};
 
     use super::*;
+
+    mod durable;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
@@ -8140,46 +8123,6 @@ mod tests {
             *right = 7;
         }
         assert!(proof(&[wrong_range, gone]).is_err());
-    }
-
-    #[test]
-    fn a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation() {
-        let gone = removed(4, 6);
-        let restarted = recovered(4, 6, 12);
-        let durable = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalDurability);
-        let restart = [gone.clone(), crashed(4), restarted.clone()];
-        assert!(durable(&restart).is_err());
-        // A pre-crash applied index lets check 7 identify the first descriptor
-        // on restart as a restatement even when the recovery record is omitted.
-        assert!(
-            durable(&[
-                recovered(4, 6, 12),
-                gone.clone(),
-                crashed(4),
-                stated(4, 6, 12, b"a", b"z", 4),
-            ])
-            .is_err()
-        );
-        assert!(durable(&[gone.clone(), recovered(3, 6, 12), recovered(4, 7, 12)]).is_ok());
-        for (node, range) in [(3, 6), (4, 7)] {
-            assert!(
-                durable(&[
-                    gone.clone(),
-                    created(node, range, b"a", b"z", 5, &[1, 2, 3]),
-                    restarted.clone()
-                ])
-                .is_err()
-            );
-        }
-        assert!(
-            durable(&[
-                gone,
-                crashed(4),
-                created(4, 6, b"a", b"z", 5, &[1, 2, 4]),
-                restarted
-            ])
-            .is_ok()
-        );
     }
 
     /// Check 20 over `records`, the fold alone.

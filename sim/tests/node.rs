@@ -74,7 +74,7 @@ use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
-use ananke_shard::invariants::{self, Fold};
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
@@ -1681,8 +1681,11 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
 fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let seeds = seeds();
     let coverage = std::sync::Mutex::new(Coverage::default());
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
         // D-195: and K3 and K4 read off the trace. From the first refusal from a node with no
@@ -1720,6 +1723,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.multi_range_frames
     );
     println!("node: coverage {coverage:?}");
+    println!("node: {}", judged.into_inner().unwrap());
     println!(
         "node: the inbox dropped {:?} under its byte bound",
         coverage.inbox_drops
@@ -9951,15 +9955,18 @@ impl NodeMembershipCoverage {
 #[test]
 fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     let coverage = std::sync::Mutex::new(NodeMembershipCoverage::default());
-    let judged = std::sync::Mutex::new(IncomingJudged::default());
+    // D-216: how often the checks that can have nothing to judge had something.
+    let incoming = std::sync::Mutex::new(IncomingJudged::default());
+    let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
+        *tally(&judged) += invariants::judged(&report.records);
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         let checked = membership_checked(&report);
-        if let Ok((count, incoming)) = &checked {
+        if let Ok((count, voters)) = &checked {
             mine.replicas_stating_a_live_install = *count;
-            *tally(&judged) += *incoming;
+            *tally(&incoming) += *voters;
         }
         tally(&coverage).merge(mine);
         checked
@@ -9974,6 +9981,7 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
          virtual second against a TRACE_CAP of {}",
         membership::TRACE_CAP
     );
+    eprintln!("node membership: {}", incoming.into_inner().unwrap());
     eprintln!("node membership: {}", judged.into_inner().unwrap());
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
@@ -10166,7 +10174,7 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
 /// 13 with node 4's log to judge, and the hold's write answered while the stayer was down.
 /// How long the write took. With `compare` the folds are compared too, and none is in
 /// violation.
-fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Duration, String> {
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<(Duration, Judged), String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;
@@ -10181,8 +10189,10 @@ fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Duration, String> 
         compare_moves_folds(system, &run, None)?;
         compare_moves_raft_checks(system, &run, [Ok(()), Ok(())])?;
     }
-    run.hold_write()?
-        .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))
+    let latency = run
+        .hold_write()?
+        .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))?;
+    Ok((latency, invariants::judged(&run.records)))
 }
 
 /// The removal-first move of shape (a) on one seed: two changes, check 15 at the first one's
@@ -10305,6 +10315,7 @@ fn the_acknowledging_placeholder_is_caught(
 /// What one seed of the move's test leaves to print.
 struct HeldArms {
     latency: Duration,
+    judged: Judged,
     removal_first: (usize, usize),
     placeholder: (String, String),
 }
@@ -10328,11 +10339,12 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     let compared = range_folds_compared();
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let latency = the_correct_move_holds(seed, compare)?;
+        let (latency, judged) = the_correct_move_holds(seed, compare)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
             latency,
+            judged,
             removal_first,
             placeholder: the_acknowledging_placeholder_is_caught(seed, compare)?,
         })
@@ -10354,6 +10366,11 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         latencies[latencies.len() / 2],
         latencies[latencies.len() - 1]
     );
+    let mut judged = Judged::default();
+    for arm in &arms {
+        judged += arm.judged;
+    }
+    println!("move (a): the correct move: {judged}");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
          a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \
