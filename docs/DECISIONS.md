@@ -32240,7 +32240,10 @@ second when a node also removes the replica a move took off it (#312).
    again, until the node traces a `RangeCreated` of the range or a `RangesRestated` that
    names it. A crash can fall after an install's durable switch and before the
    `RangeCreated` that follows it. The next start then states the replica, and no record
-   of its creation is in the trace.
+   of its creation is in the trace. Check 21 fails that start today: "removal durability:
+   node 3 recovered or restated range 7 after removal without a new creation". It did so
+   before this change, which leaves check 21 as it is. The two have to be brought together
+   before a sweep draws moves and collection.
 5. `timer_removal` explains a gap that reading by decision time takes away (D-047). It
    now takes the records above for records of the replica's status.
 6. `Report::timer_skips` names the replicas the check passed over as non-voters and as
@@ -32291,7 +32294,10 @@ part of the new one taken out, and failed:
   differently against that record".
 - `the_timer_checks_skips_are_counted_by_replica`. With the skip taken out it counts no
   non-voter, for one. With every non-voter counted, whatever else excuses it, it counts
-  three.
+  three. The count replays the check only where some record says that a replica may owe no
+  election. Three cases have one such record alone: a removal, a creation that names other
+  voters, and a configuration of other voters. With any one of the three kinds not looked
+  for, its case fails and counts nobody.
 
 Replay them with `cargo test -p ananke-sim --lib -- only_a_voter_in_either_half
 a_retired_replica_has_no_timer a_timer_catch_removed_by the_timer_checks_skips`.
@@ -32306,9 +32312,9 @@ shard: the timer check, asked on 10 uniform seeds, skipped 0 replicas as non-vot
        their own configuration in force, on 0 seeds, and 0 as removed, on 0 seeds (D-174)
 ```
 
-Replay the last with `ANANKE_SEEDS=20 cargo test -p ananke-sim --test shard -- --exact
-every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the raft sweep,
-which pins a gap this check finds, passes unchanged.
+Replay the last with `ANANKE_SEEDS=20 cargo test --profile sweep -p ananke-sim --test shard
+-- --exact every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the
+raft sweep, which pins a gap this check finds, passes unchanged.
 
 ---
 
@@ -32348,6 +32354,11 @@ the run. The sharded sweep will reach it when it draws moves.
 4. **`impaired_voters`** names the voters of that server's configuration that are not
    able. Where no server qualifies it reads the able server with the most up-to-date log,
    and where none is able the latest descriptor.
+5. **`dead_ends`** names the ranges that are not live though the able server with the most
+   up-to-date log has a majority of able voters on each side of its own configuration
+   (#349, below). The sharded sweep prints how many there are and on how many seeds, beside
+   D-174's skips, and the node sweep prints them in its coverage. The count is not asserted:
+   whether the core may end so is open.
 
 ### Servers that disagree
 
@@ -32355,12 +32366,13 @@ A configuration is in force on a server from its append. So through a change one
 hold the joint entry and another not, and the trace has no single configuration for the
 range. The rule therefore asks what an election asks, of each server by its own.
 
-- **It never calls a range live that could elect nobody.** A voter it finds wins. Its timer
-  fires, and each voter it counted grants, because a vote looks at the term, the log and
-  the quarantine and never at who is a member. The same voters then acknowledge what it
-  appends. The other server it can find is the leader of a change that leaves it out: it
-  has appended the last configuration of the change and not committed it. It sends that
-  entry to a voter that is in no later term. With the entry, that voter wins.
+- **In the state its trace ends in, it never calls a range live that could elect nobody.**
+  A voter it finds wins. Its timer fires, and each voter it counted grants, because a vote
+  looks at the term, the log and the quarantine and never at who is a member. The same
+  voters then acknowledge what it appends. The other server it can find is the leader of a
+  change that leaves it out: it has appended the last configuration of the change and not
+  committed it. It sends that entry to a voter that is in no later term. With the entry,
+  that voter wins.
 - **It never excuses a range that a majority could serve.** Nobody else can win. A replica
   that is down or removed does not answer. A quarantined one refuses. One whose log is more
   up to date refuses. A server that is no voter of its own configuration never asks
@@ -32368,12 +32380,37 @@ range. The rule therefore asks what an election asks, of each server by its own.
   replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
   changes, and no configuration does either, so the range stays as it is.
 
-In one state the rule follows the core where the core gives up more than the thesis does. A
-leader appends the last configuration of a change that leaves it out, and crashes before
-any other server has the entry. The thesis (§4.2.2) lets it campaign again after its
-restart, and here it may not (D-033). If one more of the old voters is lost, nobody can be
-elected, though two of three are up on each side. The rule excuses that range, since
-nobody can serve it. Whether D-033 should change is not decided here.
+Both hold for the state the trace ends in, and a change can still be under way there. The
+review of this change judged 80,000 random worlds of real cores at once, let them settle,
+and judged them again
+([run 51320900977](https://github.com/pchrysostomou/ananke/actions/runs/51320900977)).
+Settled, the rule and the cores agreed on all of them. At once, the rule called 12 live that
+were dead for good within three rounds, and excused one that was served in the end. In each
+of the 12 the leader had a change in hand. In one, a joint entry that could never commit was
+still on its way to two voters. In two, the leader that the change leaves out lost its
+office by check quorum before it had handed the last configuration on. So the workload that
+draws moves should let its changes finish before a run ends.
+
+In one state the rule follows the core where the core gives up more than the thesis does
+(#349). A leader appends the last configuration of a change that leaves it out, and leaves
+office before enough voters have the entry. The thesis (§4.2.2) lets it campaign again, and
+here it may not (D-033). Its log is ahead, so it refuses its vote to the others, and they
+need it on the old side. Nobody can be elected, though a majority is able on each side. The
+rule excuses that range, since nobody can serve it.
+
+**This state needs neither a crash nor a loss.** A crash of the leader and one lost voter
+make it, and so does a change alone. A range moves from {1, 3, 4} to {1, 5, 6}. Servers 3
+and 4 have the last configuration, and nobody else does. Server 3 led, and hears from nobody
+for an election timeout. Every voter is up, and nobody can be elected again. Of 40,000
+random worlds of real cores that had settled, 51 were in this state, 28 of them with no
+voter lost
+([run 51328280045](https://github.com/pchrysostomou/ananke/actions/runs/51328280045)).
+Main's rule would ask 27 of those 28 for writes that cannot complete, and so report them.
+This rule asks none, and no other check would show them. That is why `dead_ends` counts
+them. On the same worlds it named all 51, and 5 more where an able server that is behind has
+a configuration with no able majority on one side. Nobody could be elected in any of the 56
+([run 51349313578](https://github.com/pchrysostomou/ananke/actions/runs/51349313578)).
+Whether D-033 should change is not decided here.
 
 Two cases of one move from {1, 2, 3} to {1, 2, 4} show both sides. Servers 2 and 4 are lost
 in each.
@@ -32412,7 +32449,9 @@ holds the rule to the core. It takes four servers of a range that moves from {1,
 states. In each it starts an election on the real `Raft` cores. The rule and the cores
 agree on all of them, 1,856 live.
 `a_leader_its_new_configuration_leaves_out_still_hands_it_on` does the same for the
-sitting leader. Each test was run with an old or a rejected reading planted, and failed:
+sitting leader, and `a_change_can_leave_every_voter_up_and_nobody_to_elect` runs the move
+from {1, 3, 4} to {1, 5, 6} above into its dead end. Each test was run with an old or a
+rejected reading planted, and failed:
 
 - `a_moved_ranges_majority_uses_its_latest_voters`. Main's rule fails at "a former voter's
   refusal excuses nothing": servers 1 and 3 impaired and the range not live, for server 3
@@ -32435,12 +32474,18 @@ sitting leader. Each test was run with an old or a rejected reading planted, and
   counted, it fails at "the rule, where server 1 leads", which it excuses. With the terms of
   its voters not read, it fails at "both voters are in a later term", and with a crash that
   does not end its office at "server 1 has crashed". It calls both live.
+- `a_change_can_leave_every_voter_up_and_nobody_to_elect`. Main's rule fails at "nobody
+  leads": it calls the range live. A count that names no dead end fails there too. With
+  every excused range counted it fails at "the new side has lost its majority".
+- `two_voters_of_four_are_no_majority`. With half of a side read as a majority, it calls a
+  range of four voters live that has lost two.
 - `a_replicas_log_ends_where_its_records_leave_it`. With a truncation that moves no log's
   end it fails at step 3, with the end at index 3 for index 1.
 
 Replay them with `cargo test -p ananke-sim --lib -- a_moved_ranges_majority
 a_joint_configurations_range a_range_whose_servers_disagree a_range_is_live_exactly
-a_leader_its_new_configuration a_replicas_log_ends_where`.
+a_leader_its_new_configuration a_change_can_leave_every two_voters_of_four
+a_replicas_log_ends_where`.
 
 On the correct system at twenty seeds, the old rule and the new one were run side by side
 over the reports of all four sweeps. They named the same live ranges and the same impaired
@@ -32453,9 +32498,17 @@ node:   153 ranges,   0 impaired voters,  0 ranges not live
 shard:  159 ranges, 119 impaired voters, 16 ranges not live
 ```
 
-The test that ran them held a copy of the rule at 66b52d6, and is not kept. The pinned
-seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded sweep, and 137
-and 189 of the node sweep.
+The test that ran them held a copy of main's rule, and is not kept (the same run). The node
+and sharded sweeps found no dead end, since they move no range:
+
+```text
+node:  dead_ends: 0
+shard: the majority rule excused 0 ranges with a majority of voters able on each side, on 0
+       seeds (D-186, #349)
+```
+
+The pinned seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded
+sweep, and 137 and 189 of the node sweep.
 
 A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
 waits for the moves workload, and its seed has to be found on the tree that draws them.
@@ -32493,7 +32546,8 @@ a move took off it (#312).
    nothing (D-109).
 4. A `RangeCreated` ends the removal, and so does a `RaftRecovered`. A crash can cut the
    creation that follows an install's durable switch, and the next start then states the
-   replica with no creation in the trace.
+   replica with no creation in the trace. Check 21 fails such a start today, as rule 4 of
+   D-174 says.
 
 ### Not chosen
 
