@@ -640,8 +640,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         "shard: installed voters (PROPOSED D-141), measured and not asserted: {} on {} seeds, {} \
          given their right half by its creation, median {:?}, p99 {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{count} \
-         seeds {:?}, first: {}",
+         run's end, counting each whose right half moved off before it held it, the longest \
+         {:?}; late against the candidate bound of {:?} on {}/{count} seeds {:?}, first: {}",
         waits.len()
             + restated.len()
             + open.len()

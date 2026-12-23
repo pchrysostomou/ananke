@@ -1379,8 +1379,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         "node: installed voters (PROPOSED D-141), measured and not asserted: {} on {}/{seeds} \
          seeds, {} given their right half by its creation, median {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{seeds} \
-         seeds, first: {}",
+         run's end, counting each whose right half moved off before it held it, the longest \
+         {:?}; late against the candidate bound of {:?} on {}/{seeds} seeds, first: {}",
         waits.len()
             + coverage.installed_restated.len()
             + coverage.installed_refused
