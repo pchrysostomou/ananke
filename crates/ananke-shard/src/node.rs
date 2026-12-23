@@ -41,8 +41,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ananke_env::{Clock, Decision, Either, Environment, Rng, race};
-use ananke_raft::core::SnapshotAction;
+use ananke_raft::core::{SnapshotAction, Variants};
 use ananke_raft::queue::Queue;
+use ananke_raft::ticker::Ticker;
 use ananke_raft::{Entry, Index, Input, Message, Output, Persist, Raft, ServerId};
 use bytes::Bytes;
 
@@ -318,6 +319,12 @@ pub struct NodeConfig {
     pub tick: Duration,
     /// The node's known-buggy variants (CLAUDE.md's pair rule).
     pub variants: NodeVariants,
+    /// The cores' own, which each core has in its configuration too. The `raft` task reads
+    /// one of them here, [`ananke_raft::Variant::LateTicksAfterMessages`]: what it does when it
+    /// is late is the same rule as the one-group server's, and a node can be late with no core
+    /// on it.
+    // D-215: an append waits for the ticks of a late loop.
+    pub cores: Variants,
 }
 
 /// The frames and flushes the node's rounds cost: the measurement §4 leaves to this
@@ -453,45 +460,76 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// so a later round's persists can be submitted behind it (SHARD.md §4, the loaded
     /// case).
     ///
+    /// If the task is late, after a time in which its process did not run, a round's messages
+    /// with an append among them wait until the ticks that were due when the task took them are
+    /// stepped, all but one ([`ananke_raft::ticker`], D-215). They are at most what the inbox may
+    /// hold, and they are not counted against its bound while they wait, as a round's messages
+    /// are not while they are stepped. The answers among them wait with the append, so of the
+    /// ranges that the node leads one or another can lose its leader to check quorum where the
+    /// lot might have kept it. D-215 says how many.
+    ///
     /// # Errors
     ///
     /// The first persist that fails: a node whose disk failed under it cannot go on.
     pub async fn raft(&mut self, inbox: &Inbox, local: &Queue<H::Local>) -> io::Result<()> {
         let mut persists = Persists::default();
-        let mut next_tick = self.env.clock().now() + self.config.tick;
+        let now = self.env.clock().now();
+        let mut ticker = Ticker::new(now, self.config.tick, self.config.cores);
+        // What the task has taken and steps next.
+        let mut taken = None;
         loop {
-            let event = {
+            let event = if ticker.goes_first() {
+                ticker.step();
+                Event::Tick
+            } else if let Some(event) = taken.take() {
+                event
+            } else {
                 let pop = pin!(inbox.pop());
-                let timer = pin!(self.env.clock().sleep_until(next_tick));
+                let timer = pin!(self.env.clock().sleep_until(ticker.due()));
                 let arrived = pin!(race(&self.env, pop, timer));
                 let resolved = pin!(persists.next(&self.env));
                 let peers = pin!(race(&self.env, arrived, resolved));
                 let mine = pin!(local.pop());
-                match race(&self.env, peers, mine).await {
-                    Either::Left(Either::Left(Either::Left(Some(first)))) => Event::Messages(first),
-                    Either::Left(Either::Left(Either::Left(None))) => return Ok(()),
-                    Either::Left(Either::Left(Either::Right(()))) => {
-                        next_tick += self.config.tick;
-                        Event::Tick
+                let event = match race(&self.env, peers, mine).await {
+                    // The message that woke the task and everything queued behind it now.
+                    Either::Left(Either::Left(Either::Left(Some(first)))) => {
+                        let mut drained = vec![first];
+                        while let Some(next) = inbox.take() {
+                            drained.push(next);
+                        }
+                        Event::Messages(drained)
                     }
+                    Either::Left(Either::Left(Either::Left(None))) => return Ok(()),
+                    Either::Left(Either::Left(Either::Right(()))) => Event::Tick,
                     Either::Left(Either::Right(resolved)) => Event::Resolved(resolved),
                     Either::Right(Some(mine)) => Event::Local(mine),
                     // The node's own tasks are done with it: nothing local can
                     // arrive again, and the loop goes on serving its peers.
                     Either::Right(None) => return Ok(()),
+                };
+                // D-215: an append waits for the ticks of a late loop. The clock is read once a
+                // round's messages are all out of the inbox.
+                let append = |one: &Received| matches!(one.message, Message::AppendEntries { .. });
+                if let Event::Messages(drained) = &event
+                    && drained.iter().any(append)
+                {
+                    ticker.took_append(self.env.clock().now());
                 }
+                if !matches!(event, Event::Tick) {
+                    taken = Some(event);
+                    continue;
+                }
+                ticker.step();
+                event
             };
             let round = match event {
                 // A round is a tick's steps, ...
                 Event::Tick => self.cores.tick(&self.env),
-                // ... or the messages drained since the last round: the one that woke
-                // the task and everything queued behind it now.
-                Event::Messages(first) => {
-                    let mut drained = vec![received(&self.env, first)];
-                    while let Some(next) = inbox.take() {
-                        drained.push(received(&self.env, next));
-                    }
-                    self.cores.drained(&self.env, drained)
+                // ... or the messages drained since the last round.
+                Event::Messages(drained) => {
+                    let env = &self.env;
+                    let drained = drained.into_iter().map(|message| received(env, message));
+                    self.cores.drained(env, drained)
                 }
                 Event::Resolved(Resolved {
                     range,
@@ -1116,8 +1154,8 @@ impl<E: Environment, H: Host> Node<E, H> {
 enum Event<L> {
     /// The ticker.
     Tick,
-    /// A message, and whatever is queued behind it.
-    Messages(Received),
+    /// A message, and whatever was queued behind it.
+    Messages(Vec<Received>),
     /// A persist resolved.
     Resolved(Resolved),
     /// One of the node's own inputs: a client's request, an applied index.
@@ -1347,7 +1385,7 @@ mod tests {
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::message::Message;
     use ananke_raft::types::{Configuration, Entry, Payload, Term};
-    use ananke_raft::{Raft, RaftConfig};
+    use ananke_raft::{Raft, RaftConfig, Variant};
 
     use super::*;
     use crate::frame::decode;
@@ -1912,6 +1950,13 @@ mod tests {
         /// inbox: what a restarted node spends opening its engine while its `net` task
         /// is already receiving (PROPOSED D-118).
         start_after: Duration,
+        /// The cores' variants, as the node's configuration has them.
+        // D-215
+        raft: Variants,
+        /// From when to when the node's process stands still, if it does, in whole
+        /// milliseconds from the start. What is fed meanwhile waits in the inbox.
+        // D-215
+        still: Option<(Duration, Duration)>,
         /// The simulation's seed, which is also the scheduling stream's.
         seed: u64,
     }
@@ -1931,6 +1976,8 @@ mod tests {
                 placeholder: None,
                 unrouted: &[],
                 start_after: Duration::ZERO,
+                raft: Variants::correct(),
+                still: None,
                 seed: 11,
             }
         }
@@ -1962,6 +2009,7 @@ mod tests {
                 id: ME,
                 tick: TICK,
                 variants,
+                cores: setup.raft,
             },
             cores,
             Outbox::new(),
@@ -2002,6 +2050,14 @@ mod tests {
         let step = Duration::from_millis(1);
         let mut elapsed = Duration::ZERO;
         while elapsed < setup.duration {
+            if let Some((from, until)) = setup.still {
+                if from == elapsed {
+                    sim.pause(id);
+                }
+                if until == elapsed {
+                    sim.resume(id);
+                }
+            }
             while next < setup.feed.len() && setup.feed[next].0 <= elapsed {
                 fed.push(
                     inbox
@@ -2086,6 +2142,148 @@ mod tests {
                 last_term: 0,
             },
         )
+    }
+
+    /// A node that stood still owes the ticks that fell due meanwhile, and a heartbeat can wait
+    /// for it. It steps those ticks first, all but one, so the promise that it makes with its
+    /// answer is as long as the leader's lease takes it to be: it refuses a pre-vote that comes
+    /// 70 ms after the heartbeat was sent, and grants one that comes once the promise is over. The
+    /// heartbeat is neither the first message of its round nor the last.
+    ///
+    /// The pair: `LateTicksAfterMessages` is the node that lets the lot say which comes first. On
+    /// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
+    /// while the leader's lease runs.
+    // D-215: an append waits for the ticks of a late loop.
+    #[test]
+    fn a_node_that_stood_still_steps_its_ticks_before_a_heartbeat() {
+        let ms = Duration::from_millis;
+        let heartbeat = Message::AppendEntries {
+            term: 1,
+            prev_index: 0,
+            prev_term: 0,
+            entries: Vec::new(),
+            commit: 0,
+            sent: 1,
+        };
+        let other = ServerId(3);
+        let question = Received {
+            from: other,
+            sender: address(other),
+            ..arrival(
+                R1,
+                Message::PreVote {
+                    term: 2,
+                    last_index: 0,
+                    last_term: 0,
+                },
+            )
+        };
+        // It asked for no pre-vote, so this one says nothing to it.
+        let beside = arrival(
+            R1,
+            Message::PreVoteResponse {
+                term: 1,
+                granted: false,
+            },
+        );
+        let feed = [
+            (ms(5), arrival(R1, heartbeat.clone())),
+            (ms(79), beside.clone()),
+            (ms(80), arrival(R1, heartbeat)),
+            (ms(81), beside),
+            (ms(150), question.clone()),
+            (ms(175), question),
+        ];
+        let answers = |seed, raft: Variants| -> Vec<bool> {
+            let run = run_with(Setup {
+                cores: one_range,
+                feed: &feed,
+                duration: ms(200),
+                still: Some((ms(8), ms(88))),
+                raft,
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let votes = run.trace.iter().filter_map(|record| match record.event {
+                TraceEvent::RaftVote { granted, pre, .. } => {
+                    assert!(pre, "nobody asks for a vote");
+                    Some(granted)
+                }
+                _ => None,
+            });
+            votes.collect()
+        };
+        let mut broken = 0;
+        for seed in 0..20 {
+            assert_eq!(
+                answers(seed, Variants::correct()),
+                [false, true],
+                "seed {seed}"
+            );
+            let late = answers(seed, Variant::LateTicksAfterMessages.into());
+            assert!(
+                late[1],
+                "seed {seed}: the promise is over by then: {late:?}"
+            );
+            broken += usize::from(late[0]);
+        }
+        assert!(broken > 0, "the lot never gives the heartbeat first");
+    }
+
+    /// A node can stand still while it leads. The answers that keep it in office wait then beside
+    /// the ticks that fell due. A round waits for late ticks only if an append is in it, so a
+    /// round of answers has its turn by lot. If it waited too, check quorum's window would end
+    /// before it, and the node would give up an office that its followers confirm. On none of
+    /// these seeds do ten ticks win the lot one after another.
+    // D-215: an append waits for the ticks of a late loop, and nothing else does.
+    #[test]
+    fn a_node_that_stood_still_takes_the_answers_that_waited() {
+        let ms = Duration::from_millis;
+        let campaigns_at_100_ms = || {
+            let config = RaftConfig {
+                election_ticks: (10, 11),
+                ..RaftConfig::default()
+            };
+            vec![(R1, core_with(R1, config))]
+        };
+        let granted = true;
+        let (pre_vote, vote) = (
+            Message::PreVoteResponse { term: 1, granted },
+            Message::RequestVoteResponse { term: 1, granted },
+        );
+        let taken = Message::AppendEntriesResponse {
+            term: 1,
+            success: true,
+            prev_index: 0,
+            match_index: 1,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+        };
+        // It leads from 102 ms on, and its windows end at 200 ms and at 300 ms.
+        let feed = [
+            (ms(101), arrival(R1, pre_vote)),
+            (ms(102), arrival(R1, vote)),
+            (ms(150), arrival(R1, taken.clone())),
+            (ms(205), arrival(R1, taken)),
+        ];
+        for seed in 0..20 {
+            let run = run_with(Setup {
+                cores: campaigns_at_100_ms,
+                feed: &feed,
+                duration: ms(330),
+                still: Some((ms(201), ms(316))),
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let events = || run.trace.iter().map(|record| &record.event);
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            assert!(events().any(leads), "seed {seed}: it is never elected");
+            let lost = |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { .. });
+            assert!(!events().any(lost), "seed {seed}: it gives up its office");
+        }
     }
 
     /// A node-local input for a core whose persist is outstanding is **held**, and
@@ -3481,6 +3679,7 @@ mod tests {
                     id: ME,
                     tick: TICK,
                     variants,
+                    cores: Variants::correct(),
                 },
                 cores,
                 Outbox::new(),
@@ -3601,6 +3800,7 @@ mod tests {
                     id: ME,
                     tick: TICK,
                     variants,
+                    cores: Variants::correct(),
                 },
                 cores,
                 Outbox::new(),
