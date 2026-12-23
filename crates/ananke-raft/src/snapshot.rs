@@ -756,6 +756,14 @@ impl Sender {
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
+        measure::OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !files.iter().any(|(name, _)| name.ends_with(b".sst")) {
+            measure::say(format!(
+                "BARE at {:.6} {} to {to:?} {files:?}",
+                ananke_env::Clock::now(env.clock()).as_nanos() as f64 / 1e9,
+                dir.display()
+            ));
+        }
         if files.is_empty() {
             return Err(bad("the checkpoint directory is empty"));
         }
@@ -1897,5 +1905,25 @@ mod tests {
                 .map_err(|error| error.kind())
         });
         assert_eq!(refused, Err(io::ErrorKind::InvalidInput));
+    }
+}
+
+/// A measurement, not for the tree.
+pub mod measure {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::thread::{ThreadId, current};
+    pub static OPENS: AtomicU64 = AtomicU64::new(0);
+    pub static SWEEPS: AtomicU64 = AtomicU64::new(0);
+    pub static UNUSABLE: AtomicU64 = AtomicU64::new(0);
+    static SAID: Mutex<Vec<(ThreadId, String)>> = Mutex::new(Vec::new());
+    pub fn say(what: String) {
+        SAID.lock().unwrap().push((current().id(), what));
+    }
+    pub fn said() -> Vec<String> {
+        let mut said = SAID.lock().unwrap();
+        let (mine, others) = said.drain(..).partition(|(id, _)| *id == current().id());
+        *said = others;
+        mine.into_iter().map(|(_, what)| what).collect()
     }
 }
