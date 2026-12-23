@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ananke_env::sim::{Policy, TraceRecord};
+use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, TraceEvent};
 use ananke_raft::core::Variants;
 use ananke_shard::invariants::{self, Fold};
@@ -13,6 +13,7 @@ use ananke_sim::collection::{self, Abandoned, Dropped, Shape, SplitBorn};
 use ananke_sim::lin::History;
 use ananke_sim::raft::{self, ClientStats, Cluster, TimerResets};
 use ananke_sim::{membership, seeds, sweep};
+use moirae_sched::Policy;
 
 fn over(
     seed: u64,
@@ -335,4 +336,74 @@ fn membership_on_the_node() {
         )
     });
     print("membership on the node", &all);
+}
+
+/// Shape (a) of `sim/move.rs`: whether and when node 3 collects its replica of X.
+#[test]
+fn shape_a_of_the_move() {
+    use ananke_env::sim::{Sim, SimConfig};
+    use ananke_sim::r#move;
+    use ananke_sim::ranges::FIRST_RANGE;
+
+    let all = sweep(seeds(), |seed| {
+        let run = r#move::crash_stayer(seed, RangeVariants::correct());
+        let checked = run.check();
+        let left = run.records.iter().find_map(|record| match &record.event {
+            TraceEvent::RaftConfig {
+                server,
+                range: FIRST_RANGE,
+                old,
+                joint: false,
+                ..
+            } if *server == run.leader && !old.contains(&3) => Some(record.at),
+            _ => None,
+        });
+        let left = left.expect("node 3 left the configuration in force");
+        let removed: Vec<(u64, u64, Duration)> = run
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeRemoved { range, .. } => Some((
+                    u64::from(record.node.expect("a node").get()),
+                    range,
+                    record.at.duration_since(left),
+                )),
+                _ => None,
+            })
+            .collect();
+        let end = run.records.last().expect("records").at.duration_since(left);
+        let sim = Sim::new(SimConfig::new(seed));
+        let seen = look(
+            seed,
+            sim.policy(),
+            &sim.run_header(),
+            run.records,
+            vec![0; 4],
+        );
+        (checked, removed, end, seen)
+    });
+    let mut took: Vec<Duration> = Vec::new();
+    for (seed, (checked, removed, end, _)) in all.iter().enumerate() {
+        if let Err(why) = checked {
+            println!("move (a), seed {seed}: {why}");
+        }
+        match removed[..] {
+            [(3, FIRST_RANGE, after)] => took.push(after),
+            _ => println!("move (a), seed {seed}: removed {removed:?}, the run ends {end:?} after"),
+        }
+    }
+    took.sort_unstable();
+    println!(
+        "move (a): node 3 collected X once on {} of {} seeds, {:?} to {:?} after it left, the \
+         median {:?}; the runs end {:?} to {:?} after it left",
+        took.len(),
+        all.len(),
+        took.first(),
+        took.last(),
+        took.get(took.len() / 2),
+        all.iter().map(|(_, _, end, _)| *end).min(),
+        all.iter().map(|(_, _, end, _)| *end).max()
+    );
+    let seen: Vec<Seen> = all.into_iter().map(|(.., seen)| seen).collect();
+    print("shape (a) of the move", &seen);
 }

@@ -372,7 +372,7 @@ pub struct Report {
     /// The run's trace.
     pub records: Vec<TraceRecord>,
     /// How the run was scheduled (D-016).
-    pub policy: ananke_env::sim::Policy,
+    pub policy: moirae_sched::Policy,
     /// What the moirae export needs besides the records (D-052).
     pub run: RunHeader,
     /// The range whose replica is at stake: X, or the right half.
