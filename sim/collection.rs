@@ -277,11 +277,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-<<<<<<< HEAD
-    pub const ALL: [Self; 28] = [
-=======
-    pub const ALL: [Self; 27] = [
->>>>>>> phase-3-stage-d-return
+    pub const ALL: [Self; 29] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
