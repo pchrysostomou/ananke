@@ -369,6 +369,7 @@ struct Coverage {
     /// writes applied through a right half.
     splits: raft::SplitStats,
     split_coverage: raft::SplitCoverage,
+    live_half_install_seeds: usize,
     leaders_by_range: BTreeMap<u64, usize>,
     applies_by_range: BTreeMap<u64, usize>,
     multi_range_frames: usize,
@@ -521,6 +522,7 @@ impl std::fmt::Debug for Coverage {
             .field("live_install_holds_first", &self.live_install_holds_first)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
+            .field("live_half_install_seeds", &self.live_half_install_seeds)
             .field("leaders_by_range", &self.leaders_by_range)
             .field("applies_by_range", &self.applies_by_range)
             .field("multi_range_frames", &self.multi_range_frames)
@@ -785,6 +787,8 @@ impl Coverage {
         self.split_coverage.right_writes += split.right_writes;
         self.split_coverage.right_reopened += split.right_reopened;
         self.split_coverage.halves_installed += split.halves_installed;
+        self.split_coverage.live_half_installs += split.live_half_installs;
+        self.live_half_install_seeds += usize::from(split.live_half_installs > 0);
         self.split_coverage.refused_at_apply += split.refused_at_apply;
         if !report.timer_gaps_held_by_a_live_install().is_empty() {
             self.live_install_holds += 1;
@@ -969,8 +973,8 @@ impl Coverage {
         // sees none about once in 10^22 at that rate; a shape the correct node must
         // reach follows the same rule as a variant's catch (D-061).
         println!(
-            "node: splits over {} seeds: {:?}; {:?}",
-            self.seeds, self.splits, self.split_coverage
+            "node: splits over {} seeds: {:?}; {:?}; live installs on a split half on {} seeds",
+            self.seeds, self.splits, self.split_coverage, self.live_half_install_seeds
         );
         let split = &self.split_coverage;
         assert!(
@@ -991,9 +995,10 @@ impl Coverage {
              crash after the batch restarts both replicas)",
             self.seeds
         );
+        // D-190: 850 of 1,000 seeds reached a live install on a split half.
         assert!(
-            split.halves_installed > 0,
-            "no live install switched onto a half after its split over {} seeds",
+            split.live_half_installs > 0,
+            "no live install switched onto a half after its split over {} seeds: {split:?}",
             self.seeds
         );
         if self.seeds >= 1000 {
@@ -8660,7 +8665,7 @@ fn membership_node(seed: u64, variants: impl Into<Variants>) -> membership::Repo
 /// joiners were admitted to one range and not four, has not run the scenario this
 /// binary claims to run, and must say so rather than pass.
 // PROPOSED(D-084): the membership scenario on the node, four ranges on every node.
-fn membership_checked(report: &membership::Report) -> Result<(), String> {
+fn membership_checked(report: &membership::Report) -> Result<usize, String> {
     let seed = report.seed;
     report.check()?;
     // Issue #46's extension the node makes possible: a change of a range while
@@ -8684,6 +8689,7 @@ fn membership_checked(report: &membership::Report) -> Result<(), String> {
     // scenario; the whole-cluster reading cannot tell the two apart. Asked only where
     // the grow completed, which `Report::check` asserts of every uniformly scheduled
     // seed and liveness cannot be asked of the others (D-016).
+    let installed = report.stated_installs()?;
     if report.grow_completed {
         let held: BTreeSet<u64> = report.ranges().into_iter().collect();
         for joiner in membership::INITIAL_VOTERS + 1..=membership::SERVERS {
@@ -8694,9 +8700,16 @@ fn membership_checked(report: &membership::Report) -> Result<(), String> {
                      {admitted:?} and not of every range this node holds, {held:?}"
                 ));
             }
+            for range in &held {
+                if !installed.contains(&(joiner, *range)) {
+                    return Err(format!(
+                        "seed {seed}: the grow completed, but joiner {joiner} did not state its live install of range {range}"
+                    ));
+                }
+            }
         }
     }
-    Ok(())
+    Ok(installed.len())
 }
 
 /// What the correct node's membership runs saw, over a tier.
@@ -8722,6 +8735,8 @@ struct NodeMembershipCoverage {
     /// Seeds on which both joiners' replicas of every range were created by an install
     /// into their placeholders (D-109).
     joiners_installed_on_every_range: u64,
+    /// Sum across seeds of the distinct (server, range) pairs stating a live install.
+    replicas_stating_a_live_install: usize,
     /// Ranges that elected a leader and ranges that applied something, over the tier.
     leaders: BTreeMap<u64, usize>,
     applies: BTreeMap<u64, usize>,
@@ -8855,6 +8870,7 @@ impl NodeMembershipCoverage {
         self.snapshot_actions += other.snapshot_actions;
         self.highest_index = self.highest_index.max(other.highest_index);
         self.joiners_installed_on_every_range += other.joiners_installed_on_every_range;
+        self.replicas_stating_a_live_install += other.replicas_stating_a_live_install;
         self.worst_range_gap = self.worst_range_gap.max(other.worst_range_gap);
         self.worst_write_after_heal = self
             .worst_write_after_heal
@@ -9250,8 +9266,13 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         let report = membership_node(seed, Variants::default());
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
+        let checked = membership_checked(&report);
+        if let Ok(count) = &checked {
+            mine.replicas_stating_a_live_install = *count;
+        }
         coverage.lock().unwrap().merge(mine);
-        membership_checked(&report)
+        checked
+            .map(|_| ())
             .inspect_err(|_| write_trace(&format!("node-membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();

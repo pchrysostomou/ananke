@@ -112,7 +112,7 @@ use ananke_raft::apply::user_key;
 use ananke_raft::store::RAFT_TENANT;
 use bytes::Bytes;
 
-use crate::system::{META_RANGE, ROOT_RANGE};
+use crate::range::RangeId;
 
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1412,8 +1412,7 @@ impl ServingWithinSpan {
             // A read served by the root or the meta range is a lookup, which any key
             // may ask (SHARD.md §1, §3; Q36): check 16 holds meta to account.
             // D-098
-            TraceEvent::RaftRead { range, .. }
-                if *range == ROOT_RANGE.get() || *range == META_RANGE.get() => {}
+            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => {}
             TraceEvent::RaftRead {
                 server,
                 range,
@@ -1678,8 +1677,9 @@ struct Candidate {
 /// configuration is held with the entry that carried it — the term and hash of the
 /// `RaftAppend` its own server traced just before it — and counts at an index only when
 /// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append before it is a restatement or a revert to an entry already traced at its
-/// own append, and adds nothing. The configurations no entry carries are a creation's: a
+/// such append adds nothing. It can restate the configuration at startup, after
+/// truncation, or after an install. An install replaces the replica's log and
+/// ends any pairing with its previous append. A snapshot take leaves the log intact. The configurations no entry carries are a creation's: a
 /// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
 /// P's configuration and traces none (`restore_compacted`), so a split of a right half
 /// reads the configuration its creation names (issue #138).
@@ -1753,7 +1753,7 @@ impl SplitLineage {
         configuration: &Candidate,
         descriptors: &Descriptors,
     ) {
-        if range < crate::system::FIRST_USER_RANGE {
+        if RangeId(range).is_system() {
             return;
         }
         let previous = descriptors.before(range, index);
@@ -1821,7 +1821,13 @@ impl SplitLineage {
                 self.appended
                     .insert((*range, *server), (*index, *entry_term, *hash));
             }
-            TraceEvent::RaftTruncate { server, range, .. } => {
+            TraceEvent::RaftTruncate { server, range, .. }
+            | TraceEvent::RaftSnapshot {
+                server,
+                range,
+                taken: false,
+                ..
+            } => {
                 self.appended.remove(&(*range, *server));
             }
             TraceEvent::RaftConfig {
@@ -5709,6 +5715,85 @@ mod tests {
             verdict.contains("with no plain configuration in force"),
             "{verdict}"
         );
+    }
+
+    #[test]
+    fn an_install_statement_cannot_turn_a_split_append_at_its_floor_into_a_configuration() {
+        let mut checker = Checker::new(true);
+        checker.extend(&before_a_split());
+        checker.push(&record(
+            3,
+            TraceEvent::RaftAppend {
+                server: 3,
+                range: 2,
+                index: 9,
+                entry_term: 2,
+                hash: 0,
+            },
+        ));
+        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+
+        // Server 3 installs the split it never applied. Its core restates the
+        // snapshot's voters at the floor, followed by recovery.
+        checker.push(&record(
+            3,
+            TraceEvent::RaftSnapshot {
+                server: 3,
+                range: 2,
+                last_index: 9,
+                last_term: 2,
+                taken: false,
+            },
+        ));
+        checker.push(&record(
+            3,
+            TraceEvent::RaftConfig {
+                server: 3,
+                range: 2,
+                index: 9,
+                old: vec![1, 2, 3],
+                new: vec![],
+                joint: false,
+                learners: vec![],
+            },
+        ));
+        checker.push(&recovered(3, 2, 9));
+        checker.push(&record(
+            2,
+            TraceEvent::RaftApply {
+                server: 2,
+                range: 2,
+                index: 9,
+                entry_term: 2,
+                hash: 0,
+                key: None,
+                effect: ApplyEffect::Took,
+            },
+        ));
+        assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+    }
+
+    #[test]
+    fn a_take_or_another_replicas_install_keeps_a_real_configuration_append() {
+        let mut checker = Checker::new(true);
+        checker.extend(&before_a_split());
+        let entry = a_committed_configuration(9, 77, &[1, 2, 3], &[1, 2, 4], true);
+        checker.push(&entry[0]);
+        checker.push(&record(
+            1,
+            TraceEvent::RaftSnapshot {
+                server: 1,
+                range: 2,
+                last_index: 5,
+                last_term: 1,
+                taken: true,
+            },
+        ));
+        checker.push(&snapshot_installed(1, 3, 5));
+        checker.push(&snapshot_installed(2, 2, 5));
+        checker.extend(&entry[1..]);
+        assert_eq!(checker.lineage.config_at(2, 9), Some((true, vec![1, 2, 3])));
     }
 
     /// The records of a configuration entry of range 2 that node 1 appends and applies at

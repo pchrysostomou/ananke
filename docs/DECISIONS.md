@@ -31086,4 +31086,116 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-_Next entry: D-202. Add one before implementing anything not covered above._
+## D-190 — Count live snapshot installs on split halves separately from restart records (#296)
+
+The node sweep asks whether a live snapshot replaced a half's span after a split.
+A reopening replica can trace `RaftSnapshot { taken: false }` for a checkpoint it
+already holds. `SplitCoverage::halves_installed` counts both. For the live-only
+count, `splits_of` uses the existing `Restating` fold over all records in order.
+The sweep reports both counts and how many seeds had a live install. Only a live
+install can satisfy the existing coverage assertion.
+
+On `b8058b7` with the new counter, the correct node sweep at seeds 0–999 counted
+5,447 matching records. Of these, 2,584 were live installs and 2,863 were restart
+records. At least one live install occurred on 850 of the 1,000 seeds, above D-061's
+5% threshold for the gate and CI. The earlier combined total on `b8058b7` was also
+5,447.
+
+Seed 13 had one matching record. Node 1 reopened range 38 at index 33 at
+9.578121406 s, immediately after its own truncation, with no storage switch.
+Seed 1 had four live installs, each with a storage switch in its decision interval.
+For example, node 2 installed range 4 at index 50 between 12.274012229 s and
+12.442619859 s. The regression test exercises both cases and includes a record
+from another node between the truncation and the restatement.
+
+---
+
+## D-194 — Exercise the confirmed index on descriptor reads (D-161, #315)
+
+D-161 recorded the serving-index rule, but none of the traces fed to the payload
+oracle contained a descriptor read. The five-node test read an idle range, where
+the engine had already applied the confirmed index. It established the final voters
+and generation without exercising the oracle's stale-read case.
+
+The registration and move tests now pass their traces through the oracle. The
+registration test also checks that the follower names node 4 as leader. In a separate
+trace test, both lease and read-index confirmations at index 9 accept applied index
+9 and reject applied index 8. Allowing a one-entry lag made that test fail.
+
+---
+
+## D-200 — What happens when a real environment task panics (#112, decided under the owner's delegation)
+
+**Question.** Should an uncaught panic in a task spawned through `RealEnv` terminate
+the host process, including when a library user supplied the Tokio runtime?
+
+At `b65e193`, the simulator polls the future on the caller's thread. A detached
+task that slept for one millisecond of virtual time and panicked caused the scenario
+process to exit with status 101. In the corresponding real-environment probe, the
+default panic hook printed the panic. A guard confirmed that the task unwound, then
+a second task spawned on the same environment completed and the process exited 0.
+The issue is continued service after the failure. The default hook already reports it.
+
+`RealEnv::spawn` holds the Tokio join handle only for cancellation.
+`TaskHandle` promises that dropping it detaches the task. The storage engine detaches
+its flusher in `Engine::open`. A caller waiting for the result of a retained handle
+could therefore miss the failure of the flusher. The real server enters through
+`RealEnv::run`. The library also exposes `RealEnv::from_handle`, where the runtime
+and other tasks may belong to the embedding program.
+
+**Recommendation.** Stop the process when a panic escapes a spawned environment
+task. Apply this to both constructors and document the consequence for embedders.
+Report the environment task's static name and id at error severity before aborting,
+and make that identity visible with the default logging configuration. Retain the
+existing panic diagnostic. Perform the escalation at the failing task so it still
+works after detachment and during runtime shutdown. A future that returns normally,
+a dropped handle and ordinary task cancellation keep their existing behavior.
+
+The alternative is a supervised engine or node failure. It needs a supervisor that
+owns intake, can stop every sibling that serves from affected state, and propagates
+failure to both entry points. There is no such boundary on `Environment::spawn`
+today. The process boundary also covers the server's non-storage tasks. Its cost
+is that every component sharing the embedding process stops with it.
+
+**Acceptance if chosen.** Exercise first-poll and post-await panics in a child
+process through the public environment, including a detached task. Check for the
+specified termination and task identity. A swallowed panic must fail the test.
+In separate cases, normal return, explicit cancellation, dropping a handle and
+cancelling still-pending tasks at runtime shutdown must succeed. Pin the simulator
+with the same intentional panic and check that its original payload reaches the
+scenario caller. Keep the scope at `Environment::spawn`. The filesystem's blocking
+operations return I/O errors, and transport-internal Tokio workers have their own
+lifecycles.
+
+**Decided 2026-12-20.** Claude chose the process boundary on both entry points
+under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891357167).
+
+A panic escaping the poll or destruction of a task started by `RealEnv` through
+`Environment::spawn` writes its id
+and static name to stderr and calls `std::process::abort()`. This applies even
+to a detached task and when Tokio cancels a pending future. Rust's panic hook has
+already handled the original panic. If a destructor unwinds while handling an
+earlier panic, Rust aborts before the boundary can write a naming line. A failed
+write of the naming line still leads to the abort. The policy belongs to each environment task, so an embedder's
+own tasks and the simulator retain their panic handling. The transport tasks and
+blocking filesystem operations use Tokio directly. Once the process aborts,
+service requires restart and recovery as after a crash. A node whose flusher
+died cannot continue to serve indefinitely.
+
+For both constructors the child tests require SIGABRT and exactly one copy
+each of the panic message and the line naming the task. They cover first poll,
+a later poll and a destructor that panics on cancellation. In the first two
+cases a sender drops during unwinding and wakes a sibling. On the test's single
+worker the boundary aborts before the sibling can run again. On a multithreaded
+runtime a peer on another worker can run between the unwind and the abort.
+Each constructor also aborts with a broken stderr. A caller of `from_handle`
+can still catch its own panic. The simulator delivers the original panic to its
+caller. The real controls cover ordinary return, cancellation and pending work
+at runtime shutdown.
+
+---
+
+_Next entry: D-203. Add one before implementing anything not covered above._

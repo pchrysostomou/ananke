@@ -1637,6 +1637,20 @@ fn a_busy_loop_fails_the_run_instead_of_hanging() {
     sim.run_until(Instant::from_nanos(1));
 }
 
+#[test]
+#[should_panic(expected = "simulated task panic after await")]
+fn a_detached_tasks_panic_reaches_the_simulator_caller() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let timer = env.clone();
+    env.spawn("panic-after-await", async move {
+        timer.clock().sleep(ms(1)).await;
+        panic!("simulated task panic after await");
+    });
+    sim.run_until(Instant::from_nanos(2_000_000));
+}
+
 /// With a latency range every operation takes time, and one in flight at a crash
 /// never reaches the disk: the write below is issued and the node crashes while the
 /// operation is still waiting, so nothing of it survives.

@@ -132,7 +132,7 @@ impl Range {
     /// Whether this is one of the two system ranges, whose bounds are encoded already.
     #[must_use]
     pub fn is_system(&self) -> bool {
-        self.id.get() < FIRST_USER_RANGE
+        self.id.is_system()
     }
 
     /// The span over the engine's key order (SHARD.md §1): the system ranges' bounds
@@ -626,7 +626,7 @@ async fn discover_ranges<E: Environment>(
             && let Some(bytes) = engine.get_at(&prefix.descriptor_key(), &version).await?
             && let Ok(descriptor) = RangeDescriptor::decode(bytes)
         {
-            let (start, end) = if id.get() < FIRST_USER_RANGE {
+            let (start, end) = if id.is_system() {
                 (descriptor.start, descriptor.end)
             } else {
                 match (user_key_of(&descriptor.start), user_key_of(&descriptor.end)) {
@@ -882,7 +882,7 @@ impl<E: Environment> ServerHost<E> {
     /// neither changes in Phase 3 (Q4).
     // D-098
     fn took_office(&self, range: RangeId, term: Term) {
-        if range == META_RANGE || range == ROOT_RANGE {
+        if range.is_system() {
             return;
         }
         {
@@ -1205,6 +1205,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             });
         }
+        state_membership(&self.env, self.id.0, range, &restored);
         self.env.trace(TraceEvent::RaftRecovered {
             server: self.id.0,
             range: range.get(),
@@ -1319,6 +1320,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             });
         }
+        state_membership(&self.env, self.id.0, range, &core);
         self.env.trace(TraceEvent::RaftRecovered {
             server: self.id.0,
             range: range.get(),
@@ -1768,7 +1770,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
                 let cut = user_key(key);
                 let held = lock(&self.descriptors).get(&range).cloned();
-                let refused = if range == ROOT_RANGE || range == META_RANGE {
+                let refused = if range.is_system() {
                     Some(SplitRefusal::SystemRange)
                 } else if core.changing() {
                     // Q23: a split is refused at proposal while a change is under way
@@ -2499,7 +2501,7 @@ impl<E: Environment> ServerApplier<E> {
             .get(&range)
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
-        let refused = if range == ROOT_RANGE || range == META_RANGE {
+        let refused = if range.is_system() {
             Some(SplitRefusal::SystemRange)
         } else if !(parent.start < cut && cut < parent.end) {
             Some(SplitRefusal::KeyOutsideSpan)
@@ -3127,7 +3129,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     _ => None,
                 };
                 let config = match &entry.payload {
-                    Payload::Config(config) if range.get() >= FIRST_USER_RANGE => Some(config),
+                    Payload::Config(config) if !range.is_system() => Some(config),
                     _ => None,
                 };
                 let _configuration_hold = if config.is_some() {
@@ -4736,6 +4738,28 @@ struct Reseeded<E: Environment> {
     engine: EngineConfig,
 }
 
+/// State the core's effective membership, including a configuration in a retained log tail.
+fn state_membership<E: Environment>(env: &E, server: u64, range: RangeId, core: &Raft) {
+    let membership = core.membership();
+    env.trace(TraceEvent::RaftConfig {
+        server,
+        range: range.get(),
+        index: core.membership_index(),
+        old: membership.voters.iter().map(|voter| voter.0).collect(),
+        new: membership
+            .new_voters
+            .as_ref()
+            .map(|new| new.iter().map(|voter| voter.0).collect())
+            .unwrap_or_default(),
+        joint: membership.new_voters.is_some(),
+        learners: membership
+            .learners
+            .iter()
+            .map(|learner| learner.0)
+            .collect(),
+    });
+}
+
 /// The restatement of one replica at the node's start (RAFT.md §2): the log as the
 /// disk holds it, the snapshot it records, the configuration in force and the term,
 /// each naming the range (§8), and then its descriptor (`state_descriptor`).
@@ -4812,24 +4836,7 @@ fn restate<E: Environment>(
             hash: entry.payload.hash(),
         });
     }
-    let membership = core.membership();
-    env.trace(TraceEvent::RaftConfig {
-        server,
-        range: range.get(),
-        index: core.membership_index(),
-        old: membership.voters.iter().map(|voter| voter.0).collect(),
-        new: membership
-            .new_voters
-            .as_ref()
-            .map(|new| new.iter().map(|voter| voter.0).collect())
-            .unwrap_or_default(),
-        joint: membership.new_voters.is_some(),
-        learners: membership
-            .learners
-            .iter()
-            .map(|learner| learner.0)
-            .collect(),
-    });
+    state_membership(env, server, range, core);
     env.trace(TraceEvent::RaftRecovered {
         server,
         range: range.get(),
