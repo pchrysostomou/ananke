@@ -414,6 +414,14 @@ pub struct RaftConfig {
     /// [`SINGLE_GROUP`]: crate::node::SINGLE_GROUP
     // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
     pub range: u64,
+    /// Whether a leader appends the joint entry in the step that accepts a change, before
+    /// the servers it adds have caught up: the mistake of a leader without RAFT.md §1's
+    /// learners-first rule (D-029). Such a change has neither a learner's round nor the
+    /// no-op that D-196 gives the first round as its target. No correct server sets it. The
+    /// range layer's `JointBeforeCaughtUp` does (SHARD.md §10), and it is not one of
+    /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
+    // D-169
+    pub joint_before_caught_up: bool,
 }
 
 impl Default for RaftConfig {
@@ -431,6 +439,7 @@ impl Default for RaftConfig {
             snapshot_chunk: 256 * 1024,
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
+            joint_before_caught_up: false,
         }
     }
 }
@@ -2360,7 +2369,8 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            // D-169: the early joint entry waits for no learner.
+            if learners.is_empty() || self.config.joint_before_caught_up {
                 self.append_joint(target);
             } else {
                 // D-196: the learners' first round runs to a no-op of this term,
