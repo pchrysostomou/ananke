@@ -70,8 +70,9 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
 /// its reader and writer alike), so naming itself would turn each refused read into a
 /// flood of them at the one server that will keep refusing. The two followers are written
 /// here by hand, since the frames are all this test is about: they grant what they are
-/// asked and answer every AppendEntries as a quarantined server does. A write in the same
-/// state commits through them, which is the asymmetry D-035 decides.
+/// asked and answer every AppendEntries as a quarantined server does that was told long ago
+/// that its loss is settled (D-212). A write in the same state commits through them, which
+/// is the asymmetry D-035 decides.
 // D-129: a leader refuses a read it can never confirm.
 #[test]
 fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
@@ -118,6 +119,7 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
                             local: 1,
                             incarnation: 2,
                             refused: false,
+                            reseeded: false,
                         }
                     }
                     _ => continue,
@@ -344,6 +346,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     append: entries,
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -422,6 +425,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     entries: Vec::new(),
                     commit: 0,
                     sent: 123,
+                    settled: false,
                 },
             ] {
                 let frame = Frame {
@@ -518,6 +522,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     append: append(1, 200),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -535,6 +540,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     append: append(201, 260),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -656,6 +662,7 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
                         .collect(),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
