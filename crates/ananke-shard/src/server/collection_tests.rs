@@ -25,6 +25,10 @@ const ASKER: u64 = 3;
 /// The client whose own reads and writes run beside a collection.
 const CLIENT: u64 = 9;
 
+/// The node that answers a collector whomever it names.
+const ANSWERS_NAMED: RangeVariants =
+    RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker]);
+
 fn servers(ids: &[u64]) -> Vec<ServerId> {
     ids.iter().copied().map(ServerId).collect()
 }
@@ -375,6 +379,14 @@ fn check_14(trace: &[TraceRecord]) -> Result<(), String> {
     folded(trace).verdict_of(Fold::RemovalProof)
 }
 
+/// Check 14's words for an answer to node `asker` while server 1 holds `what`, which names it.
+fn answered_while(asker: u64, what: &str) -> Result<(), String> {
+    Err(format!(
+        "removal proof: server 1 answered node {asker}'s collector for range 2 while {what} \
+         names node {asker}"
+    ))
+}
+
 /// Traces what the `raft` task has traced of `core` before it takes a read, as far as check 14
 /// reads it: the configuration in force and the change in flight.
 fn traced(env: &SimEnv, core: &Raft) {
@@ -495,6 +507,34 @@ fn a_leader_refuses_a_collector_that_its_configuration_or_its_change_names() {
     assert_eq!(collectors(&trace), refusals);
 }
 
+/// The pair of the refusal: [`RangeVariant::CollectionAnswersNamedAsker`] serves the same reads,
+/// and check 14 sees each answer and says what the leader held that names the node.
+#[test]
+fn a_leader_that_answers_a_collector_it_names_trips_check_14() {
+    for (what, leader, cause) in naming() {
+        let (heard, trace) = on_a_node(move |env| async move {
+            let held = described(1, &[1, 2]);
+            let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+            host.range_variants = ANSWERS_NAMED;
+            let sock = listening(&env, ASKER).await;
+            let mut core = leader();
+            traced(&env, &core);
+            let through = core.commit();
+            let read = arrived(&asked_by(ASKER, 1, Command::DescribeRange));
+            served(&env, &host, &mut core, through, read, &sock).await
+        });
+        let client = collection_client(ServerId(ASKER));
+        let excluded = holding(&described(1, &[1, 2]));
+        assert_eq!(heard, [answer(client, 1, excluded)], "{what}");
+        assert_eq!(collectors(&trace), [(ASKER, Ok(1))], "{what}");
+        let holds = match cause {
+            CollectionRefusal::Named => "its configuration in force",
+            _ => "its change in flight",
+        };
+        assert_eq!(check_14(&trace), answered_while(ASKER, holds), "{what}");
+    }
+}
+
 /// A leader whose log brings node 4 back refuses 4 before that entry commits, whatever it has
 /// applied. It is restored at 10, below two changes that leave 4 out and the joint entry that
 /// adds it, so the descriptor it would answer with leaves 4 out at either applied index. With
@@ -545,14 +585,21 @@ fn a_leader_that_holds_the_joint_entry_naming_a_collector_refuses_it_before_it_c
 }
 
 /// A read that carries another client than its asker's collector is refused, by a leader that
-/// would answer the asker and by a core that does not lead. A location read is no proof and is
-/// not held to it.
+/// would answer the asker and by a core that does not lead, and by the node that answers a
+/// collector whomever it names. A location read is no proof and is not held to it.
 #[test]
 fn a_collection_read_under_another_nodes_client_is_refused() {
     let (_, trace) = on_a_node(|env| async move {
-        let (host, _) = server_one(&env, &described(1, &[1, 2]), &Queue::new()).await;
+        let (mut host, _) = server_one(&env, &described(1, &[1, 2]), &Queue::new()).await;
+        let leader = || leading(&[1, 2]);
         let follower = Raft::new(ServerId(1), plain(&[1, 2]), config(), 7);
-        for core in [leading(&[1, 2]), follower] {
+        let correct = RangeVariants::correct();
+        for (core, range_variants) in [
+            (leader(), correct),
+            (follower, correct),
+            (leader(), ANSWERS_NAMED),
+        ] {
+            host.range_variants = range_variants;
             let mut read = asked_by(4, 1, Command::DescribeRange);
             assert_eq!(refusal(&core, &read), None);
             read.request.client = collection_client(ServerId(5));
@@ -567,7 +614,7 @@ fn a_collection_read_under_another_nodes_client_is_refused() {
         }
     });
     let mismatch = (4, Err(CollectionRefusal::Mismatch));
-    assert_eq!(collectors(&trace), [mismatch; 2]);
+    assert_eq!(collectors(&trace), [mismatch; 3]);
 }
 
 /// A core that does not lead refuses a collector's read at the step, as it refuses any other,
@@ -1014,6 +1061,66 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
         ]
     );
     assert_eq!(check_14(&trace), Ok(()));
+}
+
+/// The range adds node 4 while its leader still holds 4's read. The change takes the read back,
+/// so the round that confirms it answers nobody. The pair is
+/// [`RangeVariant::CollectionAnswersNamedAsker`], which takes nothing back: the leader answers
+/// 4 with a descriptor that leaves out a node its change names, and check 14 sees it do so.
+#[test]
+fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_14() {
+    let asked_through_the_change = |range_variants: RangeVariants| {
+        let (answers, trace) = on_a_node(move |env| async move {
+            let (local, inbox) = (Queue::new(), Inbox::new(1024));
+            let held = described(1, &[1, 2, 3]);
+            let (mut host, _) = server_one(&env, &held, &local).await;
+            host.range_variants = range_variants;
+            send_answers(&env, &host);
+            let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
+            env.clone().spawn("the others", {
+                let (env, local, inbox) = (env.clone(), local.clone(), inbox.clone());
+                let answers = answers.clone();
+                async move {
+                    let four = listening(&env, 4).await;
+                    let step = || env.clock().sleep(Duration::from_micros(10));
+                    local.push(arrived(&asked_by(4, 1, Command::DescribeRange)));
+                    step().await;
+                    let voters = vec![1, 2, 3, 4];
+                    local.push(request(CLIENT, CLIENT, 1, Command::Change { voters }));
+                    step().await;
+                    let _ = inbox.admit(Received {
+                        range: X,
+                        from: ServerId(2),
+                        message: holds(1, 1, now_nanos(&env)),
+                        bytes: 64,
+                        received: env.decision(),
+                    });
+                    let heard = heard(&env, &four).await;
+                    *lock(&answers) = heard;
+                    local.close();
+                }
+            });
+            let mut node = running(&env, host, leading(&[1, 2, 3]));
+            node.raft(&inbox, &local).await.expect("the raft task ends");
+            std::mem::take(&mut *lock(&answers))
+        });
+        let [answered] = &answers[..] else {
+            panic!("4 is answered once, and not {answers:?}")
+        };
+        (answered.response.reply.clone(), trace)
+    };
+
+    let (reply, trace) = asked_through_the_change(RangeVariants::correct());
+    assert_eq!(reply, Reply::NotLeader { leader: None });
+    let voided = Err(CollectionRefusal::Voided);
+    assert_eq!(collectors(&trace), [(4, voided)]);
+    assert_eq!(check_14(&trace), Ok(()));
+
+    let (reply, trace) = asked_through_the_change(ANSWERS_NAMED);
+    assert_eq!(reply, holding(&described(1, &[1, 2, 3])));
+    assert_eq!(collectors(&trace), [(4, Ok(1))]);
+    let added = answered_while(4, "its change in flight");
+    assert_eq!(check_14(&trace), added);
 }
 
 /// The proof that server 1's own replica of X was dropped, at the generation after the one it

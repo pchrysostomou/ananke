@@ -1111,7 +1111,7 @@ impl<E: Environment> ServerHost<E> {
     /// removal the range is undoing. The asker asks again after another ten timeouts, and
     /// is judged by what the leader holds then. If the core refuses the change, those
     /// askers have lost one poll. A lookup, and a descriptor read under an operator's tag,
-    /// stay.
+    /// stay. [`RangeVariant::CollectionAnswersNamedAsker`] takes none back.
     // D-166: a change voids the collection reads in flight.
     fn register_change(
         &self,
@@ -1121,9 +1121,11 @@ impl<E: Environment> ServerHost<E> {
         request: &Request,
         voters: Vec<ServerId>,
     ) -> Input {
-        for (asker, waiting) in state.take_collection_reads() {
-            let voided = CollectionRefusal::Voided;
-            self.refuse_collector(range, waiting.from, &waiting.request, asker, voided);
+        if !self.answers_every_collector() {
+            for (asker, waiting) in state.take_collection_reads() {
+                let voided = CollectionRefusal::Voided;
+                self.refuse_collector(range, waiting.from, &waiting.request, asker, voided);
+            }
         }
         state.in_flight = Some(InFlight::Change {
             from,
@@ -1131,6 +1133,14 @@ impl<E: Environment> ServerHost<E> {
             seq: request.seq,
         });
         Input::Change(voters)
+    }
+
+    /// Whether this node answers a collector whomever its cores' configurations and changes
+    /// name: [`RangeVariant::CollectionAnswersNamedAsker`]'s does.
+    // D-166
+    fn answers_every_collector(&self) -> bool {
+        self.range_variants
+            .contains(RangeVariant::CollectionAnswersNamedAsker)
     }
 
     /// Refuses the descriptor read of `asker`'s collector for `range`, and traces why. The
@@ -1809,11 +1819,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
                 // A node this leader's configuration in force or its change in flight names
                 // is refused here, before the read is registered, and so is a request that
-                // is not its asker's own.
+                // is not its asker's own, the only one `CollectionAnswersNamedAsker` refuses.
                 // D-166: the leader decides at admission.
                 let asker = read.proving();
                 if let Some(asker) = asker
                     && let Some(cause) = refusal(core, &read)
+                    && (cause == CollectionRefusal::Mismatch || !self.answers_every_collector())
                 {
                     self.refuse_collector(read.range, from, &read.request, asker, cause);
                     return None;
