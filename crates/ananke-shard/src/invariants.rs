@@ -3300,7 +3300,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 22, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17, 19 to 22 and 24, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -3580,6 +3580,22 @@ mod tests {
             node: Some(NodeId::new(u32::try_from(node).expect("small"))),
             event,
         }
+    }
+
+    /// The traces that `records` make with `other` put in, one for each place it can have. It
+    /// happens when the record after it does, or with the last one.
+    // D-216
+    fn with_another(records: &[TraceRecord], other: &TraceRecord) -> Vec<Vec<TraceRecord>> {
+        let put_in = |place: usize| {
+            let mut other = other.clone();
+            let beside = records.get(place).or(records.last());
+            other.at = beside.map_or(other.at, |record| record.at);
+            other.decided = other.at;
+            let mut records = records.to_vec();
+            records.insert(place, other);
+            records
+        };
+        (0..=records.len()).map(put_in).collect()
     }
 
     #[test]
