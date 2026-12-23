@@ -616,6 +616,7 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
             "server {server} recovered at {floor} without stating voters {voters:?}"
         );
     }
+    raft::payload_is_well_formed(&records, &raft::Cluster::Node.hosted()).unwrap();
     let mut checker = ananke_raft::invariants::Checker::for_membership(
         NODES as usize,
         config(1).raft.election_ticks.0,
