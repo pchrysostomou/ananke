@@ -31886,4 +31886,18 @@ the search, so a test can hand it a bad order.
 
 ---
 
+## Source references for D-065, D-066, D-067 and D-132 (#94)
+
+The line numbers in these entries refer to earlier versions of `RAFT.md`.
+D-065's two references to line 249 describe [leader compaction](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L339).
+In D-066, lines 225–247 describe the [staged install adopted at restart](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L313),
+and lines 225–233 specify [the receiver's repair](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L299).
+D-066 also names rows of the variant table: line 753 is [`RefusalNotDurable`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1031),
+lines 754–755 are [`RefusedCountsForQuorum` and `RefusedNeverCounts`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1032-L1033),
+and line 750 is [`AdoptionAsBuilt`](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L1028).
+D-067's reference to line 229 describes [the repair setting or tombstoning the quarantine flag](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L295).
+D-132's reference to lines 222–224 describes [answering installed without switching](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L288-L290).
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
