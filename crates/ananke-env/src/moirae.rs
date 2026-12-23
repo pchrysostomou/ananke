@@ -52,6 +52,8 @@
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
+//! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
+//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -963,6 +965,44 @@ fn convert(
                 ("voters", ids(voters)),
             ])),
         ),
+        TraceEvent::RangeCollectionAnswered {
+            server,
+            range,
+            asker,
+            seq,
+            index,
+            lease,
+            applied,
+            generation,
+            voters,
+        } => log(
+            "ananke.range.collection-answered",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("asker", int(*asker)),
+                ("seq", int(*seq)),
+                ("index", int(*index)),
+                ("lease", Json::Bool(*lease)),
+                ("applied", int(*applied)),
+                ("generation", generation.map_or(Json::Null, int)),
+                ("voters", ids(voters)),
+            ])),
+        ),
+        TraceEvent::RangeCollectionRefused {
+            server,
+            range,
+            asker,
+            cause,
+        } => log(
+            "ananke.range.collection-refused",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("asker", int(*asker)),
+                ("cause", Json::str(cause.as_str())),
+            ])),
+        ),
         TraceEvent::RaftLeaseRevoked {
             server,
             range,
@@ -1445,6 +1485,23 @@ fn convert(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
         ),
+        // D-180
+        TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            term,
+            prev_index,
+        } => log(
+            "ananke.range.refusal-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("leader", int(*leader)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("prev_index", int(*prev_index)),
+            ])),
+        ),
         TraceEvent::RangeSplit {
             range,
             right,
@@ -1838,7 +1895,10 @@ mod tests {
 
     use super::*;
     use crate::sim::{Sim, SimConfig};
-    use crate::{Clock, Environment, File, FileSystem, Instant, Network, OpenOptions, Socket};
+    use crate::{
+        Clock, CollectionRefusal, Environment, File, FileSystem, Instant, Network, OpenOptions,
+        Socket,
+    };
 
     fn addr(n: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, 1], n))
@@ -2141,6 +2201,62 @@ mod tests {
             "a message received as its step decided writes nothing new"
         );
         early.verify_moirae(&jsonl, &export).unwrap();
+    }
+
+    /// A collection's two records are exported field by field. The number of an answered read
+    /// starts at a nonce, so one past what an integer line holds goes out as text; a version
+    /// with no descriptor has no generation; and a refusal says why.
+    // D-166
+    #[test]
+    fn a_collectors_answer_and_its_refusal_are_exported_by_name() {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let answered = |seq, generation, voters| TraceEvent::RangeCollectionAnswered {
+            server: 1,
+            range: 2,
+            asker: 3,
+            seq,
+            index: 7,
+            lease: true,
+            applied: 8,
+            generation,
+            voters,
+        };
+        env.trace(answered(18, Some(5), vec![1, 2, 4]));
+        env.trace(answered(u64::MAX, None, Vec::new()));
+        for cause in [
+            CollectionRefusal::Named,
+            CollectionRefusal::InChange,
+            CollectionRefusal::Voided,
+            CollectionRefusal::Mismatch,
+        ] {
+            env.trace(TraceEvent::RangeCollectionRefused {
+                server: 1,
+                range: 2,
+                asker: 3,
+                cause,
+            });
+        }
+        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        let lines: Vec<&str> = jsonl
+            .lines()
+            .filter_map(|line| {
+                line.split_once("\"event\":\"ananke.range.")
+                    .map(|cut| cut.1)
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":18,\"index\":7,\"lease\":true,\"applied\":8,\"generation\":5,\"voters\":[1,2,4]}}",
+                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":\"18446744073709551615\",\"index\":7,\"lease\":true,\"applied\":8,\"generation\":null,\"voters\":[]}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"named\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"in-change\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"voided\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"mismatch\"}}",
+            ]
+        );
     }
 
     #[test]

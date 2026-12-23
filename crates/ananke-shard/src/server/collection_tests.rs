@@ -1,0 +1,1432 @@
+//! What a range's leader answers a node that asks whether the range dropped its replica, and
+//! what a node answers once it has collected a replica of its own (SHARD.md §7, Q27): the
+//! host's part of a collection.
+//!
+//! Server 1 is the node under test throughout, with one range, [`X`]. A test about what the
+//! leader holds steps the core by hand and gives the host one local input at a time, as the
+//! `raft` task would. A test about order runs that task.
+// D-166, D-195
+
+use ananke_env::RangeRemovedCause;
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
+
+use super::*;
+use crate::install::tests::{on_a_node, on_a_node_with_a_disk};
+use crate::invariants::{Fold, folded};
+
+type Sock = <<SimEnv as Environment>::Net as Network>::Socket;
+
+/// The range server 1 holds, over the user keys `k0` to `k9`.
+const X: RangeId = RangeId(2);
+
+/// The node every collector's read here is about, unless a test says otherwise.
+const ASKER: u64 = 3;
+
+/// The client whose own reads and writes run beside a collection.
+const CLIENT: u64 = 9;
+
+/// The node that answers a collector whomever it names.
+const ANSWERS_NAMED: RangeVariants =
+    RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker]);
+
+fn servers(ids: &[u64]) -> Vec<ServerId> {
+    ids.iter().copied().map(ServerId).collect()
+}
+
+fn plain(voters: &[u64]) -> Configuration {
+    Configuration::of(&servers(voters))
+}
+
+fn joint(voters: &[u64], new_voters: &[u64]) -> Configuration {
+    Configuration {
+        new_voters: Some(servers(new_voters)),
+        ..plain(voters)
+    }
+}
+
+/// X's descriptor at `generation`, with `voters`.
+fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
+    RangeDescriptor {
+        range: X,
+        start: user_key(b"k0"),
+        end: user_key(b"k9"),
+        generation,
+        voters: servers(voters),
+        state: RangeState::Live,
+    }
+}
+
+/// Where node `id` listens.
+fn at(id: u64) -> SocketAddr {
+    format!("10.0.0.{id}:7000").parse().expect("an address")
+}
+
+async fn listening(env: &SimEnv, id: u64) -> Sock {
+    env.net().bind(at(id)).await.expect("a bind")
+}
+
+/// Every message that reaches `sock` within 50 simulated milliseconds, decoded.
+async fn heard(env: &SimEnv, sock: &Sock) -> Vec<RangedResponse> {
+    let until = env.clock().now() + Duration::from_millis(50);
+    let mut heard = Vec::new();
+    loop {
+        let next = pin!(sock.recv());
+        let over = pin!(env.clock().sleep_until(until));
+        match race(env, next, over).await {
+            Either::Left(message) => {
+                let (from, bytes) = message.expect("a message");
+                assert_eq!(from, at(1), "server 1 answers");
+                heard.push(RangedResponse::decode(bytes).expect("an answer decodes"));
+            }
+            Either::Right(()) => return heard,
+        }
+    }
+}
+
+/// Server 1's host, holding X at `held` with index 1 applied, and the `apply` task that shares
+/// its tables. A second passes first, so that no promise [`leading`] took holds a lease.
+async fn server_one(
+    env: &SimEnv,
+    held: &RangeDescriptor,
+    local: &Queue<Local>,
+) -> (ServerHost<SimEnv>, ServerApplier<SimEnv>) {
+    let (store, _) = RaftStore::open_dir(
+        env.clone(),
+        EngineConfig::new(PathBuf::from("/n1")),
+        KeyPrefix::group(X.get()),
+    )
+    .await
+    .expect("the store opens");
+    let mut writes = WriteBatch::new();
+    writes.put(store.prefix().descriptor_key(), held.encode());
+    store.apply(1, writes).await.expect("an apply");
+    env.clock().sleep(Duration::from_secs(1)).await;
+    let applier = ServerApplier {
+        env: env.clone(),
+        id: ServerId(1),
+        sock: Arc::new(listening(env, 1).await),
+        stores: Arc::new(Mutex::new([(X, Arc::new(store))].into())),
+        replicas: Arc::new(Mutex::new(
+            [(X, Arc::new(Mutex::new(Replica::new())))].into(),
+        )),
+        local: local.clone(),
+        snaps: Queue::new(),
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+        cores: Variants::default(),
+        descriptors: Arc::new(Mutex::new([(X, held.clone())].into())),
+        applied: Arc::new(Mutex::new(
+            [(
+                X,
+                Applied {
+                    index: 1,
+                    term: 1,
+                    config: Configuration::of(&held.voters),
+                },
+            )]
+            .into(),
+        )),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: Arc::default(),
+        configured: Arc::default(),
+    };
+    let host = ServerHost {
+        env: env.clone(),
+        id: applier.id,
+        sock: applier.sock.clone(),
+        addrs: BTreeMap::new(),
+        peer_lookup: None,
+        quiet: None,
+        stores: applier.stores.clone(),
+        replicas: applier.replicas.clone(),
+        jobs: Queue::new(),
+        answers: Queue::new(),
+        snaps: applier.snaps.clone(),
+        ranges: Vec::new(),
+        initial: held.voters.clone(),
+        raft: applier.raft.clone(),
+        variants: applier.cores,
+        node: applier.node_variants,
+        range_variants: applier.range_variants,
+        gaps: Mutex::new(Gaps::default()),
+        descriptors: applier.descriptors.clone(),
+        led: Mutex::new(BTreeMap::new()),
+        meta: Queue::new(),
+        ids: Arc::new(Mutex::new(IdBlocks::new(1))),
+        refill_at: 0,
+        applied: applier.applied.clone(),
+        placeholders: Arc::default(),
+        on_a_reseed: false,
+        switching: applier.switching.clone(),
+    };
+    (host, applier)
+}
+
+fn config() -> RaftConfig {
+    RaftConfig {
+        range: X.get(),
+        ..RaftConfig::default()
+    }
+}
+
+/// `core` elected in the term after its own by the pre-votes and votes of `by`.
+fn elected(mut core: Raft, by: &[u64]) -> Raft {
+    let term = core.term() + 1;
+    core.step(Input::Campaign);
+    let granted = true;
+    for message in [
+        Message::PreVoteResponse { term, granted },
+        Message::RequestVoteResponse { term, granted },
+    ] {
+        for &from in by {
+            core.step(Input::Message {
+                from: ServerId(from),
+                message: message.clone(),
+                now: 0,
+            });
+        }
+    }
+    assert_eq!((core.role(), core.term()), (Role::Leader, term));
+    core
+}
+
+/// Server `from`'s answer to an append `term`'s leader sent at `sent` by its clock: it holds
+/// the log through `through`.
+fn holds(term: Term, through: Index, sent: u64) -> Message {
+    Message::AppendEntriesResponse {
+        term,
+        success: true,
+        prev_index: through,
+        match_index: through,
+        hint: 0,
+        echo: sent,
+        local: sent,
+        incarnation: 1,
+        refused: false,
+    }
+}
+
+fn acknowledged(core: &mut Raft, from: u64, through: Index, sent: u64) -> Vec<Output> {
+    let message = holds(core.term(), through, sent);
+    core.step(Input::Message {
+        from: ServerId(from),
+        message,
+        now: sent,
+    })
+}
+
+fn change(core: &mut Raft, voters: &[u64]) {
+    let outputs = core.step(Input::Change(servers(voters)));
+    let refused = outputs
+        .iter()
+        .any(|output| matches!(output, Output::Rejected { .. }));
+    assert!(!refused, "the change to {voters:?} is accepted");
+}
+
+/// Server 1's core of X, leading term 1 under `voters` with its no-op at 1 committed on
+/// server 2's answer, and applied.
+fn leading(voters: &[u64]) -> Raft {
+    let fresh = Raft::new(ServerId(1), plain(voters), config(), 7);
+    let mut core = elected(fresh, &voters[1..]);
+    acknowledged(&mut core, 2, 1, 1);
+    core.step(Input::Applied(1));
+    assert_eq!((core.commit(), core.applied()), (1, 1));
+    core
+}
+
+/// The leader of `{1, 2}` as it adds [`ASKER`], a learner still: no entry of the log names it.
+fn adding() -> Raft {
+    let mut core = leading(&[1, 2]);
+    change(&mut core, &[1, 2, ASKER]);
+    assert_eq!(core.membership(), &plain(&[1, 2]));
+    core
+}
+
+/// [`adding`] once the learner has caught up: the joint entry, uncommitted at 3, names it on
+/// its new side.
+fn added() -> Raft {
+    let mut core = adding();
+    acknowledged(&mut core, ASKER, 2, 1);
+    assert_eq!(core.membership(), &joint(&[1, 2], &[1, 2, ASKER]));
+    assert_eq!((core.membership_index(), core.commit()), (3, 1));
+    core
+}
+
+/// The leader of `{1, 2, 3}` as it drops [`ASKER`]: the joint entry, uncommitted at 2, names it
+/// on its old side.
+fn dropping() -> Raft {
+    let mut core = leading(&[1, 2, ASKER]);
+    change(&mut core, &[1, 2]);
+    assert_eq!(core.membership(), &joint(&[1, 2, ASKER], &[1, 2]));
+    assert_eq!((core.membership_index(), core.commit()), (2, 1));
+    core
+}
+
+/// [`dropping`] with the joint entry committed: `C_new`, uncommitted at 3, names [`ASKER`]
+/// nowhere, and only the joint entry is there to apply.
+fn dropped() -> Raft {
+    let mut core = dropping();
+    acknowledged(&mut core, 2, 2, 1);
+    assert_eq!(core.membership(), &plain(&[1, 2]));
+    assert_eq!((core.membership_index(), core.commit()), (3, 2));
+    core
+}
+
+/// The `apply` task applies what `core` has committed, and `core` hears of it.
+async fn apply_committed(applier: &ServerApplier<SimEnv>, core: &mut Raft) {
+    let through = core.commit();
+    let entries = (core.applied() + 1..=through)
+        .map(|index| core.entry(index).cloned().expect("an entry it holds"))
+        .collect();
+    applier
+        .run(ApplyJob {
+            range: X,
+            work: ApplyWork::Entries(entries),
+        })
+        .await;
+    core.step(Input::Applied(through));
+}
+
+/// The read `asker`'s collector sends about its replica of X.
+fn asked_by(asker: u64, seq: u64, command: Command) -> CollectionRead {
+    CollectionRead {
+        range: X,
+        generation: FIRST_GENERATION,
+        asker: ServerId(asker),
+        request: Request {
+            client: collection_client(ServerId(asker)),
+            seq,
+            command,
+        },
+    }
+}
+
+/// `read` as the `net` task hands it over, from its asker's address.
+fn arrived(read: &CollectionRead) -> Local {
+    Local::CollectionRead {
+        from: at(read.asker.0),
+        read: read.clone(),
+    }
+}
+
+/// A client's request for X from node `from`, under the ordinary tag.
+fn request(from: u64, client: u64, seq: u64, command: Command) -> Local {
+    Local::Request {
+        range: X,
+        from: at(from),
+        request: Request {
+            client,
+            seq,
+            command,
+        },
+    }
+}
+
+fn answer(client: u64, seq: u64, reply: Reply) -> RangedResponse {
+    RangedResponse {
+        range: X,
+        response: Response { client, seq, reply },
+    }
+}
+
+/// `value` as a descriptor read answers with it.
+fn holding(value: &RangeDescriptor) -> Reply {
+    Reply::Outcome(Outcome::Value(Some(value.encode())))
+}
+
+/// What a refused collector hears: `NotLeader`, naming nobody.
+fn refused(read: &CollectionRead) -> (SocketAddr, RangedResponse) {
+    let Request { client, seq, .. } = read.request;
+    let nobody = Reply::NotLeader { leader: None };
+    (at(read.asker.0), answer(client, seq, nobody))
+}
+
+/// What `trace` says server 1 did with each collector's descriptor read of X, in order: the
+/// asker, and the number of the read it answered or why it refused.
+fn collectors(trace: &[TraceRecord]) -> Vec<(u64, Result<u64, CollectionRefusal>)> {
+    trace
+        .iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeCollectionAnswered {
+                server: 1,
+                range: 2,
+                asker,
+                seq,
+                ..
+            } => Some((asker, Ok(seq))),
+            TraceEvent::RangeCollectionRefused {
+                server: 1,
+                range: 2,
+                asker,
+                cause,
+            } => Some((asker, Err(cause))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many descriptor reads `trace` says were an operator's.
+fn operators(trace: &[TraceRecord]) -> usize {
+    trace
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RangeDescriptorRead { .. }))
+        .count()
+}
+
+fn check_14(trace: &[TraceRecord]) -> Result<(), String> {
+    folded(trace).verdict_of(Fold::RemovalProof)
+}
+
+/// Check 14's words for an answer to node `asker` while server 1 holds `what`, which names it.
+fn answered_while(asker: u64, what: &str) -> Result<(), String> {
+    Err(format!(
+        "removal proof: server 1 answered node {asker}'s collector for range 2 while {what} \
+         names node {asker}"
+    ))
+}
+
+/// Traces what the `raft` task has traced of `core` before it takes a read, as far as check 14
+/// reads it: the configuration in force and the change in flight.
+fn traced(env: &SimEnv, core: &Raft) {
+    state_membership(env, 1, X, core);
+    if let Some(change) = core.change_in_flight() {
+        env.trace(TraceEvent::RaftChangeAccepted {
+            range: X.get(),
+            voters: change.new_voters.iter().map(|voter| voter.0).collect(),
+            applied: core.applied(),
+            term: core.term(),
+        });
+    }
+}
+
+/// Every answer `host` queued, in order, with whom each goes to.
+fn queued(host: &ServerHost<SimEnv>) -> Vec<(SocketAddr, RangedResponse)> {
+    std::iter::from_fn(|| host.answers.remove_first(|_| true))
+        .map(|(to, bytes)| {
+            (
+                to,
+                RangedResponse::decode(bytes).expect("an answer decodes"),
+            )
+        })
+        .collect()
+}
+
+/// The reads `host` holds registered for X, by id, with the node each asks for.
+fn registered(host: &ServerHost<SimEnv>) -> Vec<(u64, Option<ServerId>)> {
+    let replica = host.replica(X).expect("X is held");
+    let state = lock(&replica);
+    state
+        .reads
+        .iter()
+        .map(|(&id, waiting)| (id, waiting.asker))
+        .collect()
+}
+
+/// The read `outputs` says is ready, if any: its index, and whether a lease confirmed it.
+fn ready(outputs: &[Output], read: u64) -> Option<(Index, bool)> {
+    outputs.iter().find_map(|output| match output {
+        Output::ReadReady { id, index, lease } if *id == read => Some((*index, *lease)),
+        _ => None,
+    })
+}
+
+/// `local`, a read, served as the `raft` task serves it: taken by the host, confirmed by the
+/// round of heartbeats it starts, which server 2 answers holding the log through `through`, and
+/// read out of the store. What reached `asker`.
+async fn served(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    core: &mut Raft,
+    through: Index,
+    local: Local,
+    asker: &Sock,
+) -> Vec<RangedResponse> {
+    let input = host.local_input(local, core);
+    assert_eq!(queued(host), [], "the read is not refused");
+    let Some(input @ Input::Read { id, .. }) = input else {
+        panic!("a read is stepped, not {input:?}")
+    };
+    let outputs = core.step(input);
+    assert_eq!(ready(&outputs, id), None, "no lease serves it at once");
+    let outputs = acknowledged(core, 2, through, now_nanos(env));
+    let (index, lease) = ready(&outputs, id).expect("a majority confirms it");
+    host.read_ready(X, id, index, lease)
+        .await
+        .expect("the store is read");
+    heard(env, asker).await
+}
+
+/// What a leader holds that names [`ASKER`], that leader, and why it refuses the node's
+/// collector.
+type Naming = (&'static str, fn() -> Raft, CollectionRefusal);
+
+/// A leader for each thing that can name [`ASKER`].
+fn naming() -> [Naming; 4] {
+    let named = CollectionRefusal::Named;
+    [
+        ("a plain configuration", || leading(&[1, 2, ASKER]), named),
+        ("a joint one's old side", dropping, named),
+        ("a joint one's new side", added, named),
+        ("a learner's change", adding, CollectionRefusal::InChange),
+    ]
+}
+
+/// A leader refuses the read that would prove a node's replica removed while its configuration
+/// in force names the node, on either side of a joint one, or its change in flight does. It
+/// answers `NotLeader` naming nobody, traces why and registers nothing. The same leader takes
+/// the read of node 4, which nothing it holds names.
+#[test]
+fn a_leader_refuses_a_collector_that_its_configuration_or_its_change_names() {
+    let (_, trace) = on_a_node(|env| async move {
+        let held = described(1, &[1, 2, ASKER]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        for (seq, (what, leader, cause)) in (1..).zip(naming()) {
+            let core = leader();
+            let read = asked_by(ASKER, seq, Command::DescribeRange);
+            assert_eq!(refusal(&core, &read), Some(cause), "{what}");
+            assert_eq!(host.local_input(arrived(&read), &core), None, "{what}");
+            assert_eq!(queued(&host), [refused(&read)], "{what}");
+            assert!(registered(&host).is_empty(), "{what}");
+
+            let read = asked_by(4, seq, Command::DescribeRange);
+            assert_eq!(refusal(&core, &read), None, "{what}");
+            let taken = host.local_input(arrived(&read), &core);
+            assert!(matches!(taken, Some(Input::Read { .. })), "{what}");
+            assert_eq!(queued(&host), [], "{what}");
+            let [(id, asker)] = registered(&host)[..] else {
+                panic!("{what}: one read is registered")
+            };
+            assert_eq!(asker, Some(ServerId(4)), "{what}");
+            host.answer_read(X, id, Reply::NotLeader { leader: None })
+                .await;
+        }
+    });
+    let refusals = naming().map(|(_, _, cause)| (ASKER, Err(cause)));
+    assert_eq!(collectors(&trace), refusals);
+}
+
+/// The pair of the refusal: [`RangeVariant::CollectionAnswersNamedAsker`] serves the same reads,
+/// and check 14 sees each answer and says what the leader held that names the node.
+#[test]
+fn a_leader_that_answers_a_collector_it_names_trips_check_14() {
+    for (what, leader, cause) in naming() {
+        let (heard, trace) = on_a_node(move |env| async move {
+            let held = described(1, &[1, 2]);
+            let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+            host.range_variants = ANSWERS_NAMED;
+            let sock = listening(&env, ASKER).await;
+            let mut core = leader();
+            traced(&env, &core);
+            let through = core.commit();
+            let read = arrived(&asked_by(ASKER, 1, Command::DescribeRange));
+            served(&env, &host, &mut core, through, read, &sock).await
+        });
+        let client = collection_client(ServerId(ASKER));
+        let excluded = holding(&described(1, &[1, 2]));
+        assert_eq!(heard, [answer(client, 1, excluded)], "{what}");
+        assert_eq!(collectors(&trace), [(ASKER, Ok(1))], "{what}");
+        let holds = match cause {
+            CollectionRefusal::Named => "its configuration in force",
+            _ => "its change in flight",
+        };
+        assert_eq!(check_14(&trace), answered_while(ASKER, holds), "{what}");
+    }
+}
+
+/// A leader whose log brings node 4 back refuses 4 before that entry commits, whatever it has
+/// applied. It is restored at 10, below two changes that leave 4 out and the joint entry that
+/// adds it, so the descriptor it would answer with leaves 4 out at either applied index. With
+/// the log one entry shorter it takes the read.
+#[test]
+fn a_leader_that_holds_the_joint_entry_naming_a_collector_refuses_it_before_it_commits() {
+    let log: Vec<Entry> = (11..)
+        .zip([
+            joint(&[1, 2, 3], &[1, 2, 5]),
+            plain(&[1, 2, 5]),
+            joint(&[1, 2, 5], &[1, 2, 3]),
+            plain(&[1, 2, 3]),
+            joint(&[1, 2, 3], &[1, 2, 3, 4]),
+        ])
+        .map(|(index, config)| Entry {
+            term: 1,
+            index,
+            payload: Payload::Config(config),
+        })
+        .collect();
+    let leader = |entries: usize, applied: Index| {
+        let restored = Raft::restore_compacted(
+            ServerId(1),
+            plain(&[1, 2, 3]),
+            config(),
+            7,
+            1,
+            None,
+            10,
+            1,
+            Some(plain(&[1, 2, 3])),
+            log[..entries].to_vec(),
+            false,
+        );
+        let mut core = elected(restored, &[2, 3]);
+        core.step(Input::Applied(applied));
+        assert_eq!((core.commit(), core.applied()), (10, applied));
+        core
+    };
+    let read = asked_by(4, 1, Command::DescribeRange);
+    for applied in [10, 12] {
+        let holding = leader(5, applied);
+        assert_eq!(holding.membership_index(), 15);
+        let named = Some(CollectionRefusal::Named);
+        assert_eq!(refusal(&holding, &read), named, "{applied}");
+        assert_eq!(refusal(&leader(4, applied), &read), None, "{applied}");
+    }
+}
+
+/// A read that carries another client than its asker's collector is refused, by a leader that
+/// would answer the asker and by a core that does not lead, and by the node that answers a
+/// collector whomever it names. A location read is no proof and is not held to it.
+#[test]
+fn a_collection_read_under_another_nodes_client_is_refused() {
+    let (_, trace) = on_a_node(|env| async move {
+        let (mut host, _) = server_one(&env, &described(1, &[1, 2]), &Queue::new()).await;
+        let leader = || leading(&[1, 2]);
+        let follower = Raft::new(ServerId(1), plain(&[1, 2]), config(), 7);
+        let correct = RangeVariants::correct();
+        for (core, range_variants) in [
+            (leader(), correct),
+            (follower, correct),
+            (leader(), ANSWERS_NAMED),
+        ] {
+            host.range_variants = range_variants;
+            let mut read = asked_by(4, 1, Command::DescribeRange);
+            assert_eq!(refusal(&core, &read), None);
+            read.request.client = collection_client(ServerId(5));
+            assert_eq!(refusal(&core, &read), Some(CollectionRefusal::Mismatch));
+            assert_eq!(host.local_input(arrived(&read), &core), None);
+            assert_eq!(queued(&host), [refused(&read)]);
+            assert!(registered(&host).is_empty());
+
+            let key = Bytes::from_static(b"k5");
+            read.request.command = Command::Lookup { key };
+            assert_eq!(refusal(&core, &read), None);
+        }
+    });
+    let mismatch = (4, Err(CollectionRefusal::Mismatch));
+    assert_eq!(collectors(&trace), [mismatch; 3]);
+}
+
+/// A core that does not lead refuses a collector's read at the step, as it refuses any other,
+/// and what its own configuration says of the asker is not asked: the answer names the leader
+/// it knows. The trace says nothing of it.
+#[test]
+fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
+    let (_, trace) = on_a_node(|env| async move {
+        let held = described(1, &[1, 2, ASKER]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let mut core = Raft::new(ServerId(1), plain(&[1, 2, ASKER]), config(), 7);
+        core.step(Input::Message {
+            from: ServerId(2),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 1,
+            },
+            now: 1,
+        });
+        assert_eq!(core.leader(), Some(ServerId(2)));
+
+        let read = asked_by(ASKER, 1, Command::DescribeRange);
+        let input = host.local_input(arrived(&read), &core);
+        assert_eq!(queued(&host), []);
+        let outputs = core.step(input.expect("the core is given the read"));
+        let [Output::Rejected { leader }] = outputs[..] else {
+            panic!("a follower rejects a read, and does not {outputs:?}")
+        };
+        host.rejected(X, leader);
+        let Request { client, seq, .. } = read.request;
+        let hint = Reply::NotLeader {
+            leader: Some(ServerId(2)),
+        };
+        assert_eq!(queued(&host), [(at(ASKER), answer(client, seq, hint))]);
+        assert!(registered(&host).is_empty());
+    });
+    assert_eq!(collectors(&trace), []);
+}
+
+/// A change that names the asker nowhere keeps nothing from it: the leader answers a node the
+/// range dropped earlier while another node catches up, under a joint entry that adds another
+/// and under one that drops another, and while a `C_new` is uncommitted. So a change stuck on
+/// a dead node keeps no other node's removed replica. The trace holds the answer as it was
+/// given, and check 14 passes it.
+#[test]
+fn a_leader_answers_a_collector_that_its_change_does_not_name() {
+    /// The state, the leader in it, and the voters X's descriptor names there.
+    type Case = (&'static str, fn() -> Raft, &'static [u64]);
+    let cases: [Case; 4] = [
+        ("another node catches up", adding, &[1, 2]),
+        ("a joint entry adds another", added, &[1, 2]),
+        ("a joint entry drops another", dropping, &[1, 2, ASKER]),
+        ("C_new drops another, uncommitted", dropped, &[1, 2, ASKER]),
+    ];
+    for (what, leader, voters) in cases {
+        let (through, trace) = on_a_node(move |env| async move {
+            let held = described(1, voters);
+            let (host, applier) = server_one(&env, &held, &Queue::new()).await;
+            let sock = listening(&env, 4).await;
+            let mut core = leader();
+            let under = core.membership().clone();
+            apply_committed(&applier, &mut core).await;
+            assert!(core.changing(), "{what}");
+            traced(&env, &core);
+
+            let through = core.commit();
+            let read = asked_by(4, 1, Command::DescribeRange);
+            let heard = served(&env, &host, &mut core, through, arrived(&read), &sock).await;
+            let Request { client, seq, .. } = read.request;
+            assert_eq!(heard, [answer(client, seq, holding(&held))], "{what}");
+            assert_eq!(core.membership(), &under, "{what}: the change still waits");
+            assert!(core.changing(), "{what}");
+            through
+        });
+        let given = TraceEvent::RangeCollectionAnswered {
+            server: 1,
+            range: X.get(),
+            asker: 4,
+            seq: 1,
+            index: through,
+            lease: false,
+            applied: through,
+            generation: Some(1),
+            voters: voters.to_vec(),
+        };
+        let is_given = |record: &&TraceRecord| record.event == given;
+        assert_eq!(trace.iter().filter(is_given).count(), 1, "{what}");
+        assert_eq!(collectors(&trace), [(4, Ok(1))], "{what}");
+        assert_eq!(operators(&trace), 0, "{what}");
+        assert_eq!(check_14(&trace), Ok(()), "{what}");
+    }
+}
+
+/// A change refuses no operator's descriptor read and no collector's location read, though it
+/// names the node that sends them: a move polls the first for its whole length, and the second
+/// proves nothing. Only the collector's tag makes a read a collector's, so the client id here
+/// is one, and the trace keeps the operator's under its own name.
+#[test]
+fn a_change_refuses_no_operators_read_and_no_location_read() {
+    for leader in [adding, added, dropping] {
+        let (_, trace) = on_a_node(move |env| async move {
+            let held = described(1, &[1, 2, ASKER]);
+            let (host, _) = server_one(&env, &held, &Queue::new()).await;
+            let sock = listening(&env, ASKER).await;
+            let mut core = leader();
+            let client = collection_client(ServerId(ASKER));
+
+            let operator = request(ASKER, client, 1, Command::DescribeRange);
+            let heard = served(&env, &host, &mut core, 1, operator, &sock).await;
+            assert_eq!(heard, [answer(client, 1, holding(&held))]);
+
+            let key = Bytes::from_static(b"k5");
+            let location = arrived(&asked_by(ASKER, 2, Command::Lookup { key }));
+            let heard = served(&env, &host, &mut core, 1, location, &sock).await;
+            let nothing = Reply::Outcome(Outcome::Value(None));
+            assert_eq!(
+                heard,
+                [answer(client, 2, nothing)],
+                "a user range locates nothing"
+            );
+        });
+        assert_eq!((operators(&trace), collectors(&trace)), (1, Vec::new()));
+    }
+}
+
+/// [`ASKER`]'s collector asks X's leader about the replica it holds at `own`, over the network:
+/// its location read, answered here as the meta range would, and its descriptor read, which
+/// the leader serves. The proof the collector makes of the leader's answer, if it is one.
+async fn collected(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    core: &mut Raft,
+    own: &RangeDescriptor,
+    sock: &Sock,
+) -> Option<RemovalProof> {
+    let mut queries = Queries::new(collection_client(ServerId(ASKER)), 17);
+    let received = async || {
+        let (from, bytes) = host.sock.recv().await.expect("a message");
+        assert_eq!(from, at(ASKER));
+        CollectionRead::decode(bytes).expect("a collector's read")
+    };
+    let silent = RemovalCandidate {
+        descriptor: own.clone(),
+        node: ServerId(ASKER),
+        incarnation: 1,
+        last_contact: env.clock().now(),
+    };
+    let location = queries
+        .begin(silent, BTreeSet::from([at(1)]))
+        .expect("X is a user range");
+    location.send(sock).await;
+    let asked = received().await;
+    assert_eq!((asked.range, asked.proving()), (META_RANGE, None));
+    let located = RangedResponse {
+        range: META_RANGE,
+        ..answer(asked.request.client, asked.request.seq, holding(own))
+    };
+    let leader_only = |id| (id == ServerId(1)).then(|| at(1));
+    let Some(Observed::Read(confirm)) = queries.observe(at(1), located, leader_only) else {
+        panic!("a location is followed by a descriptor read")
+    };
+    confirm.send(sock).await;
+    let asked = received().await;
+    assert_eq!((asked.range, asked.proving()), (X, Some(ServerId(ASKER))));
+
+    let through = core.commit();
+    let mut heard = served(env, host, core, through, arrived(&asked), sock).await;
+    let answered = heard.pop().expect("the leader answers");
+    assert!(heard.is_empty(), "once");
+    match queries.observe(at(1), answered, leader_only)? {
+        Observed::Proof(proof) => Some(proof),
+        Observed::Read(_) => panic!("the leader's answer is the last read"),
+    }
+}
+
+/// The leader answers a node it is dropping once `C_new` is in its log, and until `C_new`
+/// applies the answer still names the node, which proves nothing. From then on it proves the
+/// removal to the replica that missed it, and to the one that applied it and holds that very
+/// descriptor. Check 14 passes the answers, given under a `C_new` that is not committed and
+/// under the one that is.
+#[test]
+fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() {
+    let (_, trace) = on_a_node(|env| async move {
+        let before = described(1, &[1, 2, ASKER]);
+        let after = described(2, &[1, 2]);
+        let (host, applier) = server_one(&env, &before, &Queue::new()).await;
+        let sock = listening(&env, ASKER).await;
+        let mut core = dropped();
+        apply_committed(&applier, &mut core).await;
+        assert_eq!((core.membership_index(), core.applied()), (3, 2));
+        traced(&env, &core);
+        assert_eq!(
+            collected(&env, &host, &mut core, &before, &sock).await,
+            None,
+            "C_new is appended and not applied"
+        );
+
+        acknowledged(&mut core, 2, 3, now_nanos(&env));
+        apply_committed(&applier, &mut core).await;
+        assert_eq!((core.commit(), core.applied()), (3, 3));
+        assert_eq!(lock(&host.descriptors)[&X], after);
+        for (what, own) in [("missed it", before), ("applied it", after)] {
+            let proof = collected(&env, &host, &mut core, &own, &sock).await;
+            let proof = proof.unwrap_or_else(|| panic!("a replica that {what} gets a proof"));
+            assert_eq!(
+                (proof.excluded_at, proof.candidate.descriptor),
+                (2, own),
+                "{what}"
+            );
+        }
+    });
+    let [(ASKER, Ok(_)), (ASKER, Ok(_)), (ASKER, Ok(_))] = collectors(&trace)[..] else {
+        panic!("the leader answers {ASKER} each time")
+    };
+    assert_eq!(check_14(&trace), Ok(()));
+}
+
+/// A change of the range, an operator's or a move's, takes back every collector's descriptor
+/// read the core still holds and refuses each, whether the change names its asker or not. What
+/// the core says of one afterwards answers nobody. Every other read keeps its place: an
+/// operator's descriptor read, a collector's location read and a client's get. A move refused
+/// at the host makes no change and takes nothing back.
+#[test]
+fn a_change_takes_back_the_collectors_reads_the_core_still_holds() {
+    const OPERATOR: u64 = 8;
+    let key = || Bytes::from_static(b"k5");
+    let moved = |generation| Command::MoveReplica {
+        generation,
+        from: ASKER,
+        to: 4,
+    };
+    let voters = vec![1, 2, 4];
+    for change in [Command::Change { voters }, moved(FIRST_GENERATION)] {
+        let (_, trace) = on_a_node(move |env| async move {
+            let held = described(FIRST_GENERATION, &[1, 2, ASKER]);
+            let (host, _) = server_one(&env, &held, &Queue::new()).await;
+            let mut core = leading(&[1, 2, ASKER]);
+            let by_four = asked_by(4, 1, Command::DescribeRange);
+            let by_five = asked_by(5, 1, Command::DescribeRange);
+            let mut ids = Vec::new();
+            for local in [
+                arrived(&by_four),
+                request(OPERATOR, OPERATOR, 1, Command::DescribeRange),
+                arrived(&by_five),
+                arrived(&asked_by(6, 1, Command::Lookup { key: key() })),
+                request(CLIENT, CLIENT, 1, Command::Get { key: key() }),
+            ] {
+                let Some(input @ Input::Read { id, .. }) = host.local_input(local, &core) else {
+                    panic!("every one of them is a read the core takes")
+                };
+                assert_eq!(ready(&core.step(input), id), None, "it waits for a round");
+                ids.push(id);
+            }
+            let [four, operator, five, location, client] = ids[..] else {
+                panic!("five reads")
+            };
+            let others = [(operator, None), (location, None), (client, None)];
+            let all = [
+                (four, Some(ServerId(4))),
+                (operator, None),
+                (five, Some(ServerId(5))),
+                (location, None),
+                (client, None),
+            ];
+            assert_eq!(registered(&host), all);
+
+            let stale = request(OPERATOR, OPERATOR, 2, moved(FIRST_GENERATION + 1));
+            assert_eq!(host.local_input(stale, &core), None);
+            let refusals = queued(&host);
+            assert!(
+                matches!(
+                    &refusals[..],
+                    [(to, answered)] if *to == at(OPERATOR)
+                        && matches!(answered.response.reply, Reply::RangeMismatch { .. })
+                ),
+                "a move of another generation is refused: {refusals:?}"
+            );
+            assert_eq!(registered(&host), all, "and takes no read back");
+
+            let input = host.local_input(request(OPERATOR, OPERATOR, 3, change), &core);
+            assert_eq!(input, Some(Input::Change(servers(&[1, 2, 4]))));
+            assert_eq!(queued(&host), [refused(&by_four), refused(&by_five)]);
+            assert_eq!(registered(&host), others);
+
+            core.step(input.expect("the change"));
+            let outputs = acknowledged(&mut core, 2, 1, now_nanos(&env));
+            let mut socks = Vec::new();
+            for id in [4, 5, OPERATOR, 6, CLIENT] {
+                socks.push(listening(&env, id).await);
+            }
+            for id in ids {
+                let (index, lease) = ready(&outputs, id).expect("the core still names it");
+                host.read_ready(X, id, index, lease)
+                    .await
+                    .expect("the store is read");
+            }
+            host.read_dropped(X, four).await;
+            let mut answers = Vec::new();
+            for sock in &socks {
+                answers.push(heard(&env, sock).await.len());
+            }
+            assert_eq!(answers, [0, 0, 1, 1, 1]);
+            assert!(registered(&host).is_empty());
+        });
+        assert_eq!(operators(&trace), 1, "the operator's read is served");
+        let voided = Err(CollectionRefusal::Voided);
+        assert_eq!(collectors(&trace), [(4, voided), (5, voided)]);
+    }
+}
+
+/// The node's `answers` task: what the host queued, sent.
+fn send_answers(env: &SimEnv, host: &ServerHost<SimEnv>) {
+    let (answers, sock) = (host.answers.clone(), host.sock.clone());
+    env.spawn("answers", async move {
+        while let Some((to, bytes)) = answers.pop().await {
+            let _ = sock.send(to, bytes).await;
+        }
+    });
+}
+
+/// Server 1 as a node whose `raft` task runs, over `host` and the one core `core`. No tick
+/// falls inside a test, so nothing is stepped but what the test sends.
+fn running(env: &SimEnv, host: ServerHost<SimEnv>, core: Raft) -> Node<SimEnv, ServerHost<SimEnv>> {
+    let mut cores = Cores::new(host.node);
+    cores.insert(X, core);
+    let task = TaskConfig {
+        id: host.id,
+        tick: Duration::from_secs(60),
+        variants: host.node,
+    };
+    Node::new(env.clone(), task, cores, Outbox::new(), host)
+}
+
+/// The node answers a collector in the order its core takes the reads and the changes. A read
+/// whose round is confirmed while a persist holds the core is answered, and the answer sent,
+/// before the change that waited behind the same persist is stepped and accepted. A read asked
+/// behind the change is judged against it. And a read the core still holds as a change is
+/// stepped is refused there, so the confirmation that comes later answers nobody.
+#[test]
+fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
+    let (_, trace) = on_a_node_with_a_disk(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (local, inbox) = (Queue::new(), Inbox::new(1024));
+        let (host, _) = server_one(&env, &held, &local).await;
+        send_answers(&env, &host);
+        env.clone().spawn("the others", {
+            let (env, local, inbox) = (env.clone(), local.clone(), inbox.clone());
+            async move {
+                let (four, five) = (listening(&env, 4).await, listening(&env, 5).await);
+                let step = || env.clock().sleep(Duration::from_micros(10));
+                let ask = |asker, seq| {
+                    let read = asked_by(asker, seq, Command::DescribeRange);
+                    local.push(arrived(&read));
+                    read.request.client
+                };
+                let write = |seq, command| local.push(request(CLIENT, CLIENT, seq, command));
+                let voters = vec![1, 2, 3, 4];
+                let add_four = Command::Change { voters };
+                let confirm = || {
+                    let _ = inbox.admit(Received {
+                        range: X,
+                        from: ServerId(2),
+                        sender: at(2),
+                        message: holds(1, 1, now_nanos(&env)),
+                        bytes: 64,
+                        received: env.decision(),
+                    });
+                };
+
+                // 4's read waits for a round, and then a write's persist holds the core. The
+                // round's confirmation waits behind it, and so do the change and 4's next read.
+                let client = ask(4, 1);
+                step().await;
+                let (key, value) = (Bytes::from_static(b"k5"), Bytes::from_static(b"v"));
+                write(1, Command::Put { key, value });
+                step().await;
+                confirm();
+                write(2, add_four.clone());
+                ask(4, 2);
+                let mut answers = heard(&env, &four).await;
+                answers.sort_by_key(|answered| answered.response.seq);
+                let nobody = Reply::NotLeader { leader: None };
+                assert_eq!(
+                    answers,
+                    [
+                        answer(client, 1, holding(&held)),
+                        answer(client, 2, nobody.clone())
+                    ]
+                );
+
+                // 5's read waits for a round as the change is asked again.
+                let client = ask(5, 1);
+                step().await;
+                write(3, add_four);
+                step().await;
+                confirm();
+                assert_eq!(heard(&env, &five).await, [answer(client, 1, nobody)]);
+                ask(5, 2);
+                step().await;
+                confirm();
+                assert_eq!(
+                    heard(&env, &five).await,
+                    [answer(client, 2, holding(&held))],
+                    "the change does not name 5, whose next read is answered"
+                );
+                local.close();
+            }
+        });
+        let mut node = running(&env, host, leading(&[1, 2, 3]));
+        node.raft(&inbox, &local).await.expect("the raft task ends");
+        assert_eq!(
+            node.meters().locals_held,
+            2,
+            "the change and the read behind it waited for the write's persist"
+        );
+    });
+    let first = |found: &dyn Fn(&TraceEvent) -> bool| {
+        trace
+            .iter()
+            .position(|record| found(&record.event))
+            .expect("it is traced")
+    };
+    let answered = first(&|event| match event {
+        TraceEvent::MessageSent { to, payload, .. } if *to == at(4) => {
+            RangedResponse::decode(payload.clone()).is_ok_and(|sent| sent.response.seq == 1)
+        }
+        _ => false,
+    });
+    let accepted = first(&|event| matches!(event, TraceEvent::RaftChangeAccepted { .. }));
+    assert!(
+        answered < accepted,
+        "answered before the change it is not judged against"
+    );
+    assert_eq!(
+        collectors(&trace),
+        [
+            (4, Ok(1)),
+            (4, Err(CollectionRefusal::InChange)),
+            (5, Err(CollectionRefusal::Voided)),
+            (5, Ok(2)),
+        ]
+    );
+    assert_eq!(check_14(&trace), Ok(()));
+}
+
+/// The range adds node 4 while its leader still holds 4's read. The change takes the read back,
+/// so the round that confirms it answers nobody. The pair is
+/// [`RangeVariant::CollectionAnswersNamedAsker`], which takes nothing back: the leader answers
+/// 4 with a descriptor that leaves out a node its change names, and check 14 sees it do so.
+#[test]
+fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_14() {
+    let asked_through_the_change = |range_variants: RangeVariants| {
+        let (answers, trace) = on_a_node(move |env| async move {
+            let (local, inbox) = (Queue::new(), Inbox::new(1024));
+            let held = described(1, &[1, 2, 3]);
+            let (mut host, _) = server_one(&env, &held, &local).await;
+            host.range_variants = range_variants;
+            send_answers(&env, &host);
+            let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
+            env.clone().spawn("the others", {
+                let (env, local, inbox) = (env.clone(), local.clone(), inbox.clone());
+                let answers = answers.clone();
+                async move {
+                    let four = listening(&env, 4).await;
+                    let step = || env.clock().sleep(Duration::from_micros(10));
+                    local.push(arrived(&asked_by(4, 1, Command::DescribeRange)));
+                    step().await;
+                    let voters = vec![1, 2, 3, 4];
+                    local.push(request(CLIENT, CLIENT, 1, Command::Change { voters }));
+                    step().await;
+                    let _ = inbox.admit(Received {
+                        range: X,
+                        from: ServerId(2),
+                        sender: at(2),
+                        message: holds(1, 1, now_nanos(&env)),
+                        bytes: 64,
+                        received: env.decision(),
+                    });
+                    let heard = heard(&env, &four).await;
+                    *lock(&answers) = heard;
+                    local.close();
+                }
+            });
+            let mut node = running(&env, host, leading(&[1, 2, 3]));
+            node.raft(&inbox, &local).await.expect("the raft task ends");
+            std::mem::take(&mut *lock(&answers))
+        });
+        let [answered] = &answers[..] else {
+            panic!("4 is answered once, and not {answers:?}")
+        };
+        (answered.response.reply.clone(), trace)
+    };
+
+    let (reply, trace) = asked_through_the_change(RangeVariants::correct());
+    assert_eq!(reply, Reply::NotLeader { leader: None });
+    let voided = Err(CollectionRefusal::Voided);
+    assert_eq!(collectors(&trace), [(4, voided)]);
+    assert_eq!(check_14(&trace), Ok(()));
+
+    let (reply, trace) = asked_through_the_change(ANSWERS_NAMED);
+    assert_eq!(reply, holding(&described(1, &[1, 2, 3])));
+    assert_eq!(collectors(&trace), [(4, Ok(1))]);
+    let added = answered_while(4, "its change in flight");
+    assert_eq!(check_14(&trace), added);
+}
+
+/// The proof that server 1's own replica of X was dropped, at the generation after the one it
+/// holds. The replica last hears its leader now.
+fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
+    let last_contact = env.clock().now();
+    let quiet = QuietRanges::silent_since(X, last_contact);
+    host.quiet = Some(Arc::new(Mutex::new(quiet)));
+    let descriptor = lock(&host.descriptors)[&X].clone();
+    RemovalProof {
+        excluded_at: descriptor.generation + 1,
+        candidate: RemovalCandidate {
+            descriptor,
+            node: host.id,
+            incarnation: lock(&host.stores)[&X].incarnation(),
+            last_contact,
+        },
+    }
+}
+
+/// A dropped replica is taken for its collection though its log holds the joint entry that
+/// begins its removal, or the `C_new` that ends it, above what it has applied. In a range that
+/// nobody writes to it stays so: out of the configuration, it is sent nothing but answers to
+/// its own, and need never hear that the entry committed.
+#[test]
+fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+        let log: Vec<Entry> = (1..)
+            .zip([
+                Payload::Noop,
+                Payload::Config(joint(&[1, 2, 3], &[2, 3])),
+                Payload::Config(plain(&[2, 3])),
+            ])
+            .map(|(index, payload)| Entry {
+                term: 1,
+                index,
+                payload,
+            })
+            .collect();
+        for commit in [1, 2] {
+            let entries: Vec<Entry> = log
+                .iter()
+                .filter(|entry| entry.index <= commit + 1)
+                .cloned()
+                .collect();
+            let mut core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntries {
+                    term: 1,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries,
+                    commit,
+                    sent: 1,
+                },
+                now: 1,
+            });
+            core.step(Input::Applied(commit));
+            assert_eq!(
+                (core.membership_index(), core.commit(), core.applied()),
+                (commit + 1, commit, commit)
+            );
+            let proof = Local::RemovalVerified(silent(&env, &mut host));
+            assert!(
+                matches!(host.local_core(&proof, &core), CoreWork::Hold),
+                "the configuration entry at {} is unapplied",
+                commit + 1
+            );
+            let collected = host
+                .jobs
+                .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
+            assert!(collected.is_some());
+        }
+    });
+}
+
+/// Once its replica is collected, server 1 answers for X as a node that never held it. A
+/// request that waited behind the hold while the deletion ran and one that comes after it both
+/// hear `RangeMismatch`, naming nothing. `NotLeader` would say that a replica is being created
+/// here (D-195), and would be said for as long as the descriptor or the store stayed in the
+/// host's tables. So those are clear before the core goes, and the range's keys are gone from
+/// the engine before that.
+///
+/// The pair is `UnheldLocalDropped`, the node before D-195: the collection is the same, and
+/// neither request is answered. A probe asks what the node holds, and hears that it holds
+/// nothing from both.
+#[test]
+fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_here() {
+    let correct = NodeVariants::correct();
+    let (answers, told) = asked_through_a_collection(correct);
+    let elsewhere = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let probed = answer(CLIENT, 3, Reply::Outcome(Outcome::Value(None)));
+    assert_eq!(
+        answers,
+        [
+            answer(CLIENT, 1, elsewhere.clone()),
+            answer(CLIENT, 2, elsewhere),
+            probed.clone(),
+        ]
+    );
+    assert_eq!(told, [(None, true), (Some(1), false), (Some(2), false)]);
+
+    let dropped = correct.with(NodeVariant::UnheldLocalDropped);
+    let (answers, told) = asked_through_a_collection(dropped);
+    assert_eq!(answers, [probed]);
+    assert_eq!(told, [(None, true)]);
+}
+
+/// Server 1, a node with `variants`, collects its replica of X on a slow disk. A client's get
+/// comes while the deletion runs, and once the replica is gone another, and a probe. What the
+/// client heard, by number, and what the trace says of X in order: its removal, as `(None,
+/// collected)`, and each request refused for want of a replica, as its number and whether
+/// server 1 took X for a range it is creating.
+fn asked_through_a_collection(
+    variants: NodeVariants,
+) -> (Vec<RangedResponse>, Vec<(Option<u64>, bool)>) {
+    let (answers, trace) = on_a_node_with_a_disk(move |env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let local = Queue::new();
+        let (mut host, applier) = server_one(&env, &held, &local).await;
+        host.node = variants;
+        let core = Raft::restore_compacted(
+            ServerId(1),
+            plain(&[1, 2, 3]),
+            config(),
+            7,
+            1,
+            None,
+            1,
+            1,
+            Some(plain(&[1, 2, 3])),
+            Vec::new(),
+            false,
+        );
+        let proof = silent(&env, &mut host);
+        send_answers(&env, &host);
+
+        let store = lock(&host.stores)[&X].clone();
+        let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
+        let user_span = held.start.clone()..held.end.clone();
+        plan.host(X, vec![store.prefix().span(), user_span]);
+        let mut snapshot = install::Task::new(
+            env.clone(),
+            host.id,
+            host.sock.clone(),
+            BTreeMap::new(),
+            host.stores.clone(),
+            host.raft.clone(),
+            host.node,
+            PathBuf::from("/n1"),
+            host.descriptors.clone(),
+            host.applied.clone(),
+            plan,
+            local.clone(),
+            host.snaps.clone(),
+            host.placeholders.clone(),
+            store.clone(),
+            false,
+            host.range_variants,
+            host.switching.clone(),
+            install::Installing::default(),
+        );
+        snapshot.quiet = host.quiet.clone();
+        env.clone()
+            .spawn("snapshot", async move { snapshot.run().await });
+        env.clone().spawn("apply", {
+            let jobs = host.jobs.clone();
+            async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+        });
+
+        let poll = Duration::from_micros(10);
+        // What the engine still held of X's state when the host's table let go of X.
+        let left: Arc<Mutex<Option<Option<Bytes>>>> = Arc::default();
+        env.clone().spawn("watch", {
+            let (env, left) = (env.clone(), left.clone());
+            let descriptors = host.descriptors.clone();
+            async move {
+                while lock(&descriptors).contains_key(&X) {
+                    env.clock().sleep(poll).await;
+                }
+                let version = store.engine().snapshot();
+                let key = store.prefix().descriptor_key();
+                let found = store.engine().get_at(&key, &version).await;
+                *lock(&left) = Some(found.expect("a read"));
+            }
+        });
+        let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
+        env.clone().spawn("client", {
+            let (env, local, answers) = (env.clone(), local.clone(), answers.clone());
+            let (switching, replicas) = (host.switching.clone(), host.replicas.clone());
+            async move {
+                let sock = listening(&env, CLIENT).await;
+                let ask = |seq, command| local.push(request(CLIENT, CLIENT, seq, command));
+                let get = || Command::Get {
+                    key: Bytes::from_static(b"k5"),
+                };
+                local.push(Local::RemovalVerified(proof));
+                while !switching.holds(X) {
+                    env.clock().sleep(poll).await;
+                }
+                ask(1, get());
+                while lock(&replicas).contains_key(&X) {
+                    env.clock().sleep(poll).await;
+                }
+                ask(2, get());
+                ask(3, Command::ProbeReplica);
+                let mut heard = heard(&env, &sock).await;
+                heard.sort_by_key(|answered| answered.response.seq);
+                *lock(&answers) = heard;
+                local.close();
+            }
+        });
+
+        let mut node = running(&env, host, core);
+        node.raft(&Inbox::new(1024), &local)
+            .await
+            .expect("the raft task ends");
+        assert_eq!(node.meters().locals_held, 1, "the first get waited");
+        assert_eq!(*lock(&left), Some(None), "the keys went before the tables");
+        assert!(node.cores().core(X).is_none());
+        let host = node.host();
+        assert!(lock(&host.stores).is_empty());
+        assert!(lock(&host.descriptors).is_empty());
+        assert!(lock(&host.replicas).is_empty());
+        std::mem::take(&mut *lock(&answers))
+    });
+    let told = trace
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangeRemoved { cause, .. } => {
+                Some((None, *cause == RangeRemovedCause::Collected))
+            }
+            TraceEvent::RangeUnheldAnswered { seq, creating, .. } => Some((Some(*seq), *creating)),
+            _ => None,
+        })
+        .collect();
+    (answers, told)
+}
+
+/// A run's collection reads are numbered from the nonce the run drew, which its start states:
+/// the first carries the number after it. So a leader's answer says which run of its asker it
+/// was given to. Servers 2 and 3 never start, so X's replica hears no leader in either run and
+/// each run's collector asks.
+#[test]
+fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let node = sim.add_node();
+    for starts in 1..=2 {
+        if starts > 1 {
+            sim.crash(node);
+            sim.restart(node);
+        }
+        let env = sim.env(node);
+        env.clone().spawn("node", async move {
+            let config = ServerConfig {
+                id: ServerId(1),
+                listen: at(1),
+                servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
+                ranges: vec![Range {
+                    id: X,
+                    start: Bytes::from_static(b"k0"),
+                    end: Bytes::from_static(b"k9"),
+                }],
+                bootstrap: servers(&[1, 2, 3]),
+                raft: RaftConfig::default(),
+                engine: EngineConfig::new(PathBuf::from("/n1")),
+                inbox_bytes: 1 << 20,
+                snapshot_cap: 4,
+                id_block: 8,
+                refill_at: 2,
+                node: NodeVariants::correct(),
+                range_variants: RangeVariants::correct(),
+            };
+            run(env, config).await.expect("the node runs");
+        });
+        sim.run_for(Duration::from_secs(5));
+    }
+
+    let mut stated = None;
+    let mut firsts = Vec::new();
+    for record in sim.trace() {
+        match record.event {
+            TraceEvent::RangesRestated { run, .. } => stated = Some(run),
+            TraceEvent::MessageSent { payload, .. } => {
+                if let Ok(read) = CollectionRead::decode(payload)
+                    && let Some(run) = stated.take()
+                {
+                    assert_eq!(read.asker, ServerId(1));
+                    firsts.push((run, read.request.seq));
+                }
+            }
+            _ => {}
+        }
+    }
+    let [first, second] = firsts[..] else {
+        panic!("the collector asks in each run: {firsts:?}")
+    };
+    for (run, seq) in [first, second] {
+        assert_eq!(seq, run.wrapping_add(1));
+    }
+    assert_ne!(first.0, second.0, "the runs draw different nonces");
+}
