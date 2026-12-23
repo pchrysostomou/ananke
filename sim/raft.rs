@@ -231,10 +231,19 @@ pub fn spread_addr(n: u64) -> SocketAddr {
     SocketAddr::from(([10, 0, 4, u8::try_from(n).expect("small")], 7000))
 }
 
-/// The server bound to `addr`, if it is a server's.
+/// The server bound to `addr`, if it is a server's: [`server_addr`] read backwards.
+///
+/// The address alone says it, so it holds for as many servers as the run has. It counted to
+/// [`SERVERS`] before D-166, and what reached node 4 or 5 of a run of five nodes was read by
+/// no check. No client, operator or driver binds an address of this form.
+// D-166
 #[must_use]
 pub fn server_of(addr: SocketAddr) -> Option<u64> {
-    (1..=SERVERS).find(|&id| server_addr(id) == addr)
+    let SocketAddr::V4(v4) = addr else {
+        return None;
+    };
+    let id = u64::from(v4.ip().octets()[3]);
+    (id > 0 && server_addr(id) == addr).then_some(id)
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
@@ -2759,8 +2768,8 @@ impl Report {
     /// run's is [`Report::schedule`], which is [`Schedule::none`] — the faults were
     /// not drawn by [`Schedule::draw`] — and the fields of this scenario's own arms
     /// (`trials_led_by_slowest`, `aimed_streams`), which are zero. No check reads
-    /// any of them: the schedule is read for the clock drift alone, which a run with
-    /// no skew and no drift has none of.
+    /// any of them: the schedule is read for the servers' clocks alone, and those are the
+    /// run's, for every server that the trace names (D-166).
     ///
     /// The run's end was the one exception until D-102: the liveness
     /// readings took it from the schedule, and [`Schedule::none`]'s total is zero, so
@@ -2793,11 +2802,24 @@ impl Report {
                 _ => None,
             })
             .collect();
+        // D-166: the run may have more servers than this scenario's own, and its header has
+        // the clock of each. The header of a trace written by hand knows no node.
+        let servers = records
+            .iter()
+            .filter_map(|record| replica_of(&record.event))
+            .fold(SERVERS, u64::max);
+        let (skews, drifts) = (1..=servers)
+            .map(|id| header.clock_of(node_of_server(id)).unwrap_or((0, 0)))
+            .unzip();
         Self {
             seed,
             variants,
             policy,
-            schedule: Schedule::none(),
+            schedule: Schedule {
+                drifts,
+                skews,
+                ..Schedule::none()
+            },
             records,
             run: header,
             last_heal,
@@ -8028,6 +8050,9 @@ impl Report {
             })
             .collect();
         let takes = self.snapshot_takes();
+        // Whoever was sent anything: the run may have more servers than this scenario's own.
+        // D-166
+        let followers: BTreeSet<u64> = messages.iter().map(|m| m.to).collect();
         let mut retakes = Vec::new();
         for (n, take) in takes.iter().enumerate() {
             let earlier: Vec<&SnapshotTake> = takes[..n]
@@ -8057,7 +8082,7 @@ impl Report {
                         ..
                     } if last_index == take.index)
             };
-            for follower in (1..=SERVERS).filter(|&f| f != take.server) {
+            for &follower in followers.iter().filter(|&&f| f != take.server) {
                 let Some(after) = messages
                     .iter()
                     .find(|m| m.record > take.record && chunk(m, follower))
@@ -11782,6 +11807,26 @@ mod tests {
         sim.env(node).decision()
     }
 
+    /// [`server_of`] reads [`server_addr`] backwards for every server that a run can have, and
+    /// takes no address of a client, an operator or a driver for a server's.
+    // D-166
+    #[test]
+    fn an_address_names_its_server_however_many_there_are() {
+        for id in 1..=u64::from(u8::MAX) {
+            assert_eq!(server_of(server_addr(id)), Some(id));
+        }
+        for n in [1, 4, u64::from(u8::MAX)] {
+            for addr in [client_addr(n), admin_addr(n), burst_addr(n), spread_addr(n)] {
+                assert_eq!(server_of(addr), None, "{addr}");
+            }
+        }
+        let mut elsewhere = server_addr(4);
+        elsewhere.set_port(7001);
+        assert_eq!(server_of(elsewhere), None);
+        assert_eq!(server_of(SocketAddr::from(([10, 0, 0, 0], 7000))), None);
+        assert_eq!(server_of(SocketAddr::from(([0_u8; 16], 7000))), None);
+    }
+
     /// A report around `records` and `isolations`, three servers whose clocks run
     /// true, so each server's timer bound is 400 ms.
     /// The cross-range hold fold, on records built by hand: it counts a wait across
@@ -13344,6 +13389,96 @@ mod tests {
             Vec::new(),
             "a released range keeps the core it had, and a leader's timer is not checked",
         );
+    }
+
+    /// The timer check reads every server that the run has, and not this scenario's three
+    /// (D-166). In a run of five nodes node 5's replica follows node 4's. An append from there
+    /// resets its clock, so a stretch past the bound since its start is no gap, and one past
+    /// the bound since the append is. The bound is by node 5's own clock, which the run's
+    /// header has: a fifth slow, it takes 500 ms and not 400 ms.
+    // D-166
+    #[test]
+    fn a_follower_on_node_5_is_measured_from_what_node_4_sends_it() {
+        let id = ananke_env::MessageId::new(1);
+        let (from, to) = (server_addr(4), server_addr(5));
+        let append = Frame {
+            from: ServerId(4),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 0,
+            },
+        };
+        let mut records = vec![
+            record(ms(0), ms(0), Some(4), term(4, 1, "leader", None)),
+            record(ms(0), ms(0), Some(5), term(5, 1, "follower", None)),
+            record(
+                ms(295),
+                ms(295),
+                Some(4),
+                TraceEvent::MessageSent {
+                    id,
+                    from,
+                    to,
+                    payload: append.encode(),
+                },
+            ),
+            record(
+                ms(300),
+                ms(300),
+                Some(5),
+                TraceEvent::MessageDelivered {
+                    id,
+                    from,
+                    to,
+                    len: 1,
+                    dup: false,
+                },
+            ),
+            silence(ms(650)),
+        ];
+        let over = |drift: i64, records: Vec<TraceRecord>| {
+            let mut sim = Sim::new(SimConfig::new(0));
+            for drift in [0, 0, 0, 0, drift] {
+                sim.add_node_with_clock(0, drift);
+            }
+            let ended = records.last().expect("the trace has records").at;
+            Report::over_a_run(Run {
+                seed: 0,
+                variants: Variants::default(),
+                policy: Policy::Uniform,
+                header: sim.run_header(),
+                records,
+                last_heal: ended,
+                ended,
+                isolations: Vec::new(),
+                history: History::default(),
+                clients: ClientStats::default(),
+                ranges: vec![SINGLE_GROUP],
+                key_range: range_of_key,
+                stopped: None,
+            })
+        };
+        let gaps = |report: &Report| -> Vec<(u64, Instant, Instant)> {
+            report
+                .timer_gaps(TimerResets::ALL)
+                .iter()
+                .map(|gap| (gap.server, gap.since, gap.at))
+                .collect()
+        };
+        assert_eq!(
+            gaps(&over(0, records.clone())),
+            Vec::new(),
+            "650 ms after its start and 350 ms after node 4's append"
+        );
+        records.push(silence(ms(710)));
+        assert_eq!(gaps(&over(0, records.clone())), [(5, ms(300), ms(710))]);
+        assert_eq!(gaps(&over(-200_000, records.clone())), Vec::new());
+        records.push(silence(ms(810)));
+        assert_eq!(gaps(&over(-200_000, records)), [(5, ms(300), ms(810))]);
     }
 
     /// A change decided at the very instant an isolation began and traced after it is
