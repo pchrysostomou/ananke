@@ -518,6 +518,116 @@ fn a_promise_made_after_a_hand_over_brings_no_lease_back() {
     assert!(group.verdict().is_err(), "read 8 is stale");
 }
 
+/// A leader that is the only voter needs no promise, so it has a lease after a hand-over too.
+/// Here `TimeoutNow` is lost, and then the voters change to server 1 alone. A round would never
+/// end there, since nobody is left to answer it. The lease is gone for as long as anyone else
+/// votes: until the change is committed, and again when the others are back in the same term.
+// D-215
+#[test]
+fn a_leader_that_is_the_only_voter_keeps_its_lease() {
+    let all = [1, 2, 3];
+    let served = |read, index, lease| Served {
+        by: 1,
+        read,
+        index,
+        lease,
+    };
+    let mut group = led_by_one(&all, Variant::Correct);
+    group.step(1, Input::Transfer(ServerId(2)));
+    assert_eq!(group.take(|_, _, _| true).len(), 1, "TimeoutNow");
+    group.step(1, Input::Change(ids(&[1])));
+    assert_eq!(group.core(1).membership().members(), ids(&all));
+    assert_eq!(group.core(1).lease_end(), 0, "the old voters count too");
+
+    group.settle_among(&all);
+    assert_eq!(group.core(1).membership(), &Configuration::of(&ids(&[1])));
+    group.pass(&[], &[1], PATIENCE);
+    group.read(1, 7);
+    assert_eq!(group.served, [served(7, 4, true)], "nobody has to answer");
+
+    group.step(1, Input::Change(ids(&all)));
+    for _ in 0..PATIENCE {
+        let core = group.core(1);
+        let alone = core.membership().members() == [core.id()];
+        assert_eq!(core.lease_end(), if alone { u64::MAX } else { 0 });
+        group.pass(&all, &[], 1);
+    }
+    let core = group.core(1);
+    assert_eq!(core.membership(), &Configuration::of(&ids(&all)));
+    assert_eq!((core.term(), core.lease_end()), (1, 0));
+    group.read(1, 8);
+    assert_eq!(group.served.len(), 1, "a round serves this one");
+    group.settle_among(&all);
+    assert_eq!(group.served[1..], [served(8, 7, false)]);
+    assert_eq!(group.verdict(), Ok(()));
+}
+
+/// Server 1 hands over to server 2, and is asked at once to change the voters to itself alone.
+/// `TimeoutNow` is late, or it `arrives` and server 2's vote requests are. What is late comes
+/// beside the group.
+fn a_change_after_a_hand_over(arrives: bool) -> (Group, Vec<(u64, u64, Message)>) {
+    let mut group = led_by_one(&[1, 2, 3], Variant::Correct);
+    group.step(1, Input::Transfer(ServerId(2)));
+    if arrives {
+        group.settle(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+    }
+    let late = group.take(|_, _, _| true);
+    group.step(1, Input::Change(ids(&[1])));
+    (group, late)
+}
+
+/// The lease of the only voter is safe, since nobody else can win without its vote. Until the
+/// change is committed server 2 can win, and server 1 has no lease. Afterwards a majority of
+/// the old voters has the change. They refuse a server that lacks it, and a server that has it
+/// needs the vote of server 1 as well, which leaves its office when it is asked.
+// D-215
+#[test]
+fn nobody_is_elected_beside_the_only_voter() {
+    let (mut group, late) = a_change_after_a_hand_over(true);
+    let change = group.take(|_, _, _| true);
+    group.wire = [late, change].concat();
+    group.settle(|_, to, _| to != 1);
+    assert!(
+        group.leads(2),
+        "server 3 votes for it before it has the change"
+    );
+    group.write(2, &[2, 3]);
+    group.read(1, 7);
+    assert!(group.leads(1), "nobody has told it");
+    assert!(group.served.is_empty(), "{:?}", group.served);
+    assert_eq!(group.verdict(), Ok(()));
+
+    for arrives in [true, false] {
+        let (mut group, late) = a_change_after_a_hand_over(arrives);
+        // A server that has asked for votes is in a later term, and does not take the change.
+        group.settle(|_, to, _| to == 3 || (to == 2 && !arrives));
+        group.settle(|_, to, _| to == 1);
+        assert_eq!(group.core(1).membership(), &Configuration::of(&ids(&[1])));
+        let has = |id| group.core(id).last_index();
+        assert_eq!(
+            [has(1), has(2), has(3)],
+            [4, if arrives { 2 } else { 3 }, 3]
+        );
+        group.wire = late;
+        group.settle(|_, to, _| to != 1);
+        assert_eq!(group.core(3).term(), 2, "server 3 was asked");
+        assert_eq!(group.core(2).role(), Role::Candidate);
+        group.read(1, 7);
+        let by_the_lease = Served {
+            by: 1,
+            read: 7,
+            index: 4,
+            lease: true,
+        };
+        assert_eq!(group.served, [by_the_lease]);
+
+        group.settle_among(&[1, 2, 3]);
+        assert_eq!(group.core(1).term(), 2, "server 1 was asked");
+        assert!(!group.leads(1) && !group.leads(2));
+        assert_eq!(group.verdict(), Ok(()));
+    }
+}
+
 /// Five servers. Server 1 hands over to server 3, whose election is lost with its requests.
 /// Server 1 loses its followers too. Before anyone leads again, they tell server 3 that
 /// another election would succeed, and the vote requests of that one stay under way. Server 1
