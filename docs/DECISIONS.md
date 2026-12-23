@@ -31318,14 +31318,19 @@ its parent `5bf60d3`, in turn.
 | Peak memory, MB | 1,946 / 1,877 / 1,758 | 1,768 / 1,815 / 1,673 |
 
 All six runs printed the same coverage, episodes and catches. The change took 0.3 % fewer
-instructions on average, and two runs of one side differ by more than that. So the normal
-path costs no time that this can measure. Other work kept the laptop busy, so the wall
-times (53 to 89 s) say nothing. The peak memory is 6 % higher on average, but it depends on
-which seeds overlap, and two runs of one side differ by more than that too. With one
-worker the order of the seeds is fixed, so the figure repeats. Over seeds 0 to 19 the peak
-was 653 MB in each of three runs with the change, and 621 to 625 MB in three without it.
-The extra 30 MB per worker is the state of a finished simulation, which now lives until
-its input returns.
+instructions on average, and two runs of one side differ by more than that. With one
+worker, one run a side, it took 0.3 % more. So the normal path costs no time that this can
+measure. Other work kept the laptop busy, so the wall times (53 to 89 s) say nothing.
+
+It does cost memory. A scenario's simulation used to be freed before the checks on its
+report began. Its state now lives until the input returns, beside the report's own copy
+of the records. How much that is depends on the seed. With one worker the seeds run one
+after the other, so the peak is the heaviest seed's. Over the 1,000 seeds it was 1,624 MB
+with the change and 1,210 MB without it, which is 34 % more. Over seeds 0 to 19 it was
+653 MB and 623 MB. With eight workers the peak depends on which seeds run together. In the
+table it is 6 % higher on average, and two runs of one side differ by more than that. The
+10,000-seed nightly passed on GitHub's runners with the same retention (run 50657714962,
+on `0fa10ad`).
 
 **Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` holds the order,
 the payload, the text, the bound of five, the traces, the shared tally and the paths.
@@ -31392,7 +31397,7 @@ input has a list of its own, and the one that waited gets its list back.
 
 *A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
 the claim rests on. If some were undecided it fails and names them: "this test rests on
-every run being decided, and 2 of 20 were not: seed 1, seed 3 Blocked". Sixteen tests
+every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Sixteen tests
 make such a claim: twelve in `sim/tests/node.rs`, two in `shard.rs`, and one each in
 `raft.rs` and `ranges.rs`. They say that a variant is caught on no seed, that one check
 and no other catches it, that a pair of bugs is caught on the seeds of one of its halves,
@@ -31402,8 +31407,9 @@ in two phrases of their own.
 
 *A positive control names every undecided run.* `verdict` gave the message of the first
 failing seed and only the numbers of the others. What the search said of each other
-undecided run now follows, a line for each. The two sweeps of the check-quorum scenario
-do not use `verdict`. They print through `say`, and their positive controls call
+undecided run now follows, a line for each. A test that takes the verdict through
+`expect` or `unwrap` shows the line breaks as `\n`. The two sweeps of the check-quorum
+scenario do not use `verdict`. They print through `say`, and their positive controls call
 `assert_decided`.
 
 **What it does not do.** A sweep that never ends prints none of its lines, and neither
@@ -31436,11 +31442,12 @@ stop at the first that fails, so they name one undecided run and not all of them
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
   and name those seeds. With `assert_decided` planted out as well they pass.
 - *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
-  With `ANANKE_SEEDS` at 1,000 the sixteen tests pass, and with 10,000 three of them do. No
-  run was undecided.
+  With `ANANKE_SEEDS` at 1,000 the sixteen tests pass. With 10,000 three of them were run,
+  and they pass. No run was undecided. This was before the change to `verdict`, which none
+  of the sixteen uses.
 - *Eleven mistakes planted in the driver, one at a time*
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301192365)). The unit test
-  written for each one failed. An undecided run is printed from the closure. `say` prints
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301192365)). Each one makes
+  a unit test of the driver fail. An undecided run is printed from the closure. `say` prints
   at once inside a sweep. The lines come in the order in which the inputs finish. Each
   worker has one list, so a nested sweep's lines go to the wrong input. The input that
   waited does not get its list back. The lines of an input that panicked are dropped. A
