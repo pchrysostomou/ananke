@@ -19,9 +19,12 @@
 //! check for a group whose voters change. Node 3 stays connected, so it collects the replica
 //! it lost before the run ends ([`HeldMove::outgoing_collected`]).
 //!
-//! Shapes (b), X's leader cut off with the last configuration uncommitted, and (c), a crash
-//! at the collection of node 3's replica, are not built here yet.
+//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
+//! X's leader cut off with the last configuration uncommitted, is not built here yet.
 // D-168
+// D-167: shape (c).
+
+pub mod collecting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -104,17 +107,13 @@ impl HeldMove {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        invariants::all_for_moves(&self.records)
-            .and_then(|()| self.raft_checks().verdict())
-            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+        every_check(self.seed, &self.records)
     }
 
     /// [`raft_checker`]'s checks, folded over the whole run.
     #[must_use]
     pub fn raft_checks(&self) -> Checker {
-        let mut raft = raft_checker();
-        raft.extend(traced(&self.records));
-        raft
+        raft_checks(&self.records)
     }
 
     /// The hold check of SHARD.md §8: how long after the stayer's crash the client's write
@@ -358,6 +357,21 @@ pub fn raft_checker() -> Checker {
     Checker::for_membership(nodes, RaftConfig::default().election_ticks.0)
 }
 
+/// [`raft_checker`]'s checks, folded over the whole of `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut raft = raft_checker();
+    raft.extend(traced(records));
+    raft
+}
+
+/// The one verdict of a directed move's whole run: every check of the range layer to the run's
+/// end, check 15 among them, and then every Raft check for a group whose voters change.
+fn every_check(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    invariants::all_for_moves(records)
+        .and_then(|()| raft_checks(records).verdict())
+        .map_err(|violation| format!("seed {seed}: {violation}"))
+}
+
 /// Nodes 1 to 4 with `variants`, node 4 registered, and nothing led from node 3, so that
 /// the move is of a follower and the other two stay.
 fn ready_cluster(seed: u64, variants: RangeVariants) -> Cluster {
@@ -530,13 +544,9 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         seen += fresh.len();
     };
 
-    let node = |server: u64| {
-        let found = cluster.nodes.iter().find(|(node, _)| id(*node) == server);
-        found.expect("one of the four").clone()
-    };
-    let ((victim, victim_config), (incoming, _)) = (node(stayer), node(INCOMING));
+    let ((victim, victim_config), (incoming, _)) = (cluster.node(stayer), cluster.node(INCOMING));
     for server in 1..=NODES {
-        let (sender, _) = node(server);
+        let (sender, _) = cluster.node(server);
         cluster.sim.limit_frames(sender, incoming, FRAME_LIMIT);
     }
     cluster.sim.crash(victim);

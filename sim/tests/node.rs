@@ -10180,6 +10180,7 @@ fn a_node_changes_two_of_its_ranges_at_once() {
     );
 }
 
+use ananke_sim::r#move::collecting::{self, Leaves, Window};
 use ananke_sim::r#move::{self, HeldMove};
 use ananke_sim::ranges::FIRST_RANGE;
 
@@ -10203,11 +10204,10 @@ fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
 /// hold, with its words, and `None` on the correct arm.
 fn compare_moves_folds(
     system: &str,
-    run: &HeldMove,
+    (seed, records): (u64, &[TraceRecord]),
     tripped: Option<(Fold, &str)>,
 ) -> Result<(), String> {
-    let found =
-        compare_range_folds_with(run.seed, system, &run.records, invariants::folded_for_moves)?;
+    let found = compare_range_folds_with(seed, system, records, invariants::folded_for_moves)?;
     let expected: BTreeMap<Fold, String> = tripped
         .into_iter()
         .map(|(fold, words)| (fold, words.to_owned()))
@@ -10216,8 +10216,8 @@ fn compare_moves_folds(
         return Ok(());
     }
     Err(format!(
-        "seed {}: under {system} the folds in violation are {:?}, not {expected:?}",
-        run.seed, found.tripped
+        "seed {seed}: under {system} the folds in violation are {:?}, not {expected:?}",
+        found.tripped
     ))
 }
 
@@ -10228,10 +10228,9 @@ fn compare_moves_folds(
 // D-169
 fn compare_moves_raft_checks(
     system: &str,
-    run: &HeldMove,
+    (seed, records): (u64, &[TraceRecord]),
     expected: [Result<(), String>; 2],
 ) -> Result<(), String> {
-    let (seed, records) = (run.seed, &run.records);
     let said =
         |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
     let mut incremental = r#move::raft_checker();
@@ -10300,8 +10299,8 @@ fn the_correct_move_holds(
     asked_for(system, &run, &[&[1, 2, 4]])?;
     run.check()?;
     if compare {
-        compare_moves_folds(system, &run, None)?;
-        compare_moves_raft_checks(system, &run, [Ok(()), Ok(())])?;
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
     }
     let latency = run
         .hold_write()?
@@ -10331,7 +10330,11 @@ fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, 
     );
     let words = caught_first(system, &run, 15, &caught)?;
     if compare {
-        compare_moves_folds(system, &run, Some((Fold::ReplicationFactor, &words)))?;
+        compare_moves_folds(
+            system,
+            (seed, &run.records),
+            Some((Fold::ReplicationFactor, &words)),
+        )?;
     }
     run.incoming_traffic()
 }
@@ -10362,8 +10365,12 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
         return Err(format!("seed {seed}: node 4 had a round: {words}"));
     }
     if compare {
-        compare_moves_folds(system, &run, None)?;
-        compare_moves_raft_checks(system, &run, [Err(words.clone()), Err(words)])?;
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(
+            system,
+            (seed, &run.records),
+            [Err(words.clone()), Err(words)],
+        )?;
     }
     let (dropped, delivered) = run.incoming_traffic()?;
     if dropped == 0 || delivered == 0 {
@@ -10421,8 +10428,12 @@ fn the_acknowledging_placeholder_is_caught(
         }
     };
     if compare {
-        compare_moves_folds(system, &run, None)?;
-        compare_moves_raft_checks(system, &run, [Err(commit.clone()), Err(joint.clone())])?;
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(
+            system,
+            (seed, &run.records),
+            [Err(commit.clone()), Err(joint.clone())],
+        )?;
     }
     Ok((commit, joint))
 }
@@ -10510,6 +10521,160 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
          seeds; on seed 0: {}; {}",
         arms[0].placeholder.0, arms[0].placeholder.1
     );
+}
+
+/// Shape (c) of `sim/move.rs` on one seed, on the correct node: what the crash's window held,
+/// once every check passed to the run's end, the removal was traced at its switch and the start
+/// after the crash stated no replica of X. With `compare` the folds are compared too, and none
+/// is in violation.
+// D-167
+fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<Window, String> {
+    let system = "the correct collection";
+    let run = collecting::crash_collecting(seed, leaves, RangeVariants::correct());
+    let window = run.window()?;
+    run.check()?;
+    run.removed_at_its_switch()?;
+    if window.back {
+        return Err(format!(
+            "seed {seed}: node 3 is back with X, and no check said so"
+        ));
+    }
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    Ok(window)
+}
+
+/// The same under `RemovalNotDurable`. Where the start after the crash states X again check 21
+/// says so, and where it does not every check passes. No other fold of the range layer says a
+/// word either way, and no Raft check: the replica is what the node had, and the mark beside it
+/// is asked by nobody while it is there.
+// D-167
+fn an_unsynced_removal_is_undone_or_not(
+    seed: u64,
+    leaves: Leaves,
+    compare: bool,
+) -> Result<Window, String> {
+    let system = "RemovalNotDurable";
+    let variants = RangeVariants::of(&[RangeVariant::RemovalNotDurable]);
+    let run = collecting::crash_collecting(seed, leaves, variants);
+    let window = run.window()?;
+    let words = format!(
+        "removal durability: node 3 recovered or restated range {FIRST_RANGE} after removal \
+         without a new creation"
+    );
+    let caught = window.back.then_some((Fold::RemovalDurability, &words[..]));
+    let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
+        .verdicts()
+        .into_iter()
+        .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
+        .collect();
+    let said: Vec<(Fold, &str)> = said
+        .iter()
+        .map(|(fold, words)| (*fold, &words[..]))
+        .collect();
+    let raft = run.raft_checks().verdict();
+    let verdict = match caught {
+        Some((_, words)) => Err(format!("seed {seed}: {words}")),
+        None => Ok(()),
+    };
+    if said != Vec::from_iter(caught) || raft.is_err() || run.check() != verdict {
+        return Err(format!(
+            "seed {seed}: {leaves:?}: under {system} node 3 is back with X: {}. The folds in \
+             violation are {said:?}, the Raft checks said {raft:?} and the run's verdict is {:?}",
+            window.back,
+            run.check()
+        ));
+    }
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), caught)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    Ok(window)
+}
+
+/// Shape (c) of `sim/move.rs` (SHARD.md §10) on every seed, by one way to the proof. X moves from
+/// node 3 to node 4, and node 3 crashes within five milliseconds of the removal of its replica.
+/// On the correct node the removal is durable where it is traced: node 3 starts without X, with
+/// the mark that it left it, and every check passes. `RemovalNotDurable` leaves the deletion
+/// unsynced. The crash can undo it, and node 3 then starts with the replica that it said it had
+/// removed: check 21. It does on about half of the runs, so the variant runs [`high_rate_share`]
+/// of the seeds and the correct node all of them. Another sync of node 3's log would save the
+/// deletion, so how often there was one is printed beside the catch. On the seeds the tier
+/// compares, each arm compares every fold of the range layer at eight prefixes, and the Raft
+/// checks too.
+// D-167
+fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
+    let (seeds, share) = (seeds(), high_rate_share());
+    let compared = range_folds_compared();
+    let outcomes: Vec<Result<[Option<Window>; 2], String>> = sweep(seeds, |seed| {
+        let compare = seed < compared;
+        let durable = a_durable_removal_stays(seed, leaves, compare)?;
+        let unsynced =
+            (seed < share).then(|| an_unsynced_removal_is_undone_or_not(seed, leaves, compare));
+        Ok([Some(durable), unsynced.transpose()?])
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let windows: Vec<[Option<Window>; 2]> = outcomes.into_iter().flatten().collect();
+    let starts_with_x = |arm: usize, system: &str| {
+        let of: Vec<Window> = windows.iter().filter_map(|seed| seed[arm]).collect();
+        let back: Vec<usize> = (0..of.len()).filter(|seed| of[*seed].back).collect();
+        println!(
+            "move (c): {leaves:?}, {system}, {} seeds: node 3 collected X {} after it was free to, \
+             and crashed {} later. A server had refused its question {} times. Its log was synced \
+             in between on {} seeds. It started with X again on {}, the lowest {:?}",
+            of.len(),
+            spread(of.iter().map(|window| window.waited)),
+            spread(of.iter().map(|window| window.lived)),
+            of.iter().map(|window| window.refused).sum::<usize>(),
+            of.iter().filter(|window| window.syncs > 0).count(),
+            back.len(),
+            &back[..back.len().min(10)]
+        );
+        back.len()
+    };
+    starts_with_x(0, "the correct node");
+    let caught = starts_with_x(1, "RemovalNotDurable");
+    assert!(
+        caught > 0,
+        "{leaves:?}: check 21 never caught RemovalNotDurable"
+    );
+}
+
+/// Node 3 is cut off through the move, so its own descriptor names it still and only the answer
+/// of a later generation proves that it is out.
+// D-167
+#[test]
+fn a_node_cut_off_through_its_removal_crashes_at_its_collection_and_stays_without_the_replica() {
+    a_crash_at_a_collection_undoes_only_an_unsynced_removal(Leaves::CutOff);
+}
+
+/// Node 3 stays connected and applies the change that drops it, so an answer of the generation
+/// that it holds is enough.
+// D-167
+#[test]
+fn a_node_that_applied_its_removal_crashes_at_its_collection_and_stays_without_the_replica() {
+    a_crash_at_a_collection_undoes_only_an_unsynced_removal(Leaves::Connected);
+}
+
+/// The least and the most of `times`, and their median, as text.
+fn spread(times: impl Iterator<Item = Duration>) -> String {
+    let mut times: Vec<Duration> = times.collect();
+    times.sort_unstable();
+    let last = times.len() - 1;
+    format!(
+        "{:?} to {:?} ({:?} at the median)",
+        times[0],
+        times[last],
+        times[last / 2]
+    )
 }
 
 /// On how many seeds a frame of X's snapshot was dropped and an append of X delivered.

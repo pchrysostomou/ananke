@@ -12,6 +12,7 @@ use ananke_env::sim::catch_sim_panic;
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
+use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::held::{self, Case};
 use ananke_sim::ranges::placeholder::{self, Arm};
@@ -257,6 +258,13 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
     });
+    // D-167: a move whose outgoing node crashes at its collection, by both ways to its proof.
+    for leaves in Leaves::ALL {
+        same_inside_the_driver(
+            &format!("the move's crash at a collection, {leaves:?}"),
+            |seed| format!("{:?}", crash_collecting(seed, leaves, range).records),
+        );
+    }
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()

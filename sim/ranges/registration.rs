@@ -368,14 +368,8 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
     cluster.write_first_range(&key, 8);
     let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
     let retained = leader % 3 + 1;
-    let lagging = cluster.nodes[retained as usize - 1].0;
-    let others: Vec<_> = cluster
-        .nodes
-        .iter()
-        .map(|(node, _)| *node)
-        .filter(|n| *n != lagging)
-        .collect();
-    cluster.sim.partition(&[lagging], &others);
+    let (lagging, _) = cluster.node(retained);
+    cluster.isolate(lagging);
     let from = cluster.sim.trace_len();
     let mut final_voters = vec![leader, retained, 4];
     final_voters.sort_unstable();
@@ -527,14 +521,8 @@ fn collect() -> Collected {
     let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
     let departing = (1..=3).find(|n| *n != leader).unwrap();
     let mut commit_to_collection = None;
-    let (victim, cfg) = cluster.nodes[departing as usize - 1].clone();
-    let peers: Vec<_> = cluster
-        .nodes
-        .iter()
-        .map(|(n, _)| *n)
-        .filter(|n| *n != victim)
-        .collect();
-    cluster.sim.partition(&[victim], &peers);
+    let (victim, cfg) = cluster.node(departing);
+    cluster.isolate(victim);
     let attempt = start_move(&mut cluster, initial.clone(), departing, 4);
     cluster.sim.run_for(Duration::from_secs(3));
     assert_eq!(
