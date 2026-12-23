@@ -573,9 +573,15 @@ pub enum NodeVariant {
     /// the applied index before the switch and reaches the store after it is refused, and the
     /// range applies nothing more.
     ///
+    /// The host's table of descriptors is as it was too. An install onto a range that the node
+    /// has puts its descriptor there when the host steps `Switched`, and not at the switch. A
+    /// placeholder that is admitted in between sees no overlap with a range that the table had no
+    /// descriptor of, and the next install of that range takes the new replica's keys.
+    ///
     /// No sweep catches it: 7 of 306,264 installs in 27,000 runs had an entry inside their
     /// switch, and none did harm. `server/switch_tests.rs` does, for each kind of job at every
-    /// point of a switch. With this variant on, a run is the run of the node before D-220.
+    /// point of a switch, and `install.rs`'s test of a placeholder admitted before `Switched`
+    /// for the table. With this variant on, a run is the run of the node before D-220.
     // D-220
     JobsRunInsideTheSwitch,
 }

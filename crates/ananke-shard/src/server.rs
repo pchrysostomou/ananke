@@ -2235,21 +2235,28 @@ impl<E: Environment> Host for ServerHost<E> {
                 at,
                 config,
                 descriptor,
+                before,
                 decided,
             } => {
-                // The descriptor the switch put in place is what the receipt check
-                // reads from here on (SHARD.md §3).
-                // D-097
-                let before = descriptor.as_ref().and_then(|descriptor| {
-                    lock(&self.descriptors).insert(*range, (**descriptor).clone())
-                });
+                // The descriptor the switch put in place is what the receipt check reads
+                // (SHARD.md §3). The `snapshot` task put it in the table at the switch and says
+                // here what the table held until then. Under `JobsRunInsideTheSwitch` the table
+                // has it from here on.
+                // D-097, D-220
+                let before = if self.node.contains(NodeVariant::JobsRunInsideTheSwitch) {
+                    descriptor.as_ref().and_then(|descriptor| {
+                        lock(&self.descriptors).insert(*range, (**descriptor).clone())
+                    })
+                } else {
+                    before.as_deref().cloned()
+                };
                 // And the span the `snapshot` task's plan hosts the range at, which is
                 // what an install of it replaces: an install that moved the span — P's
                 // post-split snapshot onto a replica of P that never applied the
                 // split — re-hosts it, as a split's apply does (D-100), so the
                 // range's next install replaces the span it holds now and no key of a
                 // right half beside it (SHARD.md §5, Q27). A take reads the span from the
-                // descriptor put in place above. The plan holds the span the replica's
+                // descriptor in the table. The plan holds the span the replica's
                 // descriptor held, so an install that leaves the span where it was pushes
                 // nothing. A replica with no descriptor before this switch is not here:
                 // its switch replaced the snapshot's span and the task hosted it there,
@@ -6655,6 +6662,115 @@ mod tests {
         }
     }
 
+    /// What the host makes of a switch rests on the descriptor that its table held until then.
+    /// The `snapshot` task put the installed one there at the switch and says which one stood
+    /// there before (D-220). A replica with none is a creation. One whose span the switch moved
+    /// is hosted at the new span, and its new descriptor is stated. One whose descriptor the
+    /// switch left as it was is neither.
+    ///
+    /// Under `JobsRunInsideTheSwitch` the table still has the earlier one when the host steps
+    /// `Switched`, and the host puts the installed one there itself. The rest is the same.
+    // D-107, D-116
+    // D-220
+    #[test]
+    fn the_host_reads_a_switch_by_the_descriptor_that_stood_before_it() {
+        use ananke_env::sim::{Sim, SimConfig, TraceRecord};
+
+        const R2: RangeId = RangeId(2);
+        /// What the host makes of it: a creation, the end of the span that it hosts the range
+        /// at anew, and the generation that it states.
+        type Read = (bool, Option<Bytes>, Option<u64>);
+        let of = |end: &'static str, generation: u64| RangeDescriptor {
+            range: R2,
+            start: Bytes::from_static(b"k0"),
+            end: Bytes::from_static(end.as_bytes()),
+            generation,
+            voters: vec![ServerId(1), ServerId(2), ServerId(3)],
+            state: RangeState::Live,
+        };
+        let (wide, narrow) = (of("k9", 1), of("k5", 2));
+        let cases: [(Option<RangeDescriptor>, Read); 3] = [
+            (None, (true, None, None)),
+            (
+                Some(wide),
+                (false, Some(Bytes::from_static(b"k5")), Some(2)),
+            ),
+            (Some(narrow.clone()), (false, None, None)),
+        ];
+        for (before, expected) in cases {
+            for variants in [
+                NodeVariants::correct(),
+                NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+            ] {
+                let mut sim = Sim::new(SimConfig::new(7));
+                let node = sim.add_node();
+                let env = sim.env(node);
+                let hosted: Arc<Mutex<Option<Option<Bytes>>>> = Arc::default();
+                env.clone().spawn("test", {
+                    let (env, hosted) = (env.clone(), hosted.clone());
+                    let (before, narrow) = (before.clone(), narrow.clone());
+                    async move {
+                        let host = install_host(&env, 0, variants).await;
+                        let at_the_host = variants.contains(NodeVariant::JobsRunInsideTheSwitch);
+                        let table = if at_the_host {
+                            before.clone()
+                        } else {
+                            Some(narrow.clone())
+                        };
+                        *lock(&host.descriptors) =
+                            table.map(|held| (R2, held)).into_iter().collect();
+                        let core = Raft::new(
+                            ServerId(1),
+                            Configuration::of(&host.initial),
+                            RaftConfig {
+                                range: R2.get(),
+                                ..RaftConfig::default()
+                            },
+                            7,
+                        );
+                        let answer = SnapAnswer::Switched {
+                            range: R2,
+                            at: Identity {
+                                term: 2,
+                                last_index: 30,
+                                last_term: 2,
+                            },
+                            config: Box::new(Configuration::of(&host.initial)),
+                            descriptor: Some(Box::new(narrow.clone())),
+                            before: before.filter(|_| !at_the_host).map(Box::new),
+                            decided: env.decision(),
+                        };
+                        let work = host.local_core(&Local::Snapshot(answer), &core);
+                        assert!(matches!(work, CoreWork::Restore(_)), "a replica is built");
+                        assert_eq!(lock(&host.descriptors).get(&R2), Some(&narrow), "the table");
+                        *lock(&hosted) = Some(host.snaps.remove_first(|_| true).map(|job| {
+                            let SnapJob::Host { spans, .. } = job else {
+                                panic!("the host hosts the range")
+                            };
+                            spans[1].end.clone()
+                        }));
+                    }
+                });
+                sim.run_for(Duration::from_secs(1));
+                let hosted = lock(&hosted).take().expect("the host stepped the switch");
+                let trace = sim.trace();
+                let created = |record: &TraceRecord| {
+                    matches!(record.event, TraceEvent::RangeCreated { range: 2, .. })
+                };
+                let stated = |record: &TraceRecord| match record.event {
+                    TraceEvent::RangeDescriptor { generation, .. } => Some(generation),
+                    _ => None,
+                };
+                let read: Read = (
+                    trace.iter().any(created),
+                    hosted,
+                    trace.iter().find_map(stated),
+                );
+                assert_eq!(read, expected, "before: {before:?}, {variants}");
+            }
+        }
+    }
+
     /// D-133 hands a durable switch's hold to the host until restatement. D-134
     /// releases the old core on abandonment or when the switch builds no replica.
     // PROPOSED(D-133), PROPOSED(D-134), PROPOSED(D-151)
@@ -6780,6 +6896,7 @@ mod tests {
                                     at: snapshot,
                                     config: Box::new(config),
                                     descriptor: None,
+                                    before: None,
                                     decided: held,
                                 }
                             };

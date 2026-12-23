@@ -213,10 +213,15 @@ pub enum SnapAnswer {
         /// The configuration in force at the snapshot's last index, read out of the
         /// streamed bytes (`ananke_raft::snapshot::staged_record`).
         config: Box<Configuration>,
-        /// The descriptor the switch put in place, read back from the store: what
-        /// the host's receipt check reads for this range from here on (SHARD.md §3).
-        // D-097
+        /// The descriptor the switch put in place, read back from the store. The host's table
+        /// has it since the switch, which is what the receipt check reads (SHARD.md §3).
+        // D-097, D-220
         descriptor: Option<Box<RangeDescriptor>>,
+        /// The descriptor that the host's table held of the range until the switch. `None` for a
+        /// range that it held none of. `None` too under `JobsRunInsideTheSwitch`, where the host
+        /// writes the table itself when it steps this.
+        // D-220
+        before: Option<Box<RangeDescriptor>>,
         /// The install's decision: for a range the node held, the step that took the
         /// hold (D-047). A switch that rebuilds no replica lets the hold go with the
         /// core it had, and traces that decided here.
@@ -2139,6 +2144,19 @@ impl<E: Environment> Task<E> {
                 .restart(range, from, &install, &store, installing)
                 .await;
         }
+        // The host's table has the installed descriptor from the switch on, before anything else
+        // is awaited, as an install into a placeholder puts it there. The host steps `Switched`
+        // later, once this task has read back what it installed and the `raft` task gets to it.
+        // This task goes on meanwhile, and a placeholder's install that it admitted in between
+        // found the table as it stood before the switch. Where the table had no descriptor of the
+        // range it saw no overlap, and the range's next install took the new replica's keys
+        // (route 2 of #225).
+        // D-220
+        let before = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            None
+        } else {
+            lock(&self.descriptors).insert(range, streamed.clone())
+        };
         #[cfg(test)]
         {
             let landing = lock(&self.after_the_switch).take();
@@ -2231,9 +2249,9 @@ impl<E: Environment> Task<E> {
         self.receiving.remove(&(range, from));
         // A replica that had no descriptor has one now, whose span is the snapshot's: its
         // next install replaces that, here and now, as a placeholder's install hosts its
-        // replica. The host's comparison at `Switched` is for a replica it holds a
-        // descriptor of; waiting for it left the plan at configuration's span for as long
-        // as the raft task took to step.
+        // replica. The host's comparison at `Switched` is for a replica that had a
+        // descriptor before the switch; waiting for it left the plan at configuration's span
+        // for as long as the raft task took to step.
         // D-128: the re-host in this task.
         if !initialised {
             self.plan
@@ -2265,10 +2283,12 @@ impl<E: Environment> Task<E> {
             .flatten()
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
             .map(Box::new);
-        // The state, over the span the replica's descriptor names or, on a replica the
-        // host holds none of yet, the snapshot's: the host puts it in place at `Switched`,
-        // after this (D-083).
+        // The state, over the span of the descriptor that the switch put in place, which is
+        // the snapshot's (D-083). Under `JobsRunInsideTheSwitch` the host puts it in the table
+        // at `Switched`, after this: the span is that of the descriptor from before the switch
+        // there, and the snapshot's where the host holds none.
         // D-128: the creation's read-back reads the streamed span.
+        // D-220
         let read = self.user_span(range).unwrap_or(span);
         self.state_of(range, install.at, &store, read).await;
         self.env.trace_decided(
@@ -2297,6 +2317,7 @@ impl<E: Environment> Task<E> {
                 at: install.at,
                 config: Box::new(config),
                 descriptor,
+                before: before.map(Box::new),
                 decided: installing,
             }));
     }
@@ -2620,6 +2641,7 @@ impl<E: Environment> Task<E> {
                 at,
                 config: Box::new(config),
                 descriptor: Some(Box::new(descriptor)),
+                before: None,
                 decided: installing,
             }));
     }
@@ -5224,9 +5246,10 @@ pub(crate) mod tests {
     /// configuration's `[k0, k9)` with no descriptor, as a re-seed leaves a user range, and
     /// holds R9 over `[k1, k2)` with a key. Two senders' streams of R2 both complete before
     /// either switch, so each `on_chunk` copies configuration's span. The first switches: it
-    /// is D-128's, and it replaces the snapshot's `[k0, k1)`. The host takes the descriptor
-    /// at `Switched`, and only then the second is stepped, as a `Ready` deferred by the
-    /// first's hold is, so the second replica counts as initialised.
+    /// is D-128's, and it replaces the snapshot's `[k0, k1)`. The host's table has the
+    /// descriptor from that switch on (D-220), so the second replica counts as initialised.
+    /// The host lets go of the range at `Switched`, and only then the second is stepped, as a
+    /// `Ready` deferred by the first's hold is.
     ///
     /// On the correct node the second switch replaces the descriptor the host holds, and R9
     /// keeps its key. Under `InstallReplacesCopiedSpan` it replaces its copy, the whole of
@@ -5268,16 +5291,14 @@ pub(crate) mod tests {
                 }
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
                 let after_first = store.engine().get(&key("k1x")).await.expect("a read");
-                // What the host does at `Switched`, before the deferred `Ready` is stepped.
-                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
-                    descriptor: Some(descriptor),
-                    ..
-                })) = local.remove_first(|_| true)
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. })) =
+                    local.remove_first(|_| true)
                 else {
                     panic!("the first stream switched");
                 };
-                lock(&task.descriptors).insert(R2, *descriptor);
-                // PROPOSED(D-133): and lets go of the switch's hold on R2.
+                assert_eq!(lock(&task.descriptors).get(&R2), Some(&left), "the table");
+                // What the host does at `Switched`, before the deferred `Ready` is stepped.
+                // PROPOSED(D-133): the switch's hold on R2.
                 task.switching.switched(R2);
                 task.finish(R2, ServerId(2), r2_repair(), env.decision())
                     .await;
@@ -6401,25 +6422,36 @@ pub(crate) mod tests {
         assert_eq!(trace.iter().filter(made).count(), 0);
     }
 
-    /// Route 2 of #225, **which D-133 does not close, asserted open**: #215's related window.
-    /// `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor. Stream A, R2's pre-split
-    /// snapshot over `[k0, k9)`, switches down D-128's path, and `finish` leaves R2 out of the
-    /// host's table until the host steps `Switched(A)`. R9's placeholder's stream completes
-    /// first: its admission reads a table with no R2 in it, sees no overlap, and R9 is made over
-    /// `[k5, k9)` with `k7x`. Then the host steps `Switched(A)`, the table holds R2's wide
-    /// descriptor, and stream B, R2's post-split snapshot over `[k0, k5)`, is admitted, since its
-    /// span overlaps nothing, and replaces the wide descriptor's span: R9's key goes, and check 8's
-    /// install clause names it.
+    /// Route 2 of #225: a placeholder's install that this task admits between another range's
+    /// switch and the step in which the host takes that switch in (D-220).
     ///
-    /// No split is applied on this node, so the exclusion between a switch and a split's apply
-    /// has nothing to hold: the correct node and `SplitAppliesInsideTheSwitch` run this record for
-    /// record. Closing it needs the placeholder's admission to see R2 from the switch on, which is
-    /// a change to where the table is written or read and not D-133's. The day it is closed this
-    /// test fails, and becomes that fix's directed test.
-    // PROPOSED(D-133)
+    /// `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor. Stream A, R2's pre-split
+    /// snapshot over `[k0, k9)`, switches down D-128's path. A stream of R9's placeholder over
+    /// `[k5, k9)` completes before the host steps `Switched(A)`. Then comes stream B, R2's
+    /// post-split snapshot over `[k0, k5)`, and R9's leader streams again.
+    ///
+    /// On the correct node the host's table holds R2 from A's switch on, so R9's first stream is
+    /// refused under the overlap rule. B replaces what R2 held, and R9's second stream makes R9
+    /// beside it.
+    ///
+    /// Under `JobsRunInsideTheSwitch` the table has no R2 until `Switched(A)`. R9's first stream
+    /// sees no overlap and makes R9 with its key. Then the table holds R2 over both, B is
+    /// admitted, since its span overlaps nothing, and replaces the wide descriptor's span. R9's
+    /// key goes, and check 8's install clause names it. Nothing brings it back: R9's leader feeds
+    /// a replica that says it has it.
+    // PROPOSED(D-133): asserted open until D-220.
+    // D-220
     #[test]
-    fn a_placeholder_admitted_before_the_host_steps_switched_still_loses_its_key_to_the_next_install()
-     {
+    fn a_placeholder_admitted_before_the_host_steps_switched_sees_the_range_that_switched() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            /// Whether the host's table holds R2 at the end of A's install.
+            in_the_table: bool,
+            /// Whether R9 is here after its first stream, and after its second.
+            made: [bool; 2],
+            /// Whether R9's key is, after each of the same two and after B between them.
+            key: [bool; 3],
+        }
         let run = |variants: NodeVariants| {
             on_a_node(move |env| async move {
                 let wide = described(R2, "k0", "k9", 1);
@@ -6432,68 +6464,99 @@ pub(crate) mod tests {
                     last_index: index,
                     last_term: 2,
                 };
-                let Landing::Complete(install) =
-                    task.plan.on_chunk(R2, FOLLOWER, stream(30), 16, true)
-                else {
-                    panic!("stream A completes");
-                };
-                checkpoint_with(&env, R2, 30, Some(&wide), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
-                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
-                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
-                    descriptor: Some(switched_a),
-                    ..
-                })) = local.remove_first(|_| true)
-                else {
-                    panic!("stream A switched");
-                };
-                let r2_in_the_table = lock(&task.descriptors).contains_key(&R2);
-                // R9's placeholder's stream completes before the host steps `Switched(A)`.
-                let source = PathBuf::from("/n1/staging-r9-s3");
-                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &source).await;
-                let placeholder = Install {
+                let r9 = |index: Index| Install {
                     range: R9,
                     from: FOLLOWER,
-                    at: stream(40),
-                    source,
+                    at: stream(index),
+                    source: PathBuf::from("/n1/staging-r9-s3"),
                     spans: vec![KeyPrefix::group(R9.get()).span()],
                     repair_in_switch: true,
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.install_placeholder(R9, FOLLOWER, placeholder).await;
-                let made = lock(&task.stores).contains_key(&R9);
-                let after_r9 = store.engine().get(&key("k7x")).await.expect("a read");
-                // What the host does at `Switched(A)`, then stream B.
-                lock(&task.descriptors).insert(R2, *switched_a);
-                task.switching.switched(R2);
-                let Landing::Complete(install) =
-                    task.plan.on_chunk(R2, ServerId(2), stream(50), 16, true)
+                let mut made = Vec::new();
+                let mut kept = Vec::new();
+
+                let staged = completed(&mut task, R2, stream(30));
+                checkpoint_with(&env, R2, 30, Some(&wide), &["k0x"], &staged).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                    descriptor: Some(switched),
+                    ..
+                })) = local.remove_first(|_| true)
                 else {
-                    panic!("stream B completes");
+                    panic!("stream A switched");
                 };
-                checkpoint_with(&env, R2, 50, Some(&left), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, ServerId(2))).or_default().pending = Some(install);
-                task.finish(R2, ServerId(2), r2_repair(), env.decision())
-                    .await;
-                let after_b = store.engine().get(&key("k7x")).await.expect("a read");
-                (r2_in_the_table, made, after_r9.is_some(), after_b.is_some())
+                let in_the_table = lock(&task.descriptors).contains_key(&R2);
+
+                let first = r9(40);
+                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &first.source).await;
+                task.install_placeholder(R9, FOLLOWER, first).await;
+                made.push(lock(&task.stores).contains_key(&R9));
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+
+                // What the host does at `Switched(A)`, then stream B.
+                if variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+                    lock(&task.descriptors).insert(R2, *switched);
+                }
+                task.switching.switched(R2);
+                let staged = completed(&mut task, R2, stream(50));
+                checkpoint_with(&env, R2, 50, Some(&left), &["k0x"], &staged).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+
+                let second = r9(60);
+                checkpoint_with(&env, R9, 60, Some(&right), &["k7x"], &second.source).await;
+                task.install_placeholder(R9, FOLLOWER, second).await;
+                made.push(lock(&task.stores).contains_key(&R9));
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+                Seen {
+                    in_the_table,
+                    made: [made[0], made[1]],
+                    key: [0, 1, 2].map(|at| kept[at].is_some()),
+                }
             })
         };
+        let raft9 = KeyPrefix::group(R9.get()).span();
+        let r9_made = vec![(raft9.start, raft9.end), (key("k5"), key("k9"))];
+
         let (seen, trace) = run(NodeVariants::correct());
         assert_eq!(
             seen,
-            (false, true, true, false),
-            "R2 out of the table at A's switch, R9 made with its key, and the key gone after B"
+            Seen {
+                in_the_table: true,
+                made: [false, true],
+                key: [false, false, true],
+            }
         );
-        let raft9 = KeyPrefix::group(R9.get()).span();
         assert_eq!(
             switches(&trace),
-            vec![
-                r2_replaced("k9"),
-                vec![(raft9.start, raft9.end), (key("k5"), key("k9"))],
-                r2_replaced("k9"),
-            ],
+            [r2_replaced("k9"), r2_replaced("k9"), r9_made.clone()],
+            "A's switch, B's over what R2 held, and R9's creation beside it"
+        );
+        assert_eq!(install_clause(&trace, None), Ok(()));
+        let refusals = trace.iter().filter_map(|record| match &record.event {
+            TraceEvent::RaftSnapshotStartOver { range, reason, .. } => Some((*range, *reason)),
+            _ => None,
+        });
+        assert_eq!(
+            refusals.collect::<Vec<_>>(),
+            [(R9.get(), StartOver::Overlaps)],
+            "R9's first stream"
+        );
+
+        let (seen, trace) = run(NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]));
+        assert_eq!(
+            seen,
+            Seen {
+                in_the_table: false,
+                made: [true, true],
+                key: [true, false, false],
+            }
+        );
+        assert_eq!(
+            switches(&trace),
+            [r2_replaced("k9"), r9_made, r2_replaced("k9")],
             "A's switch, R9's creation, and B's switch over the wide descriptor"
         );
         let why = install_clause(&trace, None).expect_err("check 8's install clause fires");
@@ -6503,14 +6566,6 @@ pub(crate) mod tests {
                 && why.contains("its replica of range 9"),
             "B's switch, and not R9's creation: {why}"
         );
-        let (under, variant) = run(NodeVariants::of(&[
-            NodeVariant::SplitAppliesInsideTheSwitch,
-        ]));
-        assert_eq!(under, seen, "the exclusion changes nothing on this route");
-        assert_eq!(
-            variant, trace,
-            "the correct node and the variant run one run"
-        );
     }
 
     /// An install onto a replica the host holds a descriptor of replaces that descriptor's
@@ -6518,14 +6573,17 @@ pub(crate) mod tests {
     /// takes its post-split snapshot over `[k0, k1)`, never having applied the split, and
     /// the key beyond the snapshot's span goes with the rest. A plant at the call site that
     /// replaced the snapshot's span alone passed every test of the tree, and left that key in
-    /// the engine with no replica on the node owning it.
+    /// the engine with no replica on the node owning it. The host's table has the snapshot's
+    /// descriptor from the switch on, and the host is told which one that took the place of
+    /// (D-220).
     // D-132
+    // D-220: the table.
     #[test]
     fn an_install_onto_a_replica_with_a_descriptor_replaces_that_descriptors_whole_span() {
         let ((past_snapshot, in_snapshot), trace) = on_a_node(|env| async move {
             let parent = described(R2, "k0", "k2", 1);
             let left = described(R2, "k0", "k1", 2);
-            let (mut task, store, _local, _follower) =
+            let (mut task, store, local, _follower) =
                 task_on(&env, R2, std::slice::from_ref(&parent)).await;
             one_key(&store, "k1x").await;
             let at = Identity {
@@ -6541,6 +6599,20 @@ pub(crate) mod tests {
             task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
             let past_snapshot = store.engine().get(&key("k1x")).await.expect("a read");
             let in_snapshot = store.engine().get(&key("k0x")).await.expect("a read");
+            assert_eq!(lock(&task.descriptors).get(&R2), Some(&left), "the table");
+            let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                descriptor: Some(descriptor),
+                before: Some(before),
+                ..
+            })) = local.remove_first(|_| true)
+            else {
+                panic!("the install switched, onto a descriptor");
+            };
+            assert_eq!(
+                (*before, *descriptor),
+                (parent, left),
+                "what the host is told"
+            );
             (past_snapshot, in_snapshot)
         });
         assert_eq!(
@@ -6562,12 +6634,14 @@ pub(crate) mod tests {
     /// overlaps nothing, so the overlap rule lets it in.
     ///
     /// On the correct node the switch replaces `[k0, k1)`: R9's key is there after it, the
-    /// plan hosts R2 at the snapshot's span from the switch, and the state read back is
-    /// traced, over the snapshot's span, though the host holds no descriptor of R2 until
-    /// `Switched`. Under the variant the switch replaces what the plan hosts and R9's key
-    /// is gone, with every descriptor as it was; check 8's install clause reads the
-    /// switch's spans off the same trace.
+    /// plan hosts R2 at the snapshot's span and the host's table has its descriptor from the
+    /// switch, and the state read back is traced, over the snapshot's span. Under
+    /// `InstallReplacesHostedSpan` the switch replaces what the plan hosts and R9's key is
+    /// gone, with every descriptor as it was; check 8's install clause reads the switch's spans
+    /// off the same trace. Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
+    /// until `Switched`, and the read-back is over the snapshot's span all the same.
     // D-128
+    // D-220: the table.
     #[test]
     fn an_install_onto_a_replica_with_no_descriptor_replaces_the_snapshots_span_alone() {
         struct Case {
@@ -6575,6 +6649,7 @@ pub(crate) mod tests {
             switched_end: &'static str,
             right_key_kept: bool,
             clause_green: bool,
+            in_the_table: bool,
         }
         let cases = [
             Case {
@@ -6582,17 +6657,26 @@ pub(crate) mod tests {
                 switched_end: "k1",
                 right_key_kept: true,
                 clause_green: true,
+                in_the_table: true,
             },
             Case {
                 variants: NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
                 switched_end: "k9",
                 right_key_kept: false,
                 clause_green: false,
+                in_the_table: true,
+            },
+            Case {
+                variants: NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+                switched_end: "k1",
+                right_key_kept: true,
+                clause_green: true,
+                in_the_table: false,
             },
         ];
         for case in cases {
             let variants = case.variants;
-            let ((right_key, left_key, hosted, switched), trace) =
+            let ((right_key, left_key, hosted, switched, table), trace) =
                 on_a_node(move |env| async move {
                     let right = described(R9, "k1", "k2", 2);
                     let left = described(R2, "k0", "k1", 2);
@@ -6630,14 +6714,19 @@ pub(crate) mod tests {
                     task.finish(R2, from, repair, env.decision()).await;
                     let switched = matches!(
                         local.remove_first(|_| true),
-                        Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. }))
+                        Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                            before: None,
+                            ..
+                        }))
                     );
                     let hosted = task.plan.hosted_at(R2).map(<[KeyRange<Bytes>]>::to_vec);
                     let right_key = store.engine().get(&key("k1x")).await.expect("a read");
                     let left_key = store.engine().get(&key("k0x")).await.expect("a read");
-                    (right_key, left_key, hosted, switched)
+                    let table = lock(&task.descriptors).get(&R2) == Some(&left);
+                    (right_key, left_key, hosted, switched, table)
                 });
-            assert!(switched, "the install switched");
+            assert!(switched, "the install switched, onto no descriptor");
+            assert_eq!(table, case.in_the_table, "R2 in the host's table");
             assert!(left_key.is_some(), "the snapshot's key is installed");
             assert_eq!(right_key.is_some(), case.right_key_kept, "R9's key");
             assert_eq!(
@@ -6664,8 +6753,8 @@ pub(crate) mod tests {
                 ]],
                 "what the switch replaced"
             );
-            // The read-back, with no descriptor of R2 in the host's table: R2's one key, and
-            // on the variant too, since it reads the snapshot's span.
+            // The read-back: R2's one key, and on the variants too, since it reads the
+            // snapshot's span.
             let read: Vec<(u64, u64)> = trace
                 .iter()
                 .filter_map(|record| match &record.event {
