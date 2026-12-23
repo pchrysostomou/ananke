@@ -33,7 +33,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, seeds, sweep, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, lin, ranges_as_found, seeds, sweep, variant_violation, verdict,
+    write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -2295,7 +2296,8 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]).
+/// absent from the correct node's run ([`moved_by_d195`]). Such a run takes its range set from
+/// [`ranges_as_found`].
 // D-195
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
@@ -2320,7 +2322,7 @@ fn pinned_of_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_of(seed, cores, as_found(node), range)
+    pinned_of(seed, cores, as_found(node), ranges_as_found(range))
 }
 
 /// [`pinned_to_the_end`] as its seed was found ([`as_found`]).
@@ -2331,7 +2333,7 @@ fn pinned_to_the_end_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_to_the_end(seed, cores, as_found(node), range)
+    pinned_to_the_end(seed, cores, as_found(node), ranges_as_found(range))
 }
 
 /// [`shard::run`], the sweep's schedule, as its seed was found ([`as_found`]).
@@ -2342,7 +2344,19 @@ fn run_as_found(seed: u64) -> shard::Report {
         shard::Schedule::draw(seed),
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
+    )
+}
+
+/// [`shaped_of`] the correct node, as its seed was found ([`as_found`]).
+// D-195
+fn shaped_as_found(seed: u64) -> shard::Report {
+    shard::run_with(
+        seed,
+        shard::Schedule::shaped(seed),
+        Variants::default(),
+        as_found(NodeVariants::correct()),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -4663,7 +4677,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
         shard::Schedule::shaped(992),
         Variants::default(),
         as_found(NodeVariants::correct()),
-        refill,
+        ranges_as_found(refill),
     );
     let what = "an asker asked of under `RefusedAfterRefill` and refused `NotLive`";
     let refused_not_live = |report: &shard::Report| {
@@ -4718,7 +4732,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, as_found(NodeVariants::correct()));
+    let correct = shaped_as_found(992);
     correct.check().unwrap();
     // D-195: on the correct node's run of the same schedule that asker is not asked of.
     let now = shaped_of(992, NodeVariants::correct());
@@ -4804,7 +4818,7 @@ fn seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly() {
 // D-195: the shaped schedule as found; the situation absent from both of the correct node's.
 #[test]
 fn seed_1248_a_retry_answered_done_is_read_on_the_askers_clock() {
-    let report = shaped_of(1248, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(1248);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "an asker answered done before its split's first apply in the records' time",
@@ -5033,7 +5047,7 @@ fn seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_ap
     const WRITER: u64 = (95 << 32) | (1 << 16) | BURST;
     const READER: u64 = (95 << 32) | (2 << 16) | BURST;
     let (node, range, index) = (2, 21, 98);
-    let report = shaped_of(SEED, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(SEED);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "the writer's put applied by the node that proposed it, which crashed with the writer unanswered",
@@ -5269,4 +5283,270 @@ fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replic
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+/// Private to a review's trial, never merged: what each seed of the four-ids table fails with.
+/// `REV2_SET` in the patch picks the node.
+#[test]
+fn rev2_what_each_seed_of_the_four_ids_table_fails_with() {
+    for (name, range, seeds) in [
+        ("as it was", ranges_as_found(RangeVariants::correct()), [201u64, 265, 568, 841]),
+        ("as it stands", RangeVariants::correct(), [152, 201, 753, 265]),
+    ] {
+        for seed in seeds {
+            let report =
+                shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+            println!("REV2 four ids, {name}, seed {seed}: {:?}", report.check());
+        }
+    }
+}
+
+/// Private to a review's trial, never merged: what each split refused for want of an id found.
+/// For every refusal: how many blocks range 0 had granted to the node since its last start, how
+/// many of their ids splits had taken by then, and how many ids those blocks hold in all.
+#[test]
+fn rev2_what_a_refused_split_found() {
+    let found = sweep(1000, |seed| {
+        let report = shard::run(seed);
+        report
+            .no_range_ids()
+            .iter()
+            .map(|refused| {
+                let since = refused.restarted;
+                let mut blocks: Vec<(u64, u64)> = Vec::new();
+                let mut taken: BTreeSet<u64> = BTreeSet::new();
+                for record in report.records() {
+                    if record.at > refused.at {
+                        continue;
+                    }
+                    match &record.event {
+                        TraceEvent::RangeIdsLeased {
+                            node, first, last, ..
+                        } if *node == refused.node && since.is_none_or(|start| record.at > start) => {
+                            if !blocks.contains(&(*first, *last)) {
+                                blocks.push((*first, *last));
+                            }
+                        }
+                        TraceEvent::RangeSplit { right, .. } => {
+                            taken.insert(*right);
+                        }
+                        _ => {}
+                    }
+                }
+                let used = taken
+                    .iter()
+                    .filter(|id| blocks.iter().any(|(first, last)| first <= id && *id <= last))
+                    .count();
+                let held: u64 = blocks.iter().map(|(first, last)| last - first + 1).sum();
+                (refused.leased_since_restart, blocks.len(), used, held)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut tally: BTreeMap<(bool, usize, usize, u64), usize> = BTreeMap::new();
+    for one in found.iter().flatten() {
+        *tally.entry(*one).or_default() += 1;
+    }
+    println!(
+        "REV2 refused for want of an id: {} in all; (a block granted since the start, blocks \
+         granted, ids of them taken, ids in them) -> refusals: {tally:?}",
+        found.iter().flatten().count()
+    );
+}
+
+/// Private to a review's trial, never merged: whether a node refused for want of an id could hold
+/// the last block granted to it. The grant can reach it two ways: as an answer that is delivered,
+/// or read back at a tick of its `meta` task, once its own replica of range 0 has applied it.
+#[test]
+fn rev2_whether_the_grant_had_reached_the_node() {
+    use ananke_raft::apply::Outcome;
+    use ananke_raft::client::Reply;
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::server::meta_client;
+    use ananke_shard::system::LeaseRecord;
+
+    let found = sweep(1000, |seed| {
+        let report = shard::run(seed);
+        report
+            .no_range_ids()
+            .iter()
+            .filter(|refused| refused.leased_since_restart)
+            .map(|refused| {
+                let since = refused.restarted;
+                let (mut last, mut taken) = (None, BTreeSet::new());
+                let (mut sent, mut heard) = (BTreeMap::new(), BTreeMap::new());
+                let mut applied = BTreeMap::new();
+                for record in report.records() {
+                    match &record.event {
+                        TraceEvent::RangeIdsLeased {
+                            node, first, last: end, ..
+                        } if *node == refused.node && since.is_none_or(|start| record.at > start) => {
+                            if record.at <= refused.at {
+                                last = Some((*first, *end));
+                            }
+                            if record.node.is_some_and(|at| u64::from(at.get()) == refused.node) {
+                                applied.entry(*first).or_insert(record.at);
+                            }
+                        }
+                        TraceEvent::RangeSplit { right, .. } if record.at <= refused.at => {
+                            taken.insert(*right);
+                        }
+                        TraceEvent::MessageSent { id, payload, .. } => {
+                            if let Ok(answer) = RangedResponse::decode(payload.clone())
+                                && answer.response.client
+                                    == meta_client(ananke_raft::ServerId(refused.node))
+                                && let Reply::Outcome(Outcome::Value(Some(bytes))) =
+                                    answer.response.reply
+                                && let Ok(grant) = LeaseRecord::decode(bytes)
+                            {
+                                sent.insert(*id, grant.first);
+                            }
+                        }
+                        TraceEvent::MessageDelivered { id, .. } => {
+                            if let Some(first) = sent.get(id) {
+                                heard.entry(*first).or_insert(record.at);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (first, end) = last.expect("a block was granted");
+                let used = taken.iter().filter(|id| (first..=end).contains(*id)).count();
+                let by_answer = heard.get(&first).is_some_and(|at| *at <= refused.at);
+                // Its own apply, and a whole period for the tick that reads the record back.
+                let by_record = applied
+                    .get(&first)
+                    .is_some_and(|at| *at + raft::ELECTION_MIN <= refused.at);
+                (used, by_answer, by_record)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut tally: BTreeMap<(usize, bool, bool), usize> = BTreeMap::new();
+    for one in found.iter().flatten() {
+        *tally.entry(*one).or_default() += 1;
+    }
+    println!(
+        "REV2 the last grant and the node refused: (ids of it taken, its answer had come, its \
+         own replica had applied it a period before) -> refusals: {tally:?}"
+    );
+}
+
+/// Private to a review's trial, never merged: each refusal on a node that had been granted a
+/// block since its start, with where that block's ids were. An id counts as taken once a split
+/// entry with it was sent to a follower, whether or not the split took effect.
+#[test]
+fn rev2_where_the_ids_of_the_last_grant_were() {
+    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::client::Reply;
+    use ananke_raft::{Message, Payload};
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::server::meta_client;
+    use ananke_shard::system::LeaseRecord;
+
+    let found = sweep(1000, |seed| {
+        let report = shard::run(seed);
+        report
+            .no_range_ids()
+            .iter()
+            .filter(|refused| refused.leased_since_restart)
+            .map(|refused| {
+                let since = refused.restarted;
+                let client = meta_client(ananke_raft::ServerId(refused.node));
+                let mut grants: Vec<(u64, u64, u64, Instant)> = Vec::new();
+                let mut run = None;
+                let (mut sent, mut heard) = (BTreeMap::new(), BTreeMap::new());
+                let (mut proposed, mut effective) = (BTreeSet::new(), BTreeSet::new());
+                for record in report.records() {
+                    if record.at > refused.at {
+                        continue;
+                    }
+                    match &record.event {
+                        TraceEvent::RangeIdsLeased {
+                            node, first, last, run, ..
+                        } if *node == refused.node && since.is_none_or(|start| record.at > start) => {
+                            if !grants.iter().any(|(own, ..)| own == first) {
+                                grants.push((*first, *last, *run, record.at));
+                            }
+                        }
+                        TraceEvent::RangeSplit { right, .. } => {
+                            effective.insert(*right);
+                        }
+                        TraceEvent::MessageSent { id, payload, .. } => {
+                            if let Ok(request) = RangedRequest::decode(payload.clone())
+                                && request.request.client == client
+                                && let Command::Refill { run: own, .. } = request.request.command
+                            {
+                                run = Some(own);
+                            }
+                            if let Ok(answer) = RangedResponse::decode(payload.clone())
+                                && answer.response.client == client
+                                && let Reply::Outcome(Outcome::Value(Some(bytes))) =
+                                    answer.response.reply
+                                && let Ok(grant) = LeaseRecord::decode(bytes)
+                            {
+                                sent.insert(*id, grant.first);
+                            }
+                            if let Ok(frame) = ananke_shard::frame::decode(payload) {
+                                for tagged in frame.messages {
+                                    if let Message::AppendEntries { entries, .. } =
+                                        tagged.frame.message
+                                    {
+                                        for entry in entries {
+                                            if let Payload::Command(bytes) = entry.payload
+                                                && let Ok(Command::Split { right, .. }) =
+                                                    Command::decode(bytes)
+                                            {
+                                                proposed.insert(right);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        TraceEvent::MessageDelivered { id, .. } => {
+                            if let Some(first) = sent.get(id) {
+                                heard.entry(*first).or_insert(record.at);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let own: Vec<_> = grants
+                    .iter()
+                    .filter(|(.., of, _)| Some(*of) == run)
+                    .collect();
+                let ids = |of: &BTreeSet<u64>| {
+                    own.iter()
+                        .map(|(first, last, ..)| {
+                            of.iter().filter(|id| (first..=last).contains(id)).count()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let what = (
+                    grants.len(),
+                    own.len(),
+                    own.iter()
+                        .map(|(first, ..)| heard.contains_key(first))
+                        .collect::<Vec<_>>(),
+                    ids(&proposed),
+                    ids(&effective),
+                );
+                let line = format!(
+                    "REV2 case: seed {seed}, node {} refused at {:?}, started at {since:?}, run \
+                     {run:?}: grants {grants:?}, heard {heard:?}",
+                    refused.node, refused.at
+                );
+                (what, line)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut tally: BTreeMap<_, usize> = BTreeMap::new();
+    for (what, line) in found.iter().flatten() {
+        *tally.entry(what.clone()).or_default() += 1;
+        println!("{line} {what:?}");
+    }
+    println!(
+        "REV2 where the ids were: (blocks granted since the start, of them to this run, their \
+         answers had come, ids of each proposed, ids of each in a split that took effect) -> \
+         refusals: {tally:?}"
+    );
 }

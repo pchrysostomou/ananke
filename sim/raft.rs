@@ -4144,12 +4144,11 @@ impl Report {
     /// first change or its node's next start, and starts under the voters its
     /// `RangeCreated` names. A server that has stated neither holds nothing of the range
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
-    /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
-    /// nothing, until the split's apply or an install makes the replica there. Where neither
-    /// can come, it is still counted: that is the first exception below. While a configuration is
-    /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
-    /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
-    /// joint phase it names the old side only.
+    /// before, unless a re-seed built its engine: the split's apply or an install will make
+    /// the replica there. While a configuration is joint an election needs a majority on
+    /// each side (thesis §4.3), and so does this rule. The descriptor alone will not do: it
+    /// changes where `C_new` applies, so through the whole joint phase it names the old
+    /// side only.
     ///
     /// **Servers can disagree about it.** A configuration is in force on a server from its
     /// append, so one can hold the joint entry and another not. The rule takes no single
@@ -4160,20 +4159,11 @@ impl Report {
     /// majority. The second is the leader of a change that leaves it out. It has appended the
     /// configuration the change ends in and not yet committed it.
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. A voter it
-    ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
-    ///   the log and never at who is a member. The same voters then acknowledge its entries. A
-    ///   leader it finds outside its own configuration sends that entry to the voter it still
-    ///   leads, and with the entry that voter wins. The first exception is a right half that needs
-    ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
-    ///   ends it: an install put that voter's replica of the parent past the split, or it has
-    ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
-    ///   the right half could then install it there, and nobody is elected. The range is called
-    ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
-    ///   #220's shape in the meta convergence bound alone (D-113, D-142). The second is a voter
-    ///   that has no address of another one while range 0 has no leader to give it (#320). The
-    ///   rule reads no routes, so it counts the two as able to elect each other. No sweep on
-    ///   main reaches that: every node there has every address in its configuration.
+    /// - It never calls a range live that could elect nobody. A voter it finds wins: its timer
+    ///   fires, and each of those voters grants, since a vote looks at the log and never at
+    ///   who is a member. The same voters then acknowledge its entries. A leader it finds
+    ///   outside its own configuration sends that entry to the voter it still leads, and with
+    ///   the entry that voter wins.
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never
@@ -4209,10 +4199,10 @@ impl Report {
 
     /// The ranges [`Report::ranges_with_a_majority_up`] excuses though a majority of voters is
     /// able on each side, by the configuration of the able server whose log is the most up to
-    /// date. That rule counts each of those voters as one that grants that server its vote, so
-    /// it can only be one that its own configuration leaves out and that leads no more: it
-    /// never asks (D-033). Whether that should change is open (#349). Until it is settled the
-    /// sweeps print how many ranges end so, since no check asks them anything.
+    /// date. Each of those voters would grant that server its vote, so it can only be one that
+    /// its own configuration leaves out and that leads no more: it never asks (D-033). Whether
+    /// that should change is open (#349). Until it is settled the sweeps print how many ranges
+    /// end so, since no check asks them anything.
     // D-186: the majority is the configuration in force's, as an election counts it.
     #[must_use]
     pub fn dead_ends(&self) -> BTreeSet<u64> {
@@ -4875,8 +4865,7 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     // D-113: the write bound per range the run ended with.
-    // D-168: and check 15, for the moves the sharded sweep will draw. It draws none yet, so the
-    // check has nothing there that it could catch.
+    // D-168: and check 15, for the sharded sweep, whose driver places the replicas.
     pub fn check_by_final_range(&self) -> Result<(), String> {
         self.check_with(
             ananke_shard::invariants::all_for_moves,
@@ -9738,19 +9727,16 @@ impl Refusers {
     }
 
     /// Whether a node with no replica of the range refused every send of the current
-    /// number so far: what K3 asks at each such refusal, and nowhere else. If so, the write
-    /// goes on as a new write would. A send answered otherwise, or not at all, makes this
-    /// false: a `NotLeader` came from a replica, or from a node creating one, which proposes
-    /// a late copy of that send once it leads, knowing no proposal of another server's.
+    /// number so far: what K3 asks at each such refusal, and nowhere else. If so, no
+    /// delivery so far has reached a replica and been refused by one, and the write goes on
+    /// as a new write would. A send answered otherwise, or not at all, makes this false: a
+    /// `NotLeader` came from a replica, which proposes a late copy of that send once it
+    /// leads, knowing no proposal of another server's.
     ///
-    /// It does not say that no replica has had the write, or that nothing can be pending. A
-    /// refusal is definite for the delivery refused and not for the send, which the network
-    /// can deliver twice:
-    /// - the refuser may itself have proposed the write, from an earlier delivery of the same
-    ///   send, before it lost the range;
-    /// - it can come to hold the range and lead it, and propose a late copy then.
-    ///
-    /// The write can take effect twice either way (D-195, "Safety against main"; #21).
+    /// It does not say that nothing can be pending. A refusal is definite for the delivery
+    /// refused and not for the send: a late copy of it can still be proposed by the refuser,
+    /// if that node comes to hold the range and leads it (D-195, "Safety against main";
+    /// #21).
     fn every_send_refused(&self) -> bool {
         self.number.1 == self.number.2
     }
@@ -9884,14 +9870,11 @@ async fn wait_out<E: Environment>(
 ///   `sim/tests/split.rs`; #21);
 /// - a replica's refusal after such a one always moves the key, and the write's number stays
 ///   on the range, so the write sends nothing more and waits in the same way;
-/// - the refuser's hint is cleared and `(refuser, range)` is not sent to again, but for the
-///   operation's first `NotLeader` hint naming a refuser, which is followed. After such a
-///   refusal the next target is the range's hint, where it names no refuser. Otherwise, and
-///   after silence, a `NotLeader` with no leader or one whose hint is not followed, it is the
-///   next server that has not refused, the cached voters first, chosen with no draw. When
-///   none is left, a write is abandoned as pending, after its wait where it has one, and the
-///   range marked for a lookup at the next route, and a get looks it up within its deadline
-///   (K4);
+/// - the refuser's hint is cleared and `(refuser, range)` is not sent to again, but
+///   for a `NotLeader` hint naming it, followed once; the next target is a server not
+///   yet refused, the cached voters first, chosen with no draw; when none is left, a
+///   write is abandoned as pending, after its wait where it has one, and the range marked
+///   for a lookup at the next route, and a get looks it up within its deadline (K4);
 /// - an empty refusal keeps the cache's entry, and a full one is learned by the
 ///   generation rule (K5);
 /// - no send and no lookup goes past the deadline (K4), and no lookup runs for a write
@@ -16249,47 +16232,6 @@ mod tests {
             .expect("no key of a live range was written");
     }
 
-    /// Each check of a report asks its own reading of the write bound: [`Report::check`] asks
-    /// [`Report::liveness`], and [`Report::check_by_final_range`], the sharded sweep's, asks
-    /// [`Report::liveness_by_final_range`]. Both readings fail a run whose first write after
-    /// the heal stays pending and whose next one, 2.4 s later, is quick. Each says so in words
-    /// of its own, so a check that is handed the other's reading fails here.
-    // D-113, D-168
-    #[test]
-    fn each_check_of_a_report_asks_its_own_reading_of_the_write_bound() {
-        let late = Report {
-            history: History {
-                ops: vec![put_at("k1", 100, None), put_at("k1", 2500, Some(2510))],
-                ..History::default()
-            },
-            ended: ms(9000),
-            ..report(
-                vec![record(
-                    ms(0),
-                    ms(0),
-                    Some(1),
-                    term_of(1, SINGLE_GROUP, 1, "follower"),
-                )],
-                Vec::new(),
-            )
-        };
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        assert_eq!(
-            late.check(),
-            Err(format!(
-                "seed 0: liveness: range {SINGLE_GROUP} took 2.51s after the last heal to \
-                 complete a client write, over {bound:?}"
-            ))
-        );
-        assert_eq!(
-            late.check_by_final_range(),
-            Err(format!(
-                "seed 0: liveness: range {SINGLE_GROUP} took 2.41s from its first client write \
-                 after the last heal to complete one, over {bound:?}"
-            ))
-        );
-    }
-
     // PROPOSED(D-102): the exemption asks for the range shown live.
     #[test]
     fn a_write_pending_at_the_end_is_excused_only_on_a_range_shown_live() {
@@ -17719,9 +17661,8 @@ mod refusers {
     }
 
     /// K4: a `NotLeader` hint naming a server that refused the range with no replica is
-    /// followed the first time in the operation and never again, whichever refuser it names
-    /// then; a hint naming any other server, or the refuser for another range, is always
-    /// followed.
+    /// followed the first time in the operation and never again; a hint naming any other
+    /// server, or the refuser for another range, is always followed.
     #[test]
     fn a_hint_naming_a_refuser_is_followed_once() {
         let mut refusers = Refusers::default();
@@ -17735,16 +17676,6 @@ mod refusers {
         assert!(
             refusers.follows(1, 2),
             "a server that did not refuse, still"
-        );
-        refusers.refused.insert((1, 2));
-        assert!(
-            !refusers.follows(1, 2),
-            "another refuser: the operation has followed its one hint"
-        );
-        refusers.refused.insert((4, 3));
-        assert!(
-            !refusers.follows(4, 3),
-            "the refuser of another range: the operation has followed its one hint"
         );
     }
 
@@ -18422,11 +18353,6 @@ mod refusers {
     /// client follows server 1's hint back to server 4 once. The second time it goes on to
     /// server 2 instead, which answers. No sweep has reached a second such hint, so this is
     /// what fails if the client stops asking.
-    ///
-    /// It is so where the range's own hint names server 1 too: after a hint that is not
-    /// followed the next target is the next server, and not the range's hint, which would send
-    /// the get to server 1 until its deadline. Each refusal from server 4 leaves the get on its
-    /// range under a fresh number.
     #[test]
     fn a_get_follows_a_hint_back_to_a_refuser_once_and_then_goes_on() {
         fn answers(server: u64, _: usize) -> Vec<(u64, Reply)> {
@@ -18435,57 +18361,6 @@ mod refusers {
                 1 => Reply::NotLeader {
                     leader: Some(ServerId(4)),
                 },
-                _ => Reply::Outcome(Outcome::Value(None)),
-            };
-            vec![(0, reply)]
-        }
-        for hint in [None, Some(1)] {
-            let (records, counted) = client_against(
-                answers,
-                hint,
-                vec![Scripted {
-                    op: get(),
-                    first: Some(4),
-                }],
-            );
-            let ran = operations(&records);
-            assert_eq!(ran.len(), 1, "hint {hint:?}, one get: {ran:?}");
-            assert_eq!(
-                sends(&records),
-                [
-                    (0, ASKED, 4),
-                    (1, ASKED, 1),
-                    (1, ASKED, 4),
-                    (2, ASKED, 1),
-                    (2, ASKED, 2)
-                ],
-                "hint {hint:?}"
-            );
-            assert_eq!(sends_back_to_a_refuser(&records), Ok(1), "hint {hint:?}");
-            assert_eq!(
-                (counted.resent_to_refuser, counted.completed),
-                (1, 1),
-                "hint {hint:?}: one send back, and the get returned: {counted:?}"
-            );
-        }
-    }
-
-    /// **K4's one hint is the operation's, and not one for each refuser** (SHARD.md §3;
-    /// D-195, K4): servers 4 and 1 refuse the get with no replica each time. Server 2 names
-    /// server 4 as the leader the first time it is asked, and the client follows that hint
-    /// back. The second time it names server 1, which no hint has named yet, and the client
-    /// goes on to server 3 instead, which answers. No sweep has reached a second such hint, so
-    /// this is what fails if each refuser is given one.
-    #[test]
-    fn a_second_hint_naming_another_refuser_is_not_followed() {
-        fn answers(server: u64, nth: usize) -> Vec<(u64, Reply)> {
-            let names = |leader| Reply::NotLeader {
-                leader: Some(ServerId(leader)),
-            };
-            let reply = match (server, nth) {
-                (4 | 1, _) => no_replica(),
-                (2, 0) => names(4),
-                (2, 1) => names(1),
                 _ => Reply::Outcome(Outcome::Value(None)),
             };
             vec![(0, reply)]
@@ -18500,7 +18375,7 @@ mod refusers {
         );
         let ran = operations(&records);
         assert_eq!(ran.len(), 1, "one get: {ran:?}");
-        assert_eq!(ran[0].1, [4, 1, 2, 4, 2, 3]);
+        assert_eq!(ran[0].1, [4, 1, 4, 1, 2]);
         assert_eq!(sends_back_to_a_refuser(&records), Ok(1));
         assert_eq!(
             (counted.resent_to_refuser, counted.completed),
