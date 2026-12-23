@@ -7581,6 +7581,10 @@ mod tests {
         traced: Vec<TraceEvent>,
         /// How many `Local::RangeAdded` the apply queued for the `raft` task.
         added: usize,
+        /// The ranges the apply queued for the `snapshot` task with their spans, in order: what
+        /// a take of each covers from there on.
+        // D-214
+        hosted: Vec<(RangeId, Vec<KeyRange<Bytes>>)>,
         /// R's store, where the apply opened one beside P's: its applied index and its
         /// current term.
         right_store: Option<(Index, Term)>,
@@ -7840,6 +7844,12 @@ mod tests {
                         .get(&range)
                         .map(|store| (store.applied(), store.term()))
                 };
+                let mut hosted = Vec::new();
+                while let Some(job) = applier.snaps.remove_first(|_| true) {
+                    if let SnapJob::Host { range, spans } = job {
+                        hosted.push((range, spans));
+                    }
+                }
                 *lock(&found) = Some(SplitOn {
                     answered,
                     left,
@@ -7854,6 +7864,7 @@ mod tests {
                     added: applier
                         .local
                         .count(|local| matches!(local, Local::RangeAdded { .. })),
+                    hosted,
                     right_store: stands(r),
                     here_store: here.and_then(stands),
                 });
@@ -8189,10 +8200,10 @@ mod tests {
     /// a voter of {1, 2, 3} at the split, and on node 4, which is none. The node holds R, by an
     /// install at 20 while P held no descriptor, or only the right half of a later split of R.
     /// It is the same for a range that is quarantined, and for one whose store did not open. The
-    /// split takes, P's left half is written, traced and in the host's table, and nothing else
-    /// changes: every key under the range's prefix, its user keys, its descriptor in the table
-    /// and its store are what they were, and so are the other keys of R's span. No creation is
-    /// traced, and no core is queued.
+    /// split takes. P's left half is written, traced, in the host's table and with the `snapshot`
+    /// task, whose next take of P holds no key of R. Nothing else changes: every key under the
+    /// range's prefix, its user keys, its descriptor in the table and its store are what they
+    /// were, and so are the other keys of R's span. No creation is traced, and no core is queued.
     ///
     /// Under `SplitIgnoresHeldRightHalf`, the apply as it was built, node 1 makes R. If R was
     /// here, that is a second time: its applied index goes from 20 back to 9, its term from 3 to
@@ -8204,6 +8215,7 @@ mod tests {
     fn a_split_leaves_a_right_half_the_node_holds_as_it_is() {
         let case = split_case();
         let p = case.parent.range;
+        let left = case.after[&p].start.clone()..case.after[&p].end.clone();
         let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
         // P narrowed, and these beside it.
         let table = |others: &[&RangeDescriptor]| {
@@ -8277,6 +8289,11 @@ mod tests {
                 );
                 assert_eq!(found.added, 0, "{what}: no core is queued");
                 assert_eq!(
+                    found.hosted,
+                    [(p, vec![KeyPrefix::group(p.get()).span(), left.clone()])],
+                    "{what}: the `snapshot` task has P's left half"
+                );
+                assert_eq!(
                     split_traced(&found.traced),
                     (true, false),
                     "{what}: RangeSplit, and no RangeCreated"
@@ -8296,6 +8313,7 @@ mod tests {
                 let what = format!("{what}, as built");
                 assert_eq!(built.answered, found.answered, "{what}");
                 assert_eq!(built.left, found.left, "{what}");
+                assert_eq!(built.hosted, found.hosted, "{what}");
                 let [before, after] = &built.here;
                 if id == ServerId(1) {
                     assert_eq!(
