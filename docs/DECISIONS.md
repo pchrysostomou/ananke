@@ -34951,8 +34951,9 @@ the run. The sharded sweep will reach it when it draws moves.
    descriptor.
 2. **A server is able** unless it is refused, quarantined, removed (D-187), or a voter that
    holds nothing of the range on a re-seeded engine (D-113). A voter that holds nothing
-   yet on any other engine counts as able, as before: the split's apply or an install will
-   make its replica there.
+   yet on any other engine counts as able, as before. It has a placeholder at most, which
+   grants nothing, until the split's apply or an install makes its replica there. Where
+   neither can come, it is still counted (#220, below).
 3. **A range is live** where some able server has, on each side of its own configuration,
    a majority of voters that are able and whose logs are no more up to date than its own.
    That server also has to be a voter of that configuration, or to lead in a term that
@@ -34972,13 +34973,13 @@ A configuration is in force on a server from its append. So through a change one
 hold the joint entry and another not, and the trace has no single configuration for the
 range. The rule therefore asks what an election asks, of each server by its own.
 
-- **In the state its trace ends in, it never calls a range live that could elect nobody.**
-  A voter it finds wins. Its timer fires, and each voter it counted grants, because a vote
-  looks at the term, the log and the quarantine and never at who is a member. The same
-  voters then acknowledge what it appends. The other server it can find is the leader of a
-  change that leaves it out: it has appended the last configuration of the change and not
-  committed it. It sends that entry to a voter that is in no later term. With the entry,
-  that voter wins.
+- **In the state its trace ends in, it never calls a range live that could elect nobody,
+  with one exception (#220, below).** A voter it finds wins. Its timer fires, and each voter
+  it counted grants, because a vote looks at the term, the log and the quarantine and never
+  at who is a member. The same voters then acknowledge what it appends. The other server it
+  can find is the leader of a change that leaves it out: it has appended the last
+  configuration of the change and not committed it. It sends that entry to a voter that is
+  in no later term. With the entry, that voter wins.
 - **It never excuses a range that a majority could serve.** Nobody else can win. A replica
   that is down or removed does not answer. A quarantined one refuses. One whose log is more
   up to date refuses. A server that is no voter of its own configuration never asks
@@ -34986,16 +34987,30 @@ range. The rule therefore asks what an election asks, of each server by its own.
   replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
   changes, and no configuration does either, so the range stays as it is.
 
-Both hold for the state the trace ends in, and a change can still be under way there. The
-review of this change judged 80,000 random worlds of real cores at once, let them settle,
-and judged them again
+**The exception is a right half that needs a placeholder's vote, as on main.** A voter that
+the rule counts can have only a placeholder of the right half, which grants nothing (Q22,
+check 20). SHARD.md §5 says where no apply of the split will end it. An install put the
+voter's replica of the parent past the split, or the voter has no replica of the parent:
+that is #220. Once ranges move, the parent can also have left the node before it applied the
+split. Then only a leader of the right half can install it there. If none can be elected
+without that vote, nobody is, and the rule still calls the range live. Two pinned seeds of
+the sharded sweep end so: 2272 with ranges 36 and 37, and 1137 with range 51. On each of the
+three, server 2 alone can vote, and the rule counts server 1's placeholder beside it. The
+pins assert that the rule calls the ranges live and that no leader stands. The exceptions of
+D-113 and D-142 answer for #220's shape in the meta convergence bound alone, and the sharded
+sweep prints what they excuse.
+
+Both claims hold for the state the trace ends in, and a change can still be under way there.
+The review of this change judged 80,000 random worlds of real cores at once, let them
+settle, and judged them again
 ([run 51320900977](https://github.com/pchrysostomou/ananke/actions/runs/51320900977)).
-Settled, the rule and the cores agreed on all of them. At once, the rule called 12 live that
-were dead for good within three rounds, and excused one that was served in the end. In each
-of the 12 the leader had a change in hand. In one, a joint entry that could never commit was
-still on its way to two voters. In two, the leader that the change leaves out lost its
-office by check quorum before it had handed the last configuration on. So the workload that
-draws moves should let its changes finish before a run ends.
+Settled, the rule and the cores agreed on all of them. The worlds split no range, so none had
+a right half. At once, the rule called 12 live that were dead for good within three rounds,
+and excused one that was served in the end. In each of the 12 the leader had a change in
+hand. In one, a joint entry that could never commit was still on its way to two voters. In
+two, the leader that the change leaves out lost its office by check quorum before it had
+handed the last configuration on. So the workload that draws moves should let its changes
+finish before a run ends.
 
 In one state the rule follows the core where the core gives up more than the thesis does
 (#349). A leader appends the last configuration of a change that leaves it out, and leaves
