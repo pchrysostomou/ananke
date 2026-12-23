@@ -65,7 +65,8 @@
 //! **A right half and its own change** ([`Shape::SplitBorn`]). X splits, `n` is a voter of
 //! both halves, and the right half's own change drops it: `n` leads the right half and applies
 //! its own removal, or it was cut off before the split and creates the right half after the
-//! range dropped it. Either way it collects the right half and keeps X.
+//! range dropped it. Either way it collects the right half and keeps X, and a restart gives it
+//! X back and not the right half.
 //!
 //! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
 //! another, from before its collector asks until after it has deleted the replica, and then the
@@ -655,13 +656,17 @@ impl Report {
 
     /// The run's verdict: Raft's checks under membership changes, the range layer's folds with
     /// check 14 and the re-add window among them, the payload's shape and the first rises of
-    /// a match, and no node stopped or lost its store.
+    /// a match, and no node stopped or lost its store. [`Shape::Abandoned`] moves a replica, so
+    /// it asks check 15 too (D-168). The other shapes take voters off X on purpose.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        self.checked_by(ananke_shard::invariants::all)
+        self.checked_by(match self.shape {
+            Shape::Abandoned(_) => ananke_shard::invariants::all_for_moves,
+            _ => ananke_shard::invariants::all,
+        })
     }
 
     /// [`Report::check`] with the re-add window's verdict left out: [`Shape::HeldSuccess`]
@@ -2078,6 +2083,11 @@ impl Bench {
         // `n` is a voter of X still, and applies what X writes.
         self.writes(X, &[l, m, n])?;
         self.writes(right, &[l, m])?;
+        // It restates what it holds, which is X past the split, and the right half it owes no
+        // more (check 8).
+        let restarted = self.reboot(n)?;
+        self.mark(Mark::Restarted, restarted);
+        self.writes(X, &[l, m, n])?;
         Ok(())
     }
 

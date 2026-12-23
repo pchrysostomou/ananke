@@ -2208,10 +2208,7 @@ pub fn run_on_with_node(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = s.lock().unwrap();
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
+        clients_total.add(&s.lock().unwrap());
     }
     Report {
         seed,
@@ -2398,15 +2395,19 @@ mod tests {
     const SEED_1969: u64 = 1969;
 
     /// The seed whose run seed 1969's shape is built from: the first from 1969 on with a range
-    /// asked reads, each answered, before its first write after the heal, and with no other
-    /// range owed a write where the shape is cut, just before that write. It was 1969 itself
-    /// until PROPOSED D-127 moved its schedule off the shape, and then 1972 until D-195 did
-    /// the same to that one. On D-195's tree seed 1969's run has such a range again, range 2,
-    /// cut 1.234 s after the heal, but range 5 returns the first write it was asked 1.257 s
-    /// after it, so there range 5 fails the clause for itself.
+    /// asked reads, each answered, before its first write after the heal, with no other range
+    /// owed a write where the shape is cut, just before that write, and with none of those reads
+    /// answered by a write asked after the cut. It was 1969 itself until PROPOSED D-127 moved its
+    /// schedule off the shape, then 1972 until D-195 did the same to that one, and then 1973
+    /// until D-166. There client 1's read of `k3`, asked 150 ms after the heal, returns what
+    /// client 2 put 113 ms later, and that put is the range's first write: cut before it, the
+    /// history has an answer that nothing in it wrote. Seed 1972 has the whole shape again. On
+    /// D-195's tree seed 1969's run has such a range again, range 2, cut 1.234 s after the heal,
+    /// but range 5 returns the first write it was asked 1.257 s after it, so there range 5 fails
+    /// the clause for itself, and it does so on D-166's.
     // PROPOSED(D-127)
-    // D-195: from seed 1972.
-    const SHAPE_SEED: u64 = 1973;
+    // D-195: from seed 1972. D-166: back to it from seed 1973.
+    const SHAPE_SEED: u64 = 1972;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2466,7 +2467,8 @@ mod tests {
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
-    /// shape. It is seed 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
+    /// shape. Then it was seed 1973's until D-166, and it is seed 1972's again, the first from
+    /// 1969 on that carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2488,6 +2490,7 @@ mod tests {
     // asked for anything and answering nothing still is.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
+    // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -2662,248 +2665,6 @@ mod tests {
             writes_in_the_history(&report) > 0,
             "the proposed write is in the history, pending"
         );
-    }
-
-    fn zz_shape_on(shape_seed: u64) {
-        let mut report = run_on(Cluster::Node, shape_seed, Variant::Correct);
-        assert!(report.uniform(), "seed {shape_seed} is uniformly scheduled");
-        let ran = report.records.clone();
-        let heal = report.last_heal;
-        let key_range = Cluster::Node.key_range();
-        let answer = |client: u64, seq: u64| {
-            ran.iter().position(|record| {
-                matches!(
-                    record.event,
-                    TraceEvent::ClientReturn { client: c, seq: s, .. } if c == client && s == seq
-                )
-            })
-        };
-        // For each range, the index of its first write asked after the heal and the reads
-        // asked of it before that, as (client, seq): the shape is a range with at least one
-        // such read, each answered in the run. The latest such cut is taken.
-        let (range, cut, reads) = report
-            .ranges()
-            .into_iter()
-            .filter_map(|range| {
-                let mut reads = Vec::new();
-                for (i, record) in ran.iter().enumerate() {
-                    if let TraceEvent::ClientInvoke { client, seq, op } = &record.event
-                        && record.at >= heal
-                        && key_range(op.key()) == range
-                    {
-                        if op.is_write() {
-                            let answered = reads.iter().all(|&(c, s)| answer(c, s).is_some());
-                            return (!reads.is_empty() && answered).then_some((range, i, reads));
-                        }
-                        reads.push((*client, *seq));
-                    }
-                }
-                None
-            })
-            .max_by_key(|&(_, cut, _)| cut)
-            .unwrap_or_else(|| {
-                panic!(
-                    "some range of seed {shape_seed} was asked reads after the heal, each \
-                     answered, before its first write: if the schedule has moved off it, build \
-                     the shape on another seed"
-                )
-            });
-        let wedged = Some(format!(
-            "seed {shape_seed}: liveness: no client write of range {range} completed after the \
-             last heal at {heal:?}"
-        ));
-        let is_answer = |record: &TraceRecord| {
-            matches!(
-                record.event,
-                TraceEvent::ClientReturn { client, seq, .. } if reads.contains(&(client, seq))
-            )
-        };
-        let is_read = |record: &TraceRecord| {
-            matches!(
-                record.event,
-                TraceEvent::ClientInvoke { client, seq, .. } if reads.contains(&(client, seq))
-            )
-        };
-
-        // Seed 1969's shape: asked reads and no write after the heal, every read answered.
-        let mut shape = ran[..cut].to_vec();
-        shape.extend(
-            ran[cut..]
-                .iter()
-                .filter(|record| is_answer(record))
-                .cloned(),
-        );
-        assert_eq!(
-            verdict(&mut report, shape),
-            None,
-            "range {range}'s shape passes"
-        );
-        assert!(!report.write_asked_after_heal_of(range));
-        assert_eq!(report.time_to_write_after_heal_of(range), None);
-        assert_eq!(
-            report.operations_after_heal_of(range),
-            (reads.len(), reads.len()),
-            "range {range} answered every read it was asked after the heal"
-        );
-
-        // The same reads, unanswered.
-        let unanswered: Vec<TraceRecord> = ran[..cut]
-            .iter()
-            .filter(|record| !is_answer(record))
-            .cloned()
-            .collect();
-        assert_eq!(
-            verdict(&mut report, unanswered.clone()),
-            Some(format!(
-                "seed {shape_seed}: liveness: range {range} completed no operation after the last \
-                 heal at {heal:?}, of {} asked, none of them a write",
-                reads.len()
-            )),
-            "a range asked after the heal and answering nothing"
-        );
-
-        // Nothing asked of the range at all.
-        let unasked: Vec<TraceRecord> = unanswered
-            .into_iter()
-            .filter(|record| !is_read(record))
-            .collect();
-        assert_eq!(verdict(&mut report, unasked), None, "a range asked nothing");
-        assert_eq!(report.operations_after_heal_of(range), (0, 0));
-
-        // The range's first write after the heal asked, and nothing proposed of it.
-        assert_eq!(
-            verdict(&mut report, ran[..=cut].to_vec()),
-            wedged,
-            "asked, never proposed"
-        );
-        assert!(report.write_asked_after_heal_of(range));
-        let writes_in_the_history = |report: &Report| {
-            report
-                .history
-                .ops
-                .iter()
-                .filter(|op| op.op.is_write() && op.call >= heal && key_range(op.op.key()) == range)
-                .count()
-        };
-        assert_eq!(
-            writes_in_the_history(&report),
-            0,
-            "the history leaves out the write no leader proposed, which is why the clause \
-             reads the invocations"
-        );
-
-        // A write of the range asked after the heal and proposed by its leader, cut before
-        // it applied: the range's first proposal of a client write after the heal. A
-        // proposal names the send's number, which the send maps to its operation's.
-        let mut writes: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        let proposed = ran
-            .iter()
-            .enumerate()
-            .find_map(|(i, record)| match &record.event {
-                TraceEvent::ClientInvoke { client, seq, op }
-                    if record.at >= heal && op.is_write() && key_range(op.key()) == range =>
-                {
-                    writes.insert((*client, *seq));
-                    None
-                }
-                TraceEvent::ClientSend {
-                    client,
-                    seq,
-                    invoked,
-                    ..
-                } => {
-                    sends.insert((*client, *seq), *invoked);
-                    None
-                }
-                TraceEvent::RaftProposed {
-                    range: of,
-                    client,
-                    seq,
-                    ..
-                } if *of == range => {
-                    let invoked = sends.get(&(*client, *seq)).copied().unwrap_or(*seq);
-                    writes.contains(&(*client, invoked)).then_some(i)
-                }
-                _ => None,
-            })
-            .expect("the range's leader proposed a write of it after the heal");
-        assert_eq!(
-            verdict(&mut report, ran[..=proposed].to_vec()),
-            wedged,
-            "asked, proposed, never applied"
-        );
-        assert!(
-            writes_in_the_history(&report) > 0,
-            "the proposed write is in the history, pending"
-        );
-    }
-
-    #[test]
-    fn zz_shape_seeds() {
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let said = crate::sweep(200, |nth| {
-            let seed = 1969 + nth;
-            let caught = std::panic::catch_unwind(|| zz_shape_on(seed));
-            let why = caught.err().map(|payload| {
-                payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                    .unwrap_or_else(|| "?".to_owned())
-            });
-            (seed, why)
-        });
-        std::panic::set_hook(hook);
-        for (seed, why) in said {
-            match why {
-                None => println!("SHAPE {seed}: carries the shape"),
-                Some(why) => println!(
-                    "SHAPE {seed}: {}",
-                    why.replace('\n', " ").chars().take(260).collect::<String>()
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn zz_look_1973() {
-        for seed in [1969, 1972, 1973] {
-            let report = run_on(Cluster::Node, seed, Variant::Correct);
-            let key_range = Cluster::Node.key_range();
-            println!("LOOK {seed}: healed {:?}", report.last_heal);
-            for range in report.ranges() {
-                let mut line = String::new();
-                for record in &report.records {
-                    if record.at < report.last_heal {
-                        continue;
-                    }
-                    if let TraceEvent::ClientInvoke { client, seq, op } = &record.event
-                        && key_range(op.key()) == range
-                    {
-                        let back = report.records.iter().find_map(|r| match &r.event {
-                            TraceEvent::ClientReturn {
-                                client: c,
-                                seq: s,
-                                result,
-                            } if c == client && s == seq => {
-                                Some((r.at.duration_since(report.last_heal), result.clone()))
-                            }
-                            _ => None,
-                        });
-                        line.push_str(&format!(
-                            "\n   {client}/{seq} {op:?} at {:?} back {back:?}",
-                            record.at.duration_since(report.last_heal)
-                        ));
-                        if line.lines().count() > 12 {
-                            break;
-                        }
-                    }
-                }
-                println!("LOOK {seed} range {range}:{line}");
-            }
-        }
     }
 
     /// `report`'s verdict with its trace replaced by `records` and its history read from
