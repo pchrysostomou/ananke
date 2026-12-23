@@ -91,7 +91,7 @@ use ananke_env::{
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::RaftConfig;
+use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::{self, Message};
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
@@ -754,11 +754,7 @@ fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
-    if let Err(violation) = invariants::all(crate::traced(records)) {
-        return Err(format!("seed {seed}: {violation}"));
-    }
-    if let Err(violation) = invariants::commit_majority(crate::traced(records), BOOTSTRAP as usize)
-    {
+    if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
     }
     if let Err(violation) = ananke_shard::invariants::all(records) {

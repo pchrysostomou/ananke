@@ -193,6 +193,8 @@ pub type DirAudit = BTreeMap<String, (u64, u64)>;
 pub struct Report {
     /// The seed.
     pub seed: u64,
+    /// The cores' variants.
+    pub variants: Variants,
     /// The node's variants.
     pub node_variants: NodeVariants,
     /// The run's trace.
@@ -361,7 +363,8 @@ impl Report {
         Ok(())
     }
 
-    /// The run's verdict: SHARD.md §12's (a) to (e), in that order.
+    /// The run's verdict: SHARD.md §12's (a) to (e), in that order, then checks 1 to 4 and the
+    /// commit majority, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
@@ -668,7 +671,10 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
-        // D-212: last, so a run that breaks one of the clauses names that one.
+        // D-212: last, so a run that breaks one of the clauses names that one. Checks 1 to 4
+        // and the commit majority, which the shape did not ask before.
+        crate::raft_checks(&self.records, SERVERS, self.variants)
+            .map_err(|violation| format!("seed {seed}: {violation}"))?;
         no_vote_after_a_loss(seed, &self.records)
     }
 }
@@ -1269,6 +1275,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
     let still_lost = marked_lost(&mut sim, at, Path::new(DIR));
     Report {
         seed,
+        variants,
         node_variants,
         records: sim.trace(),
         arm,
@@ -1946,13 +1953,7 @@ impl AfterSplit {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        if let Err(violation) = ananke_raft::invariants::all(crate::traced(&self.records)) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_raft::invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, Variants::default()) {
             return Err(format!("seed {seed}: {violation}"));
         }
         ananke_shard::invariants::all(&self.records)
@@ -3192,13 +3193,7 @@ impl UnconfirmableReads {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        if let Err(violation) = ananke_raft::invariants::all(crate::traced(&self.records)) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_raft::invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return Err(format!("seed {seed}: {violation}"));
         }
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {

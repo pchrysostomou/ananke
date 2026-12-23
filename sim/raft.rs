@@ -2586,6 +2586,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotResumed { server, .. }
         | TraceEvent::RaftAdopted { server, .. }
         | TraceEvent::RaftProgressReset { server, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { server, .. }
+        | TraceEvent::RaftReseedSettled { server, .. }
         | TraceEvent::RaftSnapshotDeleted { server, .. }
         | TraceEvent::RaftSnapshotReused { server, .. }
         | TraceEvent::RaftSnapshotStreams { server, .. }
@@ -3316,8 +3319,8 @@ fn median(sorted: &[Duration]) -> Option<Duration> {
 /// something else: a node's store (`RaftRefused`, `RaftAdopted`,
 /// `RaftServerFailed`), the network, a client or the simulator itself.
 ///
-/// The twenty-six `Raft*` kinds about a replica: the twenty-three D-069 gave
-/// a `range` and the three it adds carrying one. A kind a later stage adds
+/// The `Raft*` kinds about a replica: the twenty-three D-069 gave a `range`, the
+/// three it adds carrying one, and those added since. A kind a later stage adds
 /// joins this list; the moirae export's exhaustive `convert` is what says one
 /// exists.
 #[must_use]
@@ -3344,6 +3347,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftReseeded { range, .. }
         | TraceEvent::RaftSnapshotResumed { range, .. }
         | TraceEvent::RaftProgressReset { range, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { range, .. }
+        | TraceEvent::RaftReseedSettled { range, .. }
         | TraceEvent::RaftSnapshotDeleted { range, .. }
         | TraceEvent::RaftSnapshotReused { range, .. }
         | TraceEvent::RaftSnapshotStreams { range, .. }
@@ -4963,12 +4969,8 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
-            return fail(violation);
-        }
-        if let Err(violation) =
-            invariants::commit_majority(crate::traced(&self.records), SERVERS as usize)
-        {
+        // D-212: the commit check asks which store holds an entry.
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
         // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
@@ -10626,7 +10628,7 @@ pub fn run_on(
     // D-097
     let mut watch = Watch {
         shard: ananke_shard::invariants::Checker::new(cluster == Cluster::Node),
-        ..Watch::default()
+        ..Watch::of(variants)
     };
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
@@ -11273,27 +11275,28 @@ pub(crate) struct Watch {
     checked: usize,
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`, which say what the commit check asks
+    /// ([`crate::judging`]). The range layer's checks do not fold.
+    // D-212
+    pub(crate) fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
             stops: true,
-            checker: invariants::Checker::new(SERVERS as usize),
+            checker: crate::judging(invariants::Checker::new(SERVERS as usize), variants),
             shard: ananke_shard::invariants::Checker::new(false),
             checked: 0,
         }
     }
-}
 
-impl Watch {
-    /// A watch whose range layer's checks fold, as the node's traces need, check 15 among
-    /// them: the sharded sweep's.
+    /// [`Self::of`] with the range layer's checks folding, as the node's traces need, check 15
+    /// among them: the sharded sweep's.
     // D-168
-    pub(crate) fn for_moves() -> Self {
+    pub(crate) fn for_moves(variants: Variants) -> Self {
         Self {
             shard: ananke_shard::invariants::Checker::for_moves(),
-            ..Self::default()
+            ..Self::of(variants)
         }
     }
 

@@ -24,7 +24,7 @@
 //! |---|---|
 //! | `0 / g / 0 / hard` | `term: u64 \| vote: u64 (u64::MAX for none)` |
 //! | `0 / g / 0 / applied` | `applied: u64` |
-//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3) |
+//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, or `2` once a leader has told the store that its loss is settled (D-212) |
 //! | `0 / g / 0 / incarnation` | `incarnation: u64`: 1 for a store started fresh, a fresh value on every store a re-seed rebuilt |
 //! | `0 / g / 1 / <index: u64 BE>` | `term: u64 \| payload` |
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
@@ -740,6 +740,29 @@ pub struct Recovered {
     /// no pre-vote and no lease promise on it, ever (RAFT.md §3).
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told this rebuilt store that its loss is settled: the server
+    /// answers without the re-seeded mark, and restores its core with
+    /// [`Raft::settle`](crate::core::Raft::settle). False on a store that is not
+    /// quarantined.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
+}
+
+/// What the quarantine flag's key holds (D-035): the store was rebuilt by a re-seed, and
+/// with `settled` a leader has told it that its loss is settled (D-212). Only the presence
+/// of the key says that the store is quarantined, so a build that knows no word reads the
+/// same quarantine from either value, and the store's format has no new version.
+// D-212: a re-seeded follower counts behind a fence.
+pub(crate) fn quarantine_value(settled: bool) -> Bytes {
+    Bytes::from_static(if settled { &[2] } else { &[1] })
+}
+
+/// What the quarantine flag's key says of a store that holds it: whether its loss is
+/// settled. Any value but that one says that it is not. The store then goes on with the
+/// mark, which costs its next leader one entry; the other mistake would cost a commit.
+// D-212: a re-seeded follower counts behind a fence.
+fn decode_settled(value: &Bytes) -> bool {
+    *value == quarantine_value(true)
 }
 
 pub(crate) fn encode_snapshot_record(record: &SnapshotRecord) -> Bytes {
@@ -896,7 +919,10 @@ impl<E: Environment> RaftStore<E> {
             None => None,
             Some(bytes) => Some(decode_snapshot_record(bytes)?),
         };
-        let quarantined = engine.get(&prefix.quarantine_key()).await?.is_some();
+        let quarantine = engine.get(&prefix.quarantine_key()).await?;
+        let quarantined = quarantine.is_some();
+        // D-212: a re-seeded follower counts behind a fence.
+        let settled = quarantine.as_ref().is_some_and(decode_settled);
         // The incarnation number: a fresh store starts at the first and writes
         // it here, synced, so every store carries the key explicitly; an
         // installed store carries the one its repair wrote.
@@ -973,6 +999,7 @@ impl<E: Environment> RaftStore<E> {
                 log,
                 snapshot: record,
                 quarantined,
+                settled,
             },
         ))
     }
@@ -1208,6 +1235,9 @@ impl<E: Environment> RaftStore<E> {
     /// replica quarantined at incarnation 1 — indistinguishable, to its leader,
     /// from the replica that never lost anything.
     ///
+    /// The replica starts with no word that its loss is settled (D-212), whatever an
+    /// earlier store of it was told: the word belongs to the store that a leader told.
+    ///
     /// `sync` is the batch's durability, and `false` is the caller's known-buggy
     /// path, never a mode the correct node takes: `NodeVariant::ReseedMarkNotSynced`
     /// writes these same two keys in a batch that is not synced, so what the mark
@@ -1223,7 +1253,7 @@ impl<E: Environment> RaftStore<E> {
     // PROPOSED(D-081): the mark's durability is the variant's one difference (D-067).
     pub async fn mark_reseeded(&mut self, incarnation: u64, sync: bool) -> io::Result<()> {
         let mut batch = WriteBatch::new();
-        batch.put(self.prefix.quarantine_key(), Bytes::from_static(&[1]));
+        batch.put(self.prefix.quarantine_key(), quarantine_value(false));
         batch.put(
             self.prefix.incarnation_key(),
             encode_incarnation(incarnation),
@@ -1265,8 +1295,9 @@ impl<E: Environment> RaftStore<E> {
 
     /// Makes a step's persistent changes durable as one synced batch: the hard
     /// state when it changed, the truncation's deletes, the appends, the
-    /// compaction's deletes (RAFT.md §3). Resolves once the batch is durable. One
-    /// task calls this.
+    /// compaction's deletes (RAFT.md §3), and the word that this store's loss is
+    /// settled, with the term it came in (D-212). Resolves once the batch is durable.
+    /// One task calls this.
     ///
     /// # Errors
     ///
@@ -1304,6 +1335,10 @@ impl<E: Environment> RaftStore<E> {
         }
         if let Some((index, config)) = &persist.config {
             batch.put(self.prefix.config_key(), encode_config(*index, config));
+        }
+        // D-212: a re-seeded follower counts behind a fence.
+        if persist.settled {
+            batch.put(self.prefix.quarantine_key(), quarantine_value(true));
         }
         if batch.is_empty() {
             return Ok(());
@@ -1485,7 +1520,9 @@ pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mu
 /// group starts from one floor on each of them. `quarantined` is the parent's replica's
 /// on this store: where it is set the right half takes the quarantine flag in the same
 /// batch, since the split may be a replay of one the node applied before its loss, and
-/// the vote the right half's lost replica cast went with that loss (D-035, D-130).
+/// the vote the right half's lost replica cast went with that loss (D-035, D-130). The
+/// parent's word that its own loss is settled is not taken with it: the fence that the word
+/// speaks of is in the parent's log, and the lost vote was given in the right half (D-212).
 // D-100
 // D-130: a right half made on a quarantined parent takes the quarantine.
 pub fn split_state_into(
@@ -1497,7 +1534,7 @@ pub fn split_state_into(
     batch: &mut WriteBatch,
 ) {
     if quarantined {
-        batch.put(prefix.quarantine_key(), Bytes::from_static(&[1]));
+        batch.put(prefix.quarantine_key(), quarantine_value(false));
     }
     batch.put(prefix.hard_key(), encode_hard(1, None));
     batch.put(prefix.applied_key(), encode_applied(index));

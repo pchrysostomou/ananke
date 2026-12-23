@@ -152,7 +152,7 @@ impl CutShort {
                 }
             ))
         };
-        crate::ranges::invariants_of(&self.records).or_else(fail)?;
+        crate::raft_checks(&self.records, SERVERS, Variants::default()).or_else(fail)?;
         ananke_shard::invariants::all(&self.records).or_else(fail)?;
         let as_before = self
             .node_variants

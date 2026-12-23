@@ -18,6 +18,14 @@
 //!   alternative D-049 rejected, steps down mid-re-seed, and with a re-seeded server
 //!   that never votes (D-035) and the third server away nothing commits.
 //!
+//! In both the cut waits until the leader has committed the refused follower's fence
+//! ([`TraceEvent::RaftFenced`], D-212), which takes a round trip to the third server. Before
+//! that the follower is in no majority at all. [`Half::Early`] cuts the third server off as
+//! soon as the leader has heard of the loss, and shows what the fence costs there: the leader
+//! leaves office, and nothing commits until the cut heals. `Variant::ReseededCountsAtOnce`,
+//! the leader before D-212, stays and commits, with a follower whose lost store may have
+//! voted for another leader.
+//!
 //! The refusal is aimed rather than waited for: the victim is crashed and its
 //! restart first records in its store directory that the store lost state, which is
 //! the mark every refusal leaves (D-044), so its open is refused on the mark and the
@@ -52,8 +60,9 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{DropReason, Environment, Instant, NodeId, RangeCause, TraceEvent};
-use ananke_raft::core::Variants;
+use ananke_raft::core::{Variant, Variants};
 use ananke_raft::message::{self, Frame, Message, SnapshotStatus};
+use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::store::mark_store_lost;
 use ananke_raft::{invariants, run as run_server};
 use ananke_shard::range::RangeId;
@@ -126,6 +135,10 @@ pub enum Half {
     Blocked,
     /// The re-seed stream runs.
     Open,
+    /// The re-seed stream runs, and the other follower is cut off before the leader has
+    /// committed the refused follower's fence: one loss more than three servers stand.
+    // D-212
+    Early,
 }
 
 /// What one run of the scenario produced.
@@ -191,6 +204,13 @@ pub struct Hold {
     pub refused_rejections: usize,
     /// Frames from the leader to the refused follower lost to the frame-length limit.
     pub oversized: usize,
+    /// The first commit past the leader's commit index at the cut, by any server in any term,
+    /// in the hold.
+    // D-212
+    pub first_commit: Option<Instant>,
+    /// The first such commit after the hold ended.
+    // D-212
+    pub first_commit_after: Option<Instant>,
 }
 
 fn node(id: u64) -> NodeId {
@@ -250,14 +270,14 @@ fn spawn(
     });
 }
 
-/// Runs the simulation in slices of five milliseconds until a new record satisfies
-/// `found` or `budget` passes; returns that record.
+/// Runs the simulation in slices of `step` until a new record satisfies `found` or `budget`
+/// passes; returns that record.
 fn run_until_record(
     sim: &mut Sim,
+    step: Duration,
     budget: Duration,
     found: impl Fn(&TraceRecord) -> bool,
 ) -> Option<TraceRecord> {
-    let step = Duration::from_millis(5);
     let mut scanned = sim.trace_len();
     let mut waited = Duration::ZERO;
     while waited < budget {
@@ -270,6 +290,102 @@ fn run_until_record(
         }
     }
     None
+}
+
+/// How long the scenario gives a leader to commit the refused follower's fence. It takes a
+/// round trip to the third server and that server's write.
+// D-212
+const FENCE_WAIT: Duration = Duration::from_millis(500);
+
+/// What the trace says of the fences of one follower, read as the trace grows (D-212).
+// D-212
+struct Fences {
+    follower: u64,
+    scanned: usize,
+    /// The groups whose replica of the follower a re-seed rebuilt.
+    reseeded: BTreeSet<u64>,
+    /// The groups in which a leader has told the follower that its loss is settled.
+    settled: BTreeSet<u64>,
+    /// The fence of each leader in office, by group and leader, with its term.
+    open: BTreeMap<(u64, u64), (u64, u64)>,
+    /// The leaders in office that have committed theirs.
+    committed: BTreeSet<(u64, u64)>,
+}
+
+impl Fences {
+    fn of(follower: u64) -> Self {
+        Self {
+            follower,
+            scanned: 0,
+            reseeded: BTreeSet::new(),
+            settled: BTreeSet::new(),
+            open: BTreeMap::new(),
+            committed: BTreeSet::new(),
+        }
+    }
+
+    /// Reads what the trace holds past the last look.
+    fn look(&mut self, sim: &Sim) {
+        let records = sim.trace_from(self.scanned);
+        self.scanned += records.len();
+        for record in &records {
+            match &record.event {
+                TraceEvent::RaftRefused { server, .. } if *server == self.follower => {
+                    *self = Self {
+                        scanned: self.scanned,
+                        ..Self::of(self.follower)
+                    };
+                }
+                TraceEvent::RaftReseeded { server, range } if *server == self.follower => {
+                    self.reseeded.insert(*range);
+                }
+                TraceEvent::RaftReseedSettled { server, range, .. } if *server == self.follower => {
+                    self.settled.insert(*range);
+                }
+                TraceEvent::RaftLeader { server, range, .. } => {
+                    self.open.remove(&(*range, *server));
+                    self.committed.remove(&(*range, *server));
+                }
+                TraceEvent::RaftFenced {
+                    server,
+                    range,
+                    term,
+                    follower,
+                    index,
+                } if *follower == self.follower => {
+                    self.open.insert((*range, *server), (*term, *index));
+                }
+                TraceEvent::RaftCommit {
+                    server,
+                    range,
+                    term,
+                    index,
+                } => {
+                    let key = (*range, *server);
+                    if self
+                        .open
+                        .get(&key)
+                        .is_some_and(|(of, fence)| of == term && fence <= index)
+                    {
+                        self.committed.insert(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `leader` may count the follower in `range`: it has committed the follower's
+    /// fence, or an earlier leader has and said so.
+    fn counts(&self, range: u64, leader: u64) -> bool {
+        self.settled.contains(&range) || self.committed.contains(&(range, leader))
+    }
+
+    /// The same for a range whose replica no re-seed may have rebuilt: that one is counted as
+    /// any follower's.
+    fn counts_if_reseeded(&self, range: u64, leader: u64) -> bool {
+        !self.reseeded.contains(&range) || self.counts(range, leader)
+    }
 }
 
 /// How long the node's ranges elect before the victim is refused.
@@ -423,6 +539,10 @@ pub struct RangeHold {
     /// the mark on a store of their own, and this is now non-zero.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
     pub refused_rejections: usize,
+    /// The same answers between the refusal and the cut. The cut waits for the refused node's
+    /// fences, and by then its first answers have come, which are the marked ones.
+    // D-212
+    pub refused_before_the_cut: usize,
     /// The leader's first commit of its term past its commit index at the cut, in
     /// the hold.
     pub commit_after_cut: Option<Instant>,
@@ -642,6 +762,10 @@ pub fn node_run(
     // The re-seed lands and the ranges the victim led elect again. A re-seeded replica
     // never campaigns (D-035), so every range is led by one of the other two or by
     // nobody; the cast is taken only once none of them names the victim.
+    // D-212: and once each leader may count the refused node, because the cut would leave it
+    // nobody else to commit with. A leader of `ReseededCountsAtOnce` counts it at once.
+    let waits = !variants.contains(Variant::ReseededCountsAtOnce);
+    let mut fences = Fences::of(victim);
     let mut settled = Duration::ZERO;
     let step = Duration::from_millis(50);
     let mut leaders: BTreeMap<u64, u64> = BTreeMap::new();
@@ -662,7 +786,14 @@ pub fn node_run(
                 |r| matches!(r.event, TraceEvent::RaftReseeded { server, .. } if server == victim),
             )
         {
-            break;
+            fences.look(&sim);
+            if !waits
+                || leaders
+                    .iter()
+                    .all(|(&range, &leader)| fences.counts_if_reseeded(range, leader))
+            {
+                break;
+            }
         }
     }
     if leaders.values().all(|&leader| leader != victim) {
@@ -1001,6 +1132,25 @@ impl NodeReport {
                         }
                     }
                 }
+                // D-212
+                TraceEvent::MessageDelivered { id, to, .. } if i > refusal && r.at <= cut => {
+                    let messages = payloads
+                        .get(id)
+                        .and_then(|bytes| ananke_shard::frame::decode(bytes).ok())
+                        .map_or(Vec::new(), |decoded| decoded.messages);
+                    for tagged in messages {
+                        if let Some(hold) = holds.get_mut(&tagged.range.get())
+                            && tagged.frame.from.0 == victim
+                            && server_of(*to) == Some(hold.leader)
+                            && matches!(
+                                tagged.frame.message,
+                                Message::AppendEntriesResponse { refused: true, .. }
+                            )
+                        {
+                            hold.refused_before_the_cut += 1;
+                        }
+                    }
+                }
                 TraceEvent::MessageDelivered { id, to, .. } if in_hold(r.at) => {
                     let Some(bytes) = payloads.get(id) else {
                         continue;
@@ -1156,7 +1306,8 @@ impl NodeReport {
                  restart, so the cut had no keeper to leave a majority with"
             ));
         };
-        crate::ranges::invariants_of(&self.records).map_err(|v| format!("seed {seed}: {v}"))?;
+        crate::raft_checks(&self.records, SERVERS, self.variants)
+            .map_err(|v| format!("seed {seed}: {v}"))?;
         // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18, which D-098 said every node
         // scenario folds and this one never did (issue #140; D-104's note on D-098).
         // After `ananke-raft`'s checks and before the history, where `raft::Report::check`
@@ -1525,12 +1676,29 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
         NodeVariants::correct(),
         true,
     );
-    let opened = run_until_record(
-        &mut sim,
-        STREAM_WAIT,
-        |r| matches!(r.event, TraceEvent::RaftSnapshotStreams { to, .. } if to == victim),
-    );
-    if let Some(TraceEvent::RaftSnapshotStreams { server: leader, .. }) = opened.map(|r| r.event) {
+    let waits = !variants.contains(Variant::ReseededCountsAtOnce);
+    let heard = if half == Half::Early && waits {
+        // D-212: the fence is on its way to the other follower, which is a millisecond at
+        // least, so a tenth of that finds it before it lands.
+        run_until_record(
+            &mut sim,
+            Duration::from_micros(100),
+            STREAM_WAIT,
+            |r| matches!(r.event, TraceEvent::RaftFenced { follower, .. } if follower == victim),
+        )
+    } else {
+        run_until_record(
+            &mut sim,
+            Duration::from_millis(5),
+            STREAM_WAIT,
+            |r| matches!(r.event, TraceEvent::RaftSnapshotStreams { to, .. } if to == victim),
+        )
+    };
+    if let Some(
+        TraceEvent::RaftSnapshotStreams { server: leader, .. }
+        | TraceEvent::RaftFenced { server: leader, .. },
+    ) = heard.map(|r| r.event)
+    {
         let other = (1..=SERVERS)
             .find(|&s| s != leader && s != victim)
             .expect("three servers");
@@ -1545,6 +1713,20 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
             .chain(clients.iter().copied())
             .chain(std::iter::once(admin))
             .collect();
+        // D-212: the answer that made the leader open the stream also told it of the loss, and
+        // it needs the third server until the fence it appended then is committed. The cut
+        // comes right after that.
+        if waits && half != Half::Early {
+            let step = Duration::from_millis(1);
+            let mut fences = Fences::of(victim);
+            let mut waited = Duration::ZERO;
+            fences.look(&sim);
+            while waited < FENCE_WAIT && !fences.counts(SINGLE_GROUP, leader) {
+                sim.run_for(step);
+                waited += step;
+                fences.look(&sim);
+            }
+        }
         let cut = sim.now();
         sim.partition(&[node(other)], &rest);
         if half == Half::Blocked {
@@ -1640,6 +1822,19 @@ impl Report {
                 {
                     hold.commit_after_install = Some(r.decided);
                 }
+                _ => {}
+            }
+            // D-212: any server's, in any term.
+            if let TraceEvent::RaftCommit { index, .. } = r.event
+                && index > hold.commit_at_cut
+            {
+                if in_hold(r.decided) {
+                    hold.first_commit.get_or_insert(r.decided);
+                } else if r.decided > heal {
+                    hold.first_commit_after.get_or_insert(r.decided);
+                }
+            }
+            match &r.event {
                 TraceEvent::MessageSent { id, payload, .. } => {
                     payloads.insert(*id, payload.clone());
                 }
@@ -1692,7 +1887,9 @@ impl Report {
     /// - open: the leader kept its office until the refused follower started on
     ///   the store its re-seed built, and then committed an entry of its term past
     ///   its commit index at the cut, with no check-quorum step-down before that
-    ///   commit.
+    ///   commit;
+    /// - early: the leader stepped down as in the blocked half, no server committed anything
+    ///   past the leader's commit index at the cut in the hold, and one did after it (D-212).
     ///
     /// # Errors
     ///
@@ -1705,13 +1902,7 @@ impl Report {
                 "setup: no leader opened a snapshot stream to the refused follower within {STREAM_WAIT:?}"
             ));
         };
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
-            return fail(violation);
-        }
-        if let Err(violation) = invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
         if let Err(violation) = lin::check(&self.history) {
@@ -1722,6 +1913,46 @@ impl Report {
         invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 
+    /// The leader's check-quorum step-down: within two windows and three ticks of the cut by
+    /// its own clock, with the refused follower named as one it did not count.
+    fn stepped_down(&self, cast: Cast, hold: &Hold) -> Result<(), String> {
+        let (seed, half) = (self.seed, self.half);
+        let fail = |what: String| Err(format!("seed {seed} {half:?}: {what}"));
+        let (cut, _) = self.cut.expect("a cast has a cut");
+        let Cast {
+            leader,
+            refused,
+            other,
+        } = cast;
+        let why = if half == Half::Early {
+            format!("the fence of refused follower {refused} not committed")
+        } else {
+            format!("the re-seed stream to refused follower {refused} blocked")
+        };
+        // An acknowledgement in flight at the cut lands within the
+        // network's ten milliseconds, a tick, and reaches the core at the
+        // tick after, a second: it can make the window after the cut's
+        // count the follower too. The window after that has none, and its
+        // check, at most two windows and those two ticks past the cut,
+        // steps the leader down; one tick more for the check's own.
+        let bound = self.global(leader, ELECTION_MIN * 2 + TICK * 3);
+        match &hold.quorum_lost {
+            None => fail(format!(
+                "check quorum: leader {leader} of term {} kept its office through the {HOLD:?} after the cut at {cut:?}, with server {other} cut off and {why} ({} of its rejections and {} chunk acknowledgements delivered)",
+                hold.term, hold.refused_rejections, hold.chunk_acks
+            )),
+            Some((at, _)) if at.duration_since(cut) > bound => fail(format!(
+                "check quorum: leader {leader} of term {} stepped down {:?} after the cut at {cut:?}, past two windows and three ticks, {bound:?}",
+                hold.term,
+                at.duration_since(cut)
+            )),
+            Some((_, uncounted)) if !uncounted.contains(&refused) => fail(format!(
+                "check quorum: leader {leader} stepped down without naming refused follower {refused} uncounted: {uncounted:?}"
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// What the half is about, over the hold: the leader stepped down, or stayed and
     /// committed.
     fn half_holds(&self, cast: Cast) -> Result<(), String> {
@@ -1730,9 +1961,7 @@ impl Report {
         let hold = self.hold().expect("a cast has a hold");
         let (cut, _) = self.cut.expect("a cast has a cut");
         let Cast {
-            leader,
-            refused,
-            other,
+            leader, refused, ..
         } = cast;
         match half {
             Half::Blocked => {
@@ -1741,28 +1970,24 @@ impl Report {
                         "setup: no frame from leader {leader} to refused follower {refused} was lost to the limit"
                     ));
                 }
-                // An acknowledgement in flight at the cut lands within the
-                // network's ten milliseconds, a tick, and reaches the core at the
-                // tick after, a second: it can make the window after the cut's
-                // count the follower too. The window after that has none, and its
-                // check, at most two windows and those two ticks past the cut,
-                // steps the leader down; one tick more for the check's own.
-                let bound = self.global(leader, ELECTION_MIN * 2 + TICK * 3);
-                match &hold.quorum_lost {
-                    None => fail(format!(
-                        "check quorum: leader {leader} of term {} kept its office through the {HOLD:?} after the cut at {cut:?}, with server {other} cut off and the re-seed stream to refused follower {refused} blocked ({} of its rejections and {} chunk acknowledgements delivered)",
-                        hold.term, hold.refused_rejections, hold.chunk_acks
-                    )),
-                    Some((at, _)) if at.duration_since(cut) > bound => fail(format!(
-                        "check quorum: leader {leader} of term {} stepped down {:?} after the cut at {cut:?}, past two windows and three ticks, {bound:?}",
-                        hold.term,
+                self.stepped_down(cast, &hold)
+            }
+            Half::Early => {
+                self.stepped_down(cast, &hold)?;
+                if let Some(at) = hold.first_commit {
+                    return fail(format!(
+                        "commit: something past index {} was committed {:?} after the cut at {cut:?}, with one server that votes and refused follower {refused} left",
+                        hold.commit_at_cut,
                         at.duration_since(cut)
-                    )),
-                    Some((_, uncounted)) if !uncounted.contains(&refused) => fail(format!(
-                        "check quorum: leader {leader} stepped down without naming refused follower {refused} uncounted: {uncounted:?}"
-                    )),
-                    Some(_) => Ok(()),
+                    ));
                 }
+                if hold.first_commit_after.is_none() {
+                    return fail(format!(
+                        "commit: nothing past index {} was committed after the cut healed",
+                        hold.commit_at_cut
+                    ));
+                }
+                Ok(())
             }
             Half::Open => {
                 let Some(reseeded) = hold.reseeded else {

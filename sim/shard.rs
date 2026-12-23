@@ -1537,9 +1537,10 @@ struct Watch {
 }
 
 impl Watch {
-    /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
-    fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::for_moves();
+    /// A watch over a run whose cores carry `variants`. Its checkers stop the run, or, for
+    /// [`run_to_the_end`], fold nothing.
+    fn new(variants: Variants, stops: bool) -> Self {
+        let mut checks = raft::Watch::for_moves(variants);
         checks.stops = stops;
         Self {
             checks,
@@ -1723,13 +1724,12 @@ pub fn run_to_the_end(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
-    run_watched(
+    run_to_the_end_with(
         seed,
         Schedule::draw(seed),
         variants.into(),
         node_variants,
         range_variants,
-        Watch::new(false),
     )
 }
 
@@ -1748,7 +1748,7 @@ pub fn run_to_the_end_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(false),
+        Watch::new(variants, false),
     )
 }
 
@@ -1767,7 +1767,7 @@ pub fn run_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(true),
+        Watch::new(variants, true),
     )
 }
 
@@ -4065,7 +4065,7 @@ mod tests {
                 learners: Vec::new(),
             });
         };
-        let mut watch = Watch::new(true);
+        let mut watch = Watch::new(Variants::default(), true);
         holds(&[1, 2, 3]);
         env.trace(TraceEvent::RaftLeader {
             server: 1,

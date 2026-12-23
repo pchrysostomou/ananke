@@ -1101,6 +1101,10 @@ impl<E: Environment> ServerHost<E> {
             // A quarantined replica stays quarantined across any install on that
             // history: the vote its lost state may have held is still unknown (D-035).
             quarantined: core.quarantined(),
+            // So does the word that a leader has settled that loss. It is read from the held
+            // core beside the term above, so the switch makes both durable or neither, and
+            // the word never stands without the term it came in (D-212).
+            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -1166,7 +1170,7 @@ impl<E: Environment> ServerHost<E> {
         // Q13, D-057: the replica draws its election timeout from its own range's
         // stream, as the one this start built did.
         let seed = self.env.range_rng(range.get()).next_u64();
-        let restored = Raft::restore_compacted(
+        let mut restored = Raft::restore_compacted(
             self.id,
             Configuration::of(&self.initial),
             RaftConfig {
@@ -1182,6 +1186,11 @@ impl<E: Environment> ServerHost<E> {
             tail,
             core.quarantined(),
         );
+        // D-212: an install keeps the word that the store's loss is settled, as `repair`
+        // wrote it from this same core.
+        if core.settled() {
+            restored.settle();
+        }
         // The `apply` task's applied state moves with the replica, as the core's
         // watermark does (`Cores::installed`). The switch replaced this range's state
         // machine wholesale and no entry passed through that task, so a task still
@@ -1342,7 +1351,9 @@ impl<E: Environment> ServerHost<E> {
     /// the timer check, pre-vote's property — follow this one from here, where its
     /// core began. On a node a re-seed rebuilt the install wrote the quarantine, and the
     /// replica is restored and stated quarantined, as a re-seeded replica's install
-    /// states it (`installed`).
+    /// states it (`installed`). It starts without the word that its loss is settled: a
+    /// placeholder is no store and could be told nothing, so the leader tells the replica
+    /// once it answers (D-212).
     ///
     /// `None` when the switch left nothing to restore, which the task never hands on:
     /// it opens the store and reads its descriptor back before it says it switched.
@@ -1520,9 +1531,18 @@ impl<E: Environment> Host for ServerHost<E> {
     /// for placeholders (Q22). `UninitialisedReplicaVotes` is the hole: it grants every
     /// vote and pre-vote request, keeping nothing, and traces each grant.
     /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
+    ///
+    /// On a node that runs on an engine a re-seed built, the answer carries the re-seeded
+    /// mark too: the engine that the node lost may have held a replica of this range that
+    /// voted, so the leader puts a fence behind that loss before it counts the replica that
+    /// takes this placeholder's place (D-212). On any other node nothing was lost, and the
+    /// answer says no such thing. Two placeholders of healthy nodes that both said so would
+    /// each keep the leader waiting for the other.
     // D-109: the placeholder answers as a refused server does.
+    // D-212: a re-seeded follower counts behind a fence.
     fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
         let mut outputs = Vec::new();
+        let reseeded = self.on_a_reseed && !self.variants.contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
         // and its core is on its way to the `raft` task: a split's apply made it — its
         // descriptor is in place from the creation's trace, its store a disk read later
@@ -1564,6 +1584,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded,
                 },
             });
             return outputs;
@@ -1586,6 +1607,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    reseeded,
                 },
             }),
             Message::PreVote { term, .. } if grants => {
@@ -4310,6 +4332,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             recovered.log,
             recovered.quarantined,
         );
+        // D-212: the word that the store's loss is settled belongs to the store, so a
+        // restart keeps it.
+        if recovered.settled {
+            core.settle();
+        }
         let applied = store.applied();
         core.step(Input::Applied(applied));
         lock(&applied_at).insert(
@@ -6109,6 +6136,132 @@ mod tests {
         }
     }
 
+    /// What a placeholder says of the loss. On a node whose engine a re-seed built its answer
+    /// carries the re-seeded mark, for the engine that the node lost may have held a replica
+    /// of the range, and that replica may have voted. On any other node nothing was lost and
+    /// the answer carries no mark: of two new servers that both had one, each would keep the
+    /// leader waiting for the other. The node before D-212 marks neither.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn a_placeholder_marks_its_answer_only_on_an_engine_that_a_reseed_built() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, seen) = (env.clone(), seen.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                for (on_a_reseed, variants) in [
+                    (true, Variants::default()),
+                    (false, Variants::default()),
+                    (true, Variants::of(&[Variant::ReseededCountsAtOnce])),
+                ] {
+                    host.on_a_reseed = on_a_reseed;
+                    host.variants = variants;
+                    let append = Message::AppendEntries {
+                        term: 3,
+                        prev_index: 11,
+                        prev_term: 2,
+                        entries: Vec::new(),
+                        commit: 11,
+                        sent: 0,
+                        settled: false,
+                    };
+                    let outputs = host.unheld(RangeId(9), ServerId(2), append);
+                    let marks = outputs.iter().filter_map(|output| match output {
+                        Output::Send {
+                            to: ServerId(2),
+                            message:
+                                Message::AppendEntriesResponse {
+                                    success: false,
+                                    refused: true,
+                                    reseeded,
+                                    ..
+                                },
+                        } => Some(*reseeded),
+                        _ => None,
+                    });
+                    lock(&seen).extend(marks);
+                }
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert_eq!(*lock(&seen), [true, false, false]);
+    }
+
+    /// An install that finds a replica on its store keeps the word that the store's loss is
+    /// settled, in the repair that the switch writes and in the core that it restores. The
+    /// replica that a placeholder's install creates has none, though the same node's engine
+    /// was built by the same re-seed: nobody could tell a placeholder anything.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn an_install_keeps_the_word_and_a_filled_placeholder_has_none() {
+        use ananke_env::sim::{Sim, SimConfig};
+        const R2: RangeId = RangeId(2);
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let seen: Arc<Mutex<Vec<(bool, bool, bool)>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, seen) = (env.clone(), seen.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                host.on_a_reseed = true;
+                let descriptor = lock(&host.descriptors)[&R2].clone();
+                let config = Configuration::of(&host.initial);
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                for told in [false, true] {
+                    let mut core = Raft::restore_compacted(
+                        ServerId(1),
+                        config.clone(),
+                        RaftConfig {
+                            range: R2.get(),
+                            ..RaftConfig::default()
+                        },
+                        7,
+                        2,
+                        None,
+                        0,
+                        0,
+                        None,
+                        Vec::new(),
+                        true,
+                    );
+                    if told {
+                        core.settle();
+                    }
+                    let repair = host.repair(R2, &core, at.last_index, at.last_term);
+                    let held = Some(&descriptor);
+                    let restored = host
+                        .installed(R2, &core, &at, &config, held, held)
+                        .expect("the switch left a replica");
+                    lock(&seen).push((repair.settled, restored.settled(), restored.quarantined()));
+                }
+                let created = host
+                    .created_by_install(R2, &at, &config, Some(&descriptor))
+                    .expect("the switch left a replica");
+                lock(&seen).push((false, created.settled(), created.quarantined()));
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert_eq!(
+            *lock(&seen),
+            [
+                (false, false, true),
+                (true, true, true),
+                (false, false, true)
+            ]
+        );
+    }
+
     /// Where a placeholder's rejection goes, through the node and its socket (SHARD.md §5;
     /// D-180). A node that has the leader's address, configured or registered, sends it
     /// there, configuration first, and nothing goes back to the append's sender. A node
@@ -6185,6 +6338,7 @@ mod tests {
                                     local: _,
                                     incarnation: 0,
                                     refused: true,
+                                    reseeded: false,
                                 } = tagged.frame.message
                                 else {
                                     panic!("a placeholder's rejection: {tagged:?}")
@@ -6232,6 +6386,7 @@ mod tests {
                             entries: Vec::new(),
                             commit: prev_index,
                             sent: 0,
+                            settled: false,
                         },
                         bytes: 64,
                         received: env.decision(),
@@ -6365,6 +6520,7 @@ mod tests {
                                     entries: Vec::new(),
                                     commit: first,
                                     sent: 0,
+                                    settled: false,
                                 },
                                 bytes: 64,
                                 received: env.decision(),
@@ -6974,6 +7130,7 @@ mod tests {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: false,
                 },
                 now: 0,
             });

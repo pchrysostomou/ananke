@@ -47,12 +47,12 @@ use ananke_env::{ClientOp, ClientResult, FileSystem};
 use ananke_env::{
     Clock, Either, Environment, Instant, Network, NodeId, Rng, Socket, TraceEvent, race,
 };
+use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::store::{KeyPrefix, is_marked_lost, mark_store_lost};
-use ananke_raft::{ServerId, invariants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
@@ -1574,16 +1574,6 @@ pub fn run_with_of(
     }
 }
 
-/// The checker's verdict on a run, for a test that wants it apart from the rest.
-///
-/// # Errors
-///
-/// The first violation of checks 1 to 4, keyed by range.
-pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
-    invariants::all(crate::traced(records))?;
-    invariants::commit_majority(crate::traced(records), NODES as usize)
-}
-
 pub(crate) mod fixture;
 pub mod placeholder;
 
@@ -1633,6 +1623,7 @@ mod tests {
                         entries: Vec::new(),
                         commit: 0,
                         sent: 0,
+                        settled: false,
                     },
                 };
                 let mut batch = ananke_shard::frame::Builder::new(1024);
