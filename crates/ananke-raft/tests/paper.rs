@@ -342,6 +342,8 @@ fn figure_7_votes_follow_last_term_then_length() {
     for variant in [Variant::Correct, Variant::IndexFirstElectionRestriction] {
         let mut granted = Vec::new();
         for (name, terms) in logs.iter().skip(1) {
+            // A server of the figure and not one that has just started, so it has no
+            // promise from before its start to keep (D-215).
             let mut voter = Raft::restore(
                 s(2),
                 Configuration::of(&[s(1), s(2)]),
@@ -350,7 +352,8 @@ fn figure_7_votes_follow_last_term_then_length() {
                 7,
                 None,
                 log_of(terms),
-            );
+            )
+            .promised_nothing();
             let out = voter.step(Input::Message {
                 now: 0,
                 from: s(1),
@@ -391,7 +394,8 @@ fn figure_7_votes_follow_last_term_then_length() {
             7,
             None,
             log_of(&leader_terms),
-        );
+        )
+        .promised_nothing();
         let f = &logs[6].1;
         let out = voter.step(Input::Message {
             now: 0,
@@ -669,6 +673,7 @@ fn a_duplicated_older_append_does_not_truncate() {
 #[test]
 fn stale_requests_do_not_reset_the_election_timer() {
     for variant in [Variant::Correct, Variant::ResetTimerOnAnyRpc] {
+        // One that keeps a promise ignores even a stale request, and this one keeps none.
         let mut follower = Raft::restore(
             s(2),
             Configuration::of(&[s(1), s(2), s(3)]),
@@ -677,7 +682,8 @@ fn stale_requests_do_not_reset_the_election_timer() {
             5,
             None,
             Vec::new(),
-        );
+        )
+        .promised_nothing();
         let mut started = false;
         for _ in 0..100 {
             let out = follower.step(Input::Message {

@@ -1172,6 +1172,156 @@ fn crash_kills_tasks_and_unbinds_sockets() {
     assert_eq!(*bound.lock().unwrap(), [true]);
 }
 
+/// A node with a tick every 10 ms and a receiver, and a peer that sends it a frame every
+/// 4 ms. `got` holds what the node saw: of each tick when it was due, of each frame when it was
+/// sent, both in milliseconds, and of both when the node saw them.
+// D-215
+fn ticks_and_frames(got: &Log<(&'static str, u64, Instant)>) -> (Sim, NodeId) {
+    let mut sim = Sim::new(SimConfig::new(11));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let (env, log) = (sim.env(a), got.clone());
+    env.clone().spawn("ticker", async move {
+        for due in (10..).step_by(10) {
+            env.clock().sleep_until(at_ms(due)).await;
+            log.lock().unwrap().push(("tick", due, env.clock().now()));
+        }
+    });
+    let (env, log) = (sim.env(a), got.clone());
+    env.clone().spawn("receiver", async move {
+        let sock = env.net().bind(addr(1)).await.unwrap();
+        loop {
+            let (_, frame) = sock.recv().await.unwrap();
+            log.lock()
+                .unwrap()
+                .push(("frame", u64::from(frame[0]), env.clock().now()));
+        }
+    });
+    let env = sim.env(b);
+    env.clone().spawn("sender", async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        for sent in (4u8..200).step_by(4) {
+            env.clock().sleep_until(at_ms(u64::from(sent))).await;
+            sock.send(addr(1), Bytes::from(vec![sent])).await.unwrap();
+        }
+    });
+    (sim, a)
+}
+
+/// A process that stands still runs nothing, and it loses nothing. Its clock goes on, so when
+/// it runs again it finds every tick that fell due and every frame that came, each kind in its
+/// order, and all of them at once.
+// D-215
+#[test]
+fn a_paused_node_runs_nothing_and_finds_what_waited_when_it_resumes() {
+    let got = log();
+    let (mut sim, node) = ticks_and_frames(&got);
+    sim.run_until(at_ms(26));
+    let before = got.lock().unwrap().clone();
+    assert_eq!(
+        before.iter().filter(|(kind, ..)| *kind == "tick").count(),
+        2
+    );
+    let from = sim.trace_len();
+    sim.pause(node);
+    sim.pause(node);
+    sim.run_until(at_ms(62));
+    assert_eq!(*got.lock().unwrap(), before, "nothing ran");
+    let paused = sim.trace_from(from);
+    assert_eq!(paused[0].event, TraceEvent::NodePaused { node });
+    assert_eq!(
+        paused
+            .iter()
+            .filter(
+                |r| r.node == Some(node) && !matches!(r.event, TraceEvent::MessageDelivered { .. })
+            )
+            .count(),
+        1,
+        "one pause is recorded, and besides it the node only has frames delivered to it"
+    );
+    sim.resume(node);
+    sim.resume(node);
+    sim.run_until(at_ms(62));
+    let after = got.lock().unwrap()[before.len()..].to_vec();
+    assert!(
+        after.iter().all(|&(_, _, seen)| seen == at_ms(62)),
+        "{after:?}"
+    );
+    let of = |kind: &str| -> Vec<u64> {
+        let kinds = after.iter().filter(|(k, ..)| *k == kind);
+        kinds.map(|&(_, due, _)| due).collect()
+    };
+    assert_eq!(of("tick"), [30, 40, 50, 60]);
+    assert_eq!(of("frame"), [28, 32, 36, 40, 44, 48, 52, 56, 60]);
+    let resumed = events(&sim)
+        .iter()
+        .filter(|e| matches!(e, TraceEvent::NodeResumed { .. }))
+        .count();
+    assert_eq!(resumed, 1);
+    sim.run_until(at_ms(75));
+    assert_eq!(
+        got.lock().unwrap().last(),
+        Some(&("frame", 72, at_ms_ns(73, 8))),
+        "and it goes on as before: a frame takes the delay and the time to write its byte"
+    );
+}
+
+/// A pause of a node that has nothing to run leaves the run as it is, record for record, so
+/// neither a pause nor its end draws from a stream or moves another node's schedule.
+// D-215
+#[test]
+fn a_pause_draws_nothing() {
+    let run = |pauses: bool| {
+        let got = log();
+        let (mut sim, _) = ticks_and_frames(&got);
+        let idle = sim.add_node();
+        sim.run_until(at_ms(20));
+        if pauses {
+            sim.pause(idle);
+        }
+        sim.run_until(at_ms(40));
+        if pauses {
+            sim.resume(idle);
+        }
+        sim.run_until(at_ms(80));
+        let mut trace = sim.trace();
+        trace.retain(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::NodePaused { .. } | TraceEvent::NodeResumed { .. }
+            )
+        });
+        trace
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// A crash ends the process, and its pause with it: what is started on the node afterwards
+/// runs, and nothing of the process that stood still does.
+// D-215
+#[test]
+fn a_crash_ends_a_pause() {
+    let got = log();
+    let (mut sim, node) = ticks_and_frames(&got);
+    sim.run_until(at_ms(25));
+    sim.pause(node);
+    sim.run_until(at_ms(45));
+    let before = got.lock().unwrap().len();
+    sim.crash(node);
+    sim.restart(node);
+    let (env, log) = (sim.env(node), got.clone());
+    env.clone().spawn("restarted", async move {
+        log.lock().unwrap().push(("started", 0, env.clock().now()));
+    });
+    sim.run_until(at_ms(100));
+    assert_eq!(got.lock().unwrap()[before..], [("started", 0, at_ms(45))]);
+    assert!(
+        !events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::NodeResumed { .. })),
+        "the crash is what ended it"
+    );
+}
+
 #[test]
 fn node_rng_is_seeded_and_independent_of_scheduling() {
     let draw = |seed| {
@@ -1697,6 +1847,70 @@ fn filesystem_operations_take_time_and_one_in_flight_at_a_crash_is_lost() {
         Some(&b"first"[..])
     );
     assert_eq!(done.lock().unwrap().len(), 1);
+}
+
+/// A scenario can make one node's disk slow for a while. The other node's disk keeps the
+/// configuration's delay, an operation that is under way keeps the time it was given, and the
+/// next call gives the node another delay.
+// D-215
+#[test]
+fn a_disk_delay_is_one_nodes_and_holds_until_it_is_set_again() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let synced: Log<(NodeId, u64, Instant)> = log();
+    for node in [a, b] {
+        let (env, synced) = (sim.env(node), synced.clone());
+        env.clone().spawn("writer", async move {
+            let fs = env.fs();
+            let file = fs
+                .open(Path::new("/f"), OpenOptions::new().write(true).create(true))
+                .await
+                .unwrap();
+            for at in [10u64, 30, 60] {
+                env.clock().sleep_until(at_ms(at)).await;
+                file.sync().await.unwrap();
+                synced.lock().unwrap().push((node, at, env.clock().now()));
+            }
+        });
+    }
+    sim.run_until(at_ms(20));
+    sim.set_disk_delay(a, ms(7), ms(7));
+    // The sync of 30 ms is under way when the delay goes back to nothing.
+    sim.run_until(at_ms(35));
+    sim.set_disk_delay(a, Duration::ZERO, Duration::ZERO);
+    sim.run_until(at_ms(100));
+    let mut synced = synced.lock().unwrap().clone();
+    synced.sort_unstable();
+    assert_eq!(
+        synced,
+        [
+            (a, 10, at_ms(10)),
+            (a, 30, at_ms(37)),
+            (a, 60, at_ms(60)),
+            (b, 10, at_ms(10)),
+            (b, 30, at_ms(30)),
+            (b, 60, at_ms(60)),
+        ]
+    );
+    let set: Vec<TraceEvent> = events(&sim)
+        .into_iter()
+        .filter(|e| matches!(e, TraceEvent::DiskDelaySet { .. }))
+        .collect();
+    assert_eq!(
+        set,
+        [
+            TraceEvent::DiskDelaySet {
+                node: a,
+                min: ms(7),
+                max: ms(7),
+            },
+            TraceEvent::DiskDelaySet {
+                node: a,
+                min: Duration::ZERO,
+                max: Duration::ZERO,
+            },
+        ]
+    );
 }
 
 /// A step is one poll, or one advance of time when nothing is runnable; a crash after
