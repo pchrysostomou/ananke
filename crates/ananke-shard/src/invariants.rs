@@ -19,7 +19,7 @@
 //!
 //! **Check 8**, [`OneOwnerPerKey`], Stage C's four clauses: no two of a node's spans
 //! overlap, and a voter of P at a split that applied it holds R at every restatement
-//! after, until it removes R (D-107), under the owner's reading R of 2026-11-14
+//! after, until it removes R (D-107, D-218), under the owner's reading R of 2026-11-14
 //! (PROPOSED D-141);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
@@ -494,7 +494,7 @@ pub enum WaitEnded {
 }
 
 /// How a replica came past a split of its range.
-// D-107
+// D-218
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Passed {
     /// It applied the split: a `RangeSplit`, a `RaftApply` of the split with effect `took`,
@@ -508,7 +508,7 @@ enum Passed {
 /// What the trace says of how far one replica has come. It ends with the replica: at its
 /// node's removal of it, at a restatement that does not state it, or at a refusal of the
 /// node's store.
-// D-107
+// D-218
 #[derive(Clone, Debug, Default)]
 struct Account {
     /// The splits it traced an apply of.
@@ -540,7 +540,7 @@ impl Account {
 
 /// One replica in its node's restatement: the applied index it is stated at, and the
 /// account the trace had given of it by then.
-// D-107
+// D-218
 #[derive(Clone, Debug)]
 struct Stated {
     at: u64,
@@ -549,7 +549,7 @@ struct Stated {
 
 /// A restatement a node closed, as it stood at its `RangesRestated`. What it shows does not
 /// change after it, so a split that becomes known later is asked of it too.
-// D-107
+// D-218
 #[derive(Clone, Debug)]
 struct Restatement {
     node: u64,
@@ -574,7 +574,7 @@ impl Restatement {
     /// half. The first statement of the parent past the split is the one read, be it a cut
     /// start's. Where an install put the parent past the split, a right half the node never
     /// had is excused ([`Excused`]), and one it had removed is neither.
-    // D-107
+    // D-218
     // PROPOSED(D-141): what an install excuses.
     fn ask(
         &self,
@@ -793,20 +793,20 @@ pub struct OneOwnerPerKey {
     /// that makes it, through its crashes, until it removes it or its store is refused. The
     /// right half's clause asks only for right halves, and only of their splits' voters: an
     /// apply on any other node makes none.
-    // D-107
+    // D-218
     owed: BTreeSet<(u64, u64)>,
     /// The replicas a node removed and has not held since: (node, range).
-    // D-107
+    // D-218
     released: BTreeSet<(u64, u64)>,
     /// What the trace says of how far each replica has come, per (node, range).
-    // D-107
+    // D-218
     accounts: BTreeMap<(u64, u64), Account>,
     /// Per node, what it stated of each range since it last closed a start, in order: in its
     /// open start, and before that in those a crash cut.
-    // D-107
+    // D-218
     stating: BTreeMap<u64, BTreeMap<u64, Vec<Stated>>>,
     /// Every restatement closed so far, in order.
-    // D-107
+    // D-218
     closed: Vec<Restatement>,
     /// Installs read off a restatement, a crash having cut their switch before its
     /// read-back, counted over the fold (PROPOSED D-141).
@@ -861,7 +861,7 @@ impl OneOwnerPerKey {
 
     /// `node` has a replica of `range` from here, and owes it at every restatement until it
     /// removes it or its store is refused.
-    // D-107
+    // D-218
     fn owe(&mut self, node: u64, range: u64) {
         self.owed.insert((node, range));
         self.released.remove(&(node, range));
@@ -910,7 +910,7 @@ impl OneOwnerPerKey {
     }
 
     /// Keeps what closed restatements answered (`Restatement::ask`).
-    // D-107
+    // D-218
     fn answered(&mut self, answers: Vec<Result<Option<Excused>, String>>) {
         for answer in answers {
             match answer {
@@ -925,7 +925,7 @@ impl OneOwnerPerKey {
     /// `node` closed its restatement, its spans complete. Every split known by now is asked
     /// of it here, and every later one once it is known (`register`). A replica it does not
     /// state is gone, and what the trace said of that replica with it.
-    // D-107
+    // D-218
     fn close(&mut self, node: u64) {
         let of = |replicas: &BTreeSet<(u64, u64)>| -> BTreeSet<u64> {
             replicas
@@ -1260,7 +1260,7 @@ impl OneOwnerPerKey {
                     held.remove(range);
                 }
                 self.held_since.remove(&(node, *range));
-                // D-107: the node owes the range no more, and what the trace said of the
+                // D-218: the node owes the range no more, and what the trace said of the
                 // replica goes with it. The removal's own switch names the range's Raft
                 // keys, as an install's does. A restatement is never open here: a node
                 // removes a replica only once it has restated all of them.
@@ -1292,7 +1292,7 @@ impl OneOwnerPerKey {
                     }
                 }
                 self.restated_installs.retain(|(of, ..)| *of != node);
-                // D-107: what a start that this crash cuts has stated stays in `stating`, for
+                // D-218: what a start that this crash cuts has stated stays in `stating`, for
                 // the next start that closes.
             }
             TraceEvent::RaftRefused { .. } => {
@@ -5645,7 +5645,7 @@ mod tests {
     /// A right half's removal ends what its node owes for the split. The node's later starts
     /// each state the parent past the split, and do not open it again. A removal on another
     /// node ends nothing, and neither does one of another range.
-    // D-107
+    // D-218
     #[test]
     fn restating_the_parent_after_collection_does_not_repeat_the_split() {
         for (node, range, released) in [(3, 6, true), (2, 6, false), (3, 7, false)] {
@@ -5667,7 +5667,7 @@ mod tests {
     /// The same where the right half moved off its node before any replica traced the split:
     /// node 1's apply is cut from the trace and its restart states both halves. The control
     /// keeps the right half, and is caught at a restart without it.
-    // D-107
+    // D-218
     #[test]
     fn a_right_half_removed_before_its_split_is_traced_is_not_owed() {
         for moved_off in [true, false] {
@@ -5704,7 +5704,7 @@ mod tests {
     /// half did, and came back in a checkpoint from below the split, so its new replica
     /// applies the split again. It creates no right half this time, and is caught at that
     /// apply, whether the trace holds the first replica's removal or a crash cut it.
-    // D-107
+    // D-218
     #[test]
     fn a_split_applied_again_owes_its_right_half_again() {
         for cut in [false, true] {
@@ -5735,7 +5735,7 @@ mod tests {
     /// applied the split or had been installed past it. And a wait is measured from the
     /// switch of the install that opened it, not from the removal's before it, which names
     /// range 2's Raft keys too.
-    // D-107
+    // D-218
     #[test]
     fn a_parent_put_back_below_a_split_owes_what_its_new_replica_applied() {
         let mut applied = a_split_node_3_lags();
@@ -5777,7 +5777,7 @@ mod tests {
 
     /// Node 1 restarts holding range 2 at `at`, past the split, and the right half where
     /// `with_right`.
-    // D-107
+    // D-218
     fn node_1_restarts(at: u64, with_right: bool) -> Vec<TraceRecord> {
         let mut records = vec![
             crashed(1),
@@ -5797,7 +5797,7 @@ mod tests {
     /// from its apply of the split, or from an install after one put range 2 past it, and
     /// removed it. Put back and lost across a restart, it is caught. Put back and kept, or
     /// never put back, it is not.
-    // D-107
+    // D-218
     #[test]
     fn a_right_half_put_back_is_owed_again() {
         let mut applied = a_split_node_3_lags();
@@ -5827,7 +5827,7 @@ mod tests {
     /// range 2 comes back in a checkpoint from below the split, and only then does node 2
     /// trace the split. Node 1 applies it again, which a crash cuts too, and starts without
     /// the right half: caught.
-    // D-107
+    // D-218
     #[test]
     fn a_parent_put_back_is_not_the_replica_an_earlier_start_stated() {
         let mut records = three_voters();
@@ -5853,7 +5853,7 @@ mod tests {
     /// A split known late is asked of every start closed before it, each as it stood. A right
     /// half a start had lost stays lost where its parent then moves off the node, and where
     /// another move puts it back. One that moved off before the start was not lost in it.
-    // D-107
+    // D-218
     #[test]
     fn a_split_known_late_is_asked_of_each_restatement_as_it_stood() {
         let whole = || node_1_restarts(12, true);
@@ -5886,7 +5886,7 @@ mod tests {
     /// and its start has no right half. Then a switch of range 2 that never landed, or an
     /// install, comes before another start. Or an install had put node 3 past the split, the
     /// right half was made there, and the start has lost it.
-    // D-107
+    // D-218
     #[test]
     fn a_right_half_lost_before_its_split_is_traced_is_caught_once_it_is() {
         let restarts = |at: u64, index: u64| {
@@ -5940,7 +5940,7 @@ mod tests {
     /// same, an index below the split, or nothing. So it is where another start was cut between
     /// the two, and where the split is traced only after them. A start that has the right half
     /// is not caught, and one after a refusal of the store owes nothing.
-    // D-107
+    // D-218
     #[test]
     fn what_a_cut_start_stated_is_asked_with_the_next_that_closes() {
         // Node 3 crashes, and its start states range 2 at this index, if at all.
@@ -5992,7 +5992,7 @@ mod tests {
 
     /// A cut start that states range 2 below the split does not hide the next one, which
     /// closes past it without the right half.
-    // D-107
+    // D-218
     #[test]
     fn a_cut_start_below_a_split_hides_no_later_statement_past_it() {
         let mut records = a_split_node_3_lags();
@@ -6013,7 +6013,7 @@ mod tests {
     }
 
     /// A step of one voter of range 2's split at 9 into 6, or of another voter.
-    // D-107
+    // D-218
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
         /// It applies the split.
@@ -6038,12 +6038,12 @@ mod tests {
 
     /// What node 1 has: range 2 at this index, if at all, and the right half or not. The last
     /// is whether its start is still open, so that a crash has to cut it.
-    // D-107
+    // D-218
     type Has = (Option<u64>, bool, bool);
 
     /// Every step node 1 can take, with what it has after the step. The last says whether a
     /// correct node takes it, which loses no right half at a start.
-    // D-107
+    // D-218
     fn steps((parent, right, open): Has) -> Vec<(Step, Has, bool)> {
         let has = (parent, right, open);
         let mut steps = vec![
@@ -6098,7 +6098,7 @@ mod tests {
     }
 
     /// What `step` traces, where node 1 has range 2 or not before it.
-    // D-107
+    // D-218
     fn traced_by(step: Step, has_parent: bool) -> Vec<TraceRecord> {
         // Range 2 ends at the split's key once it is past the split.
         let span = |at: u64| if at < 9 { (b"z", 1) } else { (b"m", 2) };
@@ -6157,7 +6157,7 @@ mod tests {
     ///
     /// Where no start lost it, node 1 waits for the right half once at most, whatever range 2
     /// is split into later, and waits for none that it has while it is up.
-    // D-107
+    // D-218
     // PROPOSED(D-141): the waits.
     #[test]
     fn the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half() {
@@ -6207,7 +6207,7 @@ mod tests {
     /// traced: its wait is measured from the first. Where a start had stated range 2 at 12,
     /// the crash before it cut an apply, and the install at 24 makes node 1 no installed
     /// voter: no wait opens, and no start is one that reading R excused.
-    // D-107
+    // D-218
     #[test]
     fn a_replica_came_past_a_split_as_the_first_index_past_it_says() {
         let installed = |at: u64, index: u64| {
@@ -6349,7 +6349,7 @@ mod tests {
     /// nothing, and the restart after it is not one that reading R excused. A refusal of the
     /// node's store changes neither. Once another move has put the right half back, and it
     /// is lost with the store, the parent's install waits for it again.
-    // D-107
+    // D-218
     #[test]
     fn an_installed_voter_waits_for_no_right_half_it_removed() {
         let seen = |records: &[TraceRecord]| {

@@ -35015,7 +35015,7 @@ range 0 has no leader, nobody can give it one. If the range needs the votes of b
 elected, and the rule still calls it live. A directed pair shows it. Two voters of three were
 up with the whole log, and range 0 had no leader. Without each other's address they elected
 nobody within 5 s on any of 20 seeds. With the addresses configured they had a leader within
-374 ms on all 20
+375 ms on all 20
 ([run 51392811369](https://github.com/pchrysostomou/ananke/actions/runs/51392811369)).
 
 No sweep on main reaches the second one, since every node there has every address in its
@@ -35026,9 +35026,10 @@ on 16 of 6,000 seeds ended so
 them, and there a correct run fails: the write bound waits for a write, and nobody can serve
 one in the three ranges that the rule calls live. With every address configured that seed
 passes ([run 51395789184](https://github.com/pchrysostomou/ananke/actions/runs/51395789184)).
-So the change that draws moves has to settle this before the sharded sweep asks the rule
-there. It can give a restarted node its routes back (#320), count only voters that can reach
-each other, or excuse such a range.
+On seed 2629 a correct run fails too, on the bound of the move itself. So the change that draws
+moves has to settle this before the sharded sweep asks the rule there. It can give every voter
+the address of every other one without a leader of range 0, and keep it across a restart (#320).
+It can count only voters that can reach each other. Or it can excuse such a range.
 
 Both claims hold for the state the trace ends in, and a change can still be under way there.
 The review of this change judged 80,000 random worlds of real cores at once, let them
@@ -35158,8 +35159,9 @@ shard: the majority rule excused 0 ranges with a majority of voters able on each
        seeds (D-186, #349)
 ```
 
-The pins that read this rule pass unchanged, each on its seed as it was found (D-195): 1137,
-2272 and 6773 of the sharded sweep, and 137 and 189 of the node sweep.
+The five pins that ask this rule by name pass unchanged, each on its seed as it was found
+(D-195): 1137, 2272 and 6773 of the sharded sweep, and 137 and 189 of the node sweep. The pins
+that read it through `keys_with_only_a_tail` pass too, on the node as it stands.
 
 A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
 waits for the moves workload, and its seed has to be found on the tree that draws them.
@@ -35241,12 +35243,19 @@ ways. Neither matters while no node removes a replica and no split stays unknown
 start.
 
 - **A removal did not end the debt.** The parent stays past the split for good, so every later
-  start states it there. Once a move has taken the right half off the node, each such start
-  would have failed a correct run.
-- **A loss could be hidden by what came after it.** The fold kept a node's last start alone. A
-  right half that was lost before any replica had traced the split passed, if another start or
-  an install followed. D-141 found two such shapes in its third round, S2 and S3, and filed
-  them as #256.
+  start states it there. The fold read each such start of a voter that had applied the split as
+  an apply. Once a move has taken the right half off that node, each of them would have failed a
+  correct run. Where an install had put the parent past the split, the start passed, and so did
+  one that had lost a right half which a later move had put back.
+- **A loss before the split is traced could pass.** The fold kept a node's last start alone, and
+  asked how the parent had come past the split. Such a loss was caught once the split was known,
+  also where another start or an install followed. It passed where an install of the parent, or
+  a switch that a crash cut, and then one more start followed (S2 and its wider form). It passed
+  where a later start had the right half again. And it passed where an install had put the parent
+  past the split before the node got the right half (S3). D-141 found S2 and S3 in its third
+  round and filed them as #256. Both folds were run side by side on each of these shapes
+  ([1](https://github.com/pchrysostomou/ananke/actions/runs/51403646042),
+  [2](https://github.com/pchrysostomou/ananke/actions/runs/51404437922)).
 
 **Decided 2026-12-23** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -35258,9 +35267,11 @@ R is the right half of a split of P at index `s`. Only the split's voters are as
 1. **A node owes the R it has until it removes it.** It has one from a creation, from a
    statement of it, or from a traced apply of the split. Only a `RangeRemoved` or a refused
    store ends that. If a later move puts R back, the node owes it again.
-2. **What the trace says of how a replica of P came past `s` goes with that replica.** When the
-   node removes P and gets it back from below the split, the second apply is asked about like
-   the first one.
+2. **What the trace says of how a replica of P came past `s` goes with that replica.** A start
+   that states P past `s` is read as an apply that a crash cut only where it is the first that
+   the trace says of that replica past `s`: no apply of `s`, no install past it and no earlier
+   start. D-141 asked only about installs. When the node removes P and gets it back from below
+   the split, the second apply is asked about like the first one.
 3. **Every closed start is kept and asked of every split, also of one that becomes known
    later.** It is asked as it stood when it closed. So no later install, start or removal
    hides a loss that it shows, and an R that moved off and came back is not taken for one lost
@@ -35280,7 +35291,19 @@ R is the right half of a split of P at index `s`. Only the split's voters are as
 - A right half that moved off before the node ever held it leaves no removal in the node's
   trace. Its wait opens and does not end. The waits are printed and not asserted (#220), and
   the printed line says so.
-- A replica that is no right half can still be lost across a restart unseen (#360).
+- A replica that is not the right half of a split at which its node was a voter can still be
+  lost across a restart unseen (#360).
+
+### SHARD.md
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in chat on
+2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+§8's check 8 counted every start that states P at or past `s` as an apply, and said nothing of a
+right half that comes back. It says now which start counts, what a voter owes that an install
+put there, and that a node owes R again when it gets it again.
 
 ### Not chosen
 
@@ -35293,8 +35316,11 @@ R is the right half of a split of P at index `s`. Only the split's voters are as
 
 - One test asks every trace of up to five steps of one voter, 31,919 with the cut starts and a
   second split among them. A start has lost the right half of a known split in 3,490, and the
-  clause fails exactly those. The fold before this change fails 2,654 of them, and 935 traces
-  that lost nothing (`the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half`).
+  clause fails exactly those
+  (`the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half`). The fold before
+  this change fails 2,651 of them, and 219 traces that lost nothing, every one after a removal.
+  It was asked with one start of the other voter in front, since every node's trace begins with
+  one ([run 51405617893](https://github.com/pchrysostomou/ananke/actions/runs/51405617893)).
 - Of 20,000,000 random traces of a broken node it fails each of the 5,023,515 that show a loss,
   where the fold before it misses 2,004,663. It fires on none of as many traces of a correct
   one ([run 51373017526](https://github.com/pchrysostomou/ananke/actions/runs/51373017526)).

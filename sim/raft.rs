@@ -4146,7 +4146,7 @@ impl Report {
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
     /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
     /// nothing, until the split's apply or an install makes the replica there. Where neither
-    /// can come, it is still counted: that is the exception below. While a configuration is
+    /// can come, it is still counted: that is the first exception below. While a configuration is
     /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
     /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
     /// joint phase it names the old side only.

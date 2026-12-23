@@ -1327,8 +1327,12 @@ when its consequence lands.
    `s`, whose replica of P has applied `s` — traced as `RangeSplit`, as a `RaftApply` of
    `s`, or restated at an applied index at or past `s` — when some replica of P applied
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
-   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A node that
-   is not a voter there traces no `RangeCreated { cause: split }` of R. And the spans an
+   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A statement
+   of P past `s` counts as the apply only where it is the first that the trace says of
+   that replica past `s`. A voter whose replica an install put there owes R from the
+   moment it holds it (D-107, D-141). A node that gets R again after a `RangeRemoved` owes
+   it again (D-218). A node that is not a voter there traces no
+   `RangeCreated { cause: split }` of R. And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
    what a replica claims and a switch what it removes (D-128). And a node creates
