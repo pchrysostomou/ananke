@@ -109,10 +109,12 @@ server under its own configuration and asks what an election asks. It reads what
 configuration placed by range and node. The sweeps print how many ranges it
 excused at the dead end of #349. Check 8 no longer asks a node for a right half
 it removed, and asks again for one that a move put back. It asks each start as it
-stood, of every split, also of one that is traced later. No run on main reaches
-any of this yet. The sharded sweep will have non-voters once it draws moves, and
-removals with #312. Check 21 still fails a start that states a replica whose
-creation a crash cut, and has to be settled first.
+stood, of every split, also of one that is traced later, and it keeps what a start
+had stated when a crash cut it. No sweep on main that asks these checks changes a
+range's voters or removes a replica yet, so there they answer as they did, and
+check 8's waits are the same. The sharded sweep will have non-voters once it draws
+moves, and removals with #312. Check 21 still fails a start that states a replica
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.

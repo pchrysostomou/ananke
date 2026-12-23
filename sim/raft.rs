@@ -4159,11 +4159,12 @@ impl Report {
     /// first change or its node's next start, and starts under the voters its
     /// `RangeCreated` names. A server that has stated neither holds nothing of the range
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
-    /// before, unless a re-seed built its engine: the split's apply or an install will make
-    /// the replica there. While a configuration is joint an election needs a majority on
-    /// each side (thesis §4.3), and so does this rule. The descriptor alone will not do: it
-    /// changes where `C_new` applies, so through the whole joint phase it names the old
-    /// side only.
+    /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
+    /// nothing, until the split's apply or an install makes the replica there. Where neither
+    /// can come, it is still counted: that is the exception below. While a configuration is
+    /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
+    /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
+    /// joint phase it names the old side only.
     ///
     /// **Servers can disagree about it.** A configuration is in force on a server from its
     /// append, so one can hold the joint entry and another not. The rule takes no single
@@ -4174,11 +4175,17 @@ impl Report {
     /// majority. The second is the leader of a change that leaves it out. It has appended the
     /// configuration the change ends in and not yet committed it.
     ///
-    /// - It never calls a range live that could elect nobody. A voter it finds wins: its timer
-    ///   fires, and each of those voters grants, since a vote looks at the log and never at
-    ///   who is a member. The same voters then acknowledge its entries. A leader it finds
-    ///   outside its own configuration sends that entry to the voter it still leads, and with
-    ///   the entry that voter wins.
+    /// - It never calls a range live that could elect nobody, with one exception. A voter it
+    ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
+    ///   the log and never at who is a member. The same voters then acknowledge its entries. A
+    ///   leader it finds outside its own configuration sends that entry to the voter it still
+    ///   leads, and with the entry that voter wins. The exception is a right half that needs
+    ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
+    ///   ends it: an install put that voter's replica of the parent past the split, or it has
+    ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
+    ///   the right half could then install it there, and nobody is elected. The range is called
+    ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
+    ///   #220's shape in the meta convergence bound alone (D-113, D-142).
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never
@@ -4214,10 +4221,10 @@ impl Report {
 
     /// The ranges [`Report::ranges_with_a_majority_up`] excuses though a majority of voters is
     /// able on each side, by the configuration of the able server whose log is the most up to
-    /// date. Each of those voters would grant that server its vote, so it can only be one that
-    /// its own configuration leaves out and that leads no more: it never asks (D-033). Whether
-    /// that should change is open (#349). Until it is settled the sweeps print how many ranges
-    /// end so, since no check asks them anything.
+    /// date. That rule counts each of those voters as one that grants that server its vote, so
+    /// it can only be one that its own configuration leaves out and that leads no more: it
+    /// never asks (D-033). Whether that should change is open (#349). Until it is settled the
+    /// sweeps print how many ranges end so, since no check asks them anything.
     // D-186: the majority is the configuration in force's, as an election counts it.
     #[must_use]
     pub fn dead_ends(&self) -> BTreeSet<u64> {
