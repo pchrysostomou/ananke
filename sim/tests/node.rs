@@ -10470,3 +10470,69 @@ fn zz_522_correct_by_gap() {
         println!("{line}");
     }
 }
+
+#[test]
+fn zz_522_variant_by_gap() {
+    let right = 14u64;
+    let variant = RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]);
+    let gaps: [u64; 8] = [1_500, 2_000, 3_500, 12_500, 15_000, 22_500, 84_000, 608_000];
+    let found = sweep(gaps.len() as u64, |nth| {
+        let gap = gaps[nth as usize];
+        let mut schedule = raft::Schedule::draw_on_the_node(522);
+        schedule.gaps[3] = Duration::from_micros(gap);
+        let report = raft::run_on(
+            Cluster::Node,
+            522,
+            schedule,
+            Variants::correct(),
+            NodeVariants::correct(),
+            variant,
+        );
+        let events: Vec<String> = report
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.node.is_some_and(|n| n.get() == 1))
+            .filter_map(|(at, record)| match &record.event {
+                TraceEvent::RangeReplicaCreated { range } if *range == right => {
+                    Some(format!("placeholder at {at} ({:?})", record.at))
+                }
+                TraceEvent::RangeCreated {
+                    range,
+                    cause,
+                    floor_index,
+                    ..
+                } if *range == right => Some(format!(
+                    "{cause:?} at {floor_index} at {at} ({:?})",
+                    record.at
+                )),
+                TraceEvent::RangeRemoved { range, .. } if *range == right => {
+                    Some(format!("removed at {at}"))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut log = ananke_raft::invariants::Checker::new(raft::SERVERS as usize);
+        let mut why = String::new();
+        let tripped = report.records.iter().position(|record| {
+            log.extend(ananke_sim::traced(std::slice::from_ref(record)));
+            match log.verdict() {
+                Err(words) => {
+                    why = words.to_string();
+                    true
+                }
+                Ok(()) => false,
+            }
+        });
+        let folds = invariants::folded(&report.records);
+        format!(
+            "VARIANT522 {gap} us: {events:?}; raft checker at {tripped:?} {why:?}; overlap {:?}; \
+             verdict {:?}",
+            folds.verdict_of(Fold::Overlap),
+            report.check().err()
+        )
+    });
+    for line in found {
+        println!("{line}");
+    }
+}
