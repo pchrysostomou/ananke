@@ -1471,6 +1471,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    // Issue 348: a replica of this range may have gone with the engine
+                    // this node lost.
+                    reseeded: self.on_a_reseed,
                 },
             }),
             Message::PreVote { term, .. } if grants => {
@@ -6294,6 +6297,7 @@ mod tests {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: false,
                 },
                 now: 0,
             });

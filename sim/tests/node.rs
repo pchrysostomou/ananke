@@ -5037,7 +5037,8 @@ impl QuorumNodeFigures {
         for hold in holds.values() {
             self.ranges_refused += usize::from(hold.replica_refused);
             self.ranges_reseeded += usize::from(hold.reseeded);
-            self.refused_rejections += hold.refused_rejections;
+            // Issue 348: the cut waits for the refused node's fence.
+            self.refused_rejections += hold.refused_rejections + hold.refused_before_the_cut;
             self.store_less_answers += hold.store_less_answers;
             self.marked_after_fitted += hold.marked_after_fitted;
             self.unmarked_before_fitted += hold.unmarked_before_fitted;
