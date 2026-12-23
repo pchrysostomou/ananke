@@ -784,6 +784,18 @@ struct Learner {
     caught_up: bool,
 }
 
+/// A membership change a leader has accepted and not proposed yet, as
+/// [`Raft::change_in_flight`] shows it.
+// D-166
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeInFlight<'a> {
+    /// The voters the operator asked for, in order.
+    pub new_voters: &'a [ServerId],
+    /// Those of them the configuration in force does not name, which catch up as
+    /// learners first, in order.
+    pub learners: Vec<ServerId>,
+}
+
 /// What a leader knows about a follower.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Progress {
@@ -1228,6 +1240,25 @@ impl Raft {
         self.change.is_some()
             || self.membership.new_voters.is_some()
             || self.membership_index > self.commit
+    }
+
+    /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
+    /// it was asked for and the learners among them. `None` on a server that leads no such
+    /// change: before one is accepted, on a follower, after a step-down, which abandons
+    /// it, and from the joint entry's append on, where the configuration in force names
+    /// the new voters instead ([`Raft::membership`]). A change that only removes appends
+    /// its joint entry as it is accepted, so it is never here.
+    ///
+    /// Until that joint entry nothing in the log names a server the change adds, so
+    /// whether a range is about to name a server takes both answers.
+    // D-166: a leader refuses the read that would prove a node's replica removed while a
+    // change in flight names that node.
+    #[must_use]
+    pub fn change_in_flight(&self) -> Option<ChangeInFlight<'_>> {
+        self.change.as_ref().map(|change| ChangeInFlight {
+            new_voters: &change.new_voters,
+            learners: change.learners.keys().copied().collect(),
+        })
     }
 
     /// The configuration in force: the latest configuration entry in the log,
