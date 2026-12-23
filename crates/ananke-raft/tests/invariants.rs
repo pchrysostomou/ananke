@@ -567,6 +567,88 @@ fn a_reseeded_follower_counts_once_an_entry_of_after_its_loss_is_committed_witho
     invariants::commit_majority(&events, SERVERS).unwrap();
 }
 
+/// An entry that the leader appended before the loss clears nobody, though it is of the
+/// leader's own term and is committed after the loss: a candidate that has the lost store's
+/// vote may hold it. Entry 2 is such a one, and servers 1 and 2 commit it. Entry 3 is younger
+/// than the loss, and only servers 1 and 3 hold it.
+// D-212
+#[test]
+fn an_entry_of_before_the_loss_clears_nobody() {
+    let mut events = vec![
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        append(1, B, 2, 1, 0xa2),
+        refused(3),
+        append(1, B, 3, 1, 0xf3),
+        append(2, B, 2, 1, 0xa2),
+        commit(1, B, 1, 2),
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 2,
+            last_term: 1,
+            taken: false,
+        },
+        append(3, B, 3, 1, 0xf3),
+    ];
+    invariants::commit_majority(&events, SERVERS).unwrap();
+    events.push(commit(1, B, 1, 3));
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 3 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+}
+
+/// A leader that takes office again starts a new count of what is younger than the loss. In
+/// term 1 its first entry after the loss is entry 4. Server 2 leads term 2 and takes entries 2
+/// to 4 back from it. In term 3 the first is entry 3, and with that one committed server 3
+/// counts for entry 4. A check that remembered the entry of term 1 would call this sound run a
+/// violation.
+// D-212
+#[test]
+fn a_leader_in_office_again_clears_the_loss_with_the_first_entry_of_its_new_term() {
+    let events = [
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        append(1, B, 2, 1, 0xa2),
+        append(1, B, 3, 1, 0xa3),
+        refused(3),
+        append(1, B, 4, 1, 0xf4),
+        role(2, B, 2, "leader"),
+        leader(2, B, 2),
+        append(2, B, 2, 2, 0xb2),
+        role(1, B, 2, "follower"),
+        truncate(1, B, 2),
+        append(1, B, 2, 2, 0xb2),
+        role(1, B, 3, "leader"),
+        leader(1, B, 3),
+        append(1, B, 3, 3, 0xc3),
+        role(2, B, 3, "follower"),
+        append(2, B, 3, 3, 0xc3),
+        commit(1, B, 3, 3),
+        append(1, B, 4, 3, 0xc4),
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 3,
+            last_term: 3,
+            taken: false,
+        },
+        append(3, B, 4, 3, 0xc4),
+        commit(1, B, 3, 4),
+    ];
+    check(&events).unwrap();
+    invariants::commit_majority(&events, SERVERS).unwrap();
+}
+
 /// What the lost store held stays counted. Its answer was on the way when the store went, and
 /// the leader commits after the node has made the replica anew, with nothing in it. A check
 /// that asked what each log holds at the commit would call this sound run a violation.
