@@ -660,6 +660,17 @@ pub async fn is_marked_lost<E: Environment>(env: &E, engine_dir: &Path) -> io::R
     Ok(matches!(marker(env, engine_dir).await?, Marker::Lost(_)))
 }
 
+/// Whether `engine_dir`'s marker says that the store there is whole ([`mark_store`]). A
+/// directory with no marker says neither this nor that it is lost.
+///
+/// # Errors
+///
+/// The filesystem's.
+// Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+pub async fn is_marked_whole<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<bool> {
+    Ok(marker(env, engine_dir).await? == Marker::Whole)
+}
+
 /// Writes the marker's content in place, truncating what was there, synced, with
 /// the directory synced after. A crash part way leaves a marker that is neither
 /// form, which reads as a lost store.

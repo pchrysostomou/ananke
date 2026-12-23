@@ -57,8 +57,8 @@ use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
 use ananke_raft::store::{
     FIRST_INCARNATION, KeyPrefix, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_META, RAFT_TENANT,
-    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, key, mark_store_lost,
-    split_state_into,
+    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, is_marked_whole, key,
+    mark_store, mark_store_lost, split_state_into,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
@@ -4503,8 +4503,13 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
             continue;
         };
         let path = parent.join(&name);
+        // A directory that a re-seed was still filling when the node crashed holds replicas
+        // without their marks, which would vote again: it is as good as lost.
+        // Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+        let unfinished =
+            generation != crate::reseed::FIRST_GENERATION && !is_marked_whole(env, &path).await?;
         candidates.push(Candidate {
-            lost: is_marked_lost(env, &path).await?,
+            lost: unfinished || is_marked_lost(env, &path).await?,
             generation,
             path,
         });
@@ -4710,6 +4715,9 @@ async fn reseed<E: Environment>(
             .map(|(_, store, _)| store.clone())
             .ok_or_else(|| io::Error::other("a re-seed opened no store"))?,
     };
+    // 5. The directory is a store from here on, and not before.
+    // Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+    mark_store(env, &fresh.dir).await?;
     Ok(Reseeded {
         anchor,
         opened,
