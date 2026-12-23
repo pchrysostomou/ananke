@@ -6,16 +6,20 @@
 #   name    a short name
 #   test    the arguments of `cargo test`, split at spaces, for example
 #           "--release -p ananke-sim --lib lin:: -- --nocapture"
-#   expect  "fail": the tests must fail, and the output must say why; "pass": they must pass
-#   fails   tests that must fail, a list of full names, as libtest prints them
-#   says    texts the output must contain, a list
+#   expect  "fail": the tests must fail; "pass": they must pass
+#   fails   tests that must be in libtest's list of failures, a list of full names
+#   says    texts the output must hold, a list
 #           a case that expects "fail" gives one of the two, or both
 #   patch   base64 of the gzip of a patch for `git apply`; absent for none
-#   seeds   ANANKE_SEEDS, digits; absent for the default
+#   seeds   ANANKE_SEEDS, 1 to 1000; absent for the default
 # BASE is a patch in the same form that is applied first, or empty.
 #
 # Exits 0 only when the outcome is the expected one, 1 when it is another, and 3 when the
 # case shows nothing: a patch that does not apply, tests that do not build, no test run.
+#
+# Exit 0 of a case that expects "fail" does not show why its tests failed: `fails` takes any
+# failure of the tests it names, and `says` finds its texts anywhere in the output. What
+# shows the reason is a control: see the usage text of scripts/plants-dispatch.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -46,12 +50,14 @@ main() {
     case $expect in pass | fail) ;; *) report 3 "expect is neither pass nor fail" ;; esac
     work=$(mktemp -d)
 
+    # With no seeds a test can pass and have run nothing. Ten thousand run in the nightly
+    # alone (CLAUDE.md). A count that sim/lib.rs cannot parse would run the default.
     local seeds
-    seeds=$(field seeds)
+    seeds=$(jq -r 'if has("seeds") then .seeds else "default" end' <<<"$CASE")
     case $seeds in
-    '') ;;
-    *[!0-9]*) report 3 "seeds is not a count" ;;
-    *) export ANANKE_SEEDS=$seeds ;;
+    default) ;;
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | 1000) export ANANKE_SEEDS=$seeds ;;
+    *) report 3 "seeds is not a count from 1 to 1000" ;;
     esac
 
     local says fails
@@ -59,7 +65,7 @@ main() {
     fails=$(jq -r '(.fails // [])[]' <<<"$CASE")
     [ "$expect" = pass ] || [ -n "$says$fails" ] || report 3 "a case that is to fail must name the tests or say what the output shows"
 
-    local args=() build=() arg
+    local args=() build=(test) arg
     read -ra args <<<"$(field test)" || true
     [ ${#args[@]} -gt 0 ] || report 3 "the case names no test"
     for arg in "${args[@]}"; do
@@ -70,8 +76,8 @@ main() {
     apply base "${BASE:-}"
     apply case "$(field patch)"
 
-    echo "== cargo test ${build[*]} --no-run"
-    cargo test "${build[@]}" --no-run || report 3 "the tests do not build"
+    echo "== cargo ${build[*]} --no-run"
+    cargo "${build[@]}" --no-run || report 3 "the tests do not build"
 
     echo "== ANANKE_SEEDS=${ANANKE_SEEDS-unset} cargo test ${args[*]}"
     local status=0
