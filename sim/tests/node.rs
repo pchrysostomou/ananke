@@ -71,7 +71,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
-use ananke_sim::{seeds, sweep, verdict, write_trace};
+use ananke_sim::{seeds, sweep, tally, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> raft::Report {
@@ -1179,7 +1179,7 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         let reports = sweep(2, |seed| {
             let report = correct(seed);
             assert_eq!(report.reads_outstanding_worst().unwrap().2, 2);
-            coverage.lock().unwrap().add(&report);
+            tally(&coverage).add(&report);
             report
         });
         let coverage = coverage.into_inner().unwrap();
@@ -1228,7 +1228,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
         let outcome = checked(&report).and_then(|()| report.right_half_held());
-        coverage.lock().expect("the coverage").add(&report);
+        tally(&coverage).add(&report);
         if outcome.is_err() {
             write_trace(&format!("node-{seed}"), &report.jsonl());
         }
@@ -5082,7 +5082,7 @@ fn quorum_node_sweep(
     let figures = std::sync::Mutex::new(QuorumNodeFigures::default());
     let violations: Vec<String> = sweep(seeds(), |seed| {
         let report = quorum::node_run(seed, variants, node);
-        figures.lock().unwrap().add(&report);
+        tally(&figures).add(&report);
         report.check().err()
     })
     .into_iter()
@@ -9270,7 +9270,7 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         if let Ok(count) = &checked {
             mine.replicas_stating_a_live_install = *count;
         }
-        coverage.lock().unwrap().merge(mine);
+        tally(&coverage).merge(mine);
         checked
             .map(|_| ())
             .inspect_err(|_| write_trace(&format!("node-membership-{seed}"), &report.jsonl()))
