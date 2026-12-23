@@ -10,15 +10,33 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
 use ananke_sim::{install, membership, quorum, r#move, raft, ranges, reseed, shard, split, sweep};
 
+/// The digest of the whole trace, its length, and the digest of its records up to each mark.
+const MARKS_MS: [u64; 7] = [90, 100, 110, 150, 200, 300, 500];
+
 fn line(family: &str, seed: u64, records: &[TraceRecord]) -> String {
     let mut hasher = DefaultHasher::new();
     let mut text = String::new();
+    let mut marks = Vec::new();
+    let mut next = 0;
     for record in records {
+        while next < MARKS_MS.len() && record.at.as_nanos() > MARKS_MS[next] * 1_000_000 {
+            marks.push(hasher.clone().finish());
+            next += 1;
+        }
         text.clear();
         write!(text, "{record:?}").expect("a string takes it");
         hasher.write(text.as_bytes());
     }
-    format!("DIGEST {family} {seed} {:016x} {}", hasher.finish(), records.len())
+    while marks.len() < MARKS_MS.len() {
+        marks.push(hasher.clone().finish());
+    }
+    let marks: Vec<String> = marks.iter().map(|mark| format!("{mark:016x}")).collect();
+    format!(
+        "DIGEST {family} {seed} {:016x} {} {}",
+        hasher.finish(),
+        records.len(),
+        marks.join(" ")
+    )
 }
 
 fn print(family: &str, count: u64, run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send) {
