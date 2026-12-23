@@ -57,8 +57,8 @@ use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
 use ananke_raft::store::{
     FIRST_INCARNATION, KeyPrefix, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_META, RAFT_TENANT,
-    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, key, mark_store_lost,
-    split_state_into,
+    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, is_marked_whole, key,
+    mark_store, mark_store_lost, split_state_into,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
@@ -1030,6 +1030,7 @@ impl<E: Environment> ServerHost<E> {
             // A quarantined replica stays quarantined across any install on that
             // history: the vote its lost state may have held is still unknown (D-035).
             quarantined: core.quarantined(),
+            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -1095,7 +1096,7 @@ impl<E: Environment> ServerHost<E> {
         // Q13, D-057: the replica draws its election timeout from its own range's
         // stream, as the one this start built did.
         let seed = self.env.range_rng(range.get()).next_u64();
-        let restored = Raft::restore_compacted(
+        let mut restored = Raft::restore_compacted(
             self.id,
             Configuration::of(&self.initial),
             RaftConfig {
@@ -1111,6 +1112,9 @@ impl<E: Environment> ServerHost<E> {
             tail,
             core.quarantined(),
         );
+        if core.settled() {
+            restored.settle();
+        }
         // The `apply` task's applied state moves with the replica, as the core's
         // watermark does (`Cores::installed`). The switch replaced this range's state
         // machine wholesale and no entry passed through that task, so a task still
@@ -1471,6 +1475,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    // Issue 348: a replica of this range may have gone with the engine
+                    // this node lost.
+                    reseeded: self.on_a_reseed,
                 },
             }),
             Message::PreVote { term, .. } if grants => {
@@ -3966,8 +3973,22 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // the re-seed built, and the refused one is stepped over for the rest of the run.
     let base_dir = engine.dir.clone();
     let present = generations(&env, &base_dir).await?;
+    // A re-seed marks a directory lost before it makes the next, so only the newest one can
+    // be a store. If that one is lost, or its re-seed never finished, the node is refused,
+    // whatever is left beside it: a fresh store in an older directory would vote again.
+    // Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+    let not_whole = present.last().filter(|newest| {
+        newest.generation != crate::reseed::FIRST_GENERATION
+            && newest.lost
+            && !node_variants.contains(NodeVariant::OpenNewestEvenIfLost)
+    });
+    let unfinished = match not_whole {
+        Some(newest) => !is_marked_lost(&env, &newest.path).await?,
+        None => false,
+    };
     let mut engine = EngineConfig {
-        dir: newest_not_lost(&present, node_variants)
+        dir: not_whole
+            .or_else(|| newest_not_lost(&present, node_variants))
             .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
         ..engine
     };
@@ -3978,15 +3999,19 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         || KeyPrefix::group(ANCHOR_GROUP),
         |range| KeyPrefix::group(range.id.get()),
     );
-    let started = start_store(
-        &env,
-        server,
-        &engine,
-        variants,
-        &first_prefix,
-        StartOrder::Correct,
-    )
-    .await;
+    let started = if unfinished {
+        Start::Refused(io::Error::other("the last re-seed of this node never finished"))
+    } else {
+        start_store(
+            &env,
+            server,
+            &engine,
+            variants,
+            &first_prefix,
+            StartOrder::Correct,
+        )
+        .await
+    };
     // Whether this start re-seeded (below), which a bootstrap must never follow: a
     // re-seed's directory holds no digest and is not a fresh store (D-096).
     // The meta range's index-0 state a re-seed wrote, traced after the creations as
@@ -4185,6 +4210,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             recovered.log,
             recovered.quarantined,
         );
+        if recovered.settled {
+            core.settle();
+        }
         let applied = store.applied();
         core.step(Input::Applied(applied));
         lock(&applied_at).insert(
@@ -4503,8 +4531,13 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
             continue;
         };
         let path = parent.join(&name);
+        // A directory that a re-seed was still filling when the node crashed holds replicas
+        // without their marks, which would vote again: it is as good as lost.
+        // Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+        let unfinished =
+            generation != crate::reseed::FIRST_GENERATION && !is_marked_whole(env, &path).await?;
         candidates.push(Candidate {
-            lost: is_marked_lost(env, &path).await?,
+            lost: unfinished || is_marked_lost(env, &path).await?,
             generation,
             path,
         });
@@ -4710,6 +4743,9 @@ async fn reseed<E: Environment>(
             .map(|(_, store, _)| store.clone())
             .ok_or_else(|| io::Error::other("a re-seed opened no store"))?,
     };
+    // 5. The directory is a store from here on, and not before.
+    // Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+    mark_store(env, &fresh.dir).await?;
     Ok(Reseeded {
         anchor,
         opened,
@@ -6294,6 +6330,7 @@ mod tests {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: false,
                 },
                 now: 0,
             });

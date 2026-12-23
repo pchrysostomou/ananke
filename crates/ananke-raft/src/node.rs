@@ -916,6 +916,9 @@ async fn incarnation<E: Environment>(
         recovered.log,
         quarantined,
     );
+    if recovered.settled {
+        core.settle();
+    }
     let applied = store.applied();
     core.step(Input::Applied(applied));
     let jobs: Queue<Job> = Queue::new();
@@ -1395,6 +1398,7 @@ async fn install_decision<E: Environment>(
             // history: the vote its lost state may have held is still unknown.
             // D-035: re-seeded servers are quarantined from voting for good.
             quarantined: core.quarantined(),
+            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail
             // is everything acknowledged past the snapshot, so nothing a leader
             // matched is lost. D-042: store incarnations.
@@ -2366,6 +2370,8 @@ async fn reseed<E: Environment>(
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    // Issue 348: this server's store is gone.
+                    reseeded: true,
                 };
                 send_message(env, sock, addrs, id, from, message, 0).await;
             }
@@ -2414,6 +2420,7 @@ async fn reseed<E: Environment>(
                             vote: None,
                             tail: Vec::new(),
                             quarantined: true,
+                            settled: false,
                             incarnation,
                         };
                         let identity = (ready.last_index, ready.last_term);
