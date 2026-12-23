@@ -78,11 +78,12 @@ pub struct RangedRequest {
 /// dropped it (SHARD.md §7, Q27): the location of the replica's span, asked of the meta
 /// range, or the range's descriptor, asked of the range.
 ///
-/// It names the node that asks, because what the range's leader may answer to the second
-/// depends on who asks it. The asker is a field of its own and is not read back from the
-/// request's client id. That id is the node's with high bits set over it, which gives the
-/// node back only while node ids stay below 2^62, and tells a collector from the node's
-/// `meta` task only below 2^61, and nothing holds ids to either.
+/// It names the node that asks, because the range's leader answers the second by who asks
+/// it: a node its configuration in force or its change in flight names is refused. The
+/// asker is a field of its own and is not read back from the request's client id. That id
+/// is the node's with high bits set over it, which gives the node back only while node ids
+/// stay below 2^62, and tells a collector from the node's `meta` task only below 2^61, and
+/// nothing holds ids to either. The receiver holds the two against each other instead.
 // D-166
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectionRead {

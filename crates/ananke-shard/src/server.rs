@@ -67,7 +67,7 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
-    Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof,
+    Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof, refusal,
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
@@ -439,6 +439,19 @@ enum InFlight {
     Read { id: u64 },
 }
 
+/// A read a replica's core holds until it confirms or drops it.
+struct WaitingRead {
+    /// Where the answer goes.
+    from: SocketAddr,
+    /// What was asked.
+    request: Request,
+    /// The node a collector's descriptor read asks for, whose removal the answer can prove
+    /// ([`CollectionRead::proving`]), and `None` for every other read. A change of the
+    /// range takes these reads back ([`ServerHost::register_change`]).
+    // D-166
+    asker: Option<ServerId>,
+}
+
 /// One replica's bookkeeping: everything the host keeps about a range.
 struct Replica {
     /// Entries proposed and not yet applied, by index.
@@ -448,7 +461,7 @@ struct Replica {
     /// proposed again.
     proposed: BTreeMap<(u64, u64), (Index, Term)>,
     /// Reads waiting on the core, by the id handed to it.
-    reads: BTreeMap<u64, (SocketAddr, Request)>,
+    reads: BTreeMap<u64, WaitingRead>,
     next_read: u64,
     /// The most reads this replica has held registered at once, so a rise is traced
     /// (`RaftReadsOutstanding`) and a tier reads its worst rather than the bound's
@@ -485,27 +498,37 @@ impl Replica {
     }
 
     /// Registers a read the core is about to be given and returns the id it is
-    /// given under, with that id held as the work in flight for the step.
-    fn register_read(&mut self, from: SocketAddr, request: Request) -> u64 {
+    /// given under, with that id held as the work in flight for the step. `asker` is the
+    /// node whose removal the answer can prove ([`WaitingRead::asker`]).
+    fn register_read(
+        &mut self,
+        from: SocketAddr,
+        request: Request,
+        asker: Option<ServerId>,
+    ) -> u64 {
         let id = self.next_read;
         self.next_read += 1;
-        self.reads.insert(id, (from, request));
+        self.reads.insert(
+            id,
+            WaitingRead {
+                from,
+                request,
+                asker,
+            },
+        );
         self.in_flight = Some(InFlight::Read { id });
         id
     }
 
-    fn register_change(
-        &mut self,
-        from: SocketAddr,
-        request: &Request,
-        voters: Vec<ServerId>,
-    ) -> Input {
-        self.in_flight = Some(InFlight::Change {
-            from,
-            client: request.client,
-            seq: request.seq,
-        });
-        Input::Change(voters)
+    /// Takes back every read whose answer could prove its asker removed, in the order they
+    /// were registered. The core still holds their ids, and what it says of one later finds
+    /// nothing to answer.
+    // D-166
+    fn take_collection_reads(&mut self) -> Vec<WaitingRead> {
+        self.reads
+            .extract_if(.., |_, waiting| waiting.asker.is_some())
+            .map(|(_, waiting)| waiting)
+            .collect()
     }
 
     /// Takes back the work in flight because the step refused it.
@@ -526,7 +549,7 @@ impl Replica {
             }
             InFlight::Read { id } => {
                 if !leave_the_read
-                    && let Some((from, request)) = self.reads.remove(&id)
+                    && let Some(WaitingRead { from, request, .. }) = self.reads.remove(&id)
                     && request.command == Command::DescribeRange
                 {
                     return Some((from, request.client, request.seq));
@@ -669,7 +692,10 @@ fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
 }
 
-fn collection_client(id: ServerId) -> u64 {
+/// The client id a node's collector asks under. The read names its node beside it, and
+/// the receiver holds the two against each other ([`refusal`]).
+// D-166
+pub(crate) fn collection_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 61)
 }
 
@@ -1067,6 +1093,43 @@ impl<E: Environment> ServerHost<E> {
         self.answers.push((to, bytes));
     }
 
+    /// The step that asks `range`'s core for a membership change, an operator's own or a
+    /// move's. Every [`Input::Change`] this node steps is made here.
+    ///
+    /// First it takes back every collector's descriptor read the core still holds, whomever
+    /// the change names, and refuses each. Such a read was admitted against the
+    /// configuration and the change of that moment ([`refusal`]), and the change asked here
+    /// may add its asker: a descriptor read after it that leaves the asker out would prove a
+    /// removal the range is undoing. The asker asks again after another ten timeouts, and
+    /// is judged by what the leader holds then. If the core refuses the change, those
+    /// askers have lost one poll. A lookup, and a descriptor read under an operator's tag,
+    /// stay.
+    // D-166: a change voids the collection reads in flight.
+    fn register_change(
+        &self,
+        range: RangeId,
+        state: &mut Replica,
+        from: SocketAddr,
+        request: &Request,
+        voters: Vec<ServerId>,
+    ) -> Input {
+        for waiting in state.take_collection_reads() {
+            self.answer_later(
+                range,
+                waiting.from,
+                waiting.request.client,
+                waiting.request.seq,
+                Reply::NotLeader { leader: None },
+            );
+        }
+        state.in_flight = Some(InFlight::Change {
+            from,
+            client: request.client,
+            seq: request.seq,
+        });
+        Input::Change(voters)
+    }
+
     /// Answers one client.
     async fn answer(&self, range: RangeId, to: SocketAddr, client: u64, seq: u64, reply: Reply) {
         let response = RangedResponse {
@@ -1082,7 +1145,7 @@ impl<E: Environment> ServerHost<E> {
         let waiting = self
             .replica(range)
             .and_then(|replica| lock(&replica).reads.remove(&id));
-        if let Some((from, request)) = waiting {
+        if let Some(WaitingRead { from, request, .. }) = waiting {
             self.answer(range, from, request.client, request.seq, reply)
                 .await;
         }
@@ -1663,7 +1726,10 @@ impl<E: Environment> Host for ServerHost<E> {
     }
 
     fn local_input(&self, local: Self::Local, core: &Raft) -> Option<Input> {
-        let (range, from, request) = match local {
+        // `asker` is the node a collector's descriptor read is registered under, and `None`
+        // for everything else a client or a node asks.
+        // D-166
+        let (range, from, request, asker) = match local {
             Local::Applied { index, .. } => return Some(Input::Applied(index)),
             Local::ConfigurationApplied { range, index } => {
                 if core.role() == Role::Leader {
@@ -1705,19 +1771,34 @@ impl<E: Environment> Host for ServerHost<E> {
                 range,
                 from,
                 request,
-            } => (range, from, request),
+            } => (range, from, request, None),
             Local::CollectionRead { from, read } => {
-                let request = read.request;
                 if self.replica(read.range).is_some_and(|replica| {
-                    lock(&replica).reads.values().any(|(sender, pending)| {
-                        *sender == from
-                            && pending.client == request.client
-                            && pending.command == request.command
+                    lock(&replica).reads.values().any(|pending| {
+                        pending.from == from
+                            && pending.request.client == read.request.client
+                            && pending.request.command == read.request.command
                     })
                 }) {
                     return None;
                 }
-                (read.range, from, request)
+                // A node this leader's configuration in force or its change in flight names
+                // is refused here, before the read is registered, and so is a request that
+                // is not its asker's own. It hears `NotLeader` with no leader, which is
+                // nothing to a collector, and asks again after another ten timeouts.
+                // D-166: the leader decides at admission.
+                if refusal(core, &read).is_some() {
+                    self.answer_later(
+                        read.range,
+                        from,
+                        read.request.client,
+                        read.request.seq,
+                        Reply::NotLeader { leader: None },
+                    );
+                    return None;
+                }
+                let asker = read.proving();
+                (read.range, from, read.request, asker)
             }
         };
         // §3, at receipt, against this node's own descriptors and never the
@@ -1778,7 +1859,7 @@ impl<E: Environment> Host for ServerHost<E> {
             // An operator's membership change (RAFT.md §1): answered at the step.
             Command::Change { voters } => {
                 let voters = voters.iter().copied().map(ServerId).collect();
-                Some(state.register_change(from, &request, voters))
+                Some(self.register_change(range, &mut state, from, &request, voters))
             }
             Command::MoveReplica {
                 generation,
@@ -1792,7 +1873,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     ServerId(*leaving),
                     ServerId(*to),
                 ) {
-                    Ok(voters) => Some(state.register_change(from, &request, voters)),
+                    Ok(voters) => {
+                        Some(self.register_change(range, &mut state, from, &request, voters))
+                    }
                     Err(reply) => {
                         self.answer_later(range, from, request.client, request.seq, reply);
                         None
@@ -1852,7 +1935,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 // never names the id again (`core::on_read`), so the id is carried
                 // to the step as the work in flight — where the registration is
                 // taken back rather than left behind (D-076).
-                let id = state.register_read(from, request);
+                let id = state.register_read(from, request, asker);
                 // Where the map is at its largest, so where a registration left
                 // behind by an earlier refusal shows.
                 let (outstanding, high_water) = state.reads_held();
@@ -2248,7 +2331,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 };
                 let state = lock(&replica);
                 match state.reads.get(&id) {
-                    Some((_, request)) => request.command.clone(),
+                    Some(waiting) => waiting.request.command.clone(),
                     None => return Ok(()),
                 }
             };
@@ -2362,7 +2445,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 let waiting = self
                     .replica(range)
                     .and_then(|replica| lock(&replica).reads.remove(&id));
-                if let Some((from, request)) = waiting {
+                if let Some(WaitingRead { from, request, .. }) = waiting {
                     self.env.trace(TraceEvent::RangeMismatchSent {
                         range: range.get(),
                         client: request.client,
@@ -6345,7 +6428,7 @@ mod tests {
     fn a_read_a_replica_refuses_leaves_nothing_behind() {
         let mut replica = Replica::new();
         for seq in 0..8 {
-            let id = replica.register_read(client_addr(), read(seq));
+            let id = replica.register_read(client_addr(), read(seq), None);
             assert_eq!(id, seq, "the ids are handed out in order");
             assert!(
                 replica.reads.contains_key(&id),
@@ -6374,7 +6457,7 @@ mod tests {
         // until D-076.
         let mut buggy = Replica::new();
         for seq in 0..8 {
-            buggy.register_read(client_addr(), read(seq));
+            buggy.register_read(client_addr(), read(seq), None);
             assert!(buggy.refuse(true).is_none());
         }
         assert_eq!(
@@ -6389,7 +6472,7 @@ mod tests {
     #[test]
     fn a_read_the_core_takes_on_keeps_its_registration() {
         let mut replica = Replica::new();
-        let id = replica.register_read(client_addr(), read(0));
+        let id = replica.register_read(client_addr(), read(0), None);
         // The step accepted it: `local_stepped`'s `Read` arm takes the slot and
         // nothing else.
         let taken = replica.in_flight.take();

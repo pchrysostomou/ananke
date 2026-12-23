@@ -2947,7 +2947,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R2: RangeId = RangeId(2);
@@ -3682,7 +3682,7 @@ mod tests {
     }
 
     /// Runs `body` on one simulated node, and hands back its result and the trace.
-    fn on_a_node<T, F>(
+    pub(crate) fn on_a_node<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3695,7 +3695,7 @@ mod tests {
     /// [`on_a_node`] on a disk whose every operation takes a millisecond or two, so that a
     /// switch takes tens of them and a task spawned beside it runs inside it.
     // PROPOSED(D-133)
-    fn on_a_node_with_a_disk<T, F>(
+    pub(crate) fn on_a_node_with_a_disk<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where

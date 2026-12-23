@@ -1,6 +1,10 @@
 //! Collecting a silent replica requires a read from its range leader (SHARD.md §7, Q27).
 //!
-//! The collector's reads name the node that asks ([`CollectionRead`]).
+//! The collector's reads name the node that asks ([`CollectionRead`]). The leader refuses the
+//! descriptor read while its configuration in force names that node, on either side, or its
+//! change in flight does (`refusal`), and a change asked of it takes back the reads still
+//! waiting there. A descriptor it does answer with is committed state, and where that leaves
+//! the node out, nothing after it in the leader's log names the node when it answers.
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,10 +15,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use ananke_env::{Environment, File, FileSystem, Instant, OpenOptions, Socket};
-use ananke_raft::Role;
-use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
+use ananke_raft::{Raft, Role, ServerId};
 use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
@@ -93,6 +96,68 @@ impl QuietRanges {
 pub struct RemovalProof {
     pub(crate) candidate: Candidate,
     pub(crate) excluded_at: u64,
+}
+
+/// Why a node refuses a silent replica's descriptor read ([`refusal`]). The asker hears
+/// `NotLeader` with no leader whatever the cause, and asks again after another ten
+/// timeouts.
+// D-166
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The leader's configuration in force names the asker, on either side of it while it
+    /// is joint.
+    Named,
+    /// The leader's change in flight names the asker: it is one of the learners the change
+    /// adds, and no entry of the log names it yet.
+    InChange,
+    /// The request does not carry the asker's collection client.
+    Mismatch,
+}
+
+/// Why this node refuses `read`, or `None` where the range's core may take it (SHARD.md §7,
+/// Q27). A lookup is never refused: it says where the range is and proves nothing.
+///
+/// **What a leader refuses.** A node its configuration in force names, committed or not and
+/// on either side, and a node its change in flight names. A core that does not lead takes
+/// the read and refuses it at the step, as it does any other.
+///
+/// **What an answer is then worth.** A descriptor's voters change only where the plain
+/// configuration that ends a joint one applies (`ServerApplier::apply_configuration`), so an
+/// answer that leaves the asker out is committed state. A leader appends a configuration
+/// only over a committed one (`Raft::on_change`, `Raft::after_commit`), so where the one in
+/// force leaves the asker out, no uncommitted one in its log names it. After this check it
+/// appends one with nothing asked of it in two places, the joint entry of the change in
+/// flight and the `C_new` of the joint entry in force, and the check read whom both name. A
+/// change asked of it later takes the read back first (`ServerHost::register_change`). So
+/// when the leader answers, nothing after that state in its log names the asker.
+///
+/// A configuration that an earlier leader left in another log can no longer commit, because
+/// a read waits for the first entry of this leader's own term. One that a later leader
+/// appends can, and that leader can be there before this one answers: this one may still be
+/// applying what it confirmed, or reading by the last of its lease. But the later leader was
+/// elected after the asker fell silent, ten timeouts before it asked, and a collector that
+/// has heard from it by then deletes nothing ([`QuietRanges::still_quiet`]).
+///
+/// **What it does not ask** is whether the range is changing (`Raft::changing`). A change
+/// stuck on a dead target would then keep the replica of every node the range dropped before
+/// it. So a leader answers under a joint configuration that names the asker on neither side,
+/// under a `C_new` not yet committed, and while others catch up. A node such a change is
+/// dropping gets no proof of it: the answer names that node until `C_new` applies.
+// D-166
+pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<Refusal> {
+    let asker = read.proving()?;
+    if read.request.client != crate::server::collection_client(asker) {
+        return Some(Refusal::Mismatch);
+    }
+    if core.role() != Role::Leader {
+        return None;
+    }
+    if core.membership().is_voter(asker) {
+        return Some(Refusal::Named);
+    }
+    core.change_in_flight()
+        .is_some_and(|change| change.new_voters.contains(&asker))
+        .then_some(Refusal::InChange)
 }
 
 /// A configured placement describes bootstrap only. After the first removal attempt
