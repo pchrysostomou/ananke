@@ -1289,7 +1289,7 @@ fn rev_dead_ends() {
                 .filter(|server| {
                     !world.silent.contains(server)
                         && !world.reseeded.contains(server)
-                        && world.cores.get(server).is_none_or(|core| !core.quarantined())
+                        && world.cores.get(server).is_some_and(|core| !core.quarantined())
                 })
                 .collect();
             let majority = |set: &[u64]| set.iter().filter(|v| able.contains(v)).count() * 2 > set.len();
@@ -1347,6 +1347,27 @@ fn rev_dead_ends() {
         println!("rev dead ends {name}: by (voters lost, (voters leaving, voters coming)): {by:?}");
         for dead in all.iter().filter(|d| !d.2).take(6) {
             println!("rev dead ends {name}: OTHER CAUSE, world {}: {}", dead.0, dead.5);
+        }
+        // One voter swapped in a range of three, as a move of one replica does it.
+        let swap = |d: &&(u64, usize, bool, Option<(usize, usize)>, bool, String)| {
+            d.3 == Some((1, 1)) && {
+                let joint = d.5.split("; ").find(|s| s.contains("]+[")).unwrap_or("");
+                let sides = joint.split("voters ").nth(1).unwrap_or("");
+                sides.split('+').all(|side| side.split(',').count() == 3)
+            }
+        };
+        println!(
+            "rev dead ends {name}: one voter swapped in a range of three: {} with no voter lost, \
+             {} with one lost, main's rule calls live {} of all",
+            all.iter().filter(swap).filter(|d| d.1 == 0).count(),
+            all.iter().filter(swap).filter(|d| d.1 == 1).count(),
+            all.iter().filter(swap).filter(|d| d.4).count(),
+        );
+        for dead in all.iter().filter(swap).take(4) {
+            println!(
+                "rev dead ends {name}: a swap in three, {} lost, world {}, main's rule live {}: {}",
+                dead.1, dead.0, dead.4, dead.5
+            );
         }
         for dead in all.iter().filter(|d| d.1 == 0).take(4) {
             println!(
