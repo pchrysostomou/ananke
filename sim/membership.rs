@@ -2208,7 +2208,10 @@ pub fn run_on_with_node(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        clients_total.add(&s.lock().unwrap());
+        let s = s.lock().unwrap();
+        clients_total.completed += s.completed;
+        clients_total.abandoned += s.abandoned;
+        clients_total.redirected += s.redirected;
     }
     Report {
         seed,
