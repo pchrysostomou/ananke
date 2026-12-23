@@ -234,7 +234,7 @@ pub fn spread_addr(n: u64) -> SocketAddr {
 /// The server bound to `addr`, if it is a server's.
 #[must_use]
 pub fn server_of(addr: SocketAddr) -> Option<u64> {
-    (1..=SERVERS).find(|&id| server_addr(id) == addr)
+    (1..=5).find(|&id| server_addr(id) == addr)
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
