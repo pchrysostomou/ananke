@@ -634,7 +634,22 @@ fn a_whole_store_refusal_after_collection_cannot_recover_the_retired_replica() {
     collect_and_restart(true);
 }
 
-fn collect_and_restart(lose_store: bool) {
+/// What a collection leaves: the cluster at the node's `RangeRemoved`, and what a check
+/// after it needs.
+struct Collected {
+    cluster: Cluster,
+    key: Bytes,
+    departing: u64,
+    victim: NodeId,
+    cfg: ServerConfig,
+    current: ananke_shard::descriptor::RangeDescriptor,
+    old_incarnation: u64,
+    cursor: usize,
+}
+
+/// Moves [`FIRST_RANGE`] off a follower that is cut off, heals, and runs until that node
+/// has collected its replica.
+fn collect() -> Collected {
     use ananke_env::{RangeRemovedCause, RebalancePhase};
     use ananke_shard::descriptor::RangeDescriptor;
     let mut cluster = Cluster::new((1..=4).map(|id| {
@@ -741,9 +756,53 @@ fn collect_and_restart(lose_store: bool) {
     }
     let old_incarnation = collected.expect("the stale replica received the new leader's exclusion");
     eprintln!(
-        "collection after configuration commit: {:?}, whole-store loss {lose_store}",
+        "collection after configuration commit: {:?}",
         commit_to_collection.unwrap()
     );
+    Collected {
+        cluster,
+        key,
+        departing,
+        victim,
+        cfg,
+        current,
+        old_incarnation,
+        cursor,
+    }
+}
+
+/// A node that collected its replica refuses a client's request as a node that never held
+/// one does (D-195's condition on the collection). A descriptor or a store left in the
+/// node's tables would have it answer for ever as a node still creating the range, with
+/// `NotLeader` and no leader.
+#[test]
+fn a_node_that_collected_its_replica_refuses_a_request_as_one_that_holds_none() {
+    let Collected {
+        mut cluster,
+        key,
+        departing,
+        ..
+    } = collect();
+    assert_eq!(
+        cluster.call_at(FIRST_RANGE, Command::Get { key }, server_addr(departing)),
+        Reply::RangeMismatch {
+            descriptors: Vec::new()
+        }
+    );
+}
+
+fn collect_and_restart(lose_store: bool) {
+    use ananke_env::RebalancePhase;
+    let Collected {
+        mut cluster,
+        key,
+        departing,
+        victim,
+        cfg,
+        current,
+        old_incarnation,
+        cursor,
+    } = collect();
     cluster.sim.crash(victim);
     cluster.sim.restart(victim);
     if lose_store {
