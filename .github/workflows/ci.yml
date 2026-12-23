@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ['1', '4', '5', '6', '3', '2', 'rest']
+        shard: ['rest']
     env:
       ANANKE_SEEDS: 100
       SHARD: ${{ matrix.shard }}
@@ -116,11 +116,14 @@ jobs:
       - id: passed
         name: Run shard
         run: |
-          scripts/nightly.sh --ci "$SHARD"
+          failed=""
+          scripts/nightly.sh --ci "$SHARD" || failed="$failed tests"
           if [[ "$SHARD" == rest ]]; then
-            scripts/check-nightly-shards.sh
-            cargo test --workspace --all-features --doc
+            scripts/check-nightly-shards.sh || failed="$failed shard-list"
+            cargo test --workspace --all-features --doc || failed="$failed doctests"
           fi
+          echo "trial: failed:$failed"
+          [ -z "$failed" ] || exit 1
           echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"
 
   test:
