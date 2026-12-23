@@ -157,6 +157,47 @@ impl Cluster {
 }
 
 /// `node`'s configuration, which names the bootstrap nodes' addresses and nobody else's.
+#[cfg(test)]
+impl Cluster {
+    /// Review: sends `command` to `target`, waits `wait`, and hands back what came.
+    pub(crate) fn soft_call(
+        &mut self,
+        range: u64,
+        command: Command,
+        target: std::net::SocketAddr,
+        wait: Duration,
+    ) -> Option<Reply> {
+        self.seq += 1;
+        let seq = self.seq;
+        let env = self.sim.env(self.operator);
+        let answer = Arc::new(Mutex::new(None));
+        let received = answer.clone();
+        let request = RangedRequest {
+            range: RangeId(range),
+            generation: FIRST_GENERATION,
+            request: Request {
+                client: 80,
+                seq,
+                command,
+            },
+        };
+        env.clone().spawn("operator", async move {
+            let asked = async {
+                let socket = env.net().bind(raft::admin_addr(seq)).await?;
+                socket.send(target, request.encode()).await?;
+                let (_, bytes) = socket.recv().await?;
+                RangedResponse::decode(bytes)
+            };
+            if let Ok(reply) = asked.await {
+                *received.lock().unwrap() = Some(reply.response.reply);
+            }
+        });
+        self.sim.run_for(wait);
+        let got = answer.lock().unwrap().take();
+        got
+    }
+}
+
 pub(crate) fn config(node: u64) -> ServerConfig {
     server_config(
         node,
