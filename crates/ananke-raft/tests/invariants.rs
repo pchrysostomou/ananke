@@ -457,28 +457,31 @@ fn a_reseeded_follower_counts_for_nothing_made_before_an_entry_of_after_its_loss
     );
 }
 
-/// The same when the voter had compacted the new leader's entry before its store went. What
-/// a store compacted was committed, but not by the leader that asks here, so the entries
-/// themselves are compared.
+/// The same when the voter had compacted the new leader's entry before its store went, and
+/// when the new leader has. What a store compacted was committed, but not by the leader that
+/// asks here, so the entries themselves are compared.
 // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
 #[test]
-fn a_lost_stores_own_snapshot_does_not_vouch_for_another_leaders_entry() {
-    let mut events = a_voter_lost_after_its_vote();
-    let lost = events.pop();
-    events.push(TraceEvent::RaftSnapshot {
-        server: 3,
+fn a_replicas_own_snapshot_does_not_vouch_for_another_leaders_entry() {
+    let taken = |server| TraceEvent::RaftSnapshot {
+        server,
         range: B,
         last_index: 2,
         last_term: 2,
         taken: true,
-    });
-    events.extend(lost);
-    events.extend(reseeded_by_server_1());
-    events.push(commit(1, B, 1, 2));
-    assert_eq!(
-        invariants::commit_majority(&events, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
-    );
+    };
+    for by in [2, 3] {
+        let mut events = a_voter_lost_after_its_vote();
+        let lost = events.pop();
+        events.push(taken(by));
+        events.extend(lost);
+        events.extend(reseeded_by_server_1());
+        events.push(commit(1, B, 1, 2));
+        assert_eq!(
+            invariants::commit_majority(&events, SERVERS).unwrap_err(),
+            "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+        );
+    }
 }
 
 /// The same follower counts once its leader has committed, without it, an entry made after

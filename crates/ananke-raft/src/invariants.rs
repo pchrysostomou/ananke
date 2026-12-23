@@ -236,14 +236,14 @@ impl Logs {
     }
 
     /// Whether `server` durably holds `entry` at `index` of `group`: in its log, or
-    /// inside its snapshot, which carries the committed prefix by construction.
+    /// inside its snapshot.
     fn holds(&self, group: Group, server: u64, index: Index, entry: (Term, u64)) -> bool {
-        if self.floor_of(group, server) >= index {
-            return true;
-        }
-        self.logs
-            .get(&(group, server))
-            .is_some_and(|log| log.get(&index) == Some(&entry))
+        held(
+            self.log(group, server),
+            self.floor_of(group, server),
+            index,
+            entry,
+        )
     }
 
     /// What the trace shows of `server`'s replica of `group` at `index`: the entry,
@@ -272,6 +272,17 @@ impl Logs {
             .map(|&(_, server)| server)
             .collect()
     }
+}
+
+/// Whether a store with this log and this snapshot floor holds `entry` at `index`. The view
+/// keeps the entries of a prefix that a replica compacted itself, and those are compared
+/// like any other: the prefix was committed, but a deposed leader may ask here about another
+/// entry it commits at the same index (issue 348). A prefix that came as a snapshot shows no
+/// entries, and is taken to hold what was committed.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+fn held(log: Option<&Log>, floor: Index, index: Index, entry: (Term, u64)) -> bool {
+    log.and_then(|log| log.get(&index))
+        .map_or(floor >= index, |&shown| shown == entry)
 }
 
 /// One position of one replica's log as [`Logs::at`] shows it.
@@ -371,18 +382,6 @@ impl Applied {
 struct Held {
     log: Log,
     floor: Index,
-}
-
-impl Held {
-    /// Whether the store held `entry` at `index`. The view keeps the entries of a prefix
-    /// that the replica compacted itself, so those are compared: the prefix may have been
-    /// committed by another leader than the one asking. A prefix that came as a snapshot
-    /// shows no entries, and it is taken as committed.
-    fn had(&self, index: Index, entry: (Term, u64)) -> bool {
-        self.log
-            .get(&index)
-            .map_or(self.floor >= index, |&held| held == entry)
-    }
 }
 
 /// A replica whose first store went with a refusal. The first store is the one that voted.
@@ -1097,10 +1096,10 @@ impl Checker {
         let Some(loss) = self.lost.get(&(group, other)).filter(|_| other != leader) else {
             return holds;
         };
+        let had = |store: &Held| held(Some(&store.log), store.floor, index, entry);
         let mut stores = loss.stores.iter();
-        stores.next().is_some_and(|first| first.had(index, entry))
-            || (loss.cleared.is_some_and(|since| since <= term)
-                && (holds || stores.any(|store| store.had(index, entry))))
+        stores.next().is_some_and(had)
+            || (loss.cleared.is_some_and(|since| since <= term) && (holds || stores.any(had)))
     }
 
     /// Commit on a majority, one event at a time: see [`commit_majority`].
