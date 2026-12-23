@@ -28,9 +28,9 @@
 //! rejection reaches the leader and teaches its node no address, a leader is told by it that
 //! it can confirm no read, and a stream the node cannot answer takes no receive slot.
 //!
-//! So has a split that a node's log brings it after the right half has (`ranges::held`,
-//! SHARD.md §5, D-214): the split leaves that right half as it is, and without the rule it
-//! makes the right half a second time, or removes its keys.
+//! So has a split that a node's log brings it after the right half, or a part of it, has come
+//! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
+//! the rule it makes the right half over it, or removes its keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1273,11 +1273,11 @@ fn beside(
     let found = each(seeds, |seed| verdict(&held::beside(seed, case, range)?));
     println!(
         "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
-         most a seed, the right half {:?} entries past the split, {:?} of its {} keys on the \
+         most a seed, the node's range {:?} entries past the split, {:?} of its {} keys on the \
          node's disk at the end; it followed its leader on {}",
         spread(&found, |f| f.ahead),
         spread(&found, |f| f.kept as u64),
-        held::KEYS.len(),
+        case.keys().len(),
         found.iter().filter(|f| f.follows).count(),
     );
 }
@@ -1302,35 +1302,53 @@ fn a_split_leaves_a_right_half_that_its_node_started_with() {
     beside(share(), Case::Restarted, correct, Beside::check);
 }
 
+/// The same where the right half has split since, and has left the node: what reached the node
+/// first is the right half's own right half, and the right half does not come. The split's apply
+/// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
+/// half from there. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_part_of_its_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Part, correct, Beside::check);
+}
+
 /// The same on a node that was no voter of the parent at the split, whose apply removes the keys
-/// of the right half's span where the node has none. The parent's log then holds a change of its
-/// voters below the split, and that change's apply gives the parent its whole old span beside
-/// the right half. Check 8 names it on every seed, before the split: **asserted open**.
+/// of the right half's span where the node holds none of it. Here it holds the right half, or
+/// a part of it alone. The parent's log then holds a change of its voters below the split, and
+/// that change's apply gives the parent its whole old span beside what is there. Check 8 names
+/// it on every seed, before the split: **asserted open**.
 // D-214
 #[test]
 fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
     let correct = RangeVariants::correct();
     beside(seeds(), Case::NonVoter, correct, Beside::check);
+    beside(share(), Case::NonVoterPart, correct, Beside::check);
 }
 
-/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent: the
+/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
 /// refuses the next entry the right half commits, and applies nothing of it from there. Check
-/// 8's created-twice clause names it, and no other fold does. On every seed.
+/// 8's created-twice clause names it, and no other fold does. Where a part of the right half is
+/// there, the split makes the right half over it, and the overlap clause alone names the two.
+/// On every seed.
 // D-214
 #[test]
-fn a_split_that_ignores_a_right_half_makes_it_a_second_time() {
+fn a_split_that_ignores_a_right_half_makes_one_over_it() {
     let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
-    for case in [Case::Voter, Case::Restarted] {
+    for case in [Case::Voter, Case::Restarted, Case::Part] {
         beside(share(), case, ignores, Beside::caught);
     }
 }
 
-/// The same pair on a node that was no voter of the parent: the split removes every key of the
-/// right half that the node holds. Check 8's install clause names it. On every seed.
+/// The same pair on a node that was no voter of the parent: the split removes every key that the
+/// node holds of the right half, or of a part of it. Check 8's install clause names it. On every
+/// seed.
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_removes_its_keys() {
     let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
-    beside(share(), Case::NonVoter, ignores, Beside::caught);
+    for case in [Case::NonVoter, Case::NonVoterPart] {
+        beside(share(), case, ignores, Beside::caught);
+    }
 }

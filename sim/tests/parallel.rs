@@ -148,7 +148,7 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         format!("{:?}", run.records)
     });
     // D-214
-    for case in [Case::Voter, Case::NonVoter] {
+    for case in [Case::Voter, Case::NonVoter, Case::Part] {
         same_inside_the_driver("a split beside its right half", |seed| {
             let run = held::beside(seed, case, range).expect("the split is built");
             format!("{:?}", run.records)
