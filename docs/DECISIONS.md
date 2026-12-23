@@ -31987,4 +31987,179 @@ fails on an overflow or a debug assertion may pass under `--release`.
 
 ---
 
+## D-205 — CI's simulation groups and the gate build in the `sweep` profile, and all of CI's test groups run at once (the second on the owner's word of 2026-12-23, the first decided under the owner's delegation; amends D-152 item 4 (c) and (d), D-156 and D-197)
+
+**Question.** Nothing merges before CI is green on its exact head, and CI takes 34 to 45
+minutes. Can it take less and keep every test, seed and check?
+
+**Where the time goes.** Three CI runs of 2026-12-23 took 34 min 25 s, 33 min 46 s and
+45 min 22 s ([51276594725](https://github.com/pchrysostomou/ananke/actions/runs/51276594725),
+[51283107141](https://github.com/pchrysostomou/ananke/actions/runs/51283107141),
+[51287950059](https://github.com/pchrysostomou/ananke/actions/runs/51287950059)).
+
+- The 20-seed gate is one job. It took 32, 19 and 45 minutes.
+- The seven 100-seed groups ran three at a time, so the last of them started 27 to 31 minutes
+  into the run. All seven at once would have saved 2, 13 and 0 minutes of these runs. The gate
+  would still have been there.
+- Nearly all of a job is sweeps, built in the dev profile, which does not optimize. In
+  [run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017) the
+  tests took 18 of the gate's 19 minutes.
+- GitHub's machines differ. Nearly the same tests take up to 2.4 times as long on one as on
+  another.
+
+**The owner's words,** in chat on 2026-12-23,
+[relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
+"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That is:
+ask it about everything we discussed, and if it agrees, let us go ahead and do it. The owner
+had repeated one condition: "xoris na xasoume piotita kai elexous", without losing quality and
+checks.
+
+- **The owner was shown** that all of CI's simulation groups would run at once.
+- **Claude added** the faster build of CI's tests, and that comment says so in its item 1. It is
+  decided under the owner's delegation of 2026-12-10
+  ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+  "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+**Decided 2026-12-23** by Claude, and assigned to Claude. It names `.github/workflows/ci.yml`,
+`scripts/gate.sh`, `scripts/nightly.sh` and `scripts/check-nightly-shards.sh`, since AGENTS.md §5
+lets no agent change CI except as an entry names.
+
+1. **The gate and the six simulation groups build in `sweep`:** release with debug assertions
+   and overflow checks on (D-197). Their test commands gain `--profile sweep`. Nothing else in
+   them changes.
+2. **All seven groups run at once.** `max-parallel: 3` goes. D-156 set it to keep room for the
+   nightly, when the account was thought to run 20 jobs at a time. On 2026-12-23 at 08:09Z it
+   ran 39. The groups still wait for formatting, lint and docs, so one CI run holds at most
+   eight jobs at a time, and 24 together with a run of the nightly workflow.
+3. **The workspace group stays in the dev profile.** It takes a minute and a half there. So each
+   head still builds every test target unoptimized, and runs the tests outside `sim/tests` and
+   the doctests that way. The gate runs those tests in `sweep`, so they now run under both
+   builds.
+4. **The shard check takes its caller's profile.** `scripts/check-nightly-shards.sh` hands its
+   arguments to the `cargo test` that lists the tests. The gate passes `--profile sweep`, and
+   the workspace group passes nothing. Each has just built those binaries, so the check
+   builds nothing.
+5. **The caches follow the profile.** The six simulation groups share one, which group 2, the
+   shortest, saves. The workspace group keeps the one it had. The gate's gets a new name. The
+   cache action does not put the profile in the name, and it never replaces a cache that
+   exists. Under the old name the gate would find the dev build and compile the `sweep`
+   build's dependencies again on every run.
+6. **Two tests hold the profile itself.** Every tier's sweeps now get both checks from two lines
+   of `Cargo.toml`. Without those lines every sweep would run unchecked and still be green.
+   `sim/profile.rs` has one test for each check, which fails when the check is off. The gate,
+   the premerge and the nightly run them in `sweep`. They also fail under
+   `cargo test --release`, which has neither check. No script runs that.
+
+README.md, CONTRIBUTING.md, `sim/lib.rs` and the scripts' headers say which build each tier uses.
+
+**What this amends.**
+
+- D-152 item 4 (c) and (d) kept CI's test commands and `scripts/gate.sh` as they were. They now
+  name a profile. The gate is still one command that CI runs whole, and the required check
+  still needs every job.
+- D-156's limit of three groups at a time. Its order of the groups and the nightly's limit of
+  sixteen stay.
+- D-197's sentence "The 20- and 100-seed tests keep their current profile."
+- D-201 priced the groups in the dev profile. Its assignments stay. The gate now takes longer
+  than any group, so no other division of the groups would end a run sooner.
+
+**Measured 2026-12-23,** on GitHub. A trial run puts a tree on a branch that never merges, with
+its `ci.yml` under the nightly workflow's file name, because GitHub starts by hand only a
+workflow that main has.
+
+- **The two builds print the same.** One tree, that of `384a278`, ran with all groups at once and
+  `--nocapture` added, in dev
+  ([run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017)) and in
+  `sweep` ([run 51297666121](https://github.com/pchrysostomou/ananke/actions/runs/51297666121)).
+  Both are green. The 1,920 verdicts are the same: 960 in the gate, 252 in the six groups and
+  708 in the workspace group. So are the 941 lines that the tests print, such as catch rates,
+  the first seed caught and the leaders by range. cargo's build lines, libtest's times and
+  thread numbers are set aside.
+- **The old CI and the new one run the same tests.** On the same code, the old CI
+  ([run 51302504822](https://github.com/pchrysostomou/ananke/actions/runs/51302504822), on
+  `a17fe75`) and the new one
+  ([run 51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474)) give the
+  same verdicts job by job: 961 tests in the gate, 252 in the six groups, 709 in the workspace
+  group. The new CI has item 6's two tests besides, in the gate and in the workspace group.
+- **The commands differ only in the profile.** A stand-in for cargo wrote down every call that the
+  scripts make in the four tiers. Before and after, it is the same 354 commands, with the same
+  seeds and flags. 118 of them, in the gate and the six groups, gained `--profile sweep`.
+- **CI's own work takes 6 to 10 minutes instead of 33 to 45.** The table gives each run's times
+  in minutes and seconds. In dev they are the three runs above and then 51302504822. In `sweep`
+  they are [51301435389](https://github.com/pchrysostomou/ananke/actions/runs/51301435389),
+  [51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474) and
+  [51311693715](https://github.com/pchrysostomou/ananke/actions/runs/51311693715). The first
+  of these is of the commit before item 6's tests, and it found no cache of the `sweep` build. The
+  other two are of the final code.
+
+  | Job | dev, three groups at a time | `sweep`, all at once |
+  |---|---|---|
+  | 20-seed gate | 32:03, 19:15, 45:03, 19:43 | 10:19, 6:07, 6:25 |
+  | group 1, 100 seeds | 16:12, 15:44, 15:56, 11:28 | 3:02, 3:52, 3:32 |
+  | group 2, 100 seeds | 5:14, 6:20, 5:05, 10:16 | 2:45, 2:57, 3:00 |
+  | group 3, 100 seeds | 16:59, 16:45, 12:13, 17:06 | 3:19, 3:45, 4:30 |
+  | group 4, 100 seeds | 15:32, 19:09, 15:27, 15:19 | 4:57, 3:48, 3:42 |
+  | group 5, 100 seeds | 30:14, 12:46, 29:10, 20:45 | 3:36, 4:46, 4:57 |
+  | group 6, 100 seeds | 11:16, 13:04, 18:27, 8:10 | 4:27, 4:11, 4:11 |
+  | workspace group | 1:31, 1:23, 1:19, 1:36 | 1:24, 1:09, 1:36 |
+  | all jobs together | 130:34, 105:37, 144:15, 105:29 | 34:55, 31:36, 32:58 |
+  | the whole run | 34:25, 33:46, 45:22, 42:03 | 11:43, 34:18, 26:52 |
+  | the same without waits for a machine | 33:55, 33:05, 45:08, 32:57 | 10:23, 6:12, 6:31 |
+
+  The last row is worked out from the jobs' own times, as if a machine had been free for each. For
+  the first three runs it is within 41 s of the row above it. Three of the later runs met an account
+  full of other trial runs. In 51303629474 the tests were done after 13 min 47 s, and then the last
+  check, five seconds long, waited 20 minutes for a machine. So this change shortens what CI does,
+  not a wait for machines. But a CI run now takes 32 to 35 minutes of machine time instead of 105 to
+  144, which leaves more machines for the rest.
+- **Plants.** Each was seen to fail.
+  - *An overflow* on a path that the sweeps reach: the simulator counts its records in eight bits
+    where the system under test records an event. *A false debug assertion:* a decision
+    traced one nanosecond in the future. On either, `every_seed_passes_on_the_correct_sharded_sweep`
+    fails at 100 seeds in dev and in `sweep`, with the same message, and passes in release
+    ([run 51309166086](https://github.com/pchrysostomou/ananke/actions/runs/51309166086),
+    [run 51301710434](https://github.com/pchrysostomou/ananke/actions/runs/51301710434)).
+  - *The same overflow in the whole CI.* The new CI is red in the gate, the six groups, the
+    workspace group and the required check
+    ([run 51311714068](https://github.com/pchrysostomou/ananke/actions/runs/51311714068)). The
+    old CI, on the same plant, is red in the same jobs
+    ([run 51316834147](https://github.com/pchrysostomou/ananke/actions/runs/51316834147)). The
+    same tests fail in both: 244 of the groups' 252, and in the gate and the workspace group the
+    two that stop them.
+  - *One place hangs instead.* The first plant sat where the simulator records a poll. There
+    `Sim::poll` drops the task's future while it holds the simulator's lock, and a socket's
+    destructor takes that lock again. So a panic at that record hangs a sweep, in dev and in
+    `sweep` alike ([run 51318814694](https://github.com/pchrysostomou/ananke/actions/runs/51318814694)).
+    Such a job ends red at its limit of 90 minutes (D-201).
+  - *The profile without one of its two lines.* That line's test fails and the other passes.
+    Without `overflow-checks`, a sweep over a planted overflow is green, which is why the tests
+    are there ([run 51302282674](https://github.com/pchrysostomou/ananke/actions/runs/51302282674)).
+
+**What is not lost.** Every test runs in the job it ran in, at the seeds it ran at, with the
+same assertions. The shard check still finds all 252 simulation tests, none missing and none
+twice. Both builds have overflow checks and debug assertions on, and no code of ours reads
+`cfg(debug_assertions)`. So the optimization is all that differs.
+
+**What is given up.** No sweep runs unoptimized any more. The gate's and CI's were the last. What
+that could hide:
+
+- *A result that depends on the optimization.* A sweep runs seeds `0..count`, so CI ran seeds 0
+  to 99 unoptimized, and the premerge and the nightly ran the same seeds optimized. A sweep that
+  fails in only one of the two builds would have turned one of those runs red. Now one build
+  judges every sweep. We know of no such case. The comparison above found none, there is no
+  `unsafe` code in the workspace, and what ships is optimized too.
+- *A stack overflow.* Unoptimized code uses larger stack frames. A deep call could overflow a
+  test thread's 2 MiB there and nowhere else. A plain `cargo test` would meet it, and CI would
+  not.
+- *A race that only slow code opens.* Simulated time does not depend on the host's. The tests
+  that use a real clock, socket or disk are outside `sim/tests`, and the workspace group still
+  runs them unoptimized.
+
+If unoptimized sweeps are ever wanted back, the scheduled nightly can run the gate's 20 seeds in
+dev. There they would keep no pull request waiting.
+
+**Not measured:** the time of `scripts/gate.sh` on the laptop.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
