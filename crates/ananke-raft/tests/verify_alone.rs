@@ -1310,6 +1310,7 @@ fn alone(variants: Variants, hands_over: bool) -> Group {
 #[test]
 fn verify_alone_after_a_hand_over() {
     let as_built: Variants = Variant::LeaseOutlivesHandOver.into();
+    let mut served = Vec::new();
     for (what, variants, hands_over) in [
         ("no hand-over", Variants::default(), false),
         ("a hand-over that came to nothing, as built", as_built, true),
@@ -1341,7 +1342,13 @@ fn verify_alone_after_a_hand_over() {
              {term}, and leads {leads} in term {now}",
             group.served.len()
         );
+        served.push(quiet);
     }
+    assert_eq!(
+        served,
+        [11, 11, 11],
+        "a leader that is alone needs nobody for a read"
+    );
 }
 
 /// Server 3 is away while server 1 commits so much with server 2 that its log is compacted past
@@ -1360,11 +1367,13 @@ fn fed_a_snapshot(variants: Variants, hands_over: bool) -> Group {
     group.elect(1, &[1, 2, 3]);
     group.write(1, &[1, 2, 3]);
     group.lose_all();
+    let mut asked = false;
     for _ in 0..40 {
         group.step(1, Input::Propose(Bytes::from_static(b"w")));
         group.pass(&[1, 2], &[], 1);
         group.wire.retain(|(from, to, _)| *from != 3 && *to != 3);
         for (id, action) in std::mem::take(&mut group.snaps) {
+            asked |= matches!(action, SnapshotAction::Install { to, .. } if (id, to.0) == (1, 3));
             if let (1, SnapshotAction::Take) = (id, &action) {
                 let index = group.core(1).commit();
                 let term = group.core(1).term_at(index).expect("in the log");
@@ -1372,6 +1381,8 @@ fn fed_a_snapshot(variants: Variants, hands_over: bool) -> Group {
             }
         }
     }
+    // The stream to server 3 is under way from here on, and does not end in this test.
+    assert!(asked);
     assert!(group.leads(1));
     if hands_over {
         group.step(1, Input::Transfer(ServerId(2)));
@@ -1386,6 +1397,7 @@ fn fed_a_snapshot(variants: Variants, hands_over: bool) -> Group {
 #[test]
 fn verify_reads_while_the_other_follower_is_fed_a_snapshot() {
     let as_built: Variants = Variant::LeaseOutlivesHandOver.into();
+    let mut served = Vec::new();
     for (what, variants, hands_over) in [
         ("no hand-over", Variants::default(), false),
         ("a hand-over that came to nothing, as built", as_built, true),
@@ -1398,9 +1410,6 @@ fn verify_reads_while_the_other_follower_is_fed_a_snapshot() {
         let mut group = fed_a_snapshot(variants, hands_over);
         // The guard comes to trust server 3.
         group.pass(&[1, 3], &[], 150);
-        let fed = group.snaps.iter().any(|(id, action)| {
-            *id == 1 && matches!(action, SnapshotAction::Install { to, .. } if to.0 == 3)
-        });
         let before = (
             group.leads(1),
             group.core(1).first_index(),
@@ -1411,11 +1420,17 @@ fn verify_reads_while_the_other_follower_is_fed_a_snapshot() {
             group.pass(&[1, 3], &[], 10);
         }
         println!(
-            "fed a snapshot, {what}: {fed}, {before:?}; {} of 50 reads are served in five seconds, {} of \
+            "fed a snapshot, {what}: it leads, its log begins at, and server 3 has {before:?}; {} of 50 reads are served in five seconds, {} of \
              them by the lease; server 1 still leads: {}",
             group.served.len(),
             group.served.iter().filter(|read| read.lease).count(),
             group.leads(1)
         );
+        served.push(group.served.len());
     }
+    assert_eq!(
+        served,
+        [50, 50, 50],
+        "a majority confirms each of these reads"
+    );
 }

@@ -8,6 +8,7 @@ use ananke_sim::{seeds, sweep};
 
 fn tell(cluster: Cluster) {
     let as_built: Variants = Variant::LeaseOutlivesHandOver.into();
+    let mut short = Vec::new();
     for (what, variants, hands_over) in [
         ("no hand-over", Variants::default(), false),
         ("a hand-over that came to nothing, as built", as_built, true),
@@ -31,7 +32,11 @@ fn tell(cluster: Cluster) {
             sum(|run| run.served_after_a_write),
             runs.iter().filter(|run| run.still_leads).count()
         );
+        if sum(|run| run.answered) < sum(|run| run.asked) {
+            short.push(what);
+        }
     }
+    assert_eq!(short, [""; 0], "reads that nobody answers");
 }
 
 #[test]
