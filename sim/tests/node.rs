@@ -4771,28 +4771,30 @@ fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_plac
 /// correct node refuses the install for overlap after its split's apply made 14, the refusal
 /// of a range made here meanwhile, where on seed 219 it refused it before the apply.
 ///
-/// D-166 moves the drawn split to index 54 and away from the duplicate. Keep the
-/// same faults and shorten only the quiet before the first split. At 15 ms the
-/// variant creates range 14 twice and the correct node refuses the stream while
-/// its parent covers it. At 14.5 ms the correct node refuses after creating the
-/// right half, retaining the check of a range made here meanwhile.
-///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: node 1 creates range 14 once under
-/// the variant now. So the pin runs the seed as it was found ([`as_found`]: such a request dropped,
-/// as before D-195), and asserts a creation by a split and then by an install, on any node and
-/// range, absent from the variant's run on the node as it stands, by the clause itself, so that the
-/// day that run reaches it again this says so and the pin is upgraded back to it (CLAUDE.md).
+/// replica of, the clients' traffic and the schedule changed, and node 1 created range 14 once
+/// under the variant. The pin then ran the seed as it was found ([`as_found`]: such a request
+/// dropped, as before D-195).
+///
+/// **D-166 moved it again**: a node that asks its ranges' leaders whether they dropped it sends
+/// messages of its own. On the drawn schedule node 1 creates range 14 once under the variant, by
+/// the split at index 54, which is asserted, and none of the first thousand seeds gives the
+/// variant a second creation. With every fault as drawn, and the quiet before the first split
+/// cut from 608 to 15 ms, the node as it stands reaches the shape, by the split at index 50, so
+/// the pin runs there and no longer as found (CLAUDE.md). The correct node refuses the install
+/// while its parent still covers the right half, as on seed 219. With 14.5 ms it refuses it
+/// after its split's apply made the range, as on this seed until D-166.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
-// D-195: run as found; the situation asserted absent from the correct node's run.
+// D-195: run as found, until D-166.
+// D-166: on the node as it stands, one quiet of the schedule cut short.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
     let on = |record: &TraceRecord| record.node.is_some_and(|n| n.get() == node);
     let buggy = RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]);
-    let found = as_found(NodeVariants::correct());
-    let run = |gap, nodes, variants| {
+    // The seed's schedule, with `gap` for the quiet between its stale sender and its first split.
+    let run = |gap, variants| {
         let mut schedule = raft::Schedule::draw_on_the_node(seed);
         assert!(matches!(
             schedule.faults[3],
@@ -4806,13 +4808,12 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
             seed,
             schedule,
             Variants::correct(),
-            nodes,
+            NodeVariants::correct(),
             variants,
         )
     };
-    // Q27's wire reads move the drawn split ahead of the snapshot stream.
-    // The old schedule no longer produces a second creation even with the variant.
-    let drawn = run(Duration::from_millis(608), found, buggy);
+    // D-166: the situation, absent from the schedule as drawn, even with the variant.
+    let drawn = run(Duration::from_millis(608), buggy);
     drawn.check().unwrap();
     let drawn_creations: Vec<_> = drawn
         .records
@@ -4829,22 +4830,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         })
         .collect();
     assert_eq!(drawn_creations, [(ananke_env::RangeCause::Split, 54)]);
-    let variant = run(Duration::from_millis(15), found, buggy);
-    // D-195: the situation, absent from the node as it stands.
-    moved_by_d195(
-        seed,
-        &variant,
-        &run(Duration::from_millis(15), NodeVariants::correct(), buggy),
-        "a range created by a split and then by an install under SnapshotOverlapsReplica",
-        |report| {
-            invariants::folded(&report.records)
-                .verdict_of(Fold::CreatedTwice)
-                .is_err_and(|why| {
-                    why.contains("`RangeCreated { cause: snapshot }`")
-                        && why.contains("created by a split")
-                })
-        },
-    );
+    let variant = run(Duration::from_millis(15), buggy);
     let records = &variant.records;
     // The range whose split at `index` makes the right half.
     // PROPOSED(D-127)
@@ -4971,7 +4957,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     );
     // The correct node: the install refused for overlap, and one creation.
     for (gap, after) in [(15_000, false), (14_500, true)] {
-        let report = run(Duration::from_micros(gap), found, RangeVariants::correct());
+        let report = run(Duration::from_micros(gap), RangeVariants::correct());
         checked(&report)
             .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
         let refused = report.records.iter().position(|record| {
@@ -7325,42 +7311,18 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// the wedge. And D-127 brought seed 8 back to the second shape, whose absence this pin had
 /// asserted since D-109 so that the day the schedule reached it again it would say so: range
 /// 3 split at `k3`, its left half wedged on `k2` while the right half completes post-heal
-/// writes to `k3`, the liveness clause first. With Q27's reads, the right half wedges
-/// and the left half completes writes. The drawn schedule and the shorter final quiet
-/// before the same 2.2 s settle exercise both sides of the true-end exemption.
+/// writes to `k3`, the liveness clause first. The pin is upgraded back to seed 8.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
-    let whole = buggy(204, Variant::SharedSnapshotDir);
-    // Q27's wire traffic changed which half wedges on seed 8. On the drawn
-    // schedule range 3's split still happens, k2 completes, and k3's earliest
-    // unanswered write is already older than the bound when the run stops.
-    let drawn = buggy(8, Variant::SharedSnapshotDir);
-    assert!(drawn.history.ops.iter().any(|op| op.op.is_write()
-        && op.call >= drawn.last_heal
-        && op.ret.is_some()
-        && op.op.key().as_ref() == b"k2"));
-    assert!(!keys_with_only_a_tail(&drawn).contains(&"k3".to_owned()));
-    assert!(matches!(drawn.liveness(), Err(why) if why.contains("no client write to k3")));
-    // Retain every fault and the full 2.2 s liveness window. Cutting only the
-    // last post-fault gap from 538 to 100 ms puts k3 inside the end exemption.
-    let mut schedule = raft::Schedule::draw_on_the_node(8);
-    *schedule.gaps.last_mut().expect("the last fault's gap") = Duration::from_millis(100);
-    let half = raft::run_on(
-        Cluster::Node,
-        8,
-        schedule,
-        Variant::SharedSnapshotDir,
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    );
-    let right = half.final_range_of(&bytes::Bytes::from_static(b"k3"));
+    let twelve = buggy(204, Variant::SharedSnapshotDir);
+    let seventy_six = buggy(8, Variant::SharedSnapshotDir);
     for (report, keys, range) in [
-        (&whole, &["k0", "k1"][..], 2u64),
-        (&half, &["k3"][..], right),
+        (&twelve, &["k0", "k1"][..], 2u64),
+        (&seventy_six, &["k2"][..], 3),
     ] {
         let seed = report.seed;
         assert!(report.uniform(), "seed {seed} is a uniform schedule");
@@ -7395,14 +7357,16 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         assert!(wedged(report), "seed {seed}: the wedge is not attributed");
     }
     // Seed 204: the read bound reports first, and the attribution reads the wedge.
-    let violation = whole.check().expect_err("seed 204 fails under the variant");
+    let violation = twelve
+        .check()
+        .expect_err("seed 204 fails under the variant");
     assert!(
-        read_bound_reports_a_wedge(&whole, &violation),
+        read_bound_reports_a_wedge(&twelve, &violation),
         "seed 204's read-bound trip is not attributed to the wedge: {violation}"
     );
     // Seed 8: the split, and the sibling the starting map would have counted.
     assert!(
-        half.records.iter().any(|r| matches!(
+        seventy_six.records.iter().any(|r| matches!(
             &r.event,
             TraceEvent::RangeSplit { range: 3, key, .. }
                 if ananke_raft::apply::user_key_of(key) == Some(&b"k3"[..])
@@ -7410,14 +7374,16 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         "seed 8's range 3 no longer splits at k3"
     );
     assert!(
-        half.history.ops.iter().any(|op| op.op.is_write()
-            && op.call >= half.last_heal
+        seventy_six.history.ops.iter().any(|op| op.op.is_write()
+            && op.call >= seventy_six.last_heal
             && op.ret.is_some()
-            && op.op.key().as_ref() == b"k2"),
-        "seed 8's left half completed no post-heal write to k2, so the starting map had \
+            && op.op.key().as_ref() == b"k3"),
+        "seed 8's right half completed no post-heal write to k3, so the starting map had \
          nothing to excuse the wedge with"
     );
-    let violation = half.check().expect_err("seed 8 fails under the variant");
+    let violation = seventy_six
+        .check()
+        .expect_err("seed 8 fails under the variant");
     assert_eq!(
         mechanism(&violation),
         "liveness",
