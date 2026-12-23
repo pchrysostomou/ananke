@@ -7,17 +7,17 @@
 //!
 //! Every sweep runs [`seeds`] consecutive seeds, in parallel through [`sweep`]
 //! (D-040), in four tiers: 20 by default and under `scripts/gate.sh`, 100 in CI,
-//! 1000 at the premerge, which runs on GitHub in the nightly workflow's own jobs
-//! (`tier=premerge`, or `tier=both` on a pull request's head before its merge, D-154)
-//! and on the machine in front of you as `scripts/premerge.sh`, and 10 000 in the
-//! nightly workflow on GitHub, the only place ten thousand run. Every tier builds in
-//! the `sweep` profile, release with its checks on (D-197, D-205). A sweep
+//! 1000 under `scripts/premerge.sh` in release on the machine in front of you, and
+//! 10 000 in the nightly workflow on GitHub, the only place ten thousand run. A sweep
 //! of a released phase's system runs [`released_seeds`] instead, which the premerge
 //! alone lowers, to CI's hundred (D-094). A seed that fails a sweep has its
 //! trace written through [`write_trace`] so the nightly can upload it and the studio
-//! can open it.
+//! can open it. A seed that panics never gets that far, so [`sweep`] names it and
+//! writes its trace beside the others (D-198).
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
@@ -31,8 +31,6 @@ pub mod install;
 pub mod lin;
 pub mod membership;
 pub mod parallel;
-#[cfg(test)]
-mod profile;
 pub mod quorum;
 pub mod raft;
 pub mod ranges;
@@ -41,7 +39,9 @@ pub mod shard;
 pub mod split;
 pub mod wal;
 
-pub use parallel::{sweep, verdict};
+pub use parallel::{
+    VariantOutcome, assert_decided, say, sweep, tally, variant_violation, verdict, violations,
+};
 
 /// The records as the log invariants read them: each event with the node that
 /// traced it ([`Traced`]). Every `Raft*` event about a replica names its server,
@@ -59,42 +59,56 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 /// The default number of seeds a sweep runs.
 pub const DEFAULT_SEEDS: u64 = 20;
 
-/// How many seeds a sweep runs: `ANANKE_SEEDS` if set and a number, else
-/// [`DEFAULT_SEEDS`].
+/// The configured `ANANKE_SEEDS` count, or [`DEFAULT_SEEDS`] when unset.
+///
+/// # Panics
+///
+/// Panics if the configured count is not an unsigned 64-bit integer.
 #[must_use]
 pub fn seeds() -> u64 {
-    std::env::var("ANANKE_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SEEDS)
+    configured_seeds("ANANKE_SEEDS").unwrap_or(DEFAULT_SEEDS)
 }
 
 /// How many seeds a sweep of a *released* phase's system runs: `ANANKE_RELEASED_SEEDS`
-/// if set and a number, else [`seeds`]. Phase 1's storage sweeps (`echo`, `wal`, the
+/// when set, otherwise [`seeds`]. Phase 1's storage sweeps (`echo`, `wal`, the
 /// engine sweep and its Phase 1 variants) and Phase 2's one-group Raft sweeps (every
 /// sweep of `sim/tests/raft.rs`) call this instead of [`seeds`]. `scripts/premerge.sh`
-/// and the premerge tier of `nightly.yml` (D-154) set it to CI's hundred beside
-/// `ANANKE_SEEDS=1000`, so the premerge's thousand is the current phase's, and a released
-/// phase's assertion gated `>= 1000` runs in the nightly tier alone, which sets nothing
-/// and sweeps every test at ten thousand. The gate and CI set nothing either, so their
-/// twenty and hundred are unchanged.
+/// sets it to CI's hundred beside `ANANKE_SEEDS=1000`, so the premerge's thousand is
+/// the current phase's, and a released phase's assertion gated `>= 1000` runs in the
+/// nightly alone, which sets nothing and sweeps every test at ten thousand. The gate
+/// and CI set nothing either, so their twenty and hundred are unchanged.
+///
+/// # Panics
+///
+/// Panics if the selected count is not an unsigned 64-bit integer.
 // D-094: the released phases' sweeps at CI's hundred under the premerge.
 #[must_use]
 pub fn released_seeds() -> u64 {
-    std::env::var("ANANKE_RELEASED_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(seeds)
+    configured_seeds("ANANKE_RELEASED_SEEDS").unwrap_or_else(seeds)
 }
 
 /// How many seeds the nightly's deep-levels run sweeps: `ANANKE_DEEP_SEEDS`, 0 when
 /// unset, which skips the run. Set only by the nightly.
+///
+/// # Panics
+///
+/// Panics if the configured count is not an unsigned 64-bit integer.
 #[must_use]
 pub fn deep_seeds() -> u64 {
-    std::env::var("ANANKE_DEEP_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    configured_seeds("ANANKE_DEEP_SEEDS").unwrap_or(0)
+}
+
+fn configured_seeds(name: &str) -> Option<u64> {
+    std::env::var_os(name).map(|value| parse_seed_count(name, &value))
+}
+
+fn parse_seed_count(name: &str, value: &std::ffi::OsStr) -> u64 {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            panic!("invalid {name}={value:?}: expected an unsigned 64-bit seed count")
+        })
 }
 
 /// Writes a moirae trace to `out/<name>.jsonl` under the crate directory, replacing
@@ -120,4 +134,136 @@ pub fn write_trace(name: &str, jsonl: &str) {
             .expect("the trace can be written");
         file.sync().await.expect("the trace can be synced");
     });
+}
+
+/// How many times this process has used each name of a panic trace (D-198). Only a failed
+/// sweep reads or changes it, so no simulation depends on it.
+static PANIC_TRACES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// Writes the trace of a panicking input to `out/<name>.jsonl` and returns that path
+/// (D-198).
+///
+/// It replaces a file that an earlier run left there, as [`write_trace`] does, so a second
+/// failing run in one checkout prints the path the first one printed. A test can also reach
+/// one call site several times, which gives one name several times in a process. From the
+/// second time on the name takes a suffix, so no trace of this run replaces another.
+fn write_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
+    let earlier = {
+        let mut used = tally(&PANIC_TRACES);
+        let count = used.entry(name.to_owned()).or_default();
+        *count += 1;
+        *count - 1
+    };
+    let path = match earlier {
+        0 => format!("out/{name}.jsonl"),
+        _ => format!("out/{name}-{earlier}.jsonl"),
+    };
+    RealEnv::run(|env| async move {
+        let fs = env.fs();
+        fs.create_dir_all(Path::new("out")).await?;
+        let file = fs
+            .open(
+                Path::new(&path),
+                OpenOptions::new().write(true).create(true).truncate(true),
+            )
+            .await?;
+        let written = async {
+            file.write_at(0, Bytes::from(jsonl)).await?;
+            file.sync().await
+        }
+        .await;
+        if let Err(error) = written {
+            // The line says there is no trace, so half of one must not stay behind.
+            let _ = fs.remove_file(Path::new(&path)).await;
+            return Err(error);
+        }
+        Ok(path)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deep_seeds, parse_seed_count, released_seeds, seeds};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn seed_counts_keep_the_full_unsigned_range() {
+        for (text, count) in [
+            ("0", 0),
+            ("+20", 20),
+            ("00100", 100),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_seed_count("ANANKE_SEEDS", OsStr::new(text)), count);
+        }
+    }
+
+    #[test]
+    fn malformed_seed_counts_name_the_setting_instead_of_selecting_another_tier() {
+        for text in [
+            "",
+            "-1",
+            " 20",
+            "20 ",
+            "1_000",
+            "1000x",
+            "18446744073709551616",
+        ] {
+            let panic =
+                std::panic::catch_unwind(|| parse_seed_count("ANANKE_SEEDS", OsStr::new(text)))
+                    .expect_err("an invalid count must stop the sweep");
+            let message = panic
+                .downcast_ref::<String>()
+                .expect("a diagnostic with the setting");
+            assert!(
+                message.contains(&format!("ANANKE_SEEDS={text:?}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "invalid ANANKE_DEEP_SEEDS=")]
+    fn a_non_unicode_seed_count_cannot_disable_the_deep_sweep() {
+        use std::os::unix::ffi::OsStrExt;
+        parse_seed_count("ANANKE_DEEP_SEEDS", OsStr::from_bytes(b"\xff"));
+    }
+
+    /// The tests above call the parser. This one calls each getter, in a process of its own
+    /// because the environment is the whole process's. The child always fails. It must fail
+    /// with the parser's message, and not because the getter returned some other count.
+    #[test]
+    fn every_getter_refuses_a_malformed_count() {
+        const CASE: &str = "ANANKE_TEST_SEED_SETTING";
+        const SETTINGS: [&str; 3] = ["ANANKE_SEEDS", "ANANKE_RELEASED_SEEDS", "ANANKE_DEEP_SEEDS"];
+        if let Ok(setting) = std::env::var(CASE) {
+            let count = match setting.as_str() {
+                "ANANKE_SEEDS" => seeds(),
+                "ANANKE_RELEASED_SEEDS" => released_seeds(),
+                "ANANKE_DEEP_SEEDS" => deep_seeds(),
+                _ => panic!("no getter reads {setting}"),
+            };
+            panic!("a malformed {setting} selected {count} seeds");
+        }
+        for setting in SETTINGS {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "tests::every_getter_refuses_a_malformed_count",
+                "--nocapture",
+            ]);
+            for other in SETTINGS {
+                child.env_remove(other);
+            }
+            let output = child
+                .env(CASE, setting)
+                .env(setting, "20x")
+                .output()
+                .unwrap();
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(!output.status.success(), "{err}");
+            assert!(err.contains(&format!("invalid {setting}=\"20x\"")), "{err}");
+        }
+    }
 }
