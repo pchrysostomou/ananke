@@ -18,19 +18,22 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Eight are built:
+//!   rule with a reference, built by the stage §12 assigns it. Eleven are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
 //!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
-//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110). The
+//!   [`RangeVariant::PlaceholderAcknowledges`] (the same, D-170),
+//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
+//!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168) and
+//!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Twelve are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
@@ -52,10 +55,12 @@
 //!   a refusal from a node with no replica of the range, the instrument of D-195's
 //!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
 //!   write's number past such a refusal whatever its earlier sends were answered, the
-//!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep. One more
-//!   is proposed and not built: Stage D's variant for the re-add window assertion (§12,
-//!   Stage D's question 1), which needs a stream derived anew at each creation and so is
-//!   not `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
+//!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep.
+//!   Three keep parts of the node's `meta` task and of its two commands as they were:
+//!   [`RangeVariant::MetaHintOutlivesItsLeader`] and
+//!   [`RangeVariant::RefillTurnMovesTwice`] (D-209), and
+//!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
+//!   was before the two decisions, schedule for schedule.
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -73,6 +78,7 @@
 // PROPOSED(D-140): `SplitLeavesGap`, check 19's instrument (the owner's ruling on D-093).
 // PROPOSED(D-141): check 8's right half's clause's instrument.
 // D-195: the client as built, for a refusal from a node with no replica.
+// D-209, D-210: the `meta` task and its two commands as they were.
 
 use std::fmt;
 
@@ -251,6 +257,56 @@ pub enum RangeVariant {
     /// count: D-195's T6 catches it, and the trace check of K3 on the sharded sweep.
     // D-195
     ClientKeepsSeqPastPending,
+    /// The rebalancer moves a replica in two changes: it removes the outgoing voter and,
+    /// once it reads the smaller configuration, adds the incoming one, where SHARD.md §7
+    /// and D-029 make a move one change whose joint entry waits for the incoming replica's
+    /// catch-up. Between the two the range has two voters, and with either one down it
+    /// commits nothing. Check 15 sees the first configuration in force on the leader
+    /// without the outgoing voter (SHARD.md §8, §10). `sim/move.rs`'s shape (a) crashes the
+    /// other voter at that moment, on every seed.
+    // D-168
+    RemoveBeforeCaughtUp,
+    /// A leader appends the joint entry in the step that accepts a change, where D-029 and
+    /// RAFT.md §1 have the servers it adds catch up as learners first. The change has no
+    /// learner's round, and no no-op for one to end on (D-196). Check 13 sees a joint entry
+    /// that takes on a voter with no completed round behind it (SHARD.md §8, §10). The bug
+    /// is the core's, in every core of the node:
+    /// [`RaftConfig::joint_before_caught_up`](ananke_raft::core::RaftConfig::joint_before_caught_up).
+    // D-169
+    JointBeforeCaughtUp,
+    /// A placeholder answers an append as matched through its last entry, or through its
+    /// previous index where it has none, where Q22 has it refuse every append. The node
+    /// holds nothing of the range, so the match stands for a log that is not there: it ends
+    /// a learner's round (D-196) and counts toward a commit. Checks 3 and 13 see the two
+    /// (SHARD.md §8, §10). The answer still carries no lease promise and no incarnation.
+    // D-170
+    PlaceholderAcknowledges,
+    /// A leader drops every copy of a request whose entry is in its log, as D-026 has it do
+    /// with a client's write, also where the request is a refill or a meta update and its
+    /// entry has applied. That entry gave its answer when it applied. If the network lost the
+    /// answer, the node that asked sends the same request again and hears nothing, until the
+    /// leader changes or compacts past the entry. A node with no replica of range 0 gets no
+    /// block of range ids for as long, and a node's update of the meta range is never
+    /// acknowledged. D-210 has the leader propose such a copy again. A test instrument
+    /// outside §10's count: D-210's directed tests catch it.
+    // D-210
+    AppliedCopyDropped,
+    /// The node's `meta` task keeps the leader an answer named although that server answers
+    /// nothing: every resend of an update or of a refill goes there. If the server is gone for
+    /// good, the update never lands and the refill never gets its block (issue #355). D-209 has
+    /// the task drop such a name after one resend period. A test instrument outside §10's
+    /// count: D-209's directed tests catch it. With [`RangeVariant::RefillTurnMovesTwice`] on
+    /// as well, the task is the one before D-209 in everything (`meta_sender`).
+    // D-209
+    MetaHintOutlivesItsLeader,
+    /// The node's `meta` task moves to the next voter when an answer names no leader, and once
+    /// more at the next resend, whatever it has heard by then, so one failed attempt passes a
+    /// server over (issue #260). It does so for the updates and for the refill. D-209 has the
+    /// resend alone move the target. A test instrument outside §10's count: D-209's directed
+    /// tests catch it. With [`RangeVariant::MetaHintOutlivesItsLeader`] on as well, the task is
+    /// the one before D-209 in everything (`meta_sender`).
+    // D-209
+    RefillTurnMovesTwice,
 }
 
 impl RangeVariant {
@@ -273,6 +329,12 @@ impl RangeVariant {
         RangeVariant::IncarnationFromRangeStream,
         RangeVariant::ClientRetriesRefuser,
         RangeVariant::ClientKeepsSeqPastPending,
+        RangeVariant::RemoveBeforeCaughtUp,
+        RangeVariant::JointBeforeCaughtUp,
+        RangeVariant::PlaceholderAcknowledges,
+        RangeVariant::AppliedCopyDropped,
+        RangeVariant::MetaHintOutlivesItsLeader,
+        RangeVariant::RefillTurnMovesTwice,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -316,6 +378,18 @@ impl RangeVariant {
             // D-195: K3 as first ruled, a write's number kept past a send that may be
             // pending.
             RangeVariant::ClientKeepsSeqPastPending => 1 << 16,
+            // D-168: a move that removes a voter before it adds one.
+            RangeVariant::RemoveBeforeCaughtUp => 1 << 17,
+            // D-169: a joint entry that waits for no learner.
+            RangeVariant::JointBeforeCaughtUp => 1 << 18,
+            // D-170: a placeholder that acknowledges what it has nowhere to put.
+            RangeVariant::PlaceholderAcknowledges => 1 << 19,
+            // Bits 20 to 23 are left to branches that this tree does not carry.
+            // D-210: a copy of an applied refill or meta update dropped.
+            RangeVariant::AppliedCopyDropped => 1 << 24,
+            // D-209: a hint kept when nothing answers, and a turn moved twice.
+            RangeVariant::MetaHintOutlivesItsLeader => 1 << 25,
+            RangeVariant::RefillTurnMovesTwice => 1 << 26,
         }
     }
 
@@ -332,7 +406,10 @@ impl RangeVariant {
             | RangeVariant::MetaOverwritesByArrival
             | RangeVariant::IdBlockResumed
             | RangeVariant::UninitialisedReplicaVotes
-            | RangeVariant::SnapshotOverlapsReplica => true,
+            | RangeVariant::SnapshotOverlapsReplica
+            | RangeVariant::RemoveBeforeCaughtUp
+            | RangeVariant::JointBeforeCaughtUp
+            | RangeVariant::PlaceholderAcknowledges => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -341,7 +418,10 @@ impl RangeVariant {
             | RangeVariant::RestartDropsRightHalves
             | RangeVariant::IncarnationFromRangeStream
             | RangeVariant::ClientRetriesRefuser
-            | RangeVariant::ClientKeepsSeqPastPending => false,
+            | RangeVariant::ClientKeepsSeqPastPending
+            | RangeVariant::AppliedCopyDropped
+            | RangeVariant::MetaHintOutlivesItsLeader
+            | RangeVariant::RefillTurnMovesTwice => false,
         }
     }
 
@@ -366,6 +446,12 @@ impl RangeVariant {
             RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
             RangeVariant::ClientRetriesRefuser => "ClientRetriesRefuser",
             RangeVariant::ClientKeepsSeqPastPending => "ClientKeepsSeqPastPending",
+            RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
+            RangeVariant::JointBeforeCaughtUp => "JointBeforeCaughtUp",
+            RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
+            RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
+            RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
+            RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
         }
     }
 }
@@ -495,13 +581,15 @@ mod tests {
         }
         // D-097's three for routing, D-098's one for the meta range, D-099's one for
         // the range-id blocks, D-109's one for placeholders, D-110's one for the
-        // overlap rule and D-131's one for the read check, all of them §10's; and
-        // the two instruments PROPOSED D-108 moved here from the node's set,
+        // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
+        // one for its learner and D-170's second one for placeholders, all of them §10's;
+        // and the two instruments PROPOSED D-108 moved here from the node's set,
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
         // D-140's one for check 19, PROPOSED D-141's one for check 8's right half,
-        // D-165's one for a repeated incarnation and D-195's two, for the client as
-        // built and for K3 as first ruled, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 17);
+        // D-165's one for a repeated incarnation, D-195's two, for the client as
+        // built and for K3 as first ruled, and D-209's two and D-210's one for the `meta`
+        // task and its commands as they were, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 23);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -514,13 +602,14 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 8, "§10's eight built so far");
+        assert_eq!(counted, 11, "§10's eleven built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
-        // (the right halves a restart drops), D-165's repeated incarnation, and D-195's
-        // client as built and K3 as first ruled.
+        // (the right halves a restart drops), D-165's repeated incarnation, D-195's
+        // client as built and K3 as first ruled, and D-210's and D-209's, which keep the
+        // `meta` task and its commands as they were.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -537,7 +626,10 @@ mod tests {
                 "RestartDropsRightHalves",
                 "IncarnationFromRangeStream",
                 "ClientRetriesRefuser",
-                "ClientKeepsSeqPastPending"
+                "ClientKeepsSeqPastPending",
+                "AppliedCopyDropped",
+                "MetaHintOutlivesItsLeader",
+                "RefillTurnMovesTwice"
             ],
             "the range layer's instruments outside §10's count"
         );
