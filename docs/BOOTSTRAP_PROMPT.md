@@ -101,6 +101,15 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the acknowledging placeholder (D-170).**
+`PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
+On every seed of shape (a) the hold's write is then answered with one voter's
+log behind it, check 3 fails at the first commit that counts node 4, and
+check 13 at the joint entry before it. The arm shares the correct run of
+D-168's test. SHARD.md §12 no longer asks for a dropped chunk beside a
+delivered append in this variant's run. `JointBeforeCaughtUp`'s run is the one
+that reaches it, and §10 says so.
+
 **2026-12-23, Stage D, the early joint entry (D-169).** `JointBeforeCaughtUp`
 appends the joint entry in the step that accepts a change, before the new
 server has caught up. It is a field of the core's configuration, set in one

@@ -32614,4 +32614,119 @@ On GitHub's machines, in release.
 
 ---
 
+## D-170 — A placeholder that acknowledges what it does not hold: `PlaceholderAcknowledges` (SHARD.md §5, Q22; §8 checks 3 and 13; §10; Stage D; corrects SHARD.md §10 and §12 under the owner's delegation)
+
+A node that is sent an append for a range it holds nothing of answers as a placeholder
+(D-109). It refuses every append, and the refusal is what asks the leader for the range's
+snapshot (Q22). This entry builds the variant that acknowledges instead, and runs it in
+shape (a) of `sim/move.rs` (D-168) beside the correct move.
+
+### The variant
+
+`RangeVariant::PlaceholderAcknowledges`, bit 19. The placeholder answers an append as
+matched through its last entry, or through its previous index if it carries none. The rest
+of the answer is as the correct one has it: it echoes 0, so it promises no lease, and it
+carries no incarnation, since there is no store. The correct answer did not change.
+
+In shape (a) three things follow from the one false match.
+
+1. The learner's first append carries D-196's no-op. The match covers it, so it ends
+   the learner's round, and the leader appends the joint entry while node 4 holds nothing.
+2. Node 4 counts for X's commits. With the stayer down the hold's write commits with one
+   voter's log behind it, the leader's, and the client is told `Done`.
+3. The leader never sees the refusal, so no frame of X's snapshot goes to node 4. It never
+   gets X, and nothing tells the leader so.
+
+### What catches it
+
+- **Check 3**, commit by majority, at the first commit that counts node 4. On seed 0 it is
+  `leader 1 committed index 13 of group 2 (term 1) in term 1 with it durable on [1, 3] of
+  voters [1, 2, 4]`: node 3 has the entry too, and is no voter any more. The test also asks
+  the trace where that commit came from (`HeldMove::commits_on_node_4s_word`): node 4 had
+  told X's leader, in that term, that it matched through the index check 3 names, and had
+  traced neither a creation of X nor an append to it.
+- **Check 13**, incoming voters are caught up, at the joint entry before it. Node 4 ended a
+  round, and its log never reached the round's target. `JointBeforeCaughtUp` (D-169) fails
+  the check's other half, where there was no round.
+- **Every seed.** The write is answered, check 3 fails for that cause and check 13 fails, on
+  every seed. A seed on which one of them is not so is an error that names the seed. The
+  first version asked for one catch in the whole tier, though the shape leaves the
+  variant's write no other way to commit.
+- **The run is an arm** of D-168's directed test and shares its correct run. The first
+  version simulated the correct move a second time. On the first hundred seeds the range
+  layer's folds and the Raft checks are compared as in the other arms (D-106). That gives
+  check 3 its comparison on the range layer's traces, with a variant that trips it.
+
+### SHARD.md
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Its §12 said that this catch needs node 4's chunks dropped while X's appends to node 4 are
+delivered, and called it a rate until §10's (a) asserts that per seed. The catch does not
+need it: X's leader never sends node 4 a chunk. The variant whose run does reach that state,
+on every seed, is `JointBeforeCaughtUp` (D-169). Three edits, none of which changes the
+number of lines:
+
+- §10, `sim/move.rs` (a): the scenario asserts in `JointBeforeCaughtUp`'s run that node 4's
+  chunks were dropped while X's appends to node 4 were delivered. It said "in a variant's
+  run whether".
+- §10's row of `PlaceholderAcknowledges` names check 13 beside check 3.
+- §12's bullet of `PlaceholderAcknowledges`: *every seed*, by checks 3 and 13, and why no
+  chunk is needed.
+
+### Tests
+
+- `sim/tests/node.rs`: the arm above.
+- `sim/move.rs`: `a_commit_is_on_node_4s_word_only_if_node_4_gave_it_and_held_nothing` asks
+  the reader of the cause on seed 0. It holds of the run, and not of the same records
+  without node 4's answers, or with a creation of X on node 4 or an append to it before.
+
+### Plants
+
+Each plant is alone on this tree, at the gate's twenty seeds, beside a control that passes
+(GitHub run 51316353069).
+
+| plant | what caught it |
+|---|---|
+| `PlaceholderAcknowledges` without effect | the directed test: the variant passed every check; and the move's unit test |
+| check 3 judges nothing | the directed test, and five tests in `ananke-raft` |
+| check 13 does not read the learner's log | the directed test, and its own test in `ananke-raft` |
+| `HeldMove::check` drops the Raft verdict | the directed test, where a variant then passes, and the move's unit test |
+| the cause's reader does not ask for node 4's word | its unit test |
+| the same, a creation of X on node 4 not read | its unit test |
+| the same, an append to X on node 4 not read | its unit test |
+
+### Measured
+
+On GitHub's machines, in release.
+
+- The directed test at a thousand seeds (run 51316314286). Check 3 fails, check 13 fails
+  and the write is answered on all 1,000, 36.38 ms after the crash at the median and
+  51.08 ms at most. The commit that check 3 names is made under the plain [1, 2, 4] on 985
+  seeds and under the joint configuration on 15.
+- On all 1,000 an append of X reaches node 4 in the hold. On none is a frame of X's snapshot
+  sent to it, in the hold or later, and on none does it create X.
+- The same test at the nightly's ten thousand seeds (the same run). Each arm did the same on
+  every seed. The correct move's write was answered 37.32 ms after the crash at the median
+  and 51.68 ms at most. It took 14.6 minutes of an EPYC 9V74's four cores.
+- The cost: with its fourth arm the directed test takes 334 CPU seconds at a thousand seeds
+  on an EPYC 9V74 and 439 on an EPYC 7763, two of the machines GitHub gives, from 256 and
+  323. At CI's hundred, in debug, it takes 51 seconds of an EPYC 9V45's four cores, and the
+  three arms of D-169 took 85 of an EPYC 7763's. No CI shard grows by ten minutes, so no
+  count was cut.
+- No trace hash and no pin moved. The whole traces of the four registration tests, which add
+  servers to ranges, hash as they did before D-168 (run 51318955705). So D-169's change in
+  the core moved none either.
+
+### Not here
+
+- The nightly was not run. Only the directed test ran at its ten thousand seeds.
+- D-180, how a placeholder's refusal comes back when the node has no address for the
+  leader, is its own change.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
