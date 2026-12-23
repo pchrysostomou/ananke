@@ -34,7 +34,10 @@
 //!   socket, no disk, so the order can be asserted without a simulation.
 //! - [`mod@node`], the two tasks: [`node::Node::raft`], one task holding every core
 //!   keyed by range on one ticker, and [`node::apply`], one task per node applying
-//!   every range's jobs one at a time.
+//!   every range's jobs one at a time. The one Raft message the `raft` task sends
+//!   without the outbox is a placeholder's rejection to a leader the node holds no route
+//!   to, which goes back to the sender of the append it answers in a frame of its own
+//!   (SHARD.md §5; D-180).
 //! - [`mod@snapshot`], the `snapshot` task: one task keyed by (range, follower) on the
 //!   way out and (range, sender) on the way in, its staging and version directories
 //!   and their sweep keyed by range, its chunks in frames of their own, and D-066's
@@ -66,6 +69,7 @@
 //! Descriptors, split, merge and the rebalancer are each a later slice's.
 
 pub mod client;
+pub mod collection;
 pub mod descriptor;
 pub mod frame;
 pub mod ids;
@@ -80,13 +84,14 @@ pub mod range;
 pub mod range_variant;
 pub mod registry;
 pub mod reseed;
+mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
 pub mod system;
 pub mod variant;
 
-pub use client::{RangedRequest, RangedResponse, is_ranged};
+pub use client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 pub use frame::{Decoded, Tagged, decode, encoded_len, studio};
 pub use inbox::{Admission, Inbox, Received, carries_data, is_heartbeat};
 pub use node::{
