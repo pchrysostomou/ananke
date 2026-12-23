@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The pre-merge tier (D-040): every sweep of the current phase at a thousand seeds, and
-# the released phases' at CI's hundred (D-094), in release, seeds in parallel,
-# on the machine in front of you. The gate's twenty seeds catch the
+# the released phases' at CI's hundred (D-094). Seeds run in parallel in the checked
+# sweep profile (D-197) on the machine in front of you. The gate's twenty seeds catch the
 # shallow bugs and CI's hundred the next layer; this is the layer under that, in
 # about a quarter of an hour. Ten thousand seeds are the nightly's on GitHub, not a
 # laptop's job. Every sweep's catch rates are printed (`--nocapture`). Before a merge
@@ -70,7 +70,7 @@ echo "premerge: before, $(machine_state)"
 # The state after matters most when the run was slow or failed, so the sweeps' status is
 # kept and reported after that line rather than ending the script at the failure.
 status=0
-cargo test --workspace --all-features --release --all-targets -- --nocapture || status=$?
+cargo test --workspace --all-features --profile sweep --all-targets -- --nocapture || status=$?
 echo "premerge: after, $(machine_state)"
 if [ "$status" -ne 0 ]; then
     echo "premerge: FAILED at $ANANKE_SEEDS seeds, the released phases' sweeps at $ANANKE_RELEASED_SEEDS, after $(($(date +%s) - started)) s"
