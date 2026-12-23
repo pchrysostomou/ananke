@@ -11,9 +11,10 @@
 //! neither the round nor the no-op (D-169); a truncation reverts the
 //! configuration to the latest surviving entry; a change that stopped half way
 //! leaves a server that can lead, also where the last configuration leaves that
-//! server out, and it is silent once it knows that it is out (D-213); and the
-//! buggy variant that counts one merged majority is shown breaking its rule at
-//! the core level, before the simulator sees it (CLAUDE.md, the pair rule).
+//! server out, and it is silent once it knows that it is out (D-213); a leader
+//! that an answer deposes waits an election timeout (D-219); and the buggy variant
+//! that counts one merged majority is shown breaking its rule at the core level,
+//! before the simulator sees it (CLAUDE.md, the pair rule).
 
 use std::collections::BTreeMap;
 
@@ -2586,4 +2587,143 @@ fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
         assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
     }
     assert_eq!(reseeded.leader(), Some(s(1)));
+}
+
+// ---------------------------------------------------------------------------------------
+// D-219: a leader that a newer term makes a follower.
+
+/// Server 1 has led {1, 2, 3} for longer than its election timeout and hands the lead to
+/// server 2. The request that server 2 sends it is lost, server 3 has voted, and server 1
+/// hears of the new term from server 3's answer to its heartbeat.
+fn deposed_by_an_answer(variant: Variant) -> Group {
+    let mut group = before_the_change(variant);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    assert_eq!(group.cores[&s(1)].role(), Role::Leader);
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle_where(|from, to, m| {
+        matches!(m, Message::TimeoutNow { .. }) || (from == s(2) && to == s(3))
+    });
+    assert_eq!(group.cores[&s(3)].vote(), Some(s(2)), "3 voted for 2");
+    assert_eq!(
+        group.cores[&s(2)].role(),
+        Role::Candidate,
+        "3's vote is under way"
+    );
+    let term = group.cores[&s(3)].term();
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)),
+    );
+    assert_eq!(group.cores[&s(1)].term(), term);
+    group
+}
+
+/// A leader that an answer deposes waits an election timeout before it stands (#353). The
+/// server that the third one has voted for takes the lead in that time and keeps it. With the
+/// timer it had in office the old leader stands at its next tick, and the third server, which
+/// has no leader yet, elects it again.
+// D-219
+#[test]
+fn a_leader_that_an_answer_deposes_waits_an_election_timeout() {
+    for variant in [Variant::Correct, Variant::DeposedLeaderStandsAtOnce] {
+        let mut group = deposed_by_an_answer(variant);
+        let from = group.events.len();
+        // The new leader's mail is slow: three heartbeats' time of the old leader and the
+        // third server alone.
+        for _ in 0..3 * 2 {
+            group.tick(s(1), 1);
+            group.settle_where(|from, to, _| from != s(2) && to != s(2));
+        }
+        let early = group.stood_since(1, from);
+        // From here every message arrives.
+        group.live(&[1, 2, 3], 10 * TIMEOUT);
+        let leader = group.settled_leader(&[1, 2, 3]);
+        if variant == Variant::DeposedLeaderStandsAtOnce {
+            assert!(early > 0, "it stood at once");
+            assert_eq!(leader, Some(1), "and took the lead back");
+        } else {
+            assert_eq!(early, 0, "it waits");
+            assert_eq!(leader, Some(2), "the lead stays where it was handed");
+            assert_eq!(group.stood_since(1, from), 0);
+        }
+        invariants::all(&group.events).unwrap();
+    }
+}
+
+/// And one that refuses its successor the vote does not wait. Its own log is the better one,
+/// and the range may need it at once. Its timer ran out in office, so it stands at its next
+/// tick.
+// D-219
+#[test]
+fn a_leader_whose_log_beats_its_successors_stands_at_its_next_tick() {
+    let mut group = before_the_change(Variant::Correct);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    let term = group.cores[&s(1)].term();
+    group.propose(s(1), "b");
+    group.inbox.clear();
+    let from = group.events.len();
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::RequestVote {
+                term: term + 1,
+                last_index: 2,
+                last_term: term,
+                transfer: true,
+            },
+            now: 0,
+        },
+    );
+    assert_eq!(group.cores[&s(1)].role(), Role::Follower);
+    assert_eq!(group.cores[&s(1)].vote(), None, "its log is longer");
+    assert_eq!(group.stood_since(1, from), 0);
+    group.tick(s(1), 1);
+    assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+}
+
+/// Nobody else waits. A leader that check quorum removes stands at its next tick, since no
+/// newer term means that nobody else has stood. A candidate that an answer in a newer term
+/// puts back keeps the timer that it started when it stood.
+// D-219
+#[test]
+fn only_a_leader_that_a_newer_term_deposes_waits() {
+    let mut group = before_the_change(Variant::Correct);
+    let mut stays = group.cores.remove(&s(2)).expect("server 2");
+
+    let (from, term) = (group.events.len(), group.cores[&s(1)].term());
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |_, _, _| false,
+    );
+    assert_eq!(group.cores[&s(1)].term(), term, "it heard from nobody");
+    assert_eq!(group.stood_since(1, from), 0);
+    group.tick(s(1), 1);
+    assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+
+    stays.step(Input::Message {
+        from: s(1),
+        message: Message::TimeoutNow { term },
+        now: 0,
+    });
+    for _ in 0..5 {
+        stays.step(Input::Tick);
+    }
+    assert_eq!(stays.role(), Role::Candidate);
+    let mut back = stays.clone();
+    back.step(Input::Message {
+        from: s(3),
+        message: Message::RequestVoteResponse {
+            term: term + 2,
+            granted: false,
+        },
+        now: 0,
+    });
+    assert_eq!(back.role(), Role::Follower);
+    let stands = |core: &mut Raft| (1..=TIMEOUT).find(|_| asks(&core.step(Input::Tick)) > 0);
+    let next = stands(&mut stays);
+    assert!(next.is_some(), "within one election timeout");
+    assert_eq!(stands(&mut back), next);
 }

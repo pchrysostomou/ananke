@@ -200,6 +200,12 @@ pub enum Variant {
     /// voter has, then beats every voter's log, and the one server that has it may not stand.
     // D-213: a server that its configuration leaves out stands until it knows that it is out.
     LeftOutForgetsItsTail,
+    /// A leader that an answer in a newer term deposes keeps the election timer that it had in
+    /// office: the core as built before D-219. That timer ran out long ago, so the server
+    /// stands at its next tick. It can win the lead back before the new leader's first append
+    /// arrives (#353).
+    // D-219: a leader that an answer deposes waits an election timeout.
+    DeposedLeaderStandsAtOnce,
     /// A server that may not stand keeps the name of its leader when its election timer runs
     /// out: the core as built before D-213. The timer starts again, so the server answers as
     /// if it had just heard from that leader, and refuses its vote for one more minimum
@@ -238,6 +244,7 @@ impl Variant {
         Variant::LeftOutNeverStands,
         Variant::LeftOutCountsItself,
         Variant::LeftOutForgetsItsTail,
+        Variant::DeposedLeaderStandsAtOnce,
         Variant::SilentServerKeepsItsLeader,
     ];
 
@@ -271,6 +278,7 @@ impl Variant {
             Variant::LeftOutNeverStands => 1 << 26,
             Variant::LeftOutCountsItself => 1 << 27,
             Variant::LeftOutForgetsItsTail => 1 << 28,
+            Variant::DeposedLeaderStandsAtOnce => 1 << 29,
             Variant::SilentServerKeepsItsLeader => 1 << 30,
         }
     }
@@ -2796,7 +2804,24 @@ impl Raft {
             _ => {
                 if term > self.term {
                     let leader = matches!(message, Message::AppendEntries { .. }).then_some(from);
+                    let led = self.role == Role::Leader;
                     self.become_follower(term, leader);
+                    // An answer in a newer term means that some server has stood in that term,
+                    // and the sender may have voted for it. So that server gets the time that
+                    // an election takes: the timer of a leader ran out long ago. A vote request
+                    // is another thing. If this server grants it, the vote starts the timer. If
+                    // it refuses, its own log is the better one, and the range may need it at
+                    // once.
+                    // D-219: a leader that an answer deposes waits an election timeout.
+                    if led
+                        && !matches!(message, Message::RequestVote { .. })
+                        && !self
+                            .config
+                            .variants
+                            .contains(Variant::DeposedLeaderStandsAtOnce)
+                    {
+                        self.election_elapsed = 0;
+                    }
                 } else if term < self.term {
                     // Stale: a request gets our term back so the sender steps down;
                     // a response is ignored (moirae rule 6).
