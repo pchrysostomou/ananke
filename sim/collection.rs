@@ -170,9 +170,11 @@ const BACKLOG_LEAD: Duration = Duration::from_millis(25);
 const AGAIN: u64 = 8;
 /// How long the operator waits for what it asked a leader for before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
-/// How long the prober asks `n` in [`Shape::Unheld`], and how often.
-const PROBE: Duration = Duration::from_millis(60);
+/// How long the prober asks `n` in [`Shape::Unheld`], how often, and how long before `n`'s
+/// collector is due to read it starts: past two reads there and back and the deletion.
+const PROBE: Duration = Duration::from_millis(100);
 const PROBE_EVERY: Duration = Duration::from_micros(500);
+const PROBE_LEAD: Duration = Duration::from_millis(10);
 /// How long the sweeps' client has there: past its longest deadline.
 const CLIENT_RUN: Duration = Duration::from_millis(800);
 
@@ -1194,8 +1196,8 @@ impl Bench {
             .ok_or_else(|| format!("range {range} has no leader"))
     }
 
-    /// `server` leads each of `ranges`, with everything it committed there applied, an entry
-    /// of its own term included: a leader takes a change only then.
+    /// `server` leads `range` with everything it committed there applied, an entry of its own
+    /// term included: a leader takes a change only then.
     fn settled(seen: &Seen, server: u64, range: u64) -> bool {
         let at = (server, range);
         seen.leaders.get(&range).is_some_and(|&(term, leader)| {
@@ -1292,40 +1294,47 @@ impl Bench {
         })
     }
 
-    /// Asks X's leader for `count` puts at once, each of `bytes` or a few, and waits until it
-    /// proposed them all: the last one's index.
+    /// Asks X's leader for `count` puts at once, each of `bytes` or a few, until it proposed them
+    /// all: the last one's index.
     fn puts(&mut self, count: usize, bytes: usize) -> Result<u64, String> {
-        let leader = self.leader_of(X)?;
-        self.lead(X, leader)?;
-        let from = self.now();
-        let commands = (0..count)
-            .map(|i| {
-                let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
-                value.resize(value.len().max(bytes), b'.');
-                Command::Put {
-                    key: key_of(X),
-                    value: Bytes::from(value),
+        let what = format!("X's leader proposes {count} puts");
+        let deadline = self.sim.now() + STEP;
+        loop {
+            let leader = self.leader_of(X)?;
+            self.lead(X, leader)?;
+            let from = self.now();
+            let commands = (0..count)
+                .map(|i| {
+                    let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
+                    value.resize(value.len().max(bytes), b'.');
+                    Command::Put {
+                        key: key_of(X),
+                        value: Bytes::from(value),
+                    }
+                })
+                .collect();
+            let (first, _) = self.ask(X, leader, commands);
+            let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
+            let mut last = 0;
+            let proposed = self.until(from, ASK_AGAIN, &what, |record| match record.event {
+                TraceEvent::RaftProposed {
+                    range: X,
+                    client: OPERATOR,
+                    seq,
+                    index,
+                    ..
+                } if asked.remove(&seq) => {
+                    last = last.max(index);
+                    asked.is_empty().then_some(())
                 }
-            })
-            .collect();
-        let (first, _) = self.ask(X, leader, commands);
-        let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
-        let mut last = 0;
-        let what = format!("node {leader} proposes {count} puts");
-        self.until(from, STEP, &what, |record| match record.event {
-            TraceEvent::RaftProposed {
-                range: X,
-                client: OPERATOR,
-                seq,
-                index,
-                ..
-            } if asked.remove(&seq) => {
-                last = last.max(index);
-                asked.is_empty().then_some(())
+                _ => None,
+            });
+            match proposed {
+                Ok(_) => return Ok(last),
+                Err(_) if self.sim.now() < deadline => {}
+                Err(why) => return Err(why),
             }
-            _ => None,
-        })?;
-        Ok(last)
+        }
     }
 
     fn applied(&self, server: u64, range: u64) -> u64 {
@@ -1922,16 +1931,9 @@ impl Bench {
         self.place(l, m)?;
         self.change(X, &[l, m])?;
         self.reaches(&[l], X, 2)?;
-        self.run_for(IN_FLIGHT);
         // The puts reach the leader just before the read does, commit together and apply one
         // at a time. The read waits for the last of them.
-        let heard = self
-            .last_heard(n)
-            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
-        let early = (heard + silence())
-            .checked_sub(BACKLOG_LEAD)
-            .ok_or("the read is due at once")?;
-        self.sim.run_until(early);
+        self.nearly_silent(n, BACKLOG_LEAD)?;
         let from = self.now();
         let commands = (0..BACKLOG)
             .map(|i| Command::Put {
@@ -1953,6 +1955,20 @@ impl Bench {
         let added = self.change(X, &[l, m, n])?;
         self.mark(Mark::Added, added);
         self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// Runs until `lead` before node `n`, which X's leader has stopped talking to, has heard
+    /// nothing for as long as its collector waits.
+    fn nearly_silent(&mut self, n: u64, lead: Duration) -> Result<(), String> {
+        self.run_for(IN_FLIGHT * 3);
+        let heard = self
+            .last_heard(n)
+            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
+        let early = (heard + silence())
+            .checked_sub(lead)
+            .ok_or("the read is due at once")?;
+        self.sim.run_until(early);
         Ok(())
     }
 
@@ -2053,11 +2069,12 @@ impl Bench {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, m)?;
-        let dropped = self.change(X, &[l, m])?;
-        let asked = self.asks(dropped, l)?;
-        self.mark(Mark::Asked, asked);
-        // From the read on, a request every half millisecond: before the collection, while it
-        // holds the replica, and after it.
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        // A request every half millisecond from before the collector's first read on: they reach
+        // `n` before the collection, while it holds the replica, and after it.
+        self.nearly_silent(n, PROBE_LEAD)?;
+        let from = self.now();
         let probes = Replies::default();
         let count = u64::try_from(PROBE.as_nanos() / PROBE_EVERY.as_nanos()).expect("small");
         let requests: Vec<RangedRequest> = (0..count)
@@ -2087,6 +2104,8 @@ impl Bench {
                 probes.clone(),
             ),
         );
+        let asked = self.asks(from, l)?;
+        self.mark(Mark::Asked, asked);
         let retired = self.collects(asked)?;
         self.mark(Mark::Retired, retired);
         self.run_for(PROBE + IN_FLIGHT * 3);
