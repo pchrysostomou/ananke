@@ -4954,7 +4954,7 @@ impl Report {
         {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10, 14 to 22 and 24, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097

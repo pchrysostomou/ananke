@@ -2379,8 +2379,8 @@ impl<E: Environment> Task<E> {
     /// its index asks for one more take, and the sweep behind that one could do the same again.
     /// So a sweep empties only what is older than a whole version. A search takes the newest
     /// whole one, so it never comes to a version that a crash left half emptied. Once an install
-    /// or a compaction point has replaced the take's record, the core's snapshot is that one, and
-    /// `ended` goes too.
+    /// or a compaction point has replaced the take's record, `ended` goes too. No stream finds it
+    /// half emptied: this sweep was queued before the core was told of the take.
     ///
     /// A record that cannot be read names no version, neither the newest one nor one in
     /// flight. So nothing goes, and the next take's sweep finds what this one left.

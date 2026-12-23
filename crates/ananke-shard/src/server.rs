@@ -2961,9 +2961,9 @@ impl<E: Environment> ServerApplier<E> {
                     taken: true,
                 },
             );
-            // What this take put into the checkpoint, read back from the engine, so a
-            // check can pair it with the install it feeds and say the bytes that
-            // landed are the bytes that were taken. A take that dropped the range's
+            // What the replica holds now that its take has ended, read from the engine and
+            // not from the checkpoint, so a check can pair it with the install it feeds and
+            // say that what landed is what the replica held. A take that dropped the range's
             // user keys, or carried the leader's log along with them, traces the same
             // `RaftSnapshot` as a correct one (D-083).
             // PROPOSED(D-083): what a take took is read back and traced.
