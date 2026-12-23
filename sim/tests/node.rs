@@ -467,6 +467,8 @@ impl std::fmt::Debug for Coverage {
         let (median_lag, per_range) = medians(&self.lags_by_range);
         let mut holds = self.holds.clone();
         holds.sort_unstable();
+        let mut installed_open = self.installed_open.clone();
+        installed_open.sort_unstable();
         f.debug_struct("Coverage")
             .field("seeds", &self.seeds)
             .field("uniform_seeds", &self.uniform_seeds)
@@ -559,7 +561,7 @@ impl std::fmt::Debug for Coverage {
             .field("installed_wait_max", &self.installed_waits.iter().max())
             .field("installed_restated", &self.installed_restated.len())
             .field("installed_refused", &self.installed_refused)
-            .field("installed_open", &self.installed_open)
+            .field("installed_open", &installed_open)
             .field("installed_seeds", &self.installed_seeds)
             .field("installed_late", &self.installed_late.len())
             .field("placeholders_made", &self.placeholders.made)
@@ -587,6 +589,19 @@ impl std::fmt::Debug for Coverage {
 }
 
 impl Coverage {
+    /// On a tie between seeds, keep the first seed in the serial sweep.
+    fn record_read_peak(&mut self, seed: u64, peak: Option<(u64, u64, u64)>) {
+        if let Some((server, range, outstanding)) = peak
+            && self
+                .reads_outstanding_worst
+                .is_none_or(|(previous_seed, _, _, worst)| {
+                    outstanding > worst || (outstanding == worst && seed < previous_seed)
+                })
+        {
+            self.reads_outstanding_worst = Some((seed, server, range, outstanding));
+        }
+    }
+
     fn add(&mut self, report: &raft::Report) {
         use ananke_env::{ClientOp, DropReason, TraceEvent};
         self.seeds += 1;
@@ -713,16 +728,14 @@ impl Coverage {
         self.took_an_index_twice += usize::from(took_an_index_twice_on_the_node(report));
         self.retook_into_one_directory += usize::from(retook_into_one_directory(report));
         self.refusals += report.refused.len();
-        for (server, reason) in &report.refused {
-            self.refused.push((report.seed, *server, reason.clone()));
+        if !report.refused.is_empty() {
+            for (server, reason) in &report.refused {
+                self.refused.push((report.seed, *server, reason.clone()));
+            }
+            // Both diagnostics print this list. Keep the report's order within a seed.
+            self.refused.sort_by_key(|&(seed, _, _)| seed);
         }
-        if let Some((server, range, outstanding)) = report.reads_outstanding_worst()
-            && self
-                .reads_outstanding_worst
-                .is_none_or(|(_, _, _, worst)| outstanding > worst)
-        {
-            self.reads_outstanding_worst = Some((report.seed, server, range, outstanding));
-        }
+        self.record_read_peak(report.seed, report.reads_outstanding_worst());
         self.highest_index = self.highest_index.max(report.highest_index());
         for record in &report.records {
             match &record.event {
@@ -1145,6 +1158,59 @@ impl Coverage {
              {:?} as (seed, server, range, reads)",
             self.seeds, self.reads_outstanding_worst
         );
+    }
+}
+
+#[path = "support/worker_counts.rs"]
+mod worker_counts;
+
+/// Seeds 0 and 1 tie on the number of registered reads while naming different
+/// ranges. The whole 20-seed sweep has a unique higher peak on seed 17.
+#[test]
+fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
+    let test = "the_node_names_the_same_tied_read_peak_with_one_worker_and_four";
+    if std::env::var_os(worker_counts::REPLAY).is_some() {
+        let coverage = std::sync::Mutex::new(Coverage::default());
+        let reports = sweep(2, |seed| {
+            let report = correct(seed);
+            assert_eq!(report.reads_outstanding_worst().unwrap().2, 2);
+            coverage.lock().unwrap().add(&report);
+            report
+        });
+        let coverage = coverage.into_inner().unwrap();
+        // Force seed 1 first. The correct histories have no refusals. Add enough
+        // distinct rows to detect reordering within a seed as well as across seeds.
+        let refusals: Vec<_> = (0..32)
+            .map(|row| (3 - row % 3, format!("fixture {row}")))
+            .collect();
+        let mut reversed = Coverage::default();
+        for mut report in reports.into_iter().rev() {
+            assert!(report.refused.is_empty());
+            report.refused.clone_from(&refusals);
+            reversed.add(&report);
+        }
+        reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
+        assert!(format!("{reversed:?}").contains("installed_open: [1ms, 3ms]"));
+        assert_eq!(coverage.reads_outstanding_worst, Some((0, 3, 14, 2)));
+        assert_eq!(
+            reversed.reads_outstanding_worst,
+            coverage.reads_outstanding_worst
+        );
+        let expected: Vec<_> = (0..2)
+            .flat_map(|seed| {
+                refusals
+                    .iter()
+                    .map(move |(server, reason)| (seed, *server, reason.clone()))
+            })
+            .collect();
+        assert_eq!(reversed.refused, expected);
+        eprintln!(
+            "node: tied read peak {:?}",
+            coverage.reads_outstanding_worst
+        );
+    } else {
+        let record = |workers| worker_counts::records(test, workers, "node: tied read peak ");
+        assert_eq!(record("1"), record("4"));
     }
 }
 
