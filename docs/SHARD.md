@@ -825,7 +825,10 @@ never fed, and any other waits at least two minimum election timeouts. A placeho
 therefore answers every AppendEntries as a refused server does (RAFT.md:507-511): a
 rejection with a hint of 1, an echo of zero and store incarnation 0. The hint moves the
 leader's `next` for it to 1, which feeds it the snapshot once the log is compacted and
-otherwise draws the previous-index-0 rejection that designates it (D-037). Its answers
+otherwise draws the previous-index-0 rejection that designates it (D-037). On a node whose
+engine a re-seed built it carries the re-seeded mark as well (RAFT.md §1, D-212): the
+engine that the node lost may have held a replica of the range, and that one may have
+voted. On any other node nothing was lost, and it carries none. Its answers
 count for nothing in a lease or read-index round, as a zero echo does, and for check
 quorum only as D-049 counts a refused server's (Q22). A leader counts it as unable to
 confirm a read until an install's answer and an echo say otherwise (RAFT.md §1, PROPOSED
@@ -1145,8 +1148,9 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    timeout marks `d` caught up (`note_learner_round`, core.rs:2002-2026; RAFT.md §1).
    Caught up means a matched log index, not an applied one; a learner fed a snapshot
    counts once an append after its install succeeds within a round (core.rs:1766-1796,
-   2600-2620). That is D-029's round as built (RAFT.md:153-156), and a move adds no
-   applied-index or install gate to it (Q28).
+   2600-2620), and on an engine that a re-seed built not before X's leader has committed
+   the fence behind that loss (RAFT.md §1, D-212). That is D-029's round as built
+   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
    While joint, commits and elections need majorities of both voter sets
    (`Configuration::has_majority`, types.rs:121-127). A leader outside `C_new` steps
@@ -1184,7 +1188,9 @@ before `sim/move.rs` is built, filed first as issue #46 under the rule against w
 a phase (Q34).
 
 **Quarantined replicas.** A replica on a store a re-seed rebuilt never votes again
-(D-035). D-035 rejected replacing such a server by a membership change because the
+(D-035), and it counts for commits once its range's leader has committed a fence behind
+the loss (RAFT.md §1, D-212).
+D-035 rejected replacing such a server by a membership change because the
 recovery path then had no membership machinery and needed an operator per refusal
 (DECISIONS.md:1522-1524). Phase 3 has both, and needs them: with Q15's whole-node
 refusal a node that loses one table has every replica re-seeded and quarantined, and
@@ -1253,6 +1259,8 @@ New events:
 | `RangeMergeStalled` | a replica of L stopped at `m − 1` on its own node's check (§6) | `range`, `right`, `index` |
 | `RangeUnfrozen` | a replica of R applied an `Unfreeze` that took effect | `range`, `from`, `begun`, `subsumed`, the index of the `Subsume` it ends, and `index` |
 | `RangeRemoved` | a replica's state was deleted | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged` or `collected` |
+| `RaftFenced` | a leader put a fence behind a follower's loss (RAFT.md §1, D-212) | `range`, `term`, `follower`, `index` |
+| `RaftReseedSettled` | a re-seeded replica took its leader's word that its loss is settled, once for a store (RAFT.md §1, D-212) | `range`, `term` |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the store incarnation the follower's answer carried: the first rise after the leader recorded that incarnation, whether as its first record or by a change (D-042) | `range`, `follower`, `incarnation`, `matched` |
 | `RaftLearnerRound` | a leader ended a catch-up round for a learner (§7) | `range`, `learner`, `from_index`, `to_index`, `ticks`, `caught_up` |
 | `RaftChangeAccepted` | a leader accepted a `Change` | `range`, `voters`, `applied`, `term` |
@@ -1327,12 +1335,8 @@ when its consequence lands.
    `s`, whose replica of P has applied `s` — traced as `RangeSplit`, as a `RaftApply` of
    `s`, or restated at an applied index at or past `s` — when some replica of P applied
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
-   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A statement
-   of P past `s` counts as the apply only where it is the first that the trace says of
-   that replica past `s`. A voter whose replica an install put there owes R from the
-   moment it holds it (D-107, D-141). A node that gets R again after a `RangeRemoved` owes
-   it again (D-218). A node that is not a voter there traces no
-   `RangeCreated { cause: split }` of R. And the spans an
+   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A node that
+   is not a voter there traces no `RangeCreated { cause: split }` of R. And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
    what a replica claims and a switch what it removes (D-128). And a node creates
@@ -1960,7 +1964,11 @@ tree stands. A node has one engine (Q2).
    opened at once, each range installed live (item 5) as its stream completes, and a
    durable per-replica refused mark is written into the new engine before it serves
    (Q15). None of these exists today: not the new directory beside a refused one, not
-   the live install, not the mark. Issue #45 records when whole-node refusal is to be
+   the live install, not the mark. Since D-212 the new directory is marked whole once the
+   last of those marks is durable. A start looks at the newest directory alone, and opens
+   one that a re-seed built only if it is marked so. Otherwise the node is refused again
+   and re-seeds into the next one, whatever is left beside it.
+   Issue #45 records when whole-node refusal is to be
    revisited: if losses in a shared engine turn out to be mostly attributable table
    drops. §6's stalled replica is not a refusal and needs none of this.
 
@@ -2387,7 +2395,9 @@ the membership scenario's extension, with what it found (Q34).
 - A loss in the shared engine (Q15; §11, storage 8): the whole node refused; its re-seed
   into a fresh engine in a new directory beside the refused one, which stays marked lost
   and quiesced, opened at once, each range installed live as its stream completes, and a
-  durable per-replica refused mark written into the new engine before it serves.
+  durable per-replica refused mark written into the new engine before it serves; and, since
+  D-212, the new directory marked whole after the last of those marks, without which no
+  start opens it.
   Incarnation and quarantine are per replica (Q26), the incarnation drawn at each creation
   of a replica from the node's generator (SHARD.md:1372-1379), and `RaftRecovered`,
   `RaftReseeded` and `RaftProgressReset` per replica (§8).
@@ -2741,7 +2751,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
-  once an append after its install succeeds within a round (Q28), its `RaftLearnerRound`
+  once an append after its install succeeds within a round (Q28), on a rebuilt engine not
+  before its fence is committed (D-212), its `RaftLearnerRound`
   traced since Stage B (§11, raft 9); at `C_new`'s apply the generation raised and the
   voters recorded, and the meta update sent (Q6); completion read from the moved range's
   leader (Q31); and the move traced `RebalanceMove` as `begun`, `done`, or `abandoned`
@@ -3118,7 +3129,8 @@ the same number clients and meta merge by, and check 14 can prove a removal comm
 fresh writes the identical initial state from configuration in one synced batch before
 its tasks run; exactly three bootstrap nodes (the replication factor); a digest of the
 bootstrap configuration recorded in range 0's initial state. **Not silently accepted:**
-a bootstrap node whose disk was replaced looks fresh and can vote twice — issue #43.
+a bootstrap node whose disk was replaced looks fresh and can vote twice — issue #43. So no
+node starts on an empty disk under an id that has been in use (RAFT.md §3, D-212).
 Reason: SPEC finds range 0 through configuration and says no more; §7's one-for-one
 moves never change a voter count, so the bootstrap nodes fix every range's replication
 factor, and the digest puts the configuration every bootstrap node must share, which
@@ -3212,11 +3224,14 @@ item 11), and D-043 streams to every designated follower at once.
 its shared engine. Re-seed into a fresh engine in a new directory beside the refused one
 (which stays marked lost and quiesced), opened at once, each range installed live as its
 stream completes, with a durable per-replica refused mark written into the new engine
-before it serves. Issue #45 records the "wrong if": revisit whole-node refusal if losses
+before it serves, and the new directory marked whole after the last of them, without which
+no start opens it (#99, D-212).
+Issue #45 records the "wrong if": revisit whole-node refusal if losses
 in a shared engine turn out to be mostly attributable table drops. Reason: lost log
 records cannot be attributed to ranges, so refusal per range is not safe in general
 (D-022, D-044); the cost is that every re-seeded replica is quarantined (D-035), which
-Q33's moves and issue #44 take up (§4, §11 storage 8).
+Q33's moves and issue #44 take up (§4, §11 storage 8), and that each range's leader appends
+one entry, a fence, before it counts the re-seeded replica (RAFT.md §1, D-212).
 
 **Q16. A bounded queue per destination in `SimEnv`.** _Tunable._ Add a bounded,
 drop-oldest queue per (sending socket, destination) to `SimEnv` as a simulator model,
@@ -3323,7 +3338,9 @@ lagging replica of P writes right-half keys over the newer state R's snapshot pu
 
 **Q28. "Caught up" for a move.** _Answered by precedent._ "Caught up" for a move is
 D-029's round as built (RAFT.md:153-156): a snapshot-fed learner counts once an append
-after its install succeeds within a round; no applied-index or install gate.
+after its install succeeds within a round; no applied-index or install gate. On an engine
+that a re-seed built it does not count before the fence behind that loss is committed
+(RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
