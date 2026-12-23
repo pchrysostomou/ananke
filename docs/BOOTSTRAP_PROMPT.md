@@ -101,7 +101,37 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-23, Stage D, a range that comes back to a node (D-211).** Before a
+node deletes its replica of a range it keeps three numbers outside the engine:
+the generation of the answer that told it that it is out, and its replica's last
+term and vote. It makes no replica of the range from an older state, and the new
+one goes on in that term. The numbers stay when the range comes back. A leader
+gives such an answer only after a round, and never by its lease. Without this a
+node that was fed an old checkpoint after its removal was a voter of the old
+configuration again, and helped to elect a leader without a committed entry
+(#346). Check 23 holds each node to what it kept, and three variants leave the
+parts out. Where a split that the log brings again makes no right half for that
+reason, the exception of #220 takes the voter for one that cannot vote. Every run
+of a returning range is directed so far: the sharded sweep draws no move yet.
+
+**2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
+node that lost its store gets a configured range back by its log, and that range's
+right half can reach it first. The split's apply then made the right half a second
+time, or removed its keys. It now looks there first for the right half, or for a
+range that it has split into since, and leaves what it finds. An install into a
+placeholder asks the overlap rule once more right before its switch, and the two
+wait for each other. Check 8 takes a voter that applied a split beside a part of
+its right half for an installed voter, and the exception of #220 takes it for one
+that cannot vote. The node and the sharded sweep print how often a split finds
+something there. In 1,000 seeds of each it never did, and none of 4,100 whole
+traces moved. A pin found before the decision turns `SplitIgnoresHeldRightHalf` on
+with `ranges_as_found`. Two holes on such a node stay open. The parent's replay
+writes its old values over the right half's newer ones (#248, window 2). And an
+earlier split of the parent, or a change of its voters below the split, gives the
+parent a descriptor over the right half's keys. A later snapshot of the parent then
+removes them.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +144,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
@@ -206,6 +235,11 @@ recover from the log.
 abort the process if a spawned task panics. The child-process tests check SIGABRT,
 the original panic and the task identity for an initial poll, a later poll and
 a panic during cancellation. The simulator still propagates the panic to its caller.
+
+**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
+leader located through meta for a descriptor that leaves it out. Its synced delete
+survives a restart and a later refusal of the shared store. The four-node
+test then moves the range back and checks the incarnation and the data.
 
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
@@ -314,7 +348,8 @@ Move completion, collection and the policy that drains replicas follow.
   1 000 passes with both coverage assertions (182 and 24 seeds), and the node sweep at 1 000 passes.
   **Issues the merge closes:** a820ee1 (#239) says "Closes #225", so #225 closes when the merge
   reaches `main`, though D-133 §5's routes stay open. Reopen it then, or move its open routes to an
-  issue of their own (D-133 §7, question 6). 1d10694 (#238) says "Closes #167", deliberately: #167
+  issue of their own (D-133 §7, question 6). (It was reopened on 2026-11-16, and D-220 has closed
+  those routes since.) 1d10694 (#238) says "Closes #167", deliberately: #167
   closes once the correct node is green at ten thousand, and the merge waits for that nightly.
   **Found and not fixed, blocking the ten thousand:** seed 1137 of the sharded sweep's own schedule
   fails the correct system on the meta convergence bound. Range 51, a right half, has one able
@@ -438,7 +473,7 @@ Move completion, collection and the policy that drains replicas follow.
   open and asked of the owner (D-126 §7, §8): a late job's entries at or below the snapshot,
   landing in that window, are applied again over the installed state, and one in flight across the
   restatement is refused and fails the range; the recommendation is #225's exclusion widened to
-  every apply of the range. A second review (2026-11-15) found the keep in `finish` rested on
+  every apply of the range (built since: D-220). A second review (2026-11-15) found the keep in `finish` rested on
   D-132's second re-check, which `InstallReplacesCopiedSpan` skips, so under that variant it kept
   an index the switch had overwritten (N1): `finish` now keeps only where the store stood below
   the snapshot at the numbering, every store on the correct node, held by a directed test; and the
@@ -459,7 +494,8 @@ Move completion, collection and the policy that drains replicas follow.
   1 to 3 for every apply but a split's and of its route 4 (check 8's install clause), so the branch now
   says "Refs #225"; a820ee1's own message still says "Closes #225" (D-133 §7, question 6). D-133 §5 names
   each audit route as this tree leaves it, §6 gives the 10 000-seed sweep and seeds 10 000 to 19 999,
-  and §7 asks whether the hold is widened to every job of the range, as the audit proposes.
+  and §7 asks whether the hold is widened to every job of the range, as the audit proposes. It is
+  since D-220, which closes route 2 and the audit's routes too.
 - Branch `phase-3-stage-c-check19-tiling` (2026-11-15), off 8760c49 (#236), **PROPOSED D-140**, #162's
   S7, on the owner's ruling of 2026-11-14 on D-093 (option A): check 19, the ranges tile the keyspace, as a
   fold of the range layer's checker (`invariants::Tiling`), asked last by its verdict; the keyspace is the
@@ -588,7 +624,7 @@ Move completion, collection and the policy that drains replicas follow.
   13283 of S11's sweep reaches, past the nightly's range, with and without this fix; the switch
   removes the right half's keys and the store goes back from 168 to the snapshot's 167. #215's
   related window is unchanged and also #225's: a directed run removes the right half's key, and no
-  sweep has reached this order.
+  sweep has reached this order. (D-133 has closed the first since, and D-220 the second.)
 - Branch `phase-3-stage-c-right-half-quarantine` (2026-11-09), off 91a1946, the merge of the eight
   open Stage C PRs, **D-130**, the owner's ruling on #175 and Closes #223: a replica of a right half
   that a split's apply makes on a quarantined replica of its parent takes the quarantine, durable
