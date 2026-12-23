@@ -2808,18 +2808,16 @@ impl<E: Environment> ServerApplier<E> {
     /// the floor, and both handed to the `raft` task as a range added.
     ///
     /// **A right half that this node holds already is left as it is** (D-214). Both steps
-    /// above act on R by the parent's log alone, which is right only where no other replica of
-    /// the node holds a key of R's span. A node that lost its store can have one that does. The
-    /// parent, a range configuration names, comes back by its log from the first entry and
-    /// holds no descriptor until this apply (PROPOSED D-138), so the overlap rule lets R's
-    /// leader install R beside it first (D-128). That R stands at the split or past it, with
-    /// votes and a log of its own. Where R has split since, one of the ranges it split into can
-    /// come first, and R later or never.
+    /// above act on R by the parent's log alone, which is right only where the node holds no R
+    /// yet. A node that lost its store can hold one. The parent, a range configuration names,
+    /// comes back by its log from the first entry and holds no descriptor until this apply
+    /// (PROPOSED D-138), so the overlap rule lets R's leader install R beside it first (D-128).
+    /// That R stands at the split or past it, with votes and a log of its own. Where R has split
+    /// since, one of the ranges it split into can come first, and R later or never.
     ///
-    /// So the apply first asks the overlap rule's own question, of R's span and the host's
-    /// table, which names every initialised replica of the node (`install::held_by_another`).
-    /// If a range other than the parent holds a key of that span, the batch holds the parent's
-    /// half alone: nothing is made, nothing is deleted, and no core is handed over. A
+    /// So the apply first looks for either in the host's table, which names every initialised
+    /// replica of the node ([`right_half_is_held`]). If one is there, the batch holds the
+    /// parent's half alone: nothing is made, nothing is deleted, and no core is handed over. A
     /// quarantined replica counts, and so does one whose store did not open. A placeholder does
     /// not. It holds nothing, and R is made or its span removed as above.
     ///
@@ -2948,13 +2946,12 @@ impl<E: Environment> ServerApplier<E> {
         }
         let right_id = RangeId(right);
         let right_prefix = KeyPrefix::group(right);
-        // Whether R is here already, or a range that R has split into since: whether a range
-        // other than P holds a key of R's span. It is asked of the host's table under a hold of
-        // R and that span, which is taken after P's. An install there that was in flight has
-        // put its descriptor in the table by the time the hold is free. No one who has this
-        // hold waits for P, so the two make no circle (`install::SwitchOrSplit`). Where an id
-        // is taken twice, R can be P itself (`IdBlockResumed`; check 18 sees it), and this task
-        // holds P already.
+        // Whether R is here already, or a range that R has split into since. It is asked of the
+        // host's table under a hold of R and its span, which is taken after P's. An install
+        // there that was in flight has put its descriptor in the table by the time the hold is
+        // free. No one who has this hold waits for P, so the two make no circle
+        // (`install::SwitchOrSplit`). Where an id is taken twice, R can be P itself
+        // (`IdBlockResumed`; check 18 sees it), and this task holds P already.
         // D-214
         let looks = !self
             .range_variants
@@ -2969,7 +2966,7 @@ impl<E: Environment> ServerApplier<E> {
             None
         };
         let right_is_here =
-            looks && install::held_by_another(range, &right_span, &lock(&self.descriptors));
+            looks && right_half_is_held(&parent, &right_span, &lock(&self.descriptors));
         let generation = parent.generation + 1;
         // Whether this node has left R at a later generation than the one the split gives it.
         // Asked under the same hold, after the table: a collection that was in flight has
@@ -3878,6 +3875,26 @@ fn descriptors_for(
             .cloned(),
     );
     out
+}
+
+/// Whether the host's table `held` has R, the right half over `span` that a split of `parent`
+/// makes, or a range that R has split into since: a range of a later generation than the
+/// parent's that holds a key of `span`.
+///
+/// Along the owners of a key generations strictly rise (SHARD.md §1). So a range of a later
+/// generation got its key after the parent had it, and only R and the ranges it split into do.
+/// The table can also have a range that the parent itself came of, over a span that it gives
+/// up at a split its own log has not brought it to yet: a change of its voters below that
+/// split gives it a descriptor (D-160). That one is older, and no R.
+// D-214
+fn right_half_is_held(
+    parent: &RangeDescriptor,
+    span: &KeyRange<Bytes>,
+    held: &BTreeMap<RangeId, RangeDescriptor>,
+) -> bool {
+    held.values().any(|held| {
+        held.generation > parent.generation && held.start < span.end && span.start < held.end
+    })
 }
 
 /// A split's descriptors into the host's table: P's, narrowed to `[start, key)` at the
@@ -6009,7 +6026,7 @@ mod tests {
     /// - the state between, P narrowed with R absent, is one that rule admits, so it is
     ///   the state no reader may find;
     /// - the apply acquires the table twice, and finds P's descriptor alone each time. The
-    ///   first only reads: it asks whether another range holds a key of R's span (D-214). The
+    ///   first only reads: it looks whether R is here already, or a part of it (D-214). The
     ///   second puts both halves in, and was the only one before D-214.
     ///
     /// **What fails it.** A return to one acquisition for each half, in either order, under
@@ -6105,8 +6122,8 @@ mod tests {
     /// A non-voter of P is in no configuration of R and makes no R at the split, so an
     /// install is how R would reach it, and the overlap rule admitting one there is right.
     /// Its table goes from P to P narrowed in one acquisition, with the range beside P
-    /// untouched. The acquisition before it only asks whether another range holds a key of R's
-    /// span (D-214). See the voter's test for what these read and what they do not see.
+    /// untouched. The acquisition before it only looks whether R is here already, or a part of
+    /// it (D-214). See the voter's test for what these read and what they do not see.
     // D-114
     #[test]
     fn a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition() {
@@ -6140,11 +6157,67 @@ mod tests {
         );
     }
 
+    /// What a split takes for its right half R in the host's table (D-214): R itself, as the
+    /// split makes it or some changes later, and a range that R has split into, over a part of
+    /// R's span. It takes no other range for it. The parent is none, though the table has it over
+    /// R's span before the split. A range that the parent came of is none, and can stand over
+    /// R's span too, where its own log has not brought it to that split yet: a voter makes R
+    /// beside it. A later range that begins or ends where R's span does is none.
+    // D-214
+    #[test]
+    fn a_split_takes_no_older_range_and_no_neighbour_for_its_right_half() {
+        let case = split_case();
+        let parent = RangeDescriptor {
+            generation: 3,
+            ..case.parent
+        };
+        let span = user_key(b"k5")..parent.end.clone();
+        let over = |range, start: &[u8], end: &[u8], generation| RangeDescriptor {
+            range: RangeId(range),
+            start: user_key(start),
+            end: user_key(end),
+            generation,
+            ..parent.clone()
+        };
+        let older = over(2, b"a", b"z", 2);
+        for (here, is_held) in [
+            (over(9, b"k5", b"k9", 4), true),
+            (over(9, b"k5", b"k7", 6), true),
+            (over(12, b"k7", b"k9", 5), true),
+            (parent.clone(), false),
+            (older.clone(), false),
+            (over(10, b"k3", b"k5", 5), false),
+            (over(11, b"k9", b"kz", 5), false),
+        ] {
+            let what = format!("{here:?}");
+            let table = [(here.range, here)].into();
+            assert_eq!(
+                right_half_is_held(&parent, &span, &table),
+                is_held,
+                "{what}"
+            );
+        }
+        assert!(!right_half_is_held(&parent, &span, &BTreeMap::new()));
+
+        let before = [(parent.range, parent.clone()), (older.range, older.clone())].into();
+        let (_, table, _) = split_observed(&parent, &before, ServerId(1), case.r);
+        let halves = [over(4, b"k0", b"k5", 4), over(9, b"k5", b"k9", 4)];
+        let after: BTreeMap<_, _> = halves
+            .into_iter()
+            .chain([older])
+            .map(|here| (here.range, here))
+            .collect();
+        assert_eq!(
+            table, after,
+            "a voter makes R beside the range that P came of"
+        );
+    }
+
     /// Where a range id is taken twice (`IdBlockResumed`), a split can name its own range as
     /// its right half. The apply holds that range already, so it takes no second hold of it,
-    /// which it would wait for without end, and every range of the node with it. No range but
-    /// the parent holds a key of the right half's span, so the apply makes the right half under
-    /// the parent's id, as it did before D-214, and check 18 reads the reused id.
+    /// which it would wait for without end, and every range of the node with it. The parent
+    /// itself is no right half, so the apply makes the right half under the parent's id, as it
+    /// did before D-214, and check 18 reads the reused id.
     // D-214
     #[test]
     fn a_split_whose_right_half_is_its_own_range_does_not_wait_for_itself() {
