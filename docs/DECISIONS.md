@@ -32101,15 +32101,15 @@ each rule below is dormant at main.
   main's behaviour one.
 - **K4, targets.** The refuser's hint is cleared and `(refuser, range)` is not sent to
   again, except that the operation's first `NotLeader` hint naming a refuser is followed.
-  The next target is the range's hint where it names no refuser, and otherwise a server not
-  yet refused, the
-  cached voters first and then every other, chosen with no draw. If every server has
-  refused, the range is marked (`Cache::mark_stale`) for a lookup at the next `route_on`: a
-  write is abandoned as pending, after K3's wait where it has one, and a get looks the
-  range up at once. From the first refusal no send goes past the deadline, and every
-  lookup is bounded by it. A completed operation sets no hint naming a server that refused
-  it the range. One corner is left: when a replica's refusal moves a get to a range every
-  server has already refused it, the get ends there and the range is not marked.
+  The next target is the range's hint where it names no refuser, and otherwise a server
+  that has not refused, the cached voters first and then every other, chosen with no draw.
+  If every server has refused, the range is marked (`Cache::mark_stale`) for a lookup at
+  the next `route_on`: a write is abandoned as pending, after K3's wait where it has one,
+  and a get looks the range up at once. From the first refusal no send goes past the
+  deadline, and every lookup is bounded by it. A completed operation sets no hint naming a
+  server that refused it the range. One corner is left: when a replica's refusal moves a
+  get to a range every server has already refused it, the get ends there and the range is
+  not marked.
 - **K5, the cache.** An empty refusal keeps the entry; a full one is learned by the
   generation rule. No lookup can route below what check 17 demands.
 - **K6, lookups.** `ask` rotates on a `RangeMismatch` as on `NotLeader` with no leader.
@@ -32275,7 +32275,7 @@ to be attributed, by K1 from an operation's first send, and that moves main's sc
    pair gave one effect on all 200 seeds of both probes of K3: in one of them it gave none
    on 21. The client had sent to node 4 alone on the probes' four seeds. And one path alone
    leaves a creation window open.
-9. Two commit messages of the PR are wrong and stay as pushed. `bee4be1`'s calls a store in
+9. Two commit messages of the PR are wrong and stay as they are. `bee4be1`'s calls a store in
    place with no descriptor the creation guard's install case, which no install passes
    through, and gives K3 in the amendment's words, which its code does not follow after a
    `NotLeader`. `7b5223c`'s credits to the amendment three edits of SHARD.md that the
@@ -32399,8 +32399,8 @@ code and in earlier entries, point that many lines too early from §4 on.
   where the catch is held above zero at every tier.
 - **The K4 count** (`sends_back_to_a_refuser` in `sim/raft.rs`), read off the trace: the
   operations that went back to a server that had refused them the range with no replica. A
-  second such send in one operation is an error, asserted beside the K3 check in the
-  directed tests and in both sweeps' verdicts. The sharded sweep prints the count.
+  second such send in one operation is an error, asserted beside the K3 check in T1 and T2
+  and in both sweeps' verdicts. The sharded sweep prints the count.
 - **T5**, `a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once`,
   lossless. The writer has no hint for P, and its first send goes to node 4. As it leaves,
   the late copy's copier gives the same bytes to P's leader `L`, which proposes them. On
