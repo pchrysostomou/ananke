@@ -186,6 +186,43 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("split's late copy", |seed| {
         split::run_late_copy(seed, range).jsonl()
     });
+    // D-195: the directed client runs, one shape for each case.
+    for (name, case) in [
+        (
+            "split's client whose hint names a node with no replica",
+            split::ClientCase::HintOnNoReplica,
+        ),
+        (
+            "split's client with a cache from before the split",
+            split::ClientCase::AfterSplit,
+        ),
+        (
+            "split's client whose lookups reach a node with no replica",
+            split::ClientCase::LookupPastNoReplica,
+        ),
+        (
+            "split's client that every server refuses",
+            split::ClientCase::EveryServerRefuses,
+        ),
+        (
+            "split's copy of a write to the leader",
+            split::ClientCase::CopyToLeader,
+        ),
+        (
+            "split's late copy after a `NotLeader`",
+            split::ClientCase::LateDuplicate,
+        ),
+        (
+            "split's late copy at a follower",
+            split::ClientCase::LateDuplicateAtFollower {
+                first: split::NODES,
+            },
+        ),
+    ] {
+        same_inside_the_driver(name, |seed| {
+            split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
+        });
+    }
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
