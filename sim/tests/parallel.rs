@@ -13,8 +13,11 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::held::{self, Case};
+use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, quorum, raft, ranges, reseed, shard, split, sweep, wal,
+    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
+    wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -104,8 +107,9 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs` and `sim/install.rs` keep no moirae header in their reports, so theirs
-/// is the records themselves, which is the moirae export's whole input but for the header.
+/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs` and
+/// `sim/ranges/held.rs` keep no moirae header in their reports, so theirs is the records
+/// themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -130,6 +134,26 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("the node scenario", |seed| {
         ranges::run(seed, cores, node).checked.jsonl()
     });
+    // D-180
+    same_inside_the_driver("a placeholder cut off from range 0", |seed| {
+        let run = placeholder::cut(seed, Arm::Correct).expect("the cut is built");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
+        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("three streams at two receive slots", |seed| {
+        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        format!("{:?}", run.records)
+    });
+    // D-214
+    for case in [Case::Voter, Case::NonVoter, Case::Part] {
+        same_inside_the_driver("a split beside its right half", |seed| {
+            let run = held::beside(seed, case, range).expect("the split is built");
+            format!("{:?}", run.records)
+        });
+    }
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });
@@ -223,6 +247,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
         });
     }
+    // D-168: a move with a stayer down.
+    same_inside_the_driver("the move's hold", |seed| {
+        format!("{:?}", r#move::crash_stayer(seed, range).records)
+    });
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
