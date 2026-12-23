@@ -20,11 +20,15 @@
 //! not resend a write: the entry may yet commit, and a second copy would be a second
 //! write. It abandons the operation as pending (RAFT.md §4) and continues as a new
 //! process. Exactly-once retries need client sessions (thesis §6.3), which are
-//! deferred (issue #21). A write a replica answered `RangeMismatch` did not take
-//! effect, and is sent again under a fresh sequence number (SHARD.md §3, Q10). One a
-//! node with no replica of the range answered so did not take effect at that node
-//! alone: it is sent again under the same number, to the same range only, or abandoned
-//! as pending (D-195).
+//! deferred (issue #21). A delivery of a write that a replica answered `RangeMismatch`
+//! did not take effect, and the write is sent again under a fresh sequence number
+//! (SHARD.md §3); another delivery of it may have taken effect (Q10, issue #327). One a
+//! node with no replica of the range answered so did not take effect either. The write is
+//! then sent again, under the same number and to the same range only, if every send of
+//! that number so far was refused by such a node. Otherwise it waits out its deadline for
+//! its outcome, and is abandoned as pending if none comes. With nothing to wait for, it is
+//! abandoned at once when the key has moved to another range or every server has refused
+//! it (D-195).
 
 use std::io;
 

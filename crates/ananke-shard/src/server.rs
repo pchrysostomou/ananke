@@ -950,16 +950,24 @@ impl<E: Environment> ServerHost<E> {
     /// Answers a client's request for `range`, which this node holds no replica of, at
     /// receipt (SHARD.md §3; D-195). While the range is being created here, its
     /// descriptor or its store in place before its core, the answer is `NotLeader` with
-    /// no leader, as [`Host::inspect_local`] answers a probe in that state: a split's
-    /// right half between `put_split_descriptors` and `RangeAdded`, an install between
-    /// its store's insertion and `Switched`. Otherwise it is `RangeMismatch` with every
+    /// no leader. Both creations open that window by putting the range's descriptor in
+    /// the table, before its store: a split's right half from `put_split_descriptors` to
+    /// `RangeAdded`, and a placeholder's install from the insertion in
+    /// `install_placeholder` to `Switched`. Otherwise it is `RangeMismatch` with every
     /// non-subsumed descriptor the node holds whose span contains the key, often none,
-    /// and never `range`'s own; a command that names no key gets none. The guard and the
-    /// descriptors are read under one acquisition of the table, before the stores, the
-    /// order both windows write them: read apart, a node about to hold `range` could
-    /// answer naming it, and the client would take that for a replica's refusal. Traced
-    /// `RangeUnheldAnswered` and counted in [`Gaps`]; nothing is proposed or created, no
-    /// placeholder, core or replica, and meta is not read.
+    /// and never `range`'s own; a command that touches no key ([`Command::key`]) gets
+    /// none. The guard and the descriptors are read under one acquisition of the table,
+    /// before the stores, the order both windows write them: read apart, a node about to
+    /// hold `range` could answer naming it, and the client would take that for a
+    /// replica's refusal. Traced `RangeUnheldAnswered` and counted in [`Gaps`]; nothing
+    /// is proposed or created, no placeholder, core or replica, and meta is not read.
+    ///
+    /// The guard cannot tell a range being created here from what a removed one left
+    /// behind. So every path that removes a replica must clear the range's descriptor and
+    /// its store before its core goes, or with it. Otherwise the node answers `NotLeader`
+    /// with no leader for a range it no longer holds, for as long as either stays, and a
+    /// client bars no server for a `NotLeader` (D-195, K4). No path removes a replica
+    /// yet; the rule binds collection (issue #312), moves (Stage D) and merges (Stage E).
     // D-195: a node without the range answers a client.
     fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
         let key = request.command.key().map(|key| user_key(key));
@@ -6128,12 +6136,14 @@ mod tests {
     /// - for P with a key no descriptor it holds covers: `RangeMismatch` carrying nothing;
     /// - for P with a key in R: `RangeMismatch` carrying R, never P;
     /// - for R, whose descriptor is in place and whose core is not, as a split's right
-    ///   half is between `put_split_descriptors` and `RangeAdded`: `NotLeader` with no
-    ///   leader, the creation window;
-    /// - for P with a command that names no key: `RangeMismatch` carrying nothing;
-    /// - for Q with a key in R, Q's store in place and its descriptor not, the guard's
-    ///   install case: `NotLeader` with no leader too, and not R, which a node about to
-    ///   hold Q must not answer for it;
+    ///   half is from `put_split_descriptors` to `RangeAdded` and a placeholder's install
+    ///   from its descriptor's insertion to `Switched`: `NotLeader` with no leader, the
+    ///   creation window;
+    /// - for P with a command that touches no key: `RangeMismatch` carrying nothing;
+    /// - for Q with a key in R, Q's store in place and its descriptor not, the store half
+    ///   of the guard, a state neither creation passes through, since each puts the
+    ///   descriptor in first: `NotLeader` with no leader too, and not R, which a node
+    ///   about to hold Q must not answer for it;
     /// - with a local that is not a client's request: no answer.
     ///
     /// Each answer goes to the asker, for the range and `(client, seq)` it asked, is
@@ -6211,7 +6221,8 @@ mod tests {
             on_a_reseed: false,
             switching: Arc::default(),
         };
-        // An install's window: Q's store in place, its descriptor not yet.
+        // The store half of the guard: Q's store in place and no descriptor of Q, a state
+        // neither a split's apply nor an install passes through.
         lock(&host.stores).insert(Q, store);
         let ask = |range: RangeId, seq: u64, command: Command| -> Option<RangedResponse> {
             host.unheld_local(Local::Request {
@@ -6283,8 +6294,8 @@ mod tests {
         assert_eq!(
             ask(Q, 5, get(b"k6")),
             Some(answered(Q, 5, Reply::NotLeader { leader: None })),
-            "Q's store is in place and its descriptor is not: the install's window, and R, \
-             which covers k6, is not named"
+            "Q's store is in place and its descriptor is not: the store half of the guard, \
+             and R, which covers k6, is not named"
         );
         host.unheld_local(Local::Applied { range: P, index: 3 });
         host.unheld_local(Local::ConfigurationApplied { range: P, index: 3 });
