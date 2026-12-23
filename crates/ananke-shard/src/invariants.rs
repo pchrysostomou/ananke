@@ -20,7 +20,8 @@
 //! **Check 8**, [`OneOwnerPerKey`], Stage C's four clauses: no two of a node's spans
 //! overlap, and a voter of P at a split that applied it, or that had R in any other way,
 //! holds R at every restatement after, until it removes R (D-107, D-218), under the owner's
-//! reading R of 2026-11-14 (PROPOSED D-141);
+//! reading R of 2026-11-14 (PROPOSED D-141), but for one that found a part of R there and
+//! no R (D-214), and one whose node had left R since it was first made (D-211);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
 //! (D-116), SHARD.md §5's "R already initialised here" asked of the trace. The
@@ -769,13 +770,13 @@ pub struct Excused {
 /// A node owes the R it has until it removes it. P stays past `s` for good, so every later
 /// start states it there, long after a move took R off the node, and such a start asks for
 /// no R. When another move puts R back, however it does, the node owes it again. An apply
-/// that is traced makes R owed, with two exceptions. One found a part of R and no R (D-214). The
-/// other is a second one. A node makes a second apply of `s` after it lost its engine and was
-/// given P again from below `s`. That apply creates R again, unless the node had left R at a
-/// later generation than the split gave it: it makes no replica from before its removal, and it
-/// owes none (D-211). What the trace said of the first replica of P went with it, so a second
-/// apply that a crash cut from the trace is read off its restatement as a first one is, with the
-/// same exceptions.
+/// that is traced makes R owed, with two exceptions. One is an apply that found a part of R and
+/// no R (D-214). The other can be a second apply of `s`, which a node makes after it lost its
+/// engine and was given P again from below `s`. That apply creates R again, unless the node had
+/// left R at a later generation than the split gave it: it makes no replica from before its
+/// removal, and it owes none (D-211). What the trace said of the first replica of P went with
+/// it, so a second apply that a crash cut from the trace is read off its restatement as a first
+/// one is, with the same exceptions.
 ///
 /// Each restatement is asked as it stood when it closed, and asked of every split, also of
 /// one that becomes known later. So nothing that follows a restatement hides a loss that it
