@@ -1901,9 +1901,10 @@ mod returning {
         replayed_after: bool,
         /// Whether the replay made R a second time.
         made_again: bool,
-        /// R's three keys and R's descriptor in the engine: of the node, and of node 4.
+        /// R's three keys and R's descriptor in the engine: of the node, and of the node that
+        /// led R.
         on_the_node: (Vec<Option<Bytes>>, Option<u64>),
-        on_node_4: (Vec<Option<Bytes>>, Option<u64>),
+        on_the_feeder: (Vec<Option<Bytes>>, Option<u64>),
         raft: Option<String>,
         layer: Vec<String>,
     }
@@ -2038,7 +2039,7 @@ mod returning {
             } if range == right && r.node == Some(victim) => Some(generation),
             _ => None,
         };
-        let back = change(&[leader, departing, 4]);
+        let back = change(&[leader, third, departing]);
         assert_eq!(cluster.ask(right, back, &[1, 2, 3, 4]), Outcome::Done);
         let back_at = cluster.until(
             &mut cursor,
@@ -2047,19 +2048,21 @@ mod returning {
             created,
         );
         cluster.sim.run_for(Duration::from_secs(3));
-        // Node 4 leads R from here on. P is not on it.
-        for _ in 0..60 {
-            if raft::leader_of_range(&cluster.sim, right) == 4 {
-                break;
+        // `leader` leads P, and `third` leads R.
+        for (range, to) in [(FIRST_RANGE, leader), (right, third)] {
+            for _ in 0..60 {
+                let now = raft::leader_of_range(&cluster.sim, range);
+                if now == to {
+                    break;
+                }
+                cluster.try_call(range, Command::Transfer { to }, now);
+                cluster.sim.run_for(Duration::from_millis(300));
             }
-            let now = raft::leader_of_range(&cluster.sim, right);
-            cluster.try_call(right, Command::Transfer { to: 4 }, now);
-            cluster.sim.run_for(Duration::from_millis(300));
+            assert_eq!(raft::leader_of_range(&cluster.sim, range), to, "seed {seed}");
         }
-        assert_eq!(raft::leader_of_range(&cluster.sim, right), 4, "seed {seed}");
-        // The engine is lost. Only node 4 reaches the node at first.
+        // The engine is lost. R's leader reaches the node at first, P's does not.
         cluster.sim.crash(victim);
-        let rest = [cluster.id(leader), cluster.id(third)];
+        let rest = [cluster.id(leader), cluster.id(4)];
         cluster.sim.partition(&[victim], &rest);
         cluster.sim.restart(victim);
         let mut cursor = cluster.sim.trace_len();
@@ -2092,7 +2095,7 @@ mod returning {
             replayed_after,
             made_again,
             on_the_node: in_the_engine(&mut cluster, departing, right, 1),
-            on_node_4: in_the_engine(&mut cluster, 4, right, 0),
+            on_the_feeder: in_the_engine(&mut cluster, third, right, 0),
             raft,
             layer,
         }
@@ -2107,19 +2110,20 @@ mod returning {
             ("with the rule", RangeVariants::correct()),
             ("without it", without_the_rule()),
         ] {
-            let (mut replayed, mut lost, mut again) = (0, 0, 0);
+            let (mut fed, mut replayed, mut lost, mut again) = (0, 0, 0, 0);
             let mut folds: BTreeMap<String, usize> = BTreeMap::new();
             for seed in 0..seeds {
                 let seen = split_beside_a_returned_right_half(seed, variants);
                 if seed < 3 {
                     println!("ATTACK-NODE {name}, seed {seed}: {seen:?}");
                 }
+                fed += usize::from(seen.fed_at.is_some());
                 replayed += usize::from(seen.replayed_after);
                 again += usize::from(seen.made_again);
                 lost += usize::from(
                     seen.on_the_node.1.is_some()
                         && seen.on_the_node.0.iter().all(Option::is_none)
-                        && seen.on_node_4.0.iter().all(Option::is_some),
+                        && seen.on_the_feeder.0.iter().all(Option::is_some),
                 );
                 tally(&mut folds, &seen.layer);
                 if let Some(raft) = seen.raft {
@@ -2127,8 +2131,9 @@ mod returning {
                 }
             }
             println!(
-                "ATTACK-NODE {name}: {seeds} seeds, the split replayed beside R on {replayed}, R \
-                 made again on {again}, every key of R gone from the node that holds R on \
+                "ATTACK-NODE {name}: {seeds} seeds, R fed first on {fed}, the split replayed \
+                 beside it on {replayed}, R made again on {again}, every key of R gone from the \
+                 node that holds R on \
                  {lost}; checks that failed: {folds:?}"
             );
         }
