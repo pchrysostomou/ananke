@@ -148,7 +148,7 @@ fn skips_548() {
         let at = match event {
             Seen::Asked(at, _) | Seen::Named(at, _) | Seen::Nobody(at) | Seen::Outcome(at) => *at,
         };
-        if (6_500.0..7_400.0).contains(&at) {
+        if (0.0..7_400.0).contains(&at) {
             println!("SEEN {event:?}");
         }
     }
