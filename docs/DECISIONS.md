@@ -31198,4 +31198,89 @@ at runtime shutdown.
 
 ---
 
+## D-166 — Collect a silent replica after the range leader confirms its removal (Q27)
+
+After ten maximum election timeouts without an append, transfer or snapshot from
+a leader of a user range, the replica looks up its start key in meta. It asks
+the voters in that result for the range's descriptor. Only the range leader
+can complete that read. The range, generation, voters, local incarnation and
+last contact are checked before the core is held. An old answer, an equal
+generation, a different range or a descriptor still naming this node gives
+no authority to delete. An unanswered read is tried again after another ten
+timeouts. A self-leading range has heard from its leader at every tick.
+
+The apply queue drains first. The snapshot task holds the range against a
+split and checks the span against the other local descriptors. Stage A's
+synced multi-span delete removes its Raft prefix and its user interval in
+one manifest switch. A switch that quiesces the shared engine stops the
+node for recovery. The node traces collection after the switch. Any old
+checkpoints left by a crash are swept at restart.
+
+After a restart the volatile commit index starts at the snapshot floor. The engine can already have applied entries beyond that floor. Only committed work above the durable applied index needs to drain before a proved exclusion can proceed. A host test delivers the same proof with a committed entry pending and after recovery of its apply.
+
+The initial configuration cannot decide whether a moved range still lives
+on this node. Before deletion, sync a per-range name beside the engine
+generations. It means “discover this replica from its descriptor.” If the
+node crashes before deletion its descriptor still opens it. After deletion
+the descriptor is gone. A re-add's installed descriptor opens it again. A
+refused engine cannot supply descriptors, so a marked range returns only
+through a placeholder and an install, as a split-created range does under
+D-109. System replicas still reconstruct their original index-zero catalog.
+With only an in-engine tombstone, a whole-store refusal after collection
+restated the retired range. The directed test reproduced this failure.
+
+On the four-node fixture the old follower stayed isolated during its removal.
+After the heal it collected 3.965995568 s after the configuration commit.
+A crash within 1 ms, followed separately by an ordinary restart and by a
+whole-store refusal, restated no such replica. A return move gave it a new
+incarnation and the last written value. This exercises the rule for an older
+replica. When the old leader applied its own removal, its descriptor and
+the authoritative descriptor both had generation 2 and voters [2,3,4].
+It retains its state until a higher generation supplies the exclusion (§7).
+
+Collection uses a separate ranged request tag for its location and descriptor
+reads. A receiver with a read still waiting for the same collector, socket
+and command discards another poll until the first registration is gone.
+Each answer keeps its original request sequence. A collector which has
+superseded that query discards its reply and asks again on its next interval.
+Ordinary lookup and client read admission keep their established semantics.
+
+In the split-after-reseed scenario, seed 1's meta leader previously
+accumulated 39 outstanding registrations during a partition. Two collectors
+were polling several quiet ranges every two seconds. Its high-water mark
+with the collection envelope is eight, and all twenty seeds pass the
+original quarantine assertion with the read-registration bound of 38.
+
+On the membership run for seeds 0 through 19, OneGroup's twenty traces were
+unchanged. All twenty Node traces changed. Seed 0 first diverged at the
+existing meta task's poll at 3.395140138 s and collected six replicas.
+Across the twenty Node seeds, 112 collections followed the first observed
+commit covering the applied exclusion by 1.737–2.186 s (median 2.098 s).
+The timer counts from leader contact. The 260 accepted changes all followed
+their leader's first apply. The dedicated collection-crash variant and the
+move workload's hold measurement belong to the next slices.
+
+Q27's reads also move four older pins. In the unchanged draw of seed 522,
+node 1 creates range 14 once, by the split at index 54. Keep every fault
+and shorten the quiet before the first split from 608 to 15 ms. The
+overlap variant now creates it by the split at 16.261915 s and by the
+install at 16.281609 s. Check 8 first fails on the second creation. The
+Raft checker stays green. The correct node refuses before its split at
+that timing and refuses after its split with 14.5 ms of quiet. Both make
+the right half once. None of the first thousand unchanged node schedules
+gave the variant a split-first double creation.
+
+On seed 8, range 3's right half now wedges on k3 and the left completes
+k2. The drawn schedule's earliest pending write is outside the end
+exemption. With only the last quiet shortened from 538 to 100 ms and
+the full 2.2 s settle, all k3 writes fall within the end exemption but the
+right half last committed 9.307 s before the end. On seed 1137 the drawn
+last crash loses a table and leaves nodes 2 and 3 impaired. Delaying that
+crash 100 ms keeps node 2 able to vote and restores the one-quarantined-
+voter case. On seed 20 only range 3 splits. The old meta overwrite on
+range 4 at index 57 disappears. Seeds 12 and 30 retain a higher meta
+index with a lower descriptor generation under MetaOverwritesByArrival.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
