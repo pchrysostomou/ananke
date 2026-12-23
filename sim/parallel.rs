@@ -433,10 +433,8 @@ mod tests {
         let positive = verdict(std::slice::from_ref(&report)).unwrap_err();
         assert!(positive.starts_with("seed 18: undecided: "));
         assert!(positive.contains("5 of 7 operations placed before the search budget ran out"));
-        assert_eq!(
-            VariantOutcome::reported(report),
-            VariantOutcome::Undecided(positive)
-        );
+        let undecided = VariantOutcome::reported(report);
+        assert_eq!(undecided, VariantOutcome::Undecided(positive));
 
         // A quorum half also precedes the check name. The diagnostic remains
         // visible, but it cannot satisfy a variant's requirement for a catch.
@@ -446,9 +444,22 @@ mod tests {
         history_error.exhausted = false;
         let proven = format!("seed 18: {history_error}");
         assert!(proven.starts_with("seed 18: linearizability: "));
-        assert_eq!(variant_violation(Err(proven.clone())), Some(proven));
-        assert_eq!(VariantOutcome::reported(Ok(())), VariantOutcome::Passed);
+        assert_eq!(variant_violation(Err(proven.clone())), Some(proven.clone()));
+        let caught = VariantOutcome::reported(Err(proven.clone()));
+        let passed = VariantOutcome::reported(Ok(()));
+        assert_eq!(passed, VariantOutcome::Passed);
+
+        // Tests also count their catches through these two, so an undecided run is no
+        // violation to either (D-204).
+        assert_eq!(undecided.violation(), None);
+        assert_eq!(passed.violation(), None);
+        assert_eq!(caught.violation(), Some(proven.as_str()));
+        assert_eq!(violations(&[undecided, passed, caught]), [proven]);
     }
+
+    /// As many seeds as a sweep has at the gate. The driver writes the traces of the first
+    /// five panics only (D-198). It has no such limit for undecided runs.
+    const MANY: u64 = 20;
 
     #[test]
     fn a_claim_of_absence_fails_on_undecided_runs_and_names_them() {
@@ -463,10 +474,26 @@ mod tests {
             caught("seed 2: linearizability: key 7"),
             caught("seed 3 Blocked: undecided: key 7"),
         ];
-        let panicked = catch_unwind(|| assert_decided(&runs)).unwrap_err();
+        let claim = |runs: &[VariantOutcome]| {
+            let panicked = catch_unwind(|| assert_decided(runs)).unwrap_err();
+            panicked.downcast_ref::<String>().unwrap().clone()
+        };
         assert_eq!(
-            panicked.downcast_ref::<String>().unwrap(),
+            claim(&runs),
             "this test rests on every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked"
+        );
+
+        let seeds: Vec<_> = (0..MANY).map(|seed| format!("seed {seed}")).collect();
+        let runs: Vec<_> = seeds
+            .iter()
+            .map(|seed| caught(&format!("{seed}: undecided: key 7")))
+            .collect();
+        assert_eq!(
+            claim(&runs),
+            format!(
+                "this test rests on every run being decided, and {MANY} of {MANY} were not: {}",
+                seeds.join(", ")
+            )
         );
     }
 
@@ -519,6 +546,11 @@ mod tests {
                 undecided(2)
             ))
         );
+
+        let all: Vec<_> = (0..MANY).map(undecided).collect();
+        let text = verdict(&all.iter().cloned().map(Err).collect::<Vec<_>>()).unwrap_err();
+        assert!(text.starts_with(&all[0]), "{text}");
+        assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), all[1..]);
     }
 
     const PANIC_CASE: &str = "ANANKE_TEST_SWEEP_PANIC_CASE";
@@ -851,7 +883,9 @@ mod tests {
     }
 
     /// Lets other inputs run until `done`. This worker runs them too, in the middle of the
-    /// input that waits. If it is the only worker, it runs all of them.
+    /// input that waits, and with one worker nobody else does. Rayon gives a worker several
+    /// inputs in one piece and runs those one after the other. So the input that sets `done`
+    /// must be in another piece. The first and the last input of a sweep always are.
     fn wait_for(done: &AtomicBool) {
         while !done.load(Ordering::SeqCst) {
             if rayon::yield_now() != Some(rayon::Yield::Executed) {
@@ -862,26 +896,28 @@ mod tests {
 
     #[test]
     fn undecided_runs_are_printed_in_seed_order() {
+        let undecided = |seed| format!("seed {seed}: undecided: key 7");
         if std::env::var_os(SAYING).is_some() {
-            // Seed 0 finishes last.
-            let one_is_done = AtomicBool::new(false);
-            let caught = sweep(2, |seed| {
+            // The first seed finishes after the last one.
+            let last_is_done = AtomicBool::new(false);
+            let caught = sweep(MANY, |seed| {
                 if seed == 0 {
-                    wait_for(&one_is_done);
+                    wait_for(&last_is_done);
                 }
-                let caught = variant_violation(Err(format!("seed {seed}: undecided: key 7")));
-                if seed == 1 {
-                    one_is_done.store(true, Ordering::SeqCst);
+                let caught = variant_violation(Err(undecided(seed)));
+                if seed == MANY - 1 {
+                    last_is_done.store(true, Ordering::SeqCst);
                 }
                 caught
             });
-            assert_eq!(caught, [None, None]);
+            assert!(caught.iter().all(Option::is_none), "{caught:?}");
             return;
         }
+        let every: Vec<_> = (0..MANY).map(undecided).collect();
         for workers in ["1", "4"] {
             assert_eq!(
                 said_by("undecided_runs_are_printed_in_seed_order", workers),
-                ["seed 0: undecided: key 7", "seed 1: undecided: key 7"],
+                every,
                 "{workers} workers"
             );
         }
