@@ -70,6 +70,11 @@ jobs:
       - *identify
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The action's key does not depend on the profile, and it never replaces a cache
+          # that exists. Under the old name this job would build the sweep profile's
+          # dependencies on every run (D-205).
+          key: sweep
       - run: scripts/gate.sh
 
   shards:
@@ -104,8 +109,10 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-shards
-          save-if: ${{ matrix.shard == 'rest' }}
+          # The six simulation groups build the same target/sweep and share one cache, which
+          # the shortest of them saves. The workspace group builds in dev (D-205).
+          shared-key: ${{ matrix.shard == 'rest' && 'ci-shards' || 'ci-shards-sweep' }}
+          save-if: ${{ matrix.shard == 'rest' || matrix.shard == '2' }}
       - id: passed
         name: Run shard
         run: |

@@ -340,7 +340,7 @@ The full accounts, with seeds, traces and commits, are in the devlogs and in
 git clone https://github.com/pchrysostomou/ananke && cd ananke
 rustup toolchain install     # the toolchain pinned in rust-toolchain.toml
 
-scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds)
+scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds, in the sweep profile, D-205)
 scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in the sweep profile (D-197), catch rates printed
 ```
 
@@ -367,8 +367,9 @@ ananke_sim::write_trace("raft-5909", &report.jsonl()); // sim/out/raft-5909.json
 report.check().unwrap();
 ```
 
-The `sweep` profile is release with overflow checks and debug assertions on (D-197). A seed
-that fails on one of those may pass under `--release`, so replay it under `sweep`:
+The sweeps of every tier build in the `sweep` profile, release with overflow checks and debug
+assertions on (D-197, D-205). A seed that fails on one of those may pass under `--release`, so
+replay it under `sweep`:
 
 ```sh
 cargo test --profile sweep -p ananke-sim --all-features --test shard seeds_3870   # a pinned seed's tests
