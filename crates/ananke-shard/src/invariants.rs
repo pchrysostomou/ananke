@@ -686,9 +686,10 @@ pub struct InstalledVoter {
     pub index: u64,
     /// The right half, R.
     pub right: u64,
-    /// The index the install put the node's P at, at or past `s`.
+    /// The index the install put the node's P at, at or past `s`. Where the node applied `s`
+    /// beside a part of R, `s` (D-214).
     pub installed_at: u64,
-    /// The install's switch.
+    /// When the wait opened: the install's switch, or that apply of `s`.
     pub since: Instant,
     /// Where and how the wait ended, `None` while it is open.
     pub ended: Option<(Instant, WaitEnded)>,
@@ -701,9 +702,9 @@ pub struct InstalledVoter {
 /// reading R and §8's reading differ. It carries whether the node held R when
 /// its restatement closed. Where it held none, the shape D-107 found the clause tripping on,
 /// §8's reading fails the restatement and reading R does not; where it held R, the two give
-/// the same verdict, since the installed voter owes R from the moment it holds it. A voter
-/// that applied `s` is never recorded: it owes R from its apply under either reading. Nor is
-/// one that restated P without an R it had removed: it owes that R under neither.
+/// the same verdict, since the installed voter owes R from the moment it holds it. Any other
+/// voter that applied `s` is never recorded: it owes R from its apply under either reading. Nor
+/// is one that restated P without an R it had removed: it owes that R under neither.
 // PROPOSED(D-141)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Excused {
@@ -768,12 +769,13 @@ pub struct Excused {
 /// A node owes the R it has until it removes it. P stays past `s` for good, so every later
 /// start states it there, long after a move took R off the node, and such a start asks for
 /// no R. When another move puts R back, however it does, the node owes it again. An apply
-/// that is traced makes R owed, with one exception. A node makes a second apply of `s` after
-/// it lost its engine and was given P again from below `s`. That apply creates R again, unless
-/// the node had left R at a later generation than the split gave it: it makes no replica from
-/// before its removal, and it owes none (D-211). What the trace said of the first replica of P
-/// went with it, so a second apply that a crash cut from the trace is read off its restatement
-/// as a first one is, with the same exception.
+/// that is traced makes R owed, with two exceptions. One found a part of R and no R (D-214). The
+/// other is a second one. A node makes a second apply of `s` after it lost its engine and was
+/// given P again from below `s`. That apply creates R again, unless the node had left R at a
+/// later generation than the split gave it: it makes no replica from before its removal, and it
+/// owes none (D-211). What the trace said of the first replica of P went with it, so a second
+/// apply that a crash cut from the trace is read off its restatement as a first one is, with the
+/// same exceptions.
 ///
 /// Each restatement is asked as it stood when it closed, and asked of every split, also of
 /// one that becomes known later. So nothing that follows a restatement hides a loss that it
@@ -905,10 +907,11 @@ pub struct OneOwnerPerKey {
     /// Every installed voter, in the order its wait opened.
     // PROPOSED(D-141)
     installed_voters: Vec<InstalledVoter>,
-    /// Every restatement of a voter's P past a split it had not applied, which the
-    /// restated form did not read as an apply, P having been installed at or past the
-    /// split ([`Excused`]).
+    /// Every restatement of a voter's P past a split which the restated form did not read as
+    /// an apply that made the right half: an install had put P at or past the split, or P had
+    /// applied it beside a part of the right half ([`Excused`]).
     // PROPOSED(D-141)
+    // D-214: the part.
     excused: Vec<Excused>,
     overlap: Option<String>,
     right_half: Option<String>,
@@ -1118,10 +1121,12 @@ impl OneOwnerPerKey {
     }
 
     /// Opens a wait for the right half of each known split of `range`, at an index among
-    /// `splits`, that an install put `node`'s replica past, where the node is a voter of the
-    /// parent's configuration there, unless it holds that right half or removed it, or a wait
-    /// is already open for it (PROPOSED D-141).
+    /// `splits`, that an install put `node`'s replica past, or that this replica applied beside
+    /// a part of the right half (D-214). The node has to be a voter of the parent's
+    /// configuration there. None opens where it holds that right half or removed it, or where a
+    /// wait is already open for it (PROPOSED D-141).
     // PROPOSED(D-141)
+    // D-214: the apply beside a part.
     fn open_installed_voters(&mut self, node: u64, range: u64, splits: RangeInclusive<u64>) {
         let server = self.server_of(node);
         let held = self.spans.get(&node);
@@ -1527,10 +1532,12 @@ impl OneOwnerPerKey {
         &self.installed_voters
     }
 
-    /// Every restatement past a split by a voter that had not applied it, which the right
-    /// half's clause excused because an install had put the voter's P at or past it since
-    /// its last refusal ([`Excused`], PROPOSED D-141).
+    /// Every restatement past a split by a voter which the right half's clause excused: since
+    /// the node's last refusal an install had put its P at or past the split (PROPOSED D-141),
+    /// or its P had applied the split beside a part of the right half, which makes none (D-214).
+    /// See [`Excused`].
     // PROPOSED(D-141)
+    // D-214: the apply beside a part.
     #[must_use]
     pub fn excused(&self) -> &[Excused] {
         &self.excused

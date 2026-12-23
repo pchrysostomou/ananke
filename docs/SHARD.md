@@ -1946,8 +1946,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 - `sim/collection.rs`, directed, every seed, on four nodes: what a range's leader answers a
   collector while the range changes (D-166), and how a range comes back to a node that left
   it (D-211): from a checkpoint of before the removal, which a leader that adds the node
-  back streams or the wire has kept; after a restart or a lost store; out of a split that
-  the log brings again; and in a term that the group has not reached.
+  back streams or the wire has kept; after a restart or a lost store, and after a second
+  removal; out of a split that the log brings again; and in a term that the group has not
+  reached.
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at

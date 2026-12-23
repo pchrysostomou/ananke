@@ -36020,8 +36020,9 @@ Four passages were no longer true, and are edited under the same delegation.
 
 They stay as they were written. Read them with this:
 
-- D-107: a split's apply on a node with no vote removes the right span only where no other range of the node
-  holds a key of it. Reading R owes R from an apply of `s` that made it.
+- D-107: a split's apply on a node with no vote removes the right span only where no range of a later
+  generation than P's holds a key of it, which is R or a range that R has split into. Reading R owes R from
+  an apply of `s`, but for one that found a part of R and no R.
 - D-109 §2 and D-116: the overlap rule and a fresh id do not make "R already initialised here" unreachable.
   Check 8's clause stays, and this entry is what keeps the correct node from it.
 - D-138 §5: the first window is reached, and what it recommended is built. D-138 §2 says that a
@@ -36228,8 +36229,8 @@ replica that goes.
 6. The mark is the name of an empty file beside the engine's directories, such as
    `<engine>-dynamic-r2-g7-t5-v3`. D-166 had that file without the numbers. The new file is synced, then its
    directory. Then the numbers are in force, and only then does the file with the old numbers go. After that
-   the node asks once more whether a leader was heard and whether the span is still its own, and deletes the
-   replica.
+   the node asks once more, as D-166 has it, whether a leader was heard and whether the span is still its own,
+   and deletes the replica.
 7. The numbers never go down and the mark never goes, not when X comes back either. A start that finds two
    files of one range takes the higher generation, and the later term with its vote. A name that cannot be
    read stops the start, since passing over it would forget a promise.
@@ -36433,7 +36434,7 @@ thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalite
   its three variants. The list of variants has the same four, and says twelve where it said eight. Of the
   entries it was: "Q26's, which states the vote argument for re-added replicas and records the re-add
   assertion". It is: "Q26's, which records the re-add assertion", and "D-211, which says why a re-added replica
-  is safe."
+  is safe." Row D of the stage table names `sim/collection.rs` too, and says 12 variants where it said 8.
 - **§12, Stage E.** After "R's quarantine not taken (Q26);" now follows: "R's mark raised to *never* before each
   of the two switches that end R on a node (§6, D-211). And a second proof for a collector: a node that left R
   before the merge can be fed a late checkpoint of R, and no leader of R is left to tell it that it is out."
@@ -36452,15 +36453,18 @@ thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalite
   is among the rule folds and among the checks that read durability time. The variants of §10 are twenty-eight
   and not twenty-four (§12, Q37).
 
-RAFT.md has two sentences more: a read can ask for a round although the lease holds, and an install on a node
+RAFT.md says two things more: a read can ask for a round although the lease holds, and an install on a node
 that had left the range carries the kept term and vote.
 
 ### Checked
 
-**The claim on whole nodes.** `sim/collection.rs` has nine new shapes on four nodes. Each runs on the correct
-node and again with the variant that it is about. A tier of 1,000 seeds runs 100 of each
-([51424547544](https://github.com/pchrysostomou/ananke/actions/runs/51424547544)), and all of `collection` was
-run once with 1,000 of each ([51424424864](https://github.com/pchrysostomou/ananke/actions/runs/51424424864)).
+**The claim on whole nodes.** `sim/collection.rs` has ten new shapes on four nodes, and `sim/ranges/left.rs` has
+one run more. Each runs on the correct node and again with the variant that it is about. A tier of 1,000 seeds
+runs 100 of each ([51424547544](https://github.com/pchrysostomou/ananke/actions/runs/51424547544)), and all of
+`collection` was run once with 1,000 of each
+([51424424864](https://github.com/pchrysostomou/ananke/actions/runs/51424424864)). Two came with the review:
+the node that leaves twice, and the split with no restart before it. They ran with 1,000 of each too
+([51450675317](https://github.com/pchrysostomou/ananke/actions/runs/51450675317)).
 
 | How X comes back | the correct node | with the variant |
 |---|---|---|
@@ -36469,7 +36473,8 @@ run once with 1,000 of each ([51424424864](https://github.com/pchrysostomou/anan
 | the wire delivers an old stream again | refused, no replica | the same as above |
 | the wire delivers one old append | the leader streams its old checkpoint, refused | the same as above |
 | after a restart; after the loss of the store | refused once, then made | made at generation 1 |
-| the log brings the split again | makes no right half. It comes back later, from its own leader | makes it at generation 2, and the node had left it at 3 |
+| the node leaves and comes back twice, with restarts between, and then loses its store | refused once, at the first return. Each start names the last removal, beside the replica too. The replica made after the loss is quarantined | made at generation 1, at the first return |
+| the log brings the split again, after a restart or in the run in which the node left the right half | makes no right half. It comes back later, from its own leader | makes it at generation 2, and the node had left it at 3 |
 | the old replica had stood in a term that the group never reached | starts in that term. The leader steps down once, and the change is asked again | starts below a term in which it had voted |
 | the leader's clock all but stands still | the leader answers nothing, and nothing is deleted | a voter deletes what it acknowledged, and node 4 leads without the committed entry |
 
@@ -36517,14 +36522,18 @@ that refuses everything is only read.
 
 ### Plants
 
-Each line of the rule and of its checks was taken out alone. The unit tests of `ananke-shard` and
-`ananke-sim` and every test of `collection` ran at twenty seeds with it, for R2 those of `ananke-raft` and
+Forty-five lines of the rule and of its checks were taken out, one at a time. The unit tests of `ananke-shard`
+and `ananke-sim` and every test of `collection` ran at twenty seeds with each, for R2 those of `ananke-raft` and
 `returning` too, beside controls that passed (GitHub runs
 [51424626402](https://github.com/pchrysostomou/ananke/actions/runs/51424626402),
 [51426139231](https://github.com/pchrysostomou/ananke/actions/runs/51426139231),
 [51427836766](https://github.com/pchrysostomou/ananke/actions/runs/51427836766) and
-[51428950502](https://github.com/pchrysostomou/ananke/actions/runs/51428950502)). Where many
-tests failed, those are named that were written for the line.
+[51428950502](https://github.com/pchrysostomou/ananke/actions/runs/51428950502)). The review took out 24 more
+([51442324410](https://github.com/pchrysostomou/ananke/actions/runs/51442324410)). Ten are in the rows that name
+it, eleven are lines of check 23, and three are below the table. Five of the ten failed no test of their own.
+They ran again with the tests that they have now
+([51450675317](https://github.com/pchrysostomou/ananke/actions/runs/51450675317)). Where many tests failed, those
+are named that were written for the line.
 
 | taken out | what failed |
 |---|---|
@@ -36540,25 +36549,41 @@ tests failed, those are named that were written for the line.
 | the mark comes after the deletion; it is in memory alone; its directory is not synced | 3, 11 and 9: `a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark` |
 | the old file goes first; a later mark replaces the earlier; a start takes one of two files | `a_crash_while_a_mark_is_raised_leaves_the_old_one_or_both`, each |
 | a name that cannot be read is passed over | 2: `a_node_that_cannot_read_what_it_left_does_not_start` |
-| the silence is not asked again after the mark, or the span is not; a mark that was not written deletes all the same | `a_collection_asks_again_after_the_mark_what_it_asked_before_it`, each |
+| the silence is not asked again after the mark, or the span is not, as D-166 has it; a mark that was not written deletes all the same | `a_collection_asks_again_after_the_mark_what_it_asked_before_it`, each |
 | a start places what its node has left; a first start writes the state of every range | 4 and 1: `a_first_start_on_an_emptied_engine_places_no_range_its_node_has_left` |
 | a re-seed makes every range; a start states no removal | 2 and 6: `a_node_that_restarted_or_lost_its_store_knows_what_it_left` |
 | the refusal is answered with another status than `Overlaps` | 4: `a_range_comes_back_to_a_node_only_at_or_above_its_removal` |
 | R2: the node asks for the read by its lease; the core takes its lease for every read | 25 and 31: check 23 at each collection. `a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out`, `a_read_that_asks_for_a_round_is_not_served_by_the_lease` |
 | R2: a group of one waits for its round | `a_group_of_one_answers_a_read_that_asks_for_a_round_at_once` |
-| check 23, each of its lines, eleven plants | the unit test of its clause. Clauses 1, 2 and the first term of 5 fail runs of `collection` too |
+| the review: the vote is lost in the kept term; the old file stays; of two marks the later term's generation counts, or no vote before a vote | 2, 3, 3 and 1 unit tests of `ananke-shard` |
+| the review: R2's round may begin before the question | 2: `answers_from_before_the_sleep_confirm_only_a_read_at_the_same_reading` |
+| the review: the mark goes when X comes back; a start names no mark of a range that it holds; a replica made on a lost store is not quarantined where the node has a mark | `a_mark_outlives_the_return_of_its_range`, each |
+| the review: the apply of a split has the marks as the start read them | `a_split_makes_no_right_half_that_its_node_left_since_it_started` |
+| the review: a start that finds two files of a range writes none that says what both say | `a_start_makes_one_file_of_two_marks_that_each_say_a_part` |
+| check 23: eleven of its lines, and then each of its 57 lines and comparisons by a switch in a private build ([51450330902](https://github.com/pchrysostomou/ananke/actions/runs/51450330902)) | a unit test of its clause, each. Without clause 1, 2 or the first term of 5 tests of `collection` fail too |
 | check 8's four lines about a range that was left | `a_split_applied_again_owes_no_right_half_that_its_node_left_later`, and the comparison with the model in three |
 
-**Three gaps in the tests** came out of this, and no code changed for them. A start that took the last of two
-files passed, because the later mark was also the last one listed. `g10` is listed before `g9`, and the test
-has both orders now. No test had a mark beside a replica that stays, and one has it now. And check 23 could
-keep a lost replica's words, because the `RangeCreated` of an install drops them as well. The unit test has a
-replica now that a start made again, which has no such event.
+**Three gaps in the tests** came out of the forty-five, and no code changed for them. A start that took the
+last of two files passed, because the later mark was also the last one listed. `g10` is listed before `g9`, and
+the test has both orders now. No test had a mark beside a replica that stays, and one has it now. And check 23
+could keep a lost replica's words, because the `RangeCreated` of an install dropped them as well. The unit test
+has a replica now that a start made again, which has no such event.
 
-**What no plant can show.** The simulated disk keeps an empty file as soon as its directory is synced, so a run
-is the same without the sync of the file itself. And an install into a placeholder asks the mark twice, before
-it waits for its range and after. The mark changes in that wait only if a replica is made and collected in
-it, so either asking alone would do in every run here. Both were read and not run.
+**The review found six more.** Two were lines of check 23: the highest removal binds, also after a later one at
+a lower generation, and a replica's words bind the next one also where a crash cut the removal from the trace.
+One was the file that a start writes where two files say a part each. Three were properties of the rule that no
+run had: the mark outlives the return, the apply of a split sees a mark that was made since the start, and a
+replica on a lost store is quarantined although a mark stands in for the deleted one. All six have a test now.
+Seven lines of check 23 could still go with every unit test green, and they are gone. Three of them changed no
+verdict. Four forgot what a node's replica had stated, and its next one goes on from that.
+
+**What no plant can show.** The simulated disk keeps an empty file as soon as its directory is synced, so no
+crash tells a file that was synced from one that was not. A run without that sync moves only because a sync
+takes time. And an install into a placeholder asks the mark twice, before it waits for its range and after. The
+mark changes in that wait only if a replica is made and collected in it, so either asking alone does in every
+run here. The review ran these three as well
+([51442324410](https://github.com/pchrysostomou/ananke/actions/runs/51442324410)). With one asking, the first or
+the second, nothing fails. Without the sync one pin fails, since its seed 1972 is another run then.
 
 ### The runs
 
@@ -36571,19 +36596,27 @@ membership on the node, one group, `ranges`, split, re-seed and install, 300 eac
 the marks that a start states, what a removal keeps, and the numbers in a mark's file name. The whole suite at
 1,000 seeds prints the base's lines too
 ([51423473683](https://github.com/pchrysostomou/ananke/actions/runs/51423473683) against
-[51416407163](https://github.com/pchrysostomou/ananke/actions/runs/51416407163)). Three tests of `collection`
-ask something of the node that a node without marks does not do, and they were told so
-([51424836859](https://github.com/pchrysostomou/ananke/actions/runs/51424836859)). One change has no variant:
-a collection asks the silence and the span once more when its mark is durable. No run shows it.
+[51416407163](https://github.com/pchrysostomou/ananke/actions/runs/51416407163)). That tree leaves out the
+verdict of check 23, since no node without marks passes it. So the check's eight unit tests fail there, and its
+job `rest` is red. The lines of the range folds have the check's column more. Three tests of `collection` ask
+something of the node that a node without marks does not do, and they were told so
+([51424836859](https://github.com/pchrysostomou/ananke/actions/runs/51424836859)).
 
 **On the correct node** 2,484 of the 11,800 runs move
 ([51418472061](https://github.com/pchrysostomou/ananke/actions/runs/51418472061)): all 1,000 of membership on
 the node, all 300 of the move, and 1,184 of the 1,700 of a collection. Each is the same up to the first
-question of a collector. So it is the round before the answer that moves them, by a few milliseconds each
-time, and not the mark, its file or the second question. The other thirteen scenarios give the base's traces
-on every seed, since no leader there tells a node that it is out. D-214's rule was narrowed after these runs.
-The same 11,800 on the tree with that rule give the same traces
+question of a collector. The other thirteen scenarios give the base's traces on every seed, since no leader
+there tells a node that it is out. D-214's rule was narrowed after these runs. The same 11,800 on the tree with
+that rule give the same traces
 ([51429689513](https://github.com/pchrysostomou/ananke/actions/runs/51429689513)).
+
+The round before the answer moves every one of the 2,484, by a few milliseconds each time. With the round alone
+the same ones move. The marks alone move 851 of them as well
+([51442257237](https://github.com/pchrysostomou/ananke/actions/runs/51442257237), without the 3,300 runs of the
+sharded sweep, the node's and the one group's, where no leader answers a collector). Those are the 751 of
+membership in which a node leaves its range twice, and the 100 of `collection-replayed`, whose old checkpoint is
+refused once ([51449669312](https://github.com/pchrysostomou/ananke/actions/runs/51449669312)). At a second removal
+the node makes a new file and removes the old one, where the base opened its one file again.
 
 **No pin failed.** The whole suite is green at 1,000 seeds
 ([51424547544](https://github.com/pchrysostomou/ananke/actions/runs/51424547544)) and the one-group server at
@@ -36614,7 +36647,7 @@ are the same. Of the other 681:
   its first violation, and under `RestartDropsRightHalves` check 23 names the lost right half at the start that
   lost it, on seeds 0, 4, 5, 8 and 10. Check 8 names the same five.
 
-Most of them are sweeps. These name their seeds, and all of them moved by the round before the answer. Each
+Most of them are sweeps. These name their seeds. Each is the same up to the first question of a collector and
 still asserts what it did, and none was changed:
 
 | test | seed |
@@ -36628,13 +36661,15 @@ still asserts what it did, and none was changed:
 | the five of `sim/ranges/registration.rs` in which a node collects | 159 |
 | `a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace` | 40 to 43, where a node collects |
 
-**The nightly's table** has eleven rows more, weighed on two machines as D-206 says
-([51426259088](https://github.com/pchrysostomou/ananke/actions/runs/51426259088)). In CPU seconds at 10,000
-seeds they are 300.4 and 297.4 for the two random walks and 0.9 for the three directed tests of `returning`,
-and 162.0, 150.1, 132.6, 88.2, 86.8 and 62.5 for the six of `collection`. Three rows were weighed again. Two
-tests have a new arm: 53.4 to 97.0, and 54.0 to 60.1. The third runs every scenario of the node in the driver,
-which are twelve more now, nine of them the shapes above: 49.6 to 52.9. The table has 308 rows in 24 shards
-with 145,717.0 s, from 5,866.3 to 7,818.6. The most is still shard 1, which is one test.
+**The nightly's table** has thirteen rows more, weighed on two machines as D-206 says
+([51426259088](https://github.com/pchrysostomou/ananke/actions/runs/51426259088), and
+[51450399908](https://github.com/pchrysostomou/ananke/actions/runs/51450399908) for the two of the review). In CPU
+seconds at 10,000 seeds they are 300.4 and 297.4 for the two random walks and 0.9 for the three directed tests
+of `returning`, 162.1, 162.0, 150.1, 132.6, 88.2, 86.8 and 62.5 for the seven of `collection`, and 129.3 for the
+one of `ranges`. Three rows were weighed again. Two tests have a new arm: 53.4 to 97.0, and 54.0 to 60.1. The
+third runs every scenario of the node in the driver, which are fourteen more now, eleven of them the runs above:
+49.6 to 54.2. The table has 310 rows in 24 shards with 146,009.7 s, from 5,868.5 to 7,818.6. The most is still
+shard 1, which is one test.
 
 ### Cost
 
@@ -36696,7 +36731,7 @@ votes, and must come back under another id (#43).
   checkpoint of R, and no leader of R is left to tell it that it is out.
 - **A re-add's `RangeCreated` that a crash cuts** still fails check 21 at the next start (D-174).
 
-Replay with `cargo test --profile sweep -p ananke-sim --test collection --test returning`,
+Replay with `cargo test --profile sweep -p ananke-sim --test collection --test returning --test ranges`,
 `cargo test -p ananke-shard --lib -- collection::tests install::tests server::tests invariants::tests` and
 `cargo test -p ananke-raft --test paper --test membership`.
 

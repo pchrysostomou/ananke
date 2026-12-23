@@ -30,7 +30,8 @@
 //!
 //! So has a split that a node's log brings it after the right half, or a part of it, has come
 //! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
-//! the rule it makes the right half over it, or removes its keys.
+//! the rule it makes the right half over it, or removes its keys. And one that comes once the
+//! right half has left the node again (`ranges::left`, D-211): it makes none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +41,7 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
+use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
 use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
@@ -1302,6 +1304,17 @@ fn a_split_leaves_a_right_half_that_its_node_started_with() {
     beside(share(), Case::Restarted, correct, Beside::check);
 }
 
+/// The same where the parent has split twice. Both right halves reached the node first, and the
+/// parent's log brings both splits, each beside its own. No voter is changed. The first split gives
+/// the parent a descriptor, whose span the second right half lies in. Check 8 names the two on
+/// every seed, from the first split to the second: **asserted open**.
+// D-214
+#[test]
+fn a_split_after_another_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Twice, correct, Beside::check);
+}
+
 /// The same where the right half has split since, and has left the node: what reached the node
 /// first is the right half's own right half, and the right half does not come. The split's apply
 /// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
@@ -1329,14 +1342,15 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
 /// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
 /// refuses the next entry the right half commits, and applies nothing of it from there. Check
-/// 8's created-twice clause names it, and no other fold does. Where a part of the right half is
-/// there, the split makes the right half over it, and the overlap clause alone names the two.
-/// On every seed.
+/// 8's created-twice clause names it. No other fold does, but for the overlap clause where the
+/// parent has split twice, which names what it names on the correct node. Where a part of the right
+/// half is there, the split makes the right half over it, and the overlap clause alone names the
+/// two. On every seed.
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_makes_one_over_it() {
     let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
-    for case in [Case::Voter, Case::Restarted, Case::Part] {
+    for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
         beside(share(), case, ignores, Beside::caught);
     }
 }
@@ -1351,4 +1365,29 @@ fn a_split_that_ignores_a_right_half_removes_its_keys() {
     for case in [Case::NonVoter, Case::NonVoterPart] {
         beside(share(), case, ignores, Beside::caught);
     }
+}
+
+/// A split that a node's log brings it once it has left the right half (`left::split_after`). The
+/// node made its mark of the right half since it started, so no start has read it, and the split's
+/// apply runs in another task than the one that made it. It sees the mark and makes no right half.
+/// The range takes the node in again later, and its leader feeds it. On every seed.
+///
+/// The pair, `ReturnsBelowRemoval`: the split asks no mark and makes the right half of before the
+/// node left it. Check 23 names that, and no other fold does. On every seed.
+// D-211
+#[test]
+fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
+    let after = each(share(), |seed| {
+        left::split_after(seed, RangeVariants::correct())?.check()
+    });
+    println!(
+        "ranges: a split after its right half was left, on {} seeds, least and most a seed: \
+         {:?} ms after the removal",
+        after.len(),
+        spread(&after, |after| after.as_millis() as u64),
+    );
+    let asks_no_mark = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+    each(share(), |seed| {
+        left::split_after(seed, asks_no_mark)?.caught()
+    });
 }
