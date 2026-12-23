@@ -1239,6 +1239,7 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
+                            by_lease: true,
                         },
                         None,
                         Some(id),
@@ -2167,7 +2168,7 @@ async fn snapshot_task<E: Environment>(
                         // PROPOSED(D-090): a cap-wait is not a start-over.
                         out.deadline = env.clock().now() + chunk_timeout;
                     }
-                    SnapshotStatus::Overlaps => {
+                    SnapshotStatus::Overlaps | SnapshotStatus::Outdated => {
                         // The range layer's overlap rule (SHARD.md §5, Q27), which a
                         // one-group receiver holding one group never answers, so no run
                         // reaches this arm. Heard anyway, it is what it says on the node:
