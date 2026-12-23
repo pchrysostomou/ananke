@@ -1,4 +1,4 @@
-//! SHARD.md §8's checks 7 to 10, 14 and 16 to 22 as folds over the trace, in
+//! SHARD.md §8's checks 7 to 10 and 14 to 22 as folds over the trace, in
 //! the range layer where Q40 puts checks 7 to 22: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
@@ -77,13 +77,18 @@
 //! **Checks 14 and 21** require evidence for each collection or removal by merge.
 //! Recovery and restatement can only report a removed replica after a new creation.
 //!
+//! **Check 15** holds every configuration in force on a range's leader, both sides of a
+//! joint one, to the replication factor once the range has had it. A scenario that moves
+//! or places replicas asks it ([`Checker::for_moves`]); the membership scenario changes a
+//! group's size on purpose and does not (D-168).
+//!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
 //!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, and check 19, which comes
+//! check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -99,7 +104,9 @@
 // D-107: check 7's restatement clause, and check 8.
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
+// D-168: check 15.
 
+mod factor;
 mod readd;
 pub use readd::{DelayedAnswer, ReaddWindow};
 
@@ -2385,10 +2392,11 @@ impl MetaNeverGoesBack {
     /// for a run's end — a named descriptor still waiting where the run ends, no value of
     /// its (range, generation) traced by then, is a violation there (D-192). The clause
     /// is asked of a whole run that was not stopped, never of a prefix: a prefix that ends
-    /// before the value lands is no evidence either way. So it is in [`all`] and in
-    /// [`Checker::ended`], and not in [`Checker::verdict`] or any fold's own verdict,
-    /// which D-106's prefix equivalence compares. Every run that passed check 16 before
-    /// D-192 has no waiting record: one waits only where that check failed at once.
+    /// before the value lands is no evidence either way. So it is in [`all`], in
+    /// [`all_for_moves`] and in [`Checker::ended`], and not in [`Checker::verdict`] or
+    /// any fold's own verdict, which D-106's prefix equivalence compares. Every run that
+    /// passed check 16 before D-192 has no waiting record: one waits only where that check
+    /// failed at once.
     ///
     /// # Errors
     ///
@@ -3041,7 +3049,7 @@ impl Removals {
     }
 }
 
-/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14, 16, 17,
+/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17,
 /// 19, 20, 21 and 22, check 18's two clauses and check 8's four, each with a verdict of its own
 /// in [`Checker`].
 // D-106: a verdict per fold.
@@ -3092,16 +3100,20 @@ pub enum Fold {
     ChangeAfterFirstApply,
     /// Check 14, committed exclusion or the preceding merge.
     RemovalProof,
+    /// Check 15, a move keeps the replication factor. Only a checker built
+    /// [`Checker::for_moves`] asks it ([`Checker::asks`]).
+    // D-168
+    ReplicationFactor,
     /// Check 21, a removed replica stays absent until a new creation.
     RemovalDurability,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, then check 19 — and then check
+    /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, then check 19 — and then check
     /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3115,6 +3127,7 @@ impl Fold {
         Self::CreatedTwice,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
+        Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::Tiling,
         Self::RightHalf,
@@ -3133,7 +3146,7 @@ impl Fold {
     // D-107
     // D-116: the created-twice clause, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 15] = [
+    pub const VERDICT: [Self; 16] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3147,6 +3160,7 @@ impl Fold {
         Self::CreatedTwice,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
+        Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::Tiling,
     ];
@@ -3166,6 +3180,7 @@ impl Fold {
             Self::PlaceholderGrants => 20,
             Self::ChangeAfterFirstApply => 22,
             Self::RemovalProof => 14,
+            Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
         }
     }
@@ -3189,6 +3204,7 @@ impl Fold {
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
             Self::RemovalProof => "removal proof:",
+            Self::ReplicationFactor => "replication factor:",
             Self::RemovalDurability => "removal durability:",
         }
     }
@@ -3213,7 +3229,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14, 16, 17 and 19 to 22, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 22, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -3238,6 +3254,9 @@ pub struct Checker {
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
     removals: Removals,
+    /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
+    // D-168
+    factor: Option<factor::ReplicationFactor>,
     readd: ReaddWindow,
 }
 
@@ -3249,6 +3268,27 @@ impl Checker {
             active,
             ..Self::default()
         }
+    }
+
+    /// A checker that folds every record and asks check 15 too, for a scenario that moves or
+    /// places replicas (Q32). SHARD.md §8 asks the check only where there are at least as
+    /// many nodes as the replication factor, and the membership scenario changes a group's
+    /// size on purpose.
+    // D-168
+    #[must_use]
+    pub fn for_moves() -> Self {
+        Self {
+            factor: Some(factor::ReplicationFactor::default()),
+            ..Self::new(true)
+        }
+    }
+
+    /// Whether this checker folds `fold`. The verdict of a fold it does not ask is an `Ok`
+    /// that judged nothing, so a test that prints verdicts tells the two apart by this.
+    // D-168
+    #[must_use]
+    pub const fn asks(&self, fold: Fold) -> bool {
+        self.active && (!matches!(fold, Fold::ReplicationFactor) || self.factor.is_some())
     }
 
     /// Folds one record.
@@ -3268,6 +3308,9 @@ impl Checker {
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
         self.removals.push(record, &self.descriptors);
+        if let Some(factor) = &mut self.factor {
+            factor.push(record);
+        }
         self.readd.push(record);
     }
 
@@ -3328,6 +3371,11 @@ impl Checker {
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
             Fold::RemovalProof => self.removals.proof_error.clone().map_or(Ok(()), Err),
+            Fold::ReplicationFactor => self
+                .factor
+                .as_ref()
+                .and_then(|factor| factor.error.clone())
+                .map_or(Ok(()), Err),
             Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
         }
     }
@@ -3335,13 +3383,13 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 16] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 17] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install clause and its created-twice clause, so that
-    /// earlier violations keep their order, followed by checks 22, 14 and 21, and check 19 last, for the
+    /// earlier violations keep their order, followed by checks 22, 14, 15 and 21, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -3392,6 +3440,16 @@ pub fn folded(records: &[TraceRecord]) -> Checker {
     checker
 }
 
+/// [`folded`] with check 15 asked too: what a run that moves or places replicas is
+/// compared with ([`Checker::for_moves`]).
+// D-168
+#[must_use]
+pub fn folded_for_moves(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_moves();
+    checker.extend(records);
+    checker
+}
+
 /// The checks folded over `records`, a whole run, from the first: the whole-trace form
 /// of [`Checker::verdict`], and then check 16's clause for a run's end, which only a
 /// whole run can answer ([`Checker::ended`], D-192). Compare a prefix with
@@ -3402,6 +3460,18 @@ pub fn folded(records: &[TraceRecord]) -> Checker {
 /// The first violation, in check order.
 pub fn all(records: &[TraceRecord]) -> Result<(), String> {
     folded(records).ended()
+}
+
+/// [`all`] with check 15 asked too, for a whole run that moves or places replicas. It
+/// answers with a verdict and not with a [`Checker`], so no caller can ask
+/// [`Checker::verdict`] in its place and lose the clause for a run's end (D-192).
+///
+/// # Errors
+///
+/// The first violation, in check order.
+// D-168
+pub fn all_for_moves(records: &[TraceRecord]) -> Result<(), String> {
+    folded_for_moves(records).ended()
 }
 
 #[cfg(test)]
@@ -6075,12 +6145,12 @@ mod tests {
         }
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19, 8],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19, 8],
             "every fold, the verdict's first and check 8's right half's clause last"
         );
         assert_eq!(
@@ -6584,7 +6654,9 @@ mod tests {
                  (SHARD.md §8, check 16)",
                 "{what}"
             );
-            assert_eq!(all(&records), Err(why), "{what}");
+            assert_eq!(all(&records), Err(why.clone()), "{what}");
+            // D-168: and so does the form a scenario with moves asks.
+            assert_eq!(all_for_moves(&records), Err(why), "{what}");
         }
     }
 
@@ -6835,6 +6907,196 @@ mod tests {
                 last_index: 7,
             },
         )
+    }
+
+    /// `server`'s configuration of `range`, a joint one if it has a new side.
+    fn configured(server: u64, range: u64, old: &[u64], new: Option<&[u64]>) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index: 8,
+                old: old.to_vec(),
+                new: new.unwrap_or(&[]).to_vec(),
+                joint: new.is_some(),
+                learners: vec![5],
+            },
+        )
+    }
+
+    fn in_role(server: u64, range: u64, term: u64, role: &'static str) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                received: None,
+            },
+        )
+    }
+
+    /// Check 15's own verdict on `records`.
+    fn factor_kept(records: &[TraceRecord]) -> Result<(), String> {
+        folded_for_moves(records).verdict_of(Fold::ReplicationFactor)
+    }
+
+    /// Check 15 on its shapes (Q32). Range 2 starts with three voters and node 1 leads it.
+    /// A joint entry that replaces a voter keeps three on both sides. A follower's own
+    /// undersized entry and another range's two voters are not judged. The same entry is a
+    /// violation once node 1 holds it in office, or once the follower is elected with it.
+    // D-168
+    #[test]
+    fn only_a_leaders_configuration_in_force_must_keep_the_factor_on_both_sides() {
+        let full = [1, 2, 3];
+        let short = [1, 2];
+        let mut good = vec![
+            created(1, 2, b"a", b"b", 1, &full),
+            readd_leader(1, 2, 3),
+            configured(1, 2, &full, Some(&[1, 2, 4])),
+            configured(2, 2, &full, Some(&short)),
+            configured(1, 9, &short, None),
+        ];
+        assert_eq!(factor_kept(&good), Ok(()));
+        for change in [
+            configured(1, 2, &full, Some(&short)),
+            configured(1, 2, &full, Some(&[1, 2, 2])),
+            configured(1, 2, &short, Some(&full)),
+            configured(1, 2, &short, None),
+            readd_leader(2, 2, 4),
+        ] {
+            let mut observed = folded_for_moves(&good);
+            observed.push(&change);
+            let error = observed.verdict_of(Fold::ReplicationFactor).unwrap_err();
+            assert!(error.contains("of range 2"), "{error}");
+            assert_eq!(observed.verdict(), Err(error.clone()));
+            // Latched: a later full configuration does not take it back.
+            observed.push(&configured(1, 2, &full, None));
+            assert_eq!(observed.verdict_of(Fold::ReplicationFactor), Err(error));
+        }
+        // The leader crashes, and node 2 states two voters at its start and is elected:
+        // the range had three, whoever led it.
+        good.truncate(3);
+        good.extend([
+            crashed(1),
+            configured(2, 2, &short, None),
+            readd_leader(2, 2, 4),
+        ]);
+        assert!(factor_kept(&good).is_err());
+        // A range that never had three may grow to them.
+        let growing = [
+            configured(1, 7, &short, None),
+            readd_leader(1, 7, 1),
+            configured(1, 7, &short, Some(&full)),
+            configured(1, 7, &full, None),
+        ];
+        assert_eq!(factor_kept(&growing), Ok(()));
+    }
+
+    /// Node 1 leads range 2 with three voters, and then holds two. In office that is a
+    /// violation. Once it has stepped down, started again, lost its replica, crashed or had its
+    /// store refused, the two are only its own, and a violation if it is elected with them.
+    /// The same events of another node, or of node 1 in another range, end nothing here.
+    // D-168
+    #[test]
+    fn check_15_judges_a_replica_for_as_long_as_it_is_in_office() {
+        let office = [
+            created(1, 2, b"a", b"b", 1, &[1, 2, 3]),
+            readd_leader(1, 2, 3),
+        ];
+        let short = configured(1, 2, &[1, 2], None);
+        for end in [
+            in_role(1, 2, 4, "follower"),
+            recovered(1, 2, 7),
+            removed(1, 2),
+            crashed(1),
+            refused(1),
+        ] {
+            let mut records = [&office[..], &[end.clone(), short.clone()]].concat();
+            assert_eq!(factor_kept(&records), Ok(()), "{end:?}");
+            records.push(readd_leader(1, 2, 5));
+            assert!(factor_kept(&records).is_err(), "{end:?}");
+        }
+        for other in [
+            in_role(1, 2, 3, "leader"),
+            in_role(1, 9, 4, "follower"),
+            in_role(3, 2, 4, "follower"),
+            recovered(1, 9, 7),
+            recovered(3, 2, 7),
+            removed(1, 9),
+            removed(3, 2),
+            crashed(3),
+            refused(3),
+        ] {
+            let records = [&office[..], &[other.clone(), short.clone()]].concat();
+            assert!(factor_kept(&records).is_err(), "{other:?}");
+        }
+    }
+
+    /// A removal, a crash and a refused store also end what a replica held. Node 2 held three
+    /// voters of range 2, and its replica is created again after that with two. Elected, it is
+    /// judged by the two. What another node loses, or node 2 of another range, leaves node 2
+    /// with what it holds.
+    // D-168
+    #[test]
+    fn check_15_judges_a_replica_made_again_by_its_new_creation() {
+        let full = [1, 2, 3];
+        let led = [created(1, 2, b"a", b"b", 1, &full), readd_leader(1, 2, 3)];
+        for end in [removed(2, 2), crashed(2), refused(2)] {
+            let again = [
+                created(2, 2, b"a", b"b", 1, &full),
+                end.clone(),
+                created(2, 2, b"a", b"b", 1, &[1, 2]),
+                readd_leader(2, 2, 4),
+            ];
+            let error = factor_kept(&[&led[..], &again].concat()).expect_err("two voters");
+            assert!(error.contains("leader 2 of range 2"), "{end:?}: {error}");
+        }
+        for other in [removed(2, 9), removed(3, 2), crashed(3), refused(3)] {
+            let held = [
+                configured(2, 2, &[1, 2], None),
+                other.clone(),
+                readd_leader(2, 2, 4),
+            ];
+            let error = factor_kept(&[&led[..], &held].concat()).expect_err("two voters");
+            assert!(error.contains("leader 2 of range 2"), "{other:?}: {error}");
+        }
+    }
+
+    /// The first word on range 2 is a joint entry from three voters to two. The three were in
+    /// force before it, so it is a violation on the leader that appends it, and on a follower
+    /// that is elected with it.
+    // D-168
+    #[test]
+    fn check_15_reads_the_three_voters_off_a_joint_entrys_old_side() {
+        let shrinks = configured(1, 2, &[1, 2, 3], Some(&[1, 2]));
+        let elected = readd_leader(1, 2, 3);
+        for records in [[elected.clone(), shrinks.clone()], [shrinks, elected]] {
+            assert!(factor_kept(&records).is_err(), "{records:?}");
+        }
+    }
+
+    /// A checker that was not built for moves says `Ok` for check 15 having judged nothing,
+    /// and says that it did not ask.
+    // D-168
+    #[test]
+    fn check_15_is_asked_only_by_a_checker_for_moves() {
+        let shrunk = [
+            created(1, 2, b"a", b"b", 1, &[1, 2, 3]),
+            readd_leader(1, 2, 3),
+            configured(1, 2, &[1, 2], None),
+        ];
+        let (plain, moves) = (folded(&shrunk), folded_for_moves(&shrunk));
+        assert_eq!(plain.verdict_of(Fold::ReplicationFactor), Ok(()));
+        assert!(!plain.asks(Fold::ReplicationFactor));
+        assert!(moves.verdict_of(Fold::ReplicationFactor).is_err());
+        for fold in Fold::ALL {
+            assert!(moves.asks(fold), "{fold}");
+            assert!(!Checker::new(false).asks(fold), "{fold}");
+            assert_eq!(plain.asks(fold), fold != Fold::ReplicationFactor, "{fold}");
+        }
     }
 
     fn match_on(server: u64, range: u64, incarnation: u64) -> TraceRecord {
