@@ -2522,7 +2522,7 @@ async fn right_writer<E: Environment>(env: E) {
 /// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
 /// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
 // D-128
-fn keys_on_disk(
+pub(crate) fn keys_on_disk(
     sim: &mut Sim,
     at: NodeId,
     dir: &Path,
@@ -3344,7 +3344,12 @@ pub const READS_HELD_AT_MOST: u64 = 22;
 
 /// A reader of [`READS_RANGE`]: a fresh get whenever the last is answered or times out,
 /// always at the one leader, recording what it hears.
-async fn reader<E: Environment>(env: E, client: u64, target: u64, heard: Arc<Mutex<ReadersHeard>>) {
+pub(crate) async fn reader<E: Environment>(
+    env: E,
+    client: u64,
+    target: u64,
+    heard: Arc<Mutex<ReadersHeard>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
