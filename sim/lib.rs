@@ -25,8 +25,10 @@ use std::sync::Mutex;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
 use ananke_raft::invariants::Traced;
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
+pub mod collection;
 pub mod echo;
 pub mod engine;
 pub mod folds;
@@ -41,6 +43,7 @@ pub mod quorum;
 pub mod raft;
 pub mod ranges;
 pub mod reseed;
+pub mod returning;
 pub mod shard;
 pub mod split;
 pub mod wal;
@@ -60,6 +63,28 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// The range layer's variants that keep a node as it was before the decisions that moved the
+/// sweeps' schedules, for the tests whose seeds or rates were found before them
+/// ([`ranges_as_found`]). With all of them on, a run is the one its seed was found on, record
+/// for record. A decision that moves schedules, and whose old behaviour is a variant of the
+/// range layer, adds that variant here. This is the one place.
+// D-211, D-214
+pub const RANGES_AS_FOUND: &[RangeVariant] = &[
+    // A diagnosis, never committed: D-211's rule is on in the pins as found too.
+    // D-214
+    RangeVariant::SplitIgnoresHeldRightHalf,
+];
+
+/// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
+/// as well. The node set of such a run is the test files' own `as_found` (D-195).
+// D-211, D-214
+#[must_use]
+pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
+    RANGES_AS_FOUND
+        .iter()
+        .fold(range, |range, variant| range.with(*variant))
 }
 
 /// The default number of seeds a sweep runs.
