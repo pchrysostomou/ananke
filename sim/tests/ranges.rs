@@ -1304,6 +1304,17 @@ fn a_split_leaves_a_right_half_that_its_node_started_with() {
     beside(share(), Case::Restarted, correct, Beside::check);
 }
 
+/// The same where the parent has split twice. Both right halves reached the node first, and the
+/// parent's log brings both splits, each beside its own. No voter is changed. The first split gives
+/// the parent a descriptor, whose span the second right half lies in. Check 8 names the two on
+/// every seed, from the first split to the second: **asserted open**.
+// D-214
+#[test]
+fn a_split_after_another_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Twice, correct, Beside::check);
+}
+
 /// The same where the right half has split since, and has left the node: what reached the node
 /// first is the right half's own right half, and the right half does not come. The split's apply
 /// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
@@ -1331,14 +1342,15 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
 /// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
 /// refuses the next entry the right half commits, and applies nothing of it from there. Check
-/// 8's created-twice clause names it, and no other fold does. Where a part of the right half is
-/// there, the split makes the right half over it, and the overlap clause alone names the two.
-/// On every seed.
+/// 8's created-twice clause names it. No other fold does, but for the overlap clause where the
+/// parent has split twice, which names what it names on the correct node. Where a part of the right
+/// half is there, the split makes the right half over it, and the overlap clause alone names the
+/// two. On every seed.
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_makes_one_over_it() {
     let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
-    for case in [Case::Voter, Case::Restarted, Case::Part] {
+    for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
         beside(share(), case, ignores, Beside::caught);
     }
 }
