@@ -27,9 +27,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
+use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
+use ananke_sim::{VariantOutcome, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -190,18 +192,18 @@ fn every_seed_passes_on_the_correct_node() {
 #[test]
 fn a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught() {
     let seeds = seeds();
-    let mut caught = 0usize;
     let results = sweep(seeds, |seed| {
         let report = ranges::run(
             seed,
             Variants::default(),
             NodeVariants::of(&[NodeVariant::StepWhilePersisting]),
         );
-        (report.check().is_err(), ())
+        VariantOutcome::reported(report.check())
     });
-    for (failed, ()) in &results {
-        caught += usize::from(*failed);
-    }
+    let caught = results
+        .iter()
+        .filter(|outcome| outcome.violation().is_some())
+        .count();
     let rate = caught as f64 * 100.0 / seeds as f64;
     println!("ranges: StepWhilePersisting caught on {caught}/{seeds} seeds ({rate:.1}%)");
     // D-061: the rate is measured before it is asserted, and the assertion is made
@@ -581,7 +583,7 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
         // system ranges' draws are two more, read beside them (D-096).
         let user_at: BTreeSet<_> = first
             .iter()
-            .filter(|(range, _)| **range >= ranges::FIRST_RANGE)
+            .filter(|(range, _)| !RangeId(**range).is_system())
             .map(|(_, at)| *at)
             .collect();
         all_four += usize::from(user_at.len() == ranges::RANGES as usize);
@@ -1028,10 +1030,9 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
             NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
         );
         let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
-        let verdict = leaking.check();
-        let named = verdict
-            .as_ref()
-            .err()
+        let outcome = VariantOutcome::reported(leaking.check());
+        let named = outcome
+            .violation()
             .is_some_and(|violation| violation.contains("registered reads"));
         let worst = |report: &ranges::Report| {
             report
@@ -1039,7 +1040,12 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (verdict.is_err(), named, worst(&leaking), worst(&correct))
+        (
+            outcome.violation().is_some(),
+            named,
+            worst(&leaking),
+            worst(&correct),
+        )
     });
     let caught = results.iter().filter(|(failed, _, _, _)| *failed).count();
     let named = results.iter().filter(|(_, named, _, _)| *named).count();
@@ -1075,4 +1081,125 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
          outstanding-reads bound, which is not what this pair is for",
         caught - named
     );
+}
+
+/// The reports of `run` over `seeds` seeds, every one of which must come out.
+fn each<T: Send>(seeds: u64, run: impl Fn(u64) -> Result<T, String> + Sync + Send) -> Vec<T> {
+    let (held, failed): (Vec<_>, Vec<_>) = sweep(seeds, run).into_iter().partition(Result::is_ok);
+    let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    held.into_iter().filter_map(Result::ok).collect()
+}
+
+/// What a node cut off from range 0 exchanged with the leader of its placeholder, over
+/// `seeds` seeds, each of which held to the arm's verdict.
+fn cut_off(arm: Arm) {
+    let traffic = each(seeds(), |seed| placeholder::cut(seed, arm)?.check());
+    let least = |what: fn(&Traffic) -> usize| traffic.iter().map(what).min().unwrap_or(0);
+    let most = |what: fn(&Traffic) -> usize| traffic.iter().map(what).max().unwrap_or(0);
+    let spread = |what| (least(what), most(what));
+    println!(
+        "ranges: node 5 cut off from range 0, {arm:?}, on {} seeds, least and most a seed: \
+         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?}; of the \
+         replica it held, appends {:?} and answers {:?}; lookups {:?}",
+        traffic.len(),
+        spread(|t| t.appends),
+        spread(|t| t.rejections),
+        spread(|t| t.received),
+        spread(|t| t.streams),
+        spread(|t| t.chunks),
+        spread(|t| t.held_appends),
+        spread(|t| t.held_answers),
+        spread(|t| t.lookups),
+    );
+}
+
+#[test]
+fn a_placeholder_without_a_route_is_heard_and_its_node_learns_none() {
+    cut_off(Arm::Correct);
+}
+
+#[test]
+fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
+    cut_off(Arm::Configured);
+}
+
+#[test]
+fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
+    cut_off(Arm::Dropped);
+}
+
+/// What the leader of a voter lost in an outage of range 0 did with its clients' reads.
+fn reads(what: &str, reads: &[placeholder::Reads]) {
+    let spread = |of: fn(&placeholder::Reads) -> u128| {
+        let figures = reads.iter().map(of);
+        (figures.clone().min(), figures.max())
+    };
+    println!(
+        "ranges: a voter lost while range 0 has no leader, {what}, on {} seeds, least and \
+         most a seed: heard after {:?} ms, {:?} reads dropped and {:?} refused, at most {:?} \
+         registered at once",
+        reads.len(),
+        spread(|r| r.heard_after.as_millis()),
+        spread(|r| u128::from(r.dropped)),
+        spread(|r| r.refused as u128),
+        spread(|r| u128::from(r.outstanding)),
+    );
+}
+
+#[test]
+fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
+    let held = each(seeds(), |seed| {
+        placeholder::lost_voter(seed, NodeVariants::correct())?.check()
+    });
+    reads("the correct node", &held);
+}
+
+#[test]
+fn a_lost_voters_leader_that_is_told_nothing_keeps_every_read() {
+    let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+    let caught = each(seeds(), |seed| {
+        placeholder::lost_voter(seed, node)?.caught()
+    });
+    reads("PlaceholderRefusalDropped", &caught);
+}
+
+/// What a node with two receive slots did with two streams it cannot answer and one it can.
+fn slots(what: &str, slots: &[placeholder::Slots]) {
+    println!(
+        "ranges: two unanswerable streams and a third, {what}, on {} seeds: {:?} chunks \
+         unanswered, {:?} waits, fed after {:?}",
+        slots.len(),
+        (
+            slots.iter().map(|s| s.unanswerable).min(),
+            slots.iter().map(|s| s.unanswerable).max()
+        ),
+        (
+            slots.iter().map(|s| s.waits).min(),
+            slots.iter().map(|s| s.waits).max()
+        ),
+        slots.iter().filter_map(|s| s.fed_after).max(),
+    );
+}
+
+#[test]
+fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+    let held = each(seeds(), |seed| {
+        placeholder::three_streams(seed, NodeVariants::correct())?.check()
+    });
+    slots("the correct node", &held);
+}
+
+#[test]
+fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
+    let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
+    let caught = each(seeds(), |seed| {
+        placeholder::three_streams(seed, node)?.starved()
+    });
+    slots("UnanswerableStreamTakesASlot", &caught);
 }
