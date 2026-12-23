@@ -15,7 +15,9 @@ use ananke_raft::invariants::{self, Checker};
 use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
-use ananke_sim::{released_seeds, sweep, traced, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, released_seeds, sweep, tally, traced, variant_violation, verdict, write_trace,
+};
 use moirae_trace::trace_hash;
 
 /// Two runs with the same seed produce byte-identical traces.
@@ -1578,7 +1580,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             assert_straddle_gone(&report, was, KEPT.contains(&seed));
         }
         let moved = Mutex::new(MovedSeeds::default());
-        let verdict = checked(&report, &moved);
+        let verdict = checked(&report, &moved).err();
         let moved = moved.into_inner().unwrap();
         // D-056, then D-060: seed 5153's own timer gap, asserted gone from the replay
         // by durability time, with what that replay does find beside it.
@@ -1886,7 +1888,7 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
         for s in &received {
             assert_received_straddle(&report, s);
         }
-        let verdict = checked(&report, &moved).map_or(Ok(()), Err);
+        let verdict = checked(&report, &moved);
         if verdict.is_err() {
             write_trace(&format!("raft-term-raise-{seed}"), &report.jsonl());
         }
@@ -2196,10 +2198,9 @@ fn the_correct_server_passes_every_seed() {
     let moved = Mutex::new(MovedSeeds::default());
     let per_seed = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
-        let result = checked(&report, &moved).map_or(Ok(()), |violation| {
+        tally(&coverage).add(&report);
+        let result = checked(&report, &moved).inspect_err(|_| {
             write_trace(&format!("raft-{seed}"), &report.jsonl());
-            Err(violation)
         });
         (result, report.reseed_episodes())
     });
@@ -2269,7 +2270,7 @@ fn is_caught(variants: impl Into<Variants>) {
     let variants = variants.into();
     let moved = Mutex::new(MovedSeeds::default());
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
-        checked(&raft::run(seed, variants), &moved)
+        variant_violation(checked(&raft::run(seed, variants), &moved))
     })
     .into_iter()
     .flatten()
@@ -2308,7 +2309,7 @@ struct MovedSeeds {
 /// the reasoning and fails the sweep.
 // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
 // names.
-fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
+fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Result<(), String> {
     let (seed, variants) = (report.seed, report.variants);
     let verdict = report.check();
     match report.moved_by_decision_time(&verdict) {
@@ -2368,9 +2369,7 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                  term change of server {server} straddles the start of that isolation, from \
                  {from:?} to {until:?}"
             );
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", straddles.join("; "))));
         }
@@ -2411,16 +2410,14 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                     )
                 })
                 .collect();
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", reasons.join("; "))));
         }
-        Some(Moved::Gained(now)) => moved.lock().unwrap().added.push((seed, now)),
+        Some(Moved::Gained(now)) => tally(moved).added.push((seed, now)),
         None => {}
     }
-    verdict.err()
+    verdict
 }
 
 /// Prints what D-047 moved over a sweep, fifty lines of each at most.
@@ -2449,7 +2446,7 @@ fn print_moved(name: &str, moved: Mutex<MovedSeeds>) {
 fn a_server_without_pre_vote_is_caught() {
     let moved = Mutex::new(MovedSeeds::default());
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
-        checked(&raft::run(seed, Variant::NoPreVote), &moved)
+        variant_violation(checked(&raft::run(seed, Variant::NoPreVote), &moved))
     })
     .into_iter()
     .flatten()
@@ -2654,7 +2651,11 @@ fn a_server_whose_adoption_is_as_built_is_caught() {
             .iter()
             .any(|f| matches!(f, Fault::CrashAdopting { .. }));
         let adoptions = report.count(|e| matches!(e, TraceEvent::RaftAdopted { .. }));
-        (checked(&report, &moved), stormed, adoptions)
+        (
+            variant_violation(checked(&report, &moved)),
+            stormed,
+            adoptions,
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _, _)| v.as_ref()).collect();
     let stormed = outcomes.iter().filter(|(_, s, _)| *s).count();
@@ -2701,7 +2702,10 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
     let moved = Mutex::new(MovedSeeds::default());
     let outcomes: Vec<(Option<String>, usize)> = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::RefusalNotDurable);
-        (checked(&report, &moved), crashes_while_refused(&report))
+        (
+            variant_violation(checked(&report, &moved)),
+            crashes_while_refused(&report),
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _)| v.as_ref()).collect();
     let fired = outcomes.iter().filter(|(_, hits)| *hits > 0).count();
@@ -3113,7 +3117,11 @@ fn a_leader_that_ignores_incarnations_never_forgets() {
         let report = raft::run(seed, Variant::IgnoreIncarnation);
         let resets = report.count(|e| matches!(e, TraceEvent::RaftProgressReset { .. }));
         let reseeded = reseed_completed(&report);
-        (checked(&report, &moved), resets, reseeded)
+        (
+            variant_violation(checked(&report, &moved)),
+            resets,
+            reseeded,
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _, _)| v.as_ref()).collect();
     let resets: usize = outcomes.iter().map(|(_, r, _)| *r).sum();
@@ -3240,7 +3248,7 @@ fn a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_tim
                 })
                 .sum();
             (
-                checked(&report, &moved),
+                variant_violation(checked(&report, &moved)),
                 retook_at_one_index(&report),
                 report.aimed_streams,
                 !scrambled.is_empty(),
@@ -3373,9 +3381,8 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     /// exceeded the bound, and its stale read's violation is kept for the report.
     struct Seed {
         led: usize,
-        exceeded: bool,
         revoked: bool,
-        stale: Option<String>,
+        guardless: Option<VariantOutcome>,
         lease_reads_within: usize,
     }
     let per_seed = sweep(released_seeds(), |seed| {
@@ -3384,22 +3391,19 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
         if !correct.drift_exceeded() {
             return Seed {
                 led,
-                exceeded: false,
                 revoked: false,
-                stale: None,
+                guardless: None,
                 lease_reads_within: correct.lease_reads(),
             };
         }
         let revoked = correct.lease_revokes() > 0;
-        let stale = match raft::run(seed, Variant::LeaseTrustsTheClock).check() {
-            Err(violation) if violation.contains("linearizability") => Some(violation),
-            _ => None,
-        };
+        let guardless = Some(VariantOutcome::reported(
+            raft::run(seed, Variant::LeaseTrustsTheClock).check(),
+        ));
         Seed {
             led,
-            exceeded: true,
             revoked,
-            stale,
+            guardless,
             lease_reads_within: 0,
         }
     });
@@ -3407,28 +3411,37 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     let mut revoked = 0;
     let mut stale = 0;
     let mut neither = 0;
+    let mut undecided = 0;
     let mut lease_reads_within = 0;
     let mut slowest_led = 0;
     let mut first_stale = String::new();
     for seed in per_seed {
         slowest_led += seed.led;
         lease_reads_within += seed.lease_reads_within;
-        if !seed.exceeded {
+        let Some(guardless) = seed.guardless else {
             continue;
-        }
+        };
         exceeded += 1;
         revoked += usize::from(seed.revoked);
-        let read_stale = seed.stale.is_some();
-        if let Some(violation) = seed.stale
-            && first_stale.is_empty()
-        {
-            first_stale = violation;
+        match guardless {
+            VariantOutcome::Undecided(_) => undecided += 1,
+            VariantOutcome::Violation(why)
+                if why
+                    .split_once(": ")
+                    .is_some_and(|(_, check)| check.starts_with("linearizability: ")) =>
+            {
+                if first_stale.is_empty() {
+                    first_stale = why;
+                }
+                stale += 1;
+            }
+            VariantOutcome::Passed | VariantOutcome::Violation(_) => {
+                neither += usize::from(!seed.revoked);
+            }
         }
-        stale += usize::from(read_stale);
-        neither += usize::from(!seed.revoked && !read_stale);
     }
     eprintln!(
-        "lease safety: drift beyond {DRIFT_BOUND_PPM} ppm on {exceeded} of {} seeds; of those, the guard revoked on {revoked}, a stale read was caught without the guard on {stale}, neither on {neither}; the slowest clock led {slowest_led} of the trials; {lease_reads_within} lease reads on the seeds within the bound; first stale: {first_stale}",
+        "lease safety: drift beyond {DRIFT_BOUND_PPM} ppm on {exceeded} of {} seeds; of those, the guard revoked on {revoked}, a stale read was caught without the guard on {stale}, neither on {neither}, guardless history undecided on {undecided}; the slowest clock led {slowest_led} of the trials; {lease_reads_within} lease reads on the seeds within the bound; first stale: {first_stale}",
         released_seeds()
     );
     assert!(exceeded > 0, "no seed exceeded the drift bound");
@@ -3445,9 +3458,8 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     //
     // The count on this tree is one lower than the same thousand seeds give with the
     // search D-080 replaced, which reported 42. The one it drops is seed 18, where the
-    // old search ran out of its budget rather than proving anything: an undecided search
-    // returns an error that says "linearizability", which this counter and `is_caught`
-    // both read as a catch. D-080 decides that history, and it is linearizable, so the
+    // old search ran out of its budget rather than proving anything: the old counter
+    // read that diagnostic as a catch. D-080 decides that history, and it is linearizable, so the
     // catch was never the variant's. The rate is the honest one, and the margin below is
     // computed at 4 %, which both figures round to.
     // PROPOSED(D-080): the read-only candidates go first, together.
@@ -4048,7 +4060,7 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
     let coverage = Mutex::new(MembershipCoverage::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
+        tally(&coverage).add(&report);
         report
             .check()
             // PROPOSED(D-058): a joining server fed by snapshot, on every seed.
@@ -4099,7 +4111,7 @@ fn a_server_that_counts_one_majority_in_joint_consensus_is_caught() {
     let outcomes: Vec<(Option<String>, bool)> = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::SingleMajorityInJointConsensus);
         (
-            report.check().err(),
+            variant_violation(report.check()),
             !report.snapshot_fed_joiners().is_empty(),
         )
     });
@@ -4591,12 +4603,15 @@ fn quorum_sweep(variant: Variant, half: Half) -> (Vec<String>, QuorumFigures) {
     let figures = Mutex::new(QuorumFigures::default());
     let violations: Vec<String> = sweep(released_seeds(), |seed| {
         let report = quorum::run(seed, variant, half);
-        figures.lock().unwrap().add(&report);
-        report.check().err().inspect(|_| {
-            if variant == Variant::Correct {
-                write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl());
-            }
-        })
+        tally(&figures).add(&report);
+        let result = report.check();
+        if variant == Variant::Correct {
+            result
+                .err()
+                .inspect(|_| write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl()))
+        } else {
+            variant_violation(result)
+        }
     })
     .into_iter()
     .flatten()
@@ -4751,7 +4766,7 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
                 .hold()
                 .and_then(|hold| hold.quorum_lost)
                 .map(|(_, uncounted)| uncounted);
-            (seed, report.check().is_err(), lost)
+            (seed, variant_violation(report.check()).is_some(), lost)
         });
         let failed: Vec<&(u64, bool, Option<Vec<u64>>)> =
             outcomes.iter().filter(|(_, f, _)| *f).collect();
