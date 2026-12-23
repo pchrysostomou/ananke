@@ -258,16 +258,28 @@ write may have taken effect, or may yet (Q10's residual, issue #327). The client
 the write again to the range the descriptors name, under a fresh sequence number that the
 history pairs with the original's (§9), and the leader keeps its record of the original
 (Q10). A refusal from a node with no replica of the range is likewise definite for that
-delivery alone: the client sends the write again, under the same sequence number and to
-the same range only, if every send of that number so far was refused by such a node.
-Otherwise, and when a replica refuses the write after such a node has, it sends nothing
-more, waits out the write's deadline for its outcome, and abandons it as pending if none
-comes. With nothing to wait for, it abandons the write as pending at once when the key
-has moved to another range or every server has refused it (D-195). A write that gets no
-answer is abandoned as pending, as today (D-026; client.rs:12-19), because a retry
-across that ambiguity is a second write until client sessions exist, issue #21 (Q11).
-The history treats `RangeMismatch` as it treats `NotLeader`: followed inside the client,
-never a return (§9).
+delivery alone. At each such refusal, and nowhere else, the client asks whether the write
+goes on. It does, under the same sequence number and to the same range only, if every
+send of that number so far was refused by such a node. Otherwise it sends nothing more,
+waits out the write's deadline for its outcome, and abandons it as pending if none comes.
+A replica's `NotLeader` is followed as it is where no such node answered, before such a
+refusal and after it. A replica's `RangeMismatch` after such a refusal ends the write's
+sends too, and the write waits in the same way. With nothing to wait for, the client
+abandons the write as pending at once when the key has moved to another range or every
+server has refused it (D-195).
+
+A write that goes on past such a refusal can take effect twice, where a client that
+stopped at that node would have applied it at most once. The network's late copy of one
+of its sends reaches the server that send went to after the write has returned, and that
+server leads the range by then and has no record of the write, so it proposes it again.
+It can be a replica that had answered the send `NotLeader`. It can be the node that had
+refused it, once that node holds the range: a voter that had not applied a split yet is
+such a node. Client sessions close both (issue #21; Q10).
+
+A write that gets no answer is abandoned as pending, as today (D-026; client.rs:12-19),
+because a retry across that ambiguity is a second write until client sessions exist,
+issue #21 (Q11). The history treats `RangeMismatch` as it treats `NotLeader`: followed
+inside the client, never a return (§9).
 
 **Duplicates across ranges.** A leader's record of what it proposed, by `(client, seq)`,
 is per server and per log (node.rs:952-957, 2031, RAFT.md §3). Because a request names its
@@ -313,10 +325,11 @@ rule §10's `TrustStaleDescriptor` breaks.
 right-half key to the parent, whose `RangeMismatch` carries the right half's descriptor:
 routing converges without meta. After a merge a client sends a right-half key to the
 subsumed range; a node that still holds it frozen answers with its own descriptor and
-the merged range's if it holds that; a node that holds neither answers with nothing and
-the client reads meta, which names the merged range once its leader has sent the update
-(§6). After a move the client's replicas may have left; a node that no longer holds the
-range answers with what it holds, and the client moves to another replica (D-195);
+the merged range's if it holds that; a node that holds neither answers with nothing, and
+the client goes on to the other servers and reads meta once every one has refused, as the
+client cache above says (D-195); meta names the merged range once its leader has sent the
+update (§6). After a move the client's replicas may have left; a node that no longer holds
+the range answers with what it holds, and the client moves to another replica (D-195);
 `NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
 the cache.
 
@@ -1220,7 +1233,7 @@ New events:
 | `RebalanceMove` | the rebalancer began a move, saw it done, or gave it up | `range`, `from`, `to`, `phase` |
 | `NodeAdded`, `NodeRemoved` | a replica of range 0 applied an operator's `AddNode` or `RemoveNode` | `node` |
 | `RangeIdsLeased` | a replica of range 0 applied a refill of a node's block of range ids (§5, Q17) | `node`, `run`, the nonce the refill carried, `first`, `last`, the block's first and last id, and `index` |
-| `ClientSend` | a client sent an operation's request | `client`, `seq`, `range`, `generation`, `to`, and `invoked`, the `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend after a definite `RangeMismatch` (Q10, §9) |
+| `ClientSend` | a client sent an operation's request | `client`, `seq`, `range`, `generation`, `to`, and `invoked`, the `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend after a replica's `RangeMismatch`, and on a get's resend after any (Q10, §9; D-195) |
 | `ClientMismatch` | a client received `RangeMismatch` | `client`, `seq`, `descriptors` as (range, generation, start, end) |
 
 At a node's start every replica restates its log, as a server does today before
@@ -1553,8 +1566,12 @@ either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` 
 `invoked`, so the proposals made under every
 `seq` of one operation close that one operation, which returns once. A replica's refusal
 of a late duplicate can still race the write's own outcome, and the resend can then apply
-the one operation twice: Q10's residual, left open (D-195, issue #327). The trace closes
-pending operations as today, by their entries' fate, with two changes. Today
+the one operation twice: Q10's residual, left open (D-195, issue #327). So can a late copy
+of a send that a replica answered `NotLeader`, or that a node with no replica refused, once
+that server leads the range: it proposes the one operation again under the same `seq`,
+after the operation returned (§3, Q10; D-195, issue #21). The history holds that operation
+once, so it shows the second effect only where another operation on the key met it. The
+trace closes pending operations as today, by their entries' fate, with two changes. Today
 `RaftProposed` records `(index, term)` and `RaftApply` records the first apply of
 `(index, entry_term)` on any server (sim/lin.rs:93-109), so with several groups in one
 trace an operation proposed at `(5, 2)` in one range would be closed by the first apply
@@ -3088,20 +3105,29 @@ at apply (both safety); range ids are a fixed 8 bytes; `RangeMismatch` carries t
 node's descriptors for the key; a write a replica answered `RangeMismatch` is resent
 under a fresh sequence number that the history pairs with the original, and the leader
 keeps (does not forget) its record of the original; one a node with no replica of the
-range answered is resent under the same number, to the same range only, or abandoned as
-pending if the key has moved (D-195). "Definite" is for the one delivery refused: a
-duplicate of a write can reach any replica that an earlier send of the same number went
-to, the leader that proposed it or a follower that answered it `NotLeader`, after that
-replica applied a split. It is refused with the new descriptors, since the receipt check
-runs before any role or record is read, and that refusal races the write's own outcome,
-so a resend under a fresh number can apply the write twice. That residual is recorded and
-left open (D-195, issue #327). The hole the review found — a refused write forgotten by
-the leader, resent, applied in R, then R merged back so a delayed copy of
-the original applies again — is the same class as seed 42's duplicate-proposal bug
-(D-026, DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt
-check alone lets a split miss proposals in flight, and the apply check makes
-`RangeMismatch` definite; a fresh `seq` with the original's record kept answers the
-resend without letting a copy of the original apply twice (§3, §9).
+range answered is resent under the same number, to the same range only, if every send of
+that number so far was refused by such a node; otherwise, and when a replica refuses it
+after such a node has, it sends nothing more, waits out its deadline for its outcome and
+is abandoned as pending; with nothing to wait for, it is abandoned at once when the key
+has moved or every server has refused it (§3, D-195). "Definite" is for the one delivery
+refused: a duplicate of a write can reach any replica that an earlier send of the same
+number went to, the leader that proposed it or a follower that answered it `NotLeader`,
+after that replica applied a split. It is refused with the new descriptors, since the
+receipt check runs before any role or record is read, and that refusal races the write's
+own outcome, so a resend under a fresh number can apply the write twice. That residual
+is recorded and left open (D-195, issue #327). A second one waits for client sessions
+(D-195, issue #21): the network's late copy of a send, proposed again after the write
+returned by the server that send went to, which leads the range by then and has no
+record of the write. It can be a replica that answered the send `NotLeader`, or a node
+that refused it with no replica and holds the range since, as a voter does that had not
+applied a split yet. A write that goes on past such a node's refusal can so take effect
+twice, where a client that stopped there would have applied it at most once. The hole
+the review found — a refused write forgotten by the leader, resent, applied in R, then R
+merged back so a delayed copy of the original applies again — is the same class as seed
+42's duplicate-proposal bug (D-026, DECISIONS.md:872-876), and the implementing entry
+says so. Reason: a receipt check alone lets a split miss proposals in flight, and the
+apply check makes `RangeMismatch` definite; a fresh `seq` with the original's record
+kept answers the resend without letting a copy of the original apply twice (§3, §9).
 
 **Q11. Client sessions in Phase 3.** _Answered by precedent._ No client sessions in
 Phase 3 (CLAUDE.md: never widen scope inside a phase; D-026). A write with no answer is
