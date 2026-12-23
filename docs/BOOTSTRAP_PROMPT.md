@@ -114,10 +114,11 @@ restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
 **2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
 configuration of the core restored by a snapshot install before reporting recovery.
 The membership workload distinguishes that statement from a completed change.
-On seeds 0–15, 48, 292, 374 and 519 the trace changed by eight installed
-configuration records per seed. All eight on each seed are joiner installs.
-The four historical #235 seeds no longer reach a retained voter's stale membership
-on main. All other timed records and driver draws matched main.
+On seeds 0–15, 48, 292, 374 and 519 the trace changed by 161 installed
+configuration records: eight joiner installs on every seed, and one retained voter
+on seed 374, whose voters had not changed. So the four historical #235 seeds no
+longer reach a retained voter's stale membership on main. All other timed records
+and driver draws matched main.
 
 **2026-12-20, system range IDs (#212).** The server and simulator use
 `RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
