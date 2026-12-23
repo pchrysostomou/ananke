@@ -3968,7 +3968,8 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
+    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -3980,7 +3981,8 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
         }
-        self.losses_are_named()
+        self.losses_are_named()?;
+        self.checked.no_vote_after_a_loss()
     }
 }
 

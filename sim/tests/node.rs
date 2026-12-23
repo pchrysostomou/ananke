@@ -5762,6 +5762,10 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
 /// office needed a majority it should not have had. The clause that names it is the one
 /// the user ranges have always had: "became leader of it in the hold".
 ///
+/// **The second witness** is the check of D-035's promise itself (D-212): a server that lost
+/// its store gives no vote and no pre-vote. It is asked last, so it speaks on the seeds where
+/// the replica's word elected nobody in the hold. It must name `range`.
+///
 /// Any other verdict fails this test: the variant is one range's, and every other replica
 /// still keeps D-035. The vote could elect a candidate without an entry the range committed
 /// before the crash, as `RefuseOneRangeOnly`'s amnesiac vote once did on seed 2994, but no
@@ -5791,11 +5795,21 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
         verdict.contains(&elected_in_the_hold)
             && verdict.contains("became leader of it in the hold")
     };
+    // D-212
+    let of_the_range = format!(" of group {range}");
+    let by_the_promise =
+        |verdict: &str| verdict.contains(": a lost store: ") && verdict.ends_with(&of_the_range);
     let caught: Vec<&str> = outcomes
         .iter()
         .filter_map(|(o, ..)| o.violation())
         .collect();
     let by_clause = caught.iter().filter(|v| by_the_clause(v)).count();
+    let by_promise = caught.iter().filter(|v| by_the_promise(v)).count();
+    eprintln!(
+        "sharded quorum, {:?}: {by_promise} seeds caught by a vote after the loss that elected \
+         nobody in the hold",
+        Variants::from(variant)
+    );
     eprintln!(
         "sharded quorum, {:?}: caught on {} of {} seeds ({by_clause} by the hold's election \
          clause on range {range}); the cut left its leader on the far side on {} seeds and the \
@@ -5813,11 +5827,11 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
     );
     assert_decided(outcomes.iter().map(|(outcome, ..)| outcome));
     assert_eq!(
-        by_clause,
+        by_clause + by_promise,
         caught.len(),
-        "{variant:?} was caught by something other than the hold's election clause on range \
-         {range}, where every other replica keeps D-035; read it before admitting it: \
-         {caught:?}"
+        "{variant:?} was caught by something other than the hold's election clause and a vote \
+         after the loss on range {range}, where every other replica keeps D-035; read it before \
+         admitting it: {caught:?}"
     );
     // The mechanism, on every seed the clause caught: the vote that made the majority.
     for (outcome, cut_off, voted) in &outcomes {

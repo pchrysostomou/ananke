@@ -668,8 +668,17 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
-        Ok(())
+        // D-212: last, so a run that breaks one of the clauses names that one.
+        no_vote_after_a_loss(seed, &self.records)
     }
+}
+
+/// That no server voted after it lost its store ([`ananke_raft::invariants`]), of a whole
+/// run of this module.
+// D-212
+fn no_vote_after_a_loss(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// What the shape's trace is read for.
@@ -1904,12 +1913,25 @@ impl AfterSplit {
     }
 
     /// The run's verdict: checks 1 to 4, the commit majority, the range layer's folds
-    /// (checks 7 to 18) and no node stopped.
+    /// (checks 7 to 18), no node stopped, and no vote after a loss.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
+        self.sound()?;
+        no_vote_after_a_loss(self.seed, &self.records)
+    }
+
+    /// [`Self::check`] without its last question, for a run whose right half has no
+    /// quarantine on purpose: under `NodeVariant::SplitLeavesQuarantineBehind` the node that
+    /// lost its store votes in that half, and leads it.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-212
+    pub fn sound(&self) -> Result<(), String> {
         let seed = self.seed;
         if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
             TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
@@ -1926,10 +1948,8 @@ impl AfterSplit {
         ) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        if let Err(violation) = ananke_shard::invariants::all(&self.records) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        Ok(())
+        ananke_shard::invariants::all(&self.records)
+            .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
     /// The case the run is for, per seed: `x` held the right half, was refused, and was
@@ -3151,8 +3171,8 @@ impl UnconfirmableReads {
         })
     }
 
-    /// The run's verdict: no node stopped, checks 1 to 4, the commit majority and the range
-    /// layer's folds.
+    /// The run's verdict: no node stopped, checks 1 to 4, the commit majority, the range
+    /// layer's folds, and no vote after a loss.
     ///
     /// # Errors
     ///
@@ -3177,7 +3197,7 @@ impl UnconfirmableReads {
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        Ok(())
+        no_vote_after_a_loss(seed, &self.records)
     }
 
     /// The state, per seed. The leader led throughout, both followers were refused and

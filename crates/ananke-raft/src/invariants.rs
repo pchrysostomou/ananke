@@ -16,6 +16,9 @@
 //! follower matching older entries and matching the leader's own, is a few
 //! milliseconds wide and needs no crash to be seen.
 //!
+//! One more fold, [`no_vote_after_a_loss`], asks the promise of a server that lost its
+//! store: it votes in no group again and leads none (D-035, D-212).
+//!
 //! # Every check is keyed by its group
 //!
 //! A node runs a Raft group per range (SHARD.md §4), and one trace holds every
@@ -47,9 +50,10 @@
 //! across calls — the reconstructed logs, the leaders per term, the committed set,
 //! the applied map, the snapshot floors, the configuration in force — so a slice
 //! costs only its own new events. It is the one implementation: every function in
-//! this module drives a [`Checker`] and reads one of its verdicts, so what the
+//! this module but one drives a [`Checker`] and reads one of its verdicts, so what the
 //! sweep sees at a slice boundary and what [`all`] says over the whole trace are
-//! the same fold reporting the same violation in the same words.
+//! the same fold reporting the same violation in the same words. The one is
+//! [`no_vote_after_a_loss`], which is asked of a whole run and never at a slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1287,8 +1291,68 @@ where
     verdict(&folded(events).verdicts.committed_never_truncated)
 }
 
+/// A server that lost its store votes no more (D-035): once a server has traced
+/// [`TraceEvent::RaftRefused`], no replica on it grants a vote or a pre-vote, in any
+/// group, and none of them leads, to the end of the run. The store it runs on now cannot
+/// know which votes the lost one gave, so a second vote in one term can elect a second
+/// leader of that term (RAFT.md §3).
+///
+/// The fence of D-212 rests on it. Its proof takes every vote of a lost store for one that
+/// was given before the loss. The checks above see such a vote only by what follows from
+/// it, a second leader or a committed entry that is gone, and most runs that hold one never
+/// get that far. This asks for the vote itself.
+///
+/// It is asked of a whole run, and [`Checker`] does not ask it: a scenario asks it after
+/// its other checks, so a run that breaks one of those still names that one.
+///
+/// # Errors
+///
+/// The first vote, pre-vote or leader of a server after it lost its store.
+// D-212
+pub fn no_vote_after_a_loss<'a, I, T>(events: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<Traced<'a>>,
+{
+    let mut lost: BTreeSet<u64> = BTreeSet::new();
+    for traced in events {
+        let traced = traced.into();
+        match traced.event {
+            TraceEvent::RaftRefused { server, .. } => {
+                lost.insert(*server);
+            }
+            TraceEvent::RaftVote {
+                server,
+                range,
+                term,
+                candidate,
+                granted: true,
+                pre,
+            } if lost.contains(server) => {
+                let what = if *pre { "pre-vote" } else { "vote" };
+                return Err(format!(
+                    "a lost store: server {server} lost its store and then gave server {candidate} its {what} in term {term} of group {range}"
+                ));
+            }
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } if lost.contains(server) => {
+                return Err(format!(
+                    "a lost store: server {server} lost its store and then led term {term} of group {range}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Every log invariant at once, the first violation in the order above; the
-/// majority check needs the cluster size and is [`commit_majority`].
+/// majority check needs the cluster size and is [`commit_majority`], and
+/// [`no_vote_after_a_loss`] is asked on its own.
 ///
 /// # Errors
 ///

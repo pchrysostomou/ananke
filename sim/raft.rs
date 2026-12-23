@@ -4861,12 +4861,29 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
-        self.check_with(ananke_shard::invariants::all, Self::liveness)
+        self.check_with(ananke_shard::invariants::all, Self::liveness)?;
+        self.no_vote_after_a_loss()
+    }
+
+    /// D-035's promise, over the whole run ([`invariants::no_vote_after_a_loss`]): a server
+    /// that lost its store grants no vote and no pre-vote again, and leads nothing. It is
+    /// asked after every other check, here and in the sharded sweep's verdict, so a run
+    /// that breaks one of those names that one.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the first such vote or leader.
+    // D-212
+    pub fn no_vote_after_a_loss(&self) -> Result<(), String> {
+        let seed = self.seed;
+        invariants::no_vote_after_a_loss(crate::traced(&self.records))
+            .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
     /// [`Report::check`] for a run whose ranges are made by splits, its write bound asked
     /// per range the run ended with ([`Report::liveness_by_final_range`]) and check 15 asked
-    /// among the range layer's (Q32); every other check is the same, in the same order.
+    /// among the range layer's (Q32); every other check is the same, in the same order, but
+    /// the last one: [`Report::no_vote_after_a_loss`] is the caller's to ask, after its own.
     ///
     /// # Errors
     ///

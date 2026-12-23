@@ -290,8 +290,9 @@ impl Run {
 }
 
 /// The whole run under the checks every run of a node is read by: no server stopped, checks
-/// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
-/// payload well formed. The runs place replicas, so check 15 is asked among the folds.
+/// 1 to 4 over the memberships the run goes through, the range layer's folds, every payload
+/// well formed, and no vote after a loss. The runs place replicas, so check 15 is asked among
+/// the folds.
 // D-168
 fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
@@ -312,6 +313,9 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     ananke_shard::invariants::all_for_moves(records)
         .map_err(|why| format!("seed {seed}: {why}"))?;
     raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    // D-212
+    ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records))
         .map_err(|why| format!("seed {seed}: {why}"))
 }
 
