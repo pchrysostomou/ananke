@@ -35208,13 +35208,13 @@ nothing in it wrote.
 directed runs, and the node's arm of check 14, ran alone at 1000 seeds
 beside the fixed test, on three machines
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51369170673)). A test's three
-weights are within 9 % of their mean. The arm runs the same seeds at every
-tier. The 20 are 1,023.6 s together, from 27.9 to 132.8. The heaviest went
-first, and each into the lightest shard. Five tests whose runs this entry
-changes were weighed with them, and each stays in its shard: the determinism
-test at 49.6, the arm of check 16 under `MetaOverwritesByArrival` at 52.5,
-seed 522's pin and that of seeds 204 and 8 at 2.4 each, and seed 1137's at
-0.7.
+weights are within 9 % of their mean. The arm runs at most a hundred seeds, so
+its weight is a tenth of what the others' rule gives. The 20 are 1,023.6 s
+together, from 27.9 to 132.8. The heaviest went first, and each into the
+lightest shard. Five tests whose runs this entry changes were weighed with
+them, and each stays in its shard: the determinism test at 49.6, the arm of
+check 16 under `MetaOverwritesByArrival` at 52.5, seed 522's pin and that of
+seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
 
 **Beside the checks that a move needs.** D-168, D-174, D-186, D-187 and
 D-107's change to check 8 were written before a node removed a replica. A
@@ -35242,11 +35242,11 @@ nothing. With the removal left out of the trace, the check takes the right
 half for lost.
 
 Two gaps stay open, and no sweep reaches them today. A crash can fall between
-a collection's switch and its `RangeRemoved`. Then check 8 takes the right
-half for lost (D-107). Or it can fall between a re-add's switch and its
-`RangeCreated`. Then check 21 fails the next start (D-174). In a thousand
-runs of the membership scenario the first lasted at most 26.4 ms and the
-second at most 12.6 ms
+a collection's switch and its `RangeRemoved`. Then check 8 takes a right half
+that the node collected for lost (D-107). Or it can fall between a re-add's
+switch and its `RangeCreated`. Then check 21 fails the next start (D-174). In
+the thousand runs of the membership scenario above the first is at most
+26.4 ms long. In the same runs, done again, the second is at most 12.6 ms
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51365238940)). That scenario
 crashes no node, and the sharded sweep removes no replica. Both gaps have to
 be settled before one sweep does both. The timer check also reads servers 1
