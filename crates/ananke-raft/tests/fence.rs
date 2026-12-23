@@ -6,7 +6,9 @@
 // D-212: a re-seeded follower counts behind a fence.
 
 use ananke_env::TraceEvent;
-use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant, Variants};
+use ananke_raft::core::{
+    Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants,
+};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
@@ -749,6 +751,25 @@ fn the_word_is_said_from_the_fences_commit_on_and_to_that_follower_alone() {
     assert_eq!(fences(&outputs), [(3, 2)]);
     assert_eq!(appends(&outputs, 3), [(2, true)], "said and not committed");
     assert_eq!(early.commit(), 1);
+}
+
+/// A follower that is fed a snapshot gets no entries while the stream runs, and hears the word
+/// all the same: the heartbeats beside the stream say it from the fence's commit on.
+#[test]
+fn the_word_is_said_beside_a_snapshot_stream() {
+    let mut core = leader(voters(&[1, 2, 3]), Variants::default());
+    answer(&mut core, 2, holds(1));
+    core.step(Input::Applied(1));
+    assert_eq!(fences(&answer(&mut core, 3, empty(0))), [(3, 2)]);
+    let term = core.term();
+    core.step(Input::SnapshotTaken { index: 1, term });
+    let outputs = heartbeat(&mut core);
+    let streams = |output: &Output| matches!(output, Output::Snapshot(SnapshotAction::Install { to, .. }) if *to == s(3));
+    assert!(outputs.iter().any(streams), "{outputs:?}");
+    assert_eq!(appends(&outputs, 3), [(2, false)], "the fence is open");
+    answer(&mut core, 2, holds(2));
+    assert_eq!(core.commit(), 2);
+    assert_eq!(appends(&heartbeat(&mut core), 3), [(2, true)]);
 }
 
 /// What the lost store acknowledged may arrive after the leader has heard of the loss. That

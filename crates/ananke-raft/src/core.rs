@@ -895,8 +895,8 @@ struct Progress {
     /// server's or a refused one's, neither of which ever confirms a read on the
     /// store it answers from (RAFT.md §1, §3). Set on such an answer, cleared on an
     /// answer with any other echo, and forgotten with the rest of what the leader
-    /// knew of the store at a new incarnation (D-042), so a store an operator
-    /// replaces can confirm again. It is about answers and nothing else: a crashed,
+    /// knew of the store at a new incarnation (D-042), so a store with a new number can
+    /// confirm again. It is about answers and nothing else: a crashed,
     /// partitioned or silent follower keeps what it last said, and one that has said
     /// nothing yet counts as able, since that transient is the one D-076's bound was
     /// measured over.

@@ -349,6 +349,33 @@ fn two_losses_stop_a_group_of_three_only_if_neither_is_settled() {
     group.verdict().unwrap();
 }
 
+/// The third case between the two: the fence of the first loss is committed, and the store has
+/// no word of it when the second one is lost. The leader that committed it counts the first
+/// store and goes on. A later leader finds both marks and no fence. It counts nobody, and the
+/// group stops for good with every server up.
+#[test]
+fn between_the_commit_and_the_word_two_losses_stop_a_group_under_a_later_leader() {
+    for took_over in [false, true] {
+        let mut group = Group::begin(&[1, 2, 3], &[], Variants::default());
+        group.lose(3);
+        group.beat(1, &[1, 3]);
+        group.settle(&[1, 2]);
+        assert!(group.has_committed_all(1), "the fence is committed");
+        assert_eq!((group.fences(), group.words()), (1, 0));
+        group.wire.clear();
+        if took_over {
+            group.restart(1);
+            group.elect_by_votes_alone(1, &[2]);
+            group.wire.clear();
+        }
+        group.lose(2);
+        let on = group.goes_on(1, &[1, 2, 3]) || group.comes_back(&[1, 2, 3]);
+        assert_eq!(on, !took_over, "took over: {took_over}\n{}", group.show());
+        assert_eq!(group.fences(), if took_over { 3 } else { 2 });
+        group.verdict().unwrap();
+    }
+}
+
 /// Fourth case: a group of two stops for good when one of the two loses its store. The other
 /// never voted for anyone but itself, so no lost vote can elect a rival, and a rule that
 /// counted half of an even set would go on. Every range has three voters (SHARD.md §5).
@@ -603,6 +630,36 @@ fn a_late_answer_of_a_learners_lost_store_brings_no_joint_entry() {
     assert_eq!((group.fences(), group.words()), (1, 2));
     assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
     group.verdict().unwrap();
+}
+
+/// Sixth case: a change that takes servers out and brings none in. Nobody has to catch up, so
+/// its joint entry goes in at once, beside the open fence of a voter that stays too. The fence
+/// then needs a majority of the voters that are left as well. Where too few of them count, the
+/// group stops for good with every server up, though the voters before the change could have
+/// settled the loss. No range makes such a change: a move brings a server in for the one that
+/// it takes out (SHARD.md §7). The leader before D-212 goes on.
+#[test]
+fn a_change_to_fewer_voters_beside_an_open_fence_may_stop_the_group() {
+    let run = |variants, from: &[u64], to: &[u64], lost: &[u64]| {
+        let mut group = Group::begin(from, &[], variants);
+        for &id in lost {
+            group.lose(id);
+        }
+        // Leader 1 hears of the losses, and of nothing else.
+        group.beat(1, &[&[1][..], lost].concat());
+        group.step(1, Input::Change(ids(to)));
+        assert!(group.core(1).membership().new_voters.is_some());
+        let on = group.goes_on(1, from) || group.comes_back(from);
+        (group, on)
+    };
+    let three: [&[u64]; 3] = [&[1, 2, 3], &[1, 3], &[3]];
+    let five: [&[u64]; 3] = [&[1, 2, 3, 4, 5], &[1, 2, 3], &[2, 3]];
+    for [from, to, lost] in [three, five] {
+        let (group, on) = run(Variants::default(), from, to, lost);
+        assert!(!on, "{from:?} to {to:?}\n{}", group.show());
+        group.verdict().unwrap();
+        assert!(run(before(), from, to, lost).1, "{from:?} to {to:?}");
+    }
 }
 
 /// A restart keeps the word, and a later leader raises no fence. The next loss begins without

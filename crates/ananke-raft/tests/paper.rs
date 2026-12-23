@@ -2017,17 +2017,20 @@ fn a_new_incarnation_forgets_what_the_old_store_said() {
     assert_eq!(cluster.dropped, vec![(s(1), 2)]);
     assert!(refused(&read(&mut cluster, 3)));
 
-    // An operator's replacement answers with a new number and a promise.
+    // A store with a new number answers, and promises.
     cluster.inbox.clear();
     let echo = cluster.local_clock(s(1));
     answered(&mut cluster, s(3), echo, 11);
     let out = read(&mut cluster, 4);
-    assert!(!refused(&out), "the replaced store can confirm: {out:?}");
+    assert!(
+        !refused(&out),
+        "the store with a new number can confirm: {out:?}"
+    );
     assert_eq!(
         sides(&cluster),
         vec![(false, 3, 0), (true, 3, 0), (false, 3, 1), (true, 3, 0)],
         "every edge of the window is traced: refused, the install, quarantined again \
-         with read 2 dropped, and the replacement"
+         with read 2 dropped, and the store with a new number"
     );
 }
 

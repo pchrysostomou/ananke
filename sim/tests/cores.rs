@@ -14,7 +14,8 @@
 //!   leader before D-212) is caught, and so is one that tells the follower before its fence is
 //!   committed ([`Variant::ReseededToldAtOnce`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
-//!   other: the fence leaves no group stuck.
+//!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
+//!   that only takes voters out can stop a group, and has a directed schedule.
 
 use std::ops::Range;
 
@@ -144,10 +145,10 @@ fn a_leader_that_tells_a_follower_before_its_fence_is_committed_is_caught() {
     is_caught(Variant::ReseededToldAtOnce);
 }
 
-/// The fence leaves no group stuck. After each schedule everybody hears everybody again, and a
-/// group in which a minority of the voters lost a store commits a new write. The one stop that
-/// is left is not the fence's: a change that is not committed leaves out the server with the
-/// longest log (#349).
+/// The fence leaves no group stuck where a change of voters keeps their number, as each does
+/// here. After each schedule everybody hears everybody again, and a group in which a minority of
+/// the voters lost a store commits a new write. The one stop that is left is not the fence's: a
+/// change that is not committed leaves out the server with the longest log (#349).
 #[test]
 fn a_group_that_lost_a_minority_of_its_stores_goes_on() {
     let run = seeds().min(CORES_CAP);
