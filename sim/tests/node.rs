@@ -1576,6 +1576,13 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             serial.add(report);
         }
         assert_eq!(format!("{coverage:?}"), format!("{serial:?}"));
+        // The sweep asserts that no placeholder answers for a replica. No correct run raises
+        // that count, so comparing correct runs cannot show that `merge` lost it (D-206).
+        let mut answered = Coverage::default();
+        answered.placeholders.answered_for_a_replica = 1;
+        let mut merged = Coverage::default();
+        merged.merge(answered);
+        assert_eq!(merged.placeholders.answered_for_a_replica, 1);
         // Force seed 3 first. The correct histories have no refusals. Add enough
         // distinct rows to detect reordering within a seed as well as across seeds.
         let refusals: Vec<_> = (0..32)
@@ -6804,19 +6811,23 @@ fn a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node() {
         let read_bound_on_wedge = violation
             .as_ref()
             .is_some_and(|v| read_bound_reports_a_wedge(&report, v));
+        let fired = took_an_index_twice_on_the_node(&report);
+        let wedged = wedged(&report);
+        let half = report.uniform() && a_half_alone_fails_the_per_range_answer(&report);
+        // Last, since it can run the correct node, and a panic leaves the last run's trace (D-198).
         let load = violation
             .as_ref()
             .is_some_and(|v| read_bound_is_the_variants_load(&report, v));
         Shared {
             violation,
-            fired: took_an_index_twice_on_the_node(&report),
+            fired,
             aimed: report.aimed_streams,
             scrambled: !scrambled.is_empty(),
             looped,
-            wedged: wedged(&report),
+            wedged,
             read_bound_on_wedge,
             load,
-            half: report.uniform() && a_half_alone_fails_the_per_range_answer(&report),
+            half,
         }
     });
     let caught: Vec<&String> = outcomes
