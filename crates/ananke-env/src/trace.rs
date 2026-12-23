@@ -1355,9 +1355,14 @@ pub enum TraceEvent {
         /// The `Unfreeze` entry's index.
         index: u64,
     },
-    /// A replica's state was deleted (SHARD.md §8).
+    /// A replica's state was deleted (SHARD.md §8). Traced where the deletion is durable, right
+    /// after the [`TraceEvent::CurrentSwitched`] of its switch, by the engine that made it. A
+    /// crash can fall between that switch's rename and the sync of its directory, and leave a
+    /// replica gone with no record of it. The node's next [`TraceEvent::RangesRestated`] says
+    /// then that it has left the range.
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
+    // D-167: traced at the switch.
     RangeRemoved {
         /// The range.
         range: u64,

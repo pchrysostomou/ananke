@@ -1305,6 +1305,9 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
 /// The pair is `UnheldLocalDropped`, the node before D-195: the collection is the same, and
 /// neither request is answered. A probe asks what the node holds, and hears that it holds
 /// nothing from both.
+///
+/// The trace says that the replica is gone at the switch of its deletion, before all of that
+/// (D-167).
 #[test]
 fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_here() {
     let correct = NodeVariants::correct();
@@ -1447,6 +1450,17 @@ fn asked_through_a_collection(
         assert!(lock(&host.replicas).is_empty());
         std::mem::take(&mut *lock(&answers))
     });
+    // D-167
+    let removed = trace
+        .iter()
+        .position(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+        .expect("X is removed");
+    let before = &trace[removed - 1];
+    assert!(
+        matches!(before.event, TraceEvent::CurrentSwitched { .. })
+            && before.at == trace[removed].at,
+        "the removal is traced after {before:?}, and not at the switch"
+    );
     let told = trace
         .iter()
         .filter_map(|record| match &record.event {

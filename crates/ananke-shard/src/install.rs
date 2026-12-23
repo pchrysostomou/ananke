@@ -1176,8 +1176,16 @@ impl<E: Environment> Task<E> {
     /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
     /// replica being created here, and the client would hear `NotLeader` for as long as it
     /// stayed.
+    ///
+    /// The engine traces the replica's `RangeRemoved` at the switch, before it deletes the
+    /// tables and the log that the switch let go (`Engine::delete_ranges_traced`). So the trace
+    /// says that the replica is gone from the instant from which a start finds none. A deletion
+    /// that is refused, or that fails, traces none. A crash can still fall after the rename of
+    /// `CURRENT` and before its directory is synced. The replica can then be gone with no
+    /// record of it, and the mark is all that tells the next start.
     // D-166, D-195
     // D-211: the mark, and all that it keeps.
+    // D-167: the record at the switch.
     async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
         let candidate = &proof.candidate;
         let descriptor = &candidate.descriptor;
@@ -1229,18 +1237,7 @@ impl<E: Environment> Task<E> {
             store.prefix().span(),
             descriptor.start.clone()..descriptor.end.clone(),
         ];
-        if let Err(error) = store.engine().delete_ranges(spans).await {
-            if store.engine().quiesced() {
-                return Err(error);
-            }
-            return Ok(false);
-        }
-        lock(&self.stores).remove(&range);
-        lock(&self.descriptors).remove(&range);
-        lock(&self.applied).remove(&range);
-        lock(&self.placeholders).remove(&range);
-        self.as_placeholder.remove(&range);
-        self.env.trace(TraceEvent::RangeRemoved {
+        let removed = TraceEvent::RangeRemoved {
             range: range.get(),
             generation: descriptor.generation,
             incarnation: candidate.incarnation,
@@ -1251,7 +1248,19 @@ impl<E: Environment> Task<E> {
                 term: mark.term,
                 vote: mark.vote.map(|vote| vote.0),
             }),
-        });
+        };
+        // D-167: traced at the switch, by the engine.
+        if let Err(error) = store.engine().delete_ranges_traced(spans, removed).await {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
         let staged: Vec<_> = self
             .receiving
             .keys()
@@ -4333,7 +4342,10 @@ pub(crate) mod tests {
     /// replica or the mark when it starts again, and mostly both or the mark alone: the mark is
     /// durable before the engine drops anything. On sixty seeds the crash lands before the mark,
     /// between the two and after the deletion.
-    // D-211
+    ///
+    /// The trace says that the replica went exactly where it holds the deletion's
+    /// `CurrentSwitched`, however long before the end of the clean-up the crash falls (D-167).
+    // D-211, D-167
     #[test]
     fn a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark() {
         let mut seen: BTreeMap<(bool, bool), u64> = BTreeMap::new();
@@ -4391,6 +4403,24 @@ pub(crate) mod tests {
                 held || marked,
                 "seed {seed}: the replica is gone and nothing says that it was here"
             );
+            let (mut deletes, mut switched, mut said) = (None, false, false);
+            for record in sim.trace() {
+                match record.event {
+                    TraceEvent::SpanInstalled {
+                        manifest,
+                        added,
+                        repair: None,
+                        ..
+                    } if added.is_empty() => deletes = Some(manifest),
+                    TraceEvent::CurrentSwitched { manifest } => {
+                        switched |= deletes == Some(manifest);
+                    }
+                    TraceEvent::RangeRemoved { .. } => said = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(said, switched, "seed {seed}: the record and the switch");
+            assert!(!said || !held, "seed {seed}: the replica said to be gone");
             *seen.entry((held, marked)).or_default() += 1;
         }
         println!("collected: (the replica is there, the mark is there) {seen:?}");
