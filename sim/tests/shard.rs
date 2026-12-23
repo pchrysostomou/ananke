@@ -27,15 +27,15 @@ use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, Fold};
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, ranges_as_found, seeds, sweep, variant_violation, verdict,
-    write_trace,
+    VariantOutcome, assert_decided, lin, node_as_found, ranges_as_found, seeds, sweep,
+    variant_violation, verdict, write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -43,6 +43,8 @@ struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
+    // D-216
+    judged: Judged,
     uniform: bool,
     drift_exceeded: bool,
     splits: usize,
@@ -310,6 +312,7 @@ fn seen_of(seed: u64) -> Seen {
         raft::RIGHT_HALF_ARRIVAL,
     );
     Seen {
+        judged: invariants::judged(report.records()),
         uniform: checked.uniform(),
         drift_exceeded: report.schedule.drift_exceeded(),
         splits: report.splits(),
@@ -485,6 +488,12 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             .sum::<usize>(),
         seen.iter().map(|s| s.placeholders).sum::<usize>(),
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let mut judged = Judged::default();
+    for s in &seen {
+        judged += s.judged;
+    }
+    println!("shard: {judged}");
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
@@ -2314,11 +2323,12 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]). Such a run takes its range set from
+/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed of the
+/// node is off as well ([`node_as_found`]). Such a run takes its range set from
 /// [`ranges_as_found`].
-// D-195
+// D-195, D-217
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`pinned`] as its seed was found ([`as_found`]).

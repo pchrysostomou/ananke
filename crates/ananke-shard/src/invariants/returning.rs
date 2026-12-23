@@ -20,7 +20,8 @@
 //!    start, unless the store was refused between, or the start names it as left. The generation
 //!    it names is then not below the last one that the replica stated, since every deletion rests
 //!    on an answer at that generation or a later one. So a deletion whose `RangeRemoved` a crash
-//!    cut from the trace is told from a replica that was lost.
+//!    cut from the trace is told from a replica that was lost. The starts after a crash that this
+//!    clause judged are counted ([`super::judged`], D-216).
 //! 5. **The term and the vote go on.** A collection keeps the term its replica stated last, or a
 //!    later one, with the vote given in it. The first term of a later replica is not below the
 //!    kept one, and in the kept term it votes for nobody but the kept vote's server.
@@ -39,6 +40,7 @@
 //! that came back at the very generation of its removal, and has stated no later one, can be lost
 //! at a crash and pass clause 4 for one that was collected again.
 // D-211
+// D-216: how often clause 4 had something to judge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +88,15 @@ pub(super) struct Returning {
     /// The replicas that each node holds, by their range, with the generation that each stated
     /// last.
     held: BTreeMap<u64, BTreeMap<u64, u64>>,
+    /// The nodes that crashed and have closed no start since.
+    // D-216
+    crashed: BTreeSet<u64>,
+    /// How many starts after a crash clause 4 judged.
+    // D-216
+    pub(super) starts: usize,
+    /// How many replicas those starts had to name.
+    // D-216
+    pub(super) replicas: usize,
     violation: Option<String>,
 }
 
@@ -153,6 +164,11 @@ impl Returning {
             } => {
                 if let Some(node) = node {
                     self.started(node, ranges, departed);
+                }
+            }
+            TraceEvent::NodeCrashed { .. } => {
+                if let Some(node) = node {
+                    self.crashed.insert(node);
                 }
             }
             TraceEvent::RaftRefused { .. } => {
@@ -280,6 +296,10 @@ impl Returning {
             }
         }
         let mut held = self.held.remove(&node).unwrap_or_default();
+        if self.crashed.remove(&node) {
+            self.starts += 1;
+            self.replicas += held.len();
+        }
         for (&range, &generation) in held.iter().filter(|(range, _)| !ranges.contains(range)) {
             let found = marks.get(&range);
             if found.is_none_or(|found| *found < generation) {

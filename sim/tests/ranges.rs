@@ -36,12 +36,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, ranges, seeds, sweep, tally, verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -98,8 +101,11 @@ fn every_seed_passes_on_the_correct_node() {
     let mut per_range_per_second = 0.0f64;
     let mut busiest_range_per_second = 0.0f64;
     let mut multi_range_frames = 0usize;
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
+        *tally(&judged) += invariants::judged(report.records());
         let outcome = report.check();
         if outcome.is_err() {
             write_trace(&format!("ranges-{seed}"), &report.checked.jsonl());
@@ -155,6 +161,7 @@ fn every_seed_passes_on_the_correct_node() {
         multi_range_frames += several;
     }
     let bound = ranges::Report::write_bound();
+    println!("ranges: {}", judged.into_inner().unwrap());
     println!(
         "ranges: {seeds} seeds, {creations} bootstrap creations, leaders by range {leaders:?}, \
          applies by range {applies:?}, {records} records in all, at most \

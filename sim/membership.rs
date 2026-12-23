@@ -1393,6 +1393,16 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
+        self.checked().map(|_| ())
+    }
+
+    /// [`Report::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the violation.
+    // D-216
+    pub fn checked(&self) -> Result<invariants::IncomingJudged, String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         if let Some(why) = &self.stopped {
@@ -1583,7 +1593,7 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        Ok(checker.incoming_judged())
     }
 }
 

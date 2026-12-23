@@ -24,7 +24,8 @@
 //! every tier. A variant no sweep can see keeps its deterministic check and says so:
 //! [`NodeVariant::HeldLocalDropped`] is one, because a client retries a request it
 //! loses and an `Applied` is superseded by the next one, so the sweep passes it at a
-//! thousand seeds. [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
+//! thousand seeds. [`NodeVariant::SweepReadsTheRecordFirst`] is another (D-217).
+//! [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
 //! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
 //! D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
 //! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
@@ -554,6 +555,27 @@ pub enum NodeVariant {
     /// by `sim/ranges/placeholder.rs`'s three streams.
     // D-180
     UnanswerableStreamTakesASlot,
+    /// The clean-up of a range's old snapshot versions as it was before D-217. It reads the
+    /// range's snapshot record first and lists the directories after, and it empties every
+    /// version that the record, a stream and an overlap refusal's wait do not name.
+    ///
+    /// The `apply` task can start the range's next take between the two reads. The listing then
+    /// holds a directory that the record as it was read does not name, and the clean-up empties
+    /// it under the take. The take writes the rest and its format record, so the version reads
+    /// complete with a table missing, and a leader streams it (#363). A clean-up met a take in
+    /// progress 3 times in 86,522 over 1000 seeds of the node sweep and of the sharded one,
+    /// each time before the take had written a file, so no sweep catches this one.
+    ///
+    /// Where the next take has begun before the clean-up reads the record, the version of the
+    /// take that just ended goes, and that was the range's only whole one. A stream of it has to
+    /// wait for another take. A crash that cuts the clean-up there can leave that version
+    /// without its table, and the next search takes it for a whole one.
+    ///
+    /// Caught by deterministic checks in this crate
+    /// (`a_take_that_starts_inside_a_clean_up_keeps_its_version_whole`,
+    /// `a_clean_up_that_a_crash_cuts_leaves_a_whole_version_to_find`).
+    // D-217
+    SweepReadsTheRecordFirst,
 }
 
 impl NodeVariant {
@@ -618,6 +640,7 @@ impl NodeVariant {
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
         NodeVariant::UnanswerableStreamTakesASlot,
+        NodeVariant::SweepReadsTheRecordFirst,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
@@ -857,9 +880,11 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // D-180: a slot taken by a stream the node has no route to answer. Five bits
-            // are left.
+            // D-180: a slot taken by a stream the node has no route to answer.
             NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // D-217: a clean-up of old versions that reads the record before the listing. Bit
+            // 59 is D-212's, on a branch of its own. Three bits are left.
+            NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
         }
     }
 
@@ -926,6 +951,7 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
             NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
+            NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
         }
     }
 }
@@ -1031,7 +1057,8 @@ mod tests {
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
         // request for a range with no core dropped instead of answered. D-180's two are a
         // placeholder's rejection dropped where the node has no route to its leader, and a
-        // receive slot taken by a stream the node has no route to answer.
+        // receive slot taken by a stream the node has no route to answer. D-217's one is a
+        // clean-up of old snapshot versions that reads the record before it lists them.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1044,7 +1071,8 @@ mod tests {
         // PROPOSED(D-127)
         // D-195
         // D-180
-        assert_eq!(NodeVariant::BUGS.len(), 59);
+        // D-217
+        assert_eq!(NodeVariant::BUGS.len(), 60);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

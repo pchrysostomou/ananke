@@ -1,8 +1,9 @@
-//! SHARD.md §8's checks 7 to 10 and 14 to 23 as folds over the trace, in
-//! the range layer where Q40 puts checks 7 to 23: descriptor agreement, one owner per key
+//! SHARD.md §8's checks 7 to 10 and 14 to 24 as folds over the trace, in
+//! the range layer where Q40 puts checks 7 to 24: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
-//! tiling the keyspace, and a placeholder granting nothing. Each is a fold fed one record
+//! tiling the keyspace, a placeholder granting nothing, and an install putting down what its
+//! take held. Each is a fold fed one record
 //! at a time, with a verdict readable at any prefix, so one [`Checker`] runs them — check
 //! 18 is two, [`IdsUnique`] and [`SplitLineage`] — incrementally beside
 //! `ananke_raft::invariants`'s and again over the whole trace at the end (D-046; §8).
@@ -80,8 +81,9 @@
 //! node's collector which does too. And it requires that no leader answers a node's collector
 //! while its configuration in force or its change in flight names that node (D-033, D-166).
 //!
-//! **Check 21**: recovery and restatement can only report a removed replica after a new
-//! creation.
+//! **Check 21** holds a removal durable: no start states the incarnation its node removed.
+//! A start that states another one has a new replica, whose creation a crash can cut from the
+//! trace (D-216).
 //!
 //! **Check 23**: a range comes back to a node only at or above the generation at which the node
 //! left it, in no lower term and with no second vote in one term. The answer behind each removal
@@ -95,6 +97,10 @@
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
 //!
+//! **Check 24** compares what an install put down with what a take of the same snapshot held
+//! (D-216). It is asked at a run's end. [`judged`] counts how often checks 21 and 24 and
+//! check 23's fourth clause had something to judge.
+//!
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
@@ -104,7 +110,8 @@
 //! credit every write applied outside its span to check 9 and never show check 10 trip
 //! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
 //! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`]), and the right half's is
-//! not in the checker's (D-107, D-116, D-128).
+//! not in the checker's (D-107, D-116, D-128). Check 24 is asked at a run's end alone
+//! ([`Checker::ended`], D-216).
 //!
 //! The keys the trace carries are user keys; the spans are encoded (§1), so every
 //! comparison encodes the key as the store does (`ananke_raft::apply::user_key`).
@@ -116,9 +123,15 @@
 // PROPOSED(D-140): check 19.
 // D-168: check 15.
 // D-211: check 23.
+// D-216: check 21 by the incarnation, and check 24.
 
+mod durable;
 mod factor;
+mod installed;
+mod judged;
 mod readd;
+pub use installed::{InstallCounts, Installed, installs_compared};
+pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
 mod removal;
 use removal::RemovalEvidence;
@@ -3198,56 +3211,8 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// SHARD.md §8, check 21. A removal stays in force across crashes until the trace records a
-/// fresh creation of that range on that node.
-#[derive(Clone, Debug, Default)]
-struct Removals {
-    removed: BTreeSet<(u64, u64)>,
-    violation: Option<String>,
-}
-
-impl Removals {
-    fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
-        let node = record.node.map(|node| u64::from(node.get()));
-        match &record.event {
-            TraceEvent::RangeRemoved { range, .. } => {
-                if let Some(node) = node {
-                    self.removed.insert((node, *range));
-                }
-            }
-            TraceEvent::RangeCreated { range, .. } => {
-                if let Some(node) = node {
-                    self.removed.remove(&(node, *range));
-                }
-            }
-            TraceEvent::RaftRecovered { server, range, .. } => self.check_absent(*server, *range),
-            TraceEvent::RangeDescriptor { range, applied, .. } => {
-                if let Some(node) = node
-                    && self.removed.contains(&(node, *range))
-                    && !descriptors.restated.contains(&node)
-                    && descriptors
-                        .applied
-                        .get(&(node, *range))
-                        .is_some_and(|known| applied <= known)
-                {
-                    self.check_absent(node, *range);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn check_absent(&mut self, node: u64, range: u64) {
-        if self.violation.is_none() && self.removed.contains(&(node, range)) {
-            self.violation = Some(format!(
-                "removal durability: node {node} recovered or restated range {range} after removal without a new creation"
-            ));
-        }
-    }
-}
-
 /// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17 and
-/// 19 to 23, check 18's two clauses and check 8's four, each with a verdict of its own
+/// 19 to 24, check 18's two clauses and check 8's four, each with a verdict of its own
 /// in [`Checker`].
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -3301,20 +3266,26 @@ pub enum Fold {
     /// [`Checker::for_moves`] asks it ([`Checker::asks`]).
     // D-168
     ReplicationFactor,
-    /// Check 21, a removed replica stays absent until a new creation.
+    /// Check 21, a removal is durable: no start states the incarnation its node removed.
+    // D-216: the incarnation decides.
     RemovalDurability,
     /// Check 23, a range comes back to a node only at or above its removal, and the new replica
     /// goes on in the old one's term with its vote.
     // D-211
     ReturnAfterRemoval,
+    /// Check 24: an install puts down what its take held. It is asked at a run's end
+    /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
+    // D-216
+    InstalledState,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
     /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15, 21 and 23, then check 19 — and then check
-    /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
+    /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 18] = [
+    // D-216: check 24.
+    pub const ALL: [Self; 19] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3333,14 +3304,15 @@ impl Fold {
         Self::ReturnAfterRemoval,
         Self::Tiling,
         Self::RightHalf,
+        Self::InstalledState,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
     /// then its install clause and its created-twice clause last, so that no violation a
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
-    /// (D-116) — and check 8's right half's clause not at all (D-107,
-    /// D-128). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
+    /// (D-116) — and check 8's right half's clause and check 24 not at all
+    /// (D-107, D-128, D-216). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
     /// others leave implicit, so where it trips beside one of them — check 8's overlap
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where no other
@@ -3386,6 +3358,7 @@ impl Fold {
             Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
+            Self::InstalledState => 24,
         }
     }
 
@@ -3411,6 +3384,7 @@ impl Fold {
             Self::ReplicationFactor => "replication factor:",
             Self::RemovalDurability => "removal durability:",
             Self::ReturnAfterRemoval => "return after removal:",
+            Self::InstalledState => "installed state:",
         }
     }
 }
@@ -3434,7 +3408,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 23, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 24, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -3459,9 +3433,11 @@ pub struct Checker {
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
     evidence: RemovalEvidence,
-    removals: Removals,
     // D-211
     returning: Returning,
+    // D-216
+    durability: durable::RemovalDurability,
+    installed: installed::InstalledStates,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
@@ -3516,8 +3492,9 @@ impl Checker {
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
         self.evidence.push(record, &self.descriptors);
-        self.removals.push(record, &self.descriptors);
         self.returning.push(record);
+        self.durability.push(record, &self.descriptors);
+        self.installed.push(record);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
@@ -3586,15 +3563,16 @@ impl Checker {
                 .as_ref()
                 .and_then(|factor| factor.error.clone())
                 .map_or(Ok(()), Err),
-            Fold::RemovalDurability => self.removals.violation.clone().map_or(Ok(()), Err),
+            Fold::RemovalDurability => self.durability.verdict(),
             Fold::ReturnAfterRemoval => self.returning.verdict(),
+            Fold::InstalledState => self.installed.verdict(),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 18] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 19] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -3629,14 +3607,19 @@ impl Checker {
 
     /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
     /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
-    /// prefix (D-192).
+    /// prefix (D-192). Then check 24 ([`Fold::InstalledState`]). An install says the same at
+    /// the run's end as when it was read back. So a run is not stopped for it, and every
+    /// scenario asks it here (D-216).
     ///
     /// # Errors
     ///
     /// The first violation.
     // D-192
+    // D-216: check 24.
     pub fn ended(&self) -> Result<(), String> {
-        self.verdict().and_then(|()| self.meta.ended())
+        self.verdict()
+            .and_then(|()| self.meta.ended())
+            .and_then(|()| self.verdict_of(Fold::InstalledState))
     }
 }
 
@@ -3663,8 +3646,8 @@ pub fn folded_for_moves(records: &[TraceRecord]) -> Checker {
 
 /// The checks folded over `records`, a whole run, from the first: the whole-trace form
 /// of [`Checker::verdict`], and then check 16's clause for a run's end, which only a
-/// whole run can answer ([`Checker::ended`], D-192). Compare a prefix with
-/// [`folded`]'s verdicts.
+/// whole run can answer, and check 24 ([`Checker::ended`], D-192, D-216). Compare a prefix
+/// with [`folded`]'s verdicts.
 ///
 /// # Errors
 ///
@@ -3693,8 +3676,11 @@ mod tests {
 
     use super::*;
 
+    mod durable;
+    mod installed;
     mod removal;
     mod returning;
+    mod stated;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
@@ -7399,9 +7385,9 @@ mod tests {
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8, 24
             ],
-            "every fold, the verdict's first and check 8's right half's clause last"
+            "every fold: the verdict's, check 8's right half's clause, check 24"
         );
         assert_eq!(
             Fold::GenerationsRise.to_string(),
@@ -8549,46 +8535,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation() {
-        let gone = removed(4, 6);
-        let restarted = recovered(4, 6, 12);
-        let durable = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalDurability);
-        let restart = [gone.clone(), crashed(4), restarted.clone()];
-        assert!(durable(&restart).is_err());
-        // A pre-crash applied index lets check 7 identify the first descriptor
-        // on restart as a restatement even when the recovery record is omitted.
-        assert!(
-            durable(&[
-                recovered(4, 6, 12),
-                gone.clone(),
-                crashed(4),
-                stated(4, 6, 12, b"a", b"z", 4),
-            ])
-            .is_err()
-        );
-        assert!(durable(&[gone.clone(), recovered(3, 6, 12), recovered(4, 7, 12)]).is_ok());
-        for (node, range) in [(3, 6), (4, 7)] {
-            assert!(
-                durable(&[
-                    gone.clone(),
-                    created(node, range, b"a", b"z", 5, &[1, 2, 3]),
-                    restarted.clone()
-                ])
-                .is_err()
-            );
-        }
-        assert!(
-            durable(&[
-                gone,
-                crashed(4),
-                created(4, 6, b"a", b"z", 5, &[1, 2, 4]),
-                restarted
-            ])
-            .is_ok()
-        );
     }
 
     /// Check 20 over `records`, the fold alone.

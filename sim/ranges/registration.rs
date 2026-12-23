@@ -348,6 +348,8 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     );
     checker.extend(crate::traced(&cluster.sim.trace()));
     checker.verdict().unwrap();
+    // D-216: the retry took node 4 on, whose log check 13 compared.
+    assert!(checker.incoming_judged().voters > 0);
 }
 
 /// Seed 159. The first install creates the joining learner. The second updates
@@ -466,6 +468,8 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
     );
     checker.extend(crate::traced(&records));
     checker.verdict().unwrap();
+    // D-216: the change took node 4 on, whose log check 13 compared.
+    assert!(checker.incoming_judged().voters > 0);
 }
 
 #[test]
