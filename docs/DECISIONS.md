@@ -36300,11 +36300,11 @@ n is the node, and X the range that it leaves.
 3. A switch that puts nothing in the place of what it takes out is no install, and check 8 no longer takes it
    for one.
 
-### Where it goes further than the ruling
+### Why 2 and 3
 
-The ruling is 1. The others came of asking what 1 changes.
+What was decided first is 1. The other two came of asking what it changes.
 
-**The span.** The record now stands in the trace while X is still in n's tables, for as long as the clean-up
+**2, the span.** The record now stands in the trace while X is still in n's tables, for as long as the clean-up
 takes. The apply of a split asks those tables (D-214). Take a range P whose split at `s` makes R, and a range D
 that R has split into since.
 
@@ -36320,7 +36320,7 @@ split's own record, which is one synced batch. The record at the switch adds the
 sweep reaches it. With the hold a split comes before all of a collection or after it. Before it, the split finds D
 and makes nothing, and D goes later. After it, the split finds nothing and makes R.
 
-**The deletion's switch.** Check 8 excuses a start that states P past a split and no right half, where the
+**3, the deletion's switch.** Check 8 excuses a start that states P past a split and no right half, where the
 crash cut an install of P between its switch and its read-back (D-141). It knew an install by a `SpanInstalled`
 that names P's Raft keys. A deletion's names them too. So a deletion of P that a crash undid excused a right half
 that really was lost. That was so before the record moved. The event says what the switch puts in, and a
@@ -36539,7 +36539,10 @@ So nothing here needs a variant that brings the late record back, and `RANGES_AS
 **The correct server** passes at 1,000 seeds: one group with its membership, membership on the node, the node, the
 sharded sweep, `ranges`, every test of split, of re-seed, of install and of `collection`, the move, both tests of
 shape (c), and the engine's crash tests of a delete and of a live install
-([51447672752](https://github.com/pchrysostomou/ananke/actions/runs/51447672752)).
+([51447672752](https://github.com/pchrysostomou/ananke/actions/runs/51447672752)). The review of D-211 then took
+lines out of check 23 and gave it new runs. With those in the tree `collection`, membership on the node, the move,
+shape (c) and the split that comes once its right half has left the node passed again
+([51451765714](https://github.com/pchrysostomou/ananke/actions/runs/51451765714)).
 
 **D-166's times.** On membership seeds 0 to 19 a replica that a change dropped goes 1.758 to 2.210 s after the
 first commit that covers the change, and 2.121 s in the middle of 135. Over 1,000 seeds it is 1.202 to 4.101 s, and
@@ -36565,9 +36568,10 @@ made the right half. In the other 16 the split came first
 ([51444561721](https://github.com/pchrysostomou/ananke/actions/runs/51444561721) and
 [51446600271](https://github.com/pchrysostomou/ananke/actions/runs/51446600271)). In CPU seconds at 10,000 seeds
 they are 1,579.1 for the way in which node 3 applies its removal, 1,110.7 for the one in which it is cut off, and
-156.2 for the crash inside the switch. The determinism test has four more runs of each seed, 52.9 before and 54.5
-now. The table has 311 rows in 24 shards with 148,564.6 s, from 5,881.1 to 7,818.6. The most is still shard 1,
-which is one test.
+156.2 for the crash inside the switch. The determinism test has four more runs of each seed. It weighed 52.9, and
+weighs 54.6 with them and with two that D-211 added meanwhile
+([51451790785](https://github.com/pchrysostomou/ananke/actions/runs/51451790785)). The table has 314 rows in 24
+shards with 148,939.5 s, from 5,881.1 to 7,818.6. The most is still shard 1, which is one test.
 
 ### Plants
 
