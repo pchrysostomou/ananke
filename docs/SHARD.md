@@ -901,9 +901,10 @@ log brought it back from the first entry; it applies `s` from the descriptor con
 names, which is the one its replay implies, as every other replica of P applies it (D-138,
 #199). R's install can land beside that one before it reaches `s`, or the install of a range
 that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
-asks the overlap rule's question of R's span, and holds that span meanwhile against an install
-into a placeholder. Such an install asks the rule once more under the same hold, right before
-its switch. So a node makes R once, and makes it over nothing. Check 8 asserts it, of the
+looks in R's span for a range of a later generation than P's (§1), and holds that span
+meanwhile against an install into a placeholder. Such an install asks the overlap rule once
+more under the same hold, right before its switch. So a node makes R once, and over no range
+that R has split into. Check 8 asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
 initialised is a violation (§8). The node does not fail on it, which would stop every voter
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,

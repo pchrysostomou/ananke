@@ -628,25 +628,14 @@ pub(crate) fn admission(
     if variants.contains(RangeVariant::SnapshotOverlapsReplica) {
         return Admission::Install;
     }
-    if held_by_another(range, &(streamed.start.clone()..streamed.end.clone()), held) {
+    let overlaps = held.iter().any(|(other, held)| {
+        *other != range && held.start < streamed.end && streamed.start < held.end
+    });
+    if overlaps {
         Admission::Overlaps
     } else {
         Admission::Install
     }
-}
-
-/// Whether a range of `held` other than `range` holds a key of `span`: the overlap rule's
-/// question (SHARD.md §5, Q27). An install asks it of its snapshot's span ([`admission`]). A
-/// split of `range` asks it of its right half's span, before it makes that right half or
-/// removes the span's keys (`ServerApplier::split`).
-// D-214: one question for an install and for a split.
-pub(crate) fn held_by_another(
-    range: RangeId,
-    span: &KeyRange<Bytes>,
-    held: &BTreeMap<RangeId, RangeDescriptor>,
-) -> bool {
-    held.iter()
-        .any(|(other, held)| *other != range && held.start < span.end && span.start < held.end)
 }
 
 /// The spans the switch of an install onto a store of `prefix` replaces, where the host
