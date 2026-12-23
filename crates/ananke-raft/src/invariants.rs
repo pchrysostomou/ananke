@@ -672,6 +672,18 @@ impl Checker {
         first.map_or(Ok(()), |why| Err(why.clone()))
     }
 
+    /// Check 13's own verdict (SHARD.md §8), which [`Self::verdict`] gives last, behind any
+    /// other check's. Only a checker made [`Self::for_membership`] asks the check.
+    ///
+    /// # Errors
+    ///
+    /// The first voter that a leader's joint entry took on without a completed catch-up
+    /// round, or before the voter's log reached that round's target.
+    // D-169
+    pub fn incoming_voters(&self) -> Result<(), String> {
+        verdict(&self.verdicts.incoming_voters)
+    }
+
     /// Replays one event into the shared view of the logs, which is the first
     /// thing every check that reads them does. A replay error is therefore the
     /// first violation of each of those checks that has not already failed, and
