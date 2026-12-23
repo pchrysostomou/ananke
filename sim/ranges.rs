@@ -1545,7 +1545,12 @@ pub fn run_with_of(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
-        clients_total.add(&one.lock().expect("the stats"));
+        let one = one.lock().expect("the stats");
+        clients_total.completed += one.completed;
+        clients_total.abandoned += one.abandoned;
+        clients_total.redirected += one.redirected;
+        clients_total.mismatched += one.mismatched;
+        clients_total.lookups += one.lookups;
     }
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
@@ -1587,6 +1592,8 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
 pub(crate) mod fixture;
 pub mod placeholder;
 
+#[cfg(test)]
+mod meta_task;
 #[cfg(test)]
 mod registration;
 
