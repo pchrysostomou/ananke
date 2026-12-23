@@ -1107,9 +1107,10 @@ impl<E: Environment> ServerHost<E> {
     /// the change names, and refuses each. Such a read was admitted against the
     /// configuration and the change of that moment ([`refusal`]), and the change asked here
     /// may add its asker: a descriptor read after it that leaves the asker out would prove a
-    /// removal the range is undoing. The asker asks again after another ten timeouts and
-    /// is judged against this change. If the core refuses the change, those askers have
-    /// lost one poll. A lookup, and a descriptor read under an operator's tag, stay.
+    /// removal the range is undoing. The asker asks again after another ten timeouts, and
+    /// is judged by what the leader holds then. If the core refuses the change, those
+    /// askers have lost one poll. A lookup, and a descriptor read under an operator's tag,
+    /// stay.
     // D-166: a change voids the collection reads in flight.
     fn register_change(
         &self,
@@ -1779,11 +1780,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 request,
             } => (range, from, request, None),
             Local::CollectionRead { from, read } => {
-                let asker = read.proving();
                 if self.replica(read.range).is_some_and(|replica| {
                     lock(&replica).reads.values().any(|pending| {
                         pending.from == from
-                            && pending.asker == asker
                             && pending.request.client == read.request.client
                             && pending.request.command == read.request.command
                     })
@@ -1805,6 +1804,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     );
                     return None;
                 }
+                let asker = read.proving();
                 (read.range, from, read.request, asker)
             }
         };

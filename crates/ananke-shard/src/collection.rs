@@ -2,11 +2,11 @@
 //!
 //! The collector's reads name the node that asks ([`CollectionRead`]). The leader refuses the
 //! descriptor read while its configuration in force names that node, on either side, or its
-//! change in flight does ([`refusal`]), and a change asked of it takes back the reads still
+//! change in flight does (`refusal`), and a change asked of it takes back the reads still
 //! waiting there. A descriptor it does answer with is committed state, and where that leaves
-//! the node out, nothing after it in the leader's log names the node. So a descriptor equal
-//! to the replica's own is proof as well as one of a later generation
-//! ([`Candidate::exclusion`]).
+//! the node out, nothing after it in the leader's log names the node when it answers. So a
+//! descriptor equal to the replica's own is proof as well as one of a later generation
+//! (`Candidate::exclusion`).
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,7 +102,7 @@ impl QuietRanges {
 }
 
 /// What the range's leader answered, where it proves that the range dropped the replica
-/// ([`Candidate::exclusion`]): the silent incarnation, and the generation of the descriptor
+/// (`Candidate::exclusion`): the silent incarnation, and the generation of the descriptor
 /// that leaves its node out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovalProof {
@@ -141,10 +141,14 @@ pub(crate) enum Refusal {
 /// appends one with nothing asked of it in two places, the joint entry of the change in
 /// flight and the `C_new` of the joint entry in force, and the check read whom both name. A
 /// change asked of it later takes the read back first (`ServerHost::register_change`). So
-/// nothing after the answer in this leader's log names the asker. Nor can another log's
-/// configuration commit, because a read waits for the leader's first entry of its term to
-/// commit. A leader deposed without knowing it can answer by its lease alone, and that ends
-/// well inside the ten timeouts of silence the asker waited out before it asked.
+/// when the leader answers, nothing after that state in its log names the asker.
+///
+/// A configuration that an earlier leader left in another log can no longer commit, because
+/// a read waits for the first entry of this leader's own term. One that a later leader
+/// appends can, and that leader can be there before this one answers: this one may still be
+/// applying what it confirmed, or reading by the last of its lease. But the later leader was
+/// elected after the asker fell silent, ten timeouts before it asked, and a collector that
+/// has heard from it by then deletes nothing ([`QuietRanges::still_quiet`]).
 ///
 /// **What it does not ask** is whether the range is changing (`Raft::changing`). A change
 /// stuck on a dead target would then keep the replica of every node the range dropped before

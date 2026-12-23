@@ -22,6 +22,9 @@ const X: RangeId = RangeId(2);
 /// The node every collector's read here is about, unless a test says otherwise.
 const ASKER: u64 = 3;
 
+/// The client whose own reads and writes run beside a collection.
+const CLIENT: u64 = 9;
+
 fn servers(ids: &[u64]) -> Vec<ServerId> {
     ids.iter().copied().map(ServerId).collect()
 }
@@ -705,7 +708,6 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
 #[test]
 fn a_change_takes_back_the_collectors_reads_the_core_still_holds() {
     const OPERATOR: u64 = 8;
-    const CLIENT: u64 = 9;
     let key = || Bytes::from_static(b"k5");
     let moved = |generation| Command::MoveReplica {
         generation,
@@ -823,7 +825,6 @@ fn running(env: &SimEnv, host: ServerHost<SimEnv>, core: Raft) -> Node<SimEnv, S
 /// stepped is refused there, so the confirmation that comes later answers nobody.
 #[test]
 fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
-    const CLIENT: u64 = 9;
     let (_, trace) = on_a_node_with_a_disk(|env| async move {
         let held = described(1, &[1, 2, 3]);
         let (local, inbox) = (Queue::new(), Inbox::new(1024));
@@ -1001,13 +1002,47 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
 /// here (D-195), and would be said for as long as the descriptor or the store stayed in the
 /// host's tables. So those are clear before the core goes, and the range's keys are gone from
 /// the engine before that.
+///
+/// The pair is `UnheldLocalDropped`, the node before D-195: the collection is the same, and
+/// neither request is answered. A probe asks what the node holds, and hears that it holds
+/// nothing from both.
 #[test]
 fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_here() {
-    const CLIENT: u64 = 9;
-    let (_, trace) = on_a_node_with_a_disk(|env| async move {
+    let correct = NodeVariants::correct();
+    let (answers, told) = asked_through_a_collection(correct);
+    let elsewhere = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let probed = answer(CLIENT, 3, Reply::Outcome(Outcome::Value(None)));
+    assert_eq!(
+        answers,
+        [
+            answer(CLIENT, 1, elsewhere.clone()),
+            answer(CLIENT, 2, elsewhere),
+            probed.clone(),
+        ]
+    );
+    assert_eq!(told, [(None, true), (Some(1), false), (Some(2), false)]);
+
+    let dropped = correct.with(NodeVariant::UnheldLocalDropped);
+    let (answers, told) = asked_through_a_collection(dropped);
+    assert_eq!(answers, [probed]);
+    assert_eq!(told, [(None, true)]);
+}
+
+/// Server 1, a node with `variants`, collects its replica of X on a slow disk. A client's get
+/// comes while the deletion runs, and once the replica is gone another, and a probe. What the
+/// client heard, by number, and what the trace says of X in order: its removal, as `(None,
+/// collected)`, and each request refused for want of a replica, as its number and whether
+/// server 1 took X for a range it is creating.
+fn asked_through_a_collection(
+    variants: NodeVariants,
+) -> (Vec<RangedResponse>, Vec<(Option<u64>, bool)>) {
+    let (answers, trace) = on_a_node_with_a_disk(move |env| async move {
         let held = described(1, &[1, 2, 3]);
         let local = Queue::new();
         let (mut host, applier) = server_one(&env, &held, &local).await;
+        host.node = variants;
         let core = Raft::restore_compacted(
             ServerId(1),
             plain(&[1, 2, 3]),
@@ -1073,8 +1108,9 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
                 *lock(&left) = Some(found.expect("a read"));
             }
         });
+        let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
         env.clone().spawn("client", {
-            let (env, local) = (env.clone(), local.clone());
+            let (env, local, answers) = (env.clone(), local.clone(), answers.clone());
             let (switching, replicas) = (host.switching.clone(), host.replicas.clone());
             async move {
                 let sock = listening(&env, CLIENT).await;
@@ -1092,19 +1128,9 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
                 }
                 ask(2, get());
                 ask(3, Command::ProbeReplica);
-                let mut answers = heard(&env, &sock).await;
-                answers.sort_by_key(|answered| answered.response.seq);
-                let elsewhere = Reply::RangeMismatch {
-                    descriptors: Vec::new(),
-                };
-                assert_eq!(
-                    answers,
-                    [
-                        answer(CLIENT, 1, elsewhere.clone()),
-                        answer(CLIENT, 2, elsewhere),
-                        answer(CLIENT, 3, Reply::Outcome(Outcome::Value(None))),
-                    ]
-                );
+                let mut heard = heard(&env, &sock).await;
+                heard.sort_by_key(|answered| answered.response.seq);
+                *lock(&answers) = heard;
                 local.close();
             }
         });
@@ -1120,8 +1146,9 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
         assert!(lock(&host.stores).is_empty());
         assert!(lock(&host.descriptors).is_empty());
         assert!(lock(&host.replicas).is_empty());
+        std::mem::take(&mut *lock(&answers))
     });
-    let told: Vec<(Option<u64>, bool)> = trace
+    let told = trace
         .iter()
         .filter_map(|record| match &record.event {
             TraceEvent::RangeRemoved { cause, .. } => {
@@ -1131,7 +1158,7 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
             _ => None,
         })
         .collect();
-    assert_eq!(told, [(None, true), (Some(1), false), (Some(2), false)]);
+    (answers, told)
 }
 
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:
