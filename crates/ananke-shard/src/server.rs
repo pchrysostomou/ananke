@@ -2538,16 +2538,18 @@ impl<E: Environment> ServerApplier<E> {
     /// **A right half that this node holds already is left as it is** (D-214). Both steps
     /// above act on R by the parent's log alone, which is right only where the node holds no R
     /// yet. A node that lost its store can hold one. The parent, a range configuration names,
-    /// comes back by its log from the first entry and holds no descriptor until this apply
-    /// (PROPOSED D-138), so the overlap rule lets R's leader install R beside it first (D-128).
-    /// That R stands at the split or past it, with votes and a log of its own. Where R has split
-    /// since, one of the ranges it split into can come first, and R later or never.
+    /// comes back by its log from the first entry. It holds no descriptor until that log brings
+    /// one: this split's, an earlier split's (PROPOSED D-138), or that of a change of its voters
+    /// (D-160). Till then the overlap rule lets R's leader install R beside it (D-128). That R
+    /// stands at the split or past it, with votes and a log of its own. Where R has split since,
+    /// one of the ranges it split into can come first, and R later or never.
     ///
-    /// So the apply first looks for either in the host's table, which names every initialised
-    /// replica of the node ([`right_half_is_held`]). If one is there, the batch holds the
-    /// parent's half alone: nothing is made, nothing is deleted, and no core is handed over. A
-    /// quarantined replica counts, and so does one whose store did not open. A placeholder does
-    /// not. It holds nothing, and R is made or its span removed as above.
+    /// So the apply first looks for either in the host's table ([`right_half_is_held`]). It names
+    /// every initialised replica of the node but one that configuration names, while the host has
+    /// not stepped that replica's own install yet (D-133), which is neither. If one is there, the
+    /// batch holds the parent's half alone: nothing is made, nothing is deleted, and no core is
+    /// handed over. A quarantined replica counts, and so does one whose store did not open. A
+    /// placeholder does not. It holds nothing, and R is made or its span removed as above.
     ///
     /// Where a part of R is here without R, R comes as that part did, by its own leader's
     /// stream. What the parent's replay wrote in the rest of R's span stays until an install of
@@ -3591,8 +3593,8 @@ fn descriptors_for(
 /// Along the owners of a key generations strictly rise (SHARD.md §1). So a range of a later
 /// generation got its key after the parent had it, and only R and the ranges it split into do.
 /// The table can also have a range that the parent itself came of, over a span that it gives
-/// up at a split its own log has not brought it to yet: a change of its voters below that
-/// split gives it a descriptor (D-160). That one is older, and no R.
+/// up at a split its own log has not brought it to yet: an earlier split of its own gives it a
+/// descriptor, or a change of its voters does (D-160). That one is older, and no R.
 // D-214
 fn right_half_is_held(
     parent: &RangeDescriptor,
