@@ -472,18 +472,23 @@ fn a_lease_holds_until_timeout_now_leaves() {
     assert_eq!(group.core(1).lease_end(), 0);
 }
 
-/// Server 1 hands over to server 2, whose vote request to server 3 stays under way. Server 3
-/// goes on answering server 1, and reads are asked before and after the request arrives.
-fn a_promise_made_after_a_hand_over(variants: impl Into<Variants>) -> Group {
+/// Server 1 hands over to server 2. `TimeoutNow` stays under way, or it `arrives` and server
+/// 2's vote request to server 3 does. Every follower goes on answering server 1, and reads are
+/// asked before and after what is late gets there.
+fn a_promise_made_after_a_hand_over(variants: impl Into<Variants>, arrives: bool) -> Group {
     let mut group = led_by_one(&[1, 2, 3], variants);
     group.step(1, Input::Transfer(ServerId(2)));
-    group.settle(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
-    let late = group.take(|from, _, _| from == 2);
-    assert_eq!(group.core(2).role(), Role::Candidate);
-    // Longer than a promise that server 3 made before the hand-over.
-    group.pass(&[1, 3], &[], PROMISE + 2);
+    if arrives {
+        group.settle(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+    }
+    let late = group.take(|_, _, _| true);
+    assert_eq!(group.core(2).role() == Role::Candidate, arrives);
+    // Two seconds. No promise from before the hand-over lasts that long, and a guard that began
+    // anew would trust every clock again.
+    let hear: &[u64] = if arrives { &[1, 3] } else { &[1, 2, 3] };
+    group.pass(hear, &[], PATIENCE);
     group.read(1, 7);
-    group.settle_among(&[1, 3]);
+    group.settle_among(hear);
     group.wire = late;
     group.settle(|_, to, _| to != 1);
     assert!(group.leads(2), "server 3 votes for it");
@@ -492,9 +497,10 @@ fn a_promise_made_after_a_hand_over(variants: impl Into<Variants>) -> Group {
     group
 }
 
-/// No later promise brings the lease back in the term of a hand-over (#361). The marked vote
-/// request can be under way for as long as the network holds it, and it passes the later
-/// promise as it passes the earlier one. Until it arrives, a round serves the reads.
+/// No later promise brings the lease back in the term of a hand-over (#361). `TimeoutNow` and
+/// the marked vote request can be under way for as long as the network holds them, and the
+/// request passes the later promise as it passes the earlier one. Until it arrives, a round
+/// serves the reads.
 // D-215
 #[test]
 fn a_promise_made_after_a_hand_over_brings_no_lease_back() {
@@ -504,18 +510,20 @@ fn a_promise_made_after_a_hand_over_brings_no_lease_back() {
         index: 2,
         lease: false,
     };
-    let group = a_promise_made_after_a_hand_over(Variant::Correct);
-    assert_eq!(group.served, [round]);
-    assert_eq!(group.verdict(), Ok(()));
-
-    let group = a_promise_made_after_a_hand_over(Variant::LeaseOutlivesHandOver);
     let by_the_lease = |read| Served {
         read,
         lease: true,
         ..round
     };
-    assert_eq!(group.served, [by_the_lease(7), by_the_lease(8)]);
-    assert!(group.verdict().is_err(), "read 8 is stale");
+    for arrives in [true, false] {
+        let group = a_promise_made_after_a_hand_over(Variant::Correct, arrives);
+        assert_eq!(group.served, [round]);
+        assert_eq!(group.verdict(), Ok(()));
+
+        let group = a_promise_made_after_a_hand_over(Variant::LeaseOutlivesHandOver, arrives);
+        assert_eq!(group.served, [by_the_lease(7), by_the_lease(8)]);
+        assert!(group.verdict().is_err(), "read 8 is stale");
+    }
 }
 
 /// A leader that is the only voter needs no promise, so it has a lease after a hand-over too.
