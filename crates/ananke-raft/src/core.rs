@@ -183,6 +183,21 @@ pub enum Variant {
     /// other: the second of the two ranges where the cluster's routing lives.
     // D-119: the hold clauses ask the system ranges too.
     ReseededMetaReplicaVotes,
+    /// A leader goes on serving reads by its lease after it has sent `TimeoutNow`: the core
+    /// as built before D-215. The server that it asks stands at once, with vote requests that
+    /// carry the mark of the hand-over, and a follower grants such a request although it has
+    /// promised its leader not to vote. So the next leader can have committed a write while
+    /// the old one's lease still runs, and a read by that lease does not see the write (#361).
+    // D-215: a lease ends when its leader hands over.
+    LeaseOutlivesHandOver,
+    /// A server keeps the mark of a hand-over after the election that its leader asked for has
+    /// ended without a win, and puts it on the vote requests of its next election, which
+    /// nobody asked for: the core as built before D-215. A follower takes a marked request
+    /// although it has promised its leader not to vote. Even if it refuses the vote, it takes
+    /// the later term and forgets its leader, so it can vote for a third server while that
+    /// leader's lease still runs (#361).
+    // D-215: the mark of a hand-over holds for one election.
+    HandOverMarkKept,
 }
 
 impl Variant {
@@ -211,6 +226,8 @@ impl Variant {
         Variant::UnconfirmableReadKept,
         Variant::ReseededRootReplicaVotes,
         Variant::ReseededMetaReplicaVotes,
+        Variant::LeaseOutlivesHandOver,
+        Variant::HandOverMarkKept,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -240,6 +257,9 @@ impl Variant {
             Variant::UnconfirmableReadKept => 1 << 17,
             Variant::ReseededRootReplicaVotes => 1 << 18,
             Variant::ReseededMetaReplicaVotes => 1 << 19,
+            // Bits 20 and 21 are D-212's.
+            Variant::LeaseOutlivesHandOver => 1 << 22,
+            Variant::HandOverMarkKept => 1 << 23,
         }
     }
 }
@@ -414,6 +434,15 @@ pub struct RaftConfig {
     /// [`SINGLE_GROUP`]: crate::node::SINGLE_GROUP
     // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
     pub range: u64,
+    /// Whether a leader appends the joint entry in the step that accepts a change, before
+    /// the servers it adds have caught up: the mistake of a leader without RAFT.md §1's
+    /// learners-first rule (D-029). Such a change has neither a learner's round nor the
+    /// no-op that D-196 gives the first round as its target. The leader feeds the servers it
+    /// adds from the joint entry on, as it feeds any voter. No correct server sets this. The
+    /// range layer's `JointBeforeCaughtUp` does (SHARD.md §10), and it is not one of
+    /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
+    // D-169
+    pub joint_before_caught_up: bool,
 }
 
 impl Default for RaftConfig {
@@ -431,6 +460,7 @@ impl Default for RaftConfig {
             snapshot_chunk: 256 * 1024,
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
+            joint_before_caught_up: false,
         }
     }
 }
@@ -489,7 +519,8 @@ pub enum Input {
     /// A client proposes a command.
     Propose(Bytes),
     /// An operator asks the leader to hand leadership to a follower (thesis
-    /// §3.10): the leader sends it TimeoutNow once its log is caught up.
+    /// §3.10): the leader sends it TimeoutNow once its log is caught up, and serves no
+    /// read by its lease from then on (D-215).
     Transfer(ServerId),
     /// A client asks for a linearizable read (RAFT.md §1), answered with
     /// [`Output::ReadReady`] once the state to read is applied.
@@ -946,8 +977,16 @@ pub struct Raft {
     reads: Vec<PendingRead>,
     /// The follower a transfer waits to catch up before TimeoutNow is sent.
     transferee: Option<ServerId>,
-    /// Whether the election under way was asked for by the leader: the vote
-    /// requests say so, and followers that heard from their leader vote anyway.
+    /// Whether this leader has sent TimeoutNow in its term. Its lease is over then, for the
+    /// rest of the term: the marked vote request that TimeoutNow brings about can be on its
+    /// way for as long as the network holds it, and it breaks a promise that a follower
+    /// makes later as well as one that it made before (RAFT.md §1).
+    // D-215: a lease ends when its leader hands over.
+    handed_over: bool,
+    /// Whether the leader asked for the election that starts now: its vote requests say so,
+    /// and followers that heard from their leader vote anyway. That election takes the mark
+    /// with it, and the next one is nobody's wish.
+    // D-215: the mark of a hand-over holds for one election.
     transfer: bool,
     rng: u64,
     /// Outputs of the step under way.
@@ -1064,6 +1103,7 @@ impl Raft {
             reads_confirmable: true,
             reads: Vec::new(),
             transferee: None,
+            handed_over: false,
             transfer: false,
             rng: seed | 1,
             outputs: Vec::new(),
@@ -1296,9 +1336,19 @@ impl Raft {
     /// the promise that makes a majority of the set expire latest, this server
     /// counted where it is a member; while joint, the earlier of the two sets'
     /// ends, since a lease read rests on the same majorities as a commit (thesis
-    /// §4.3). Zero for no lease.
+    /// §4.3). Zero for no lease, and a leader that has sent TimeoutNow has none for the
+    /// rest of its term: the followers vote for the server that it asked, promise or not.
+    // D-215: a lease ends when its leader hands over.
     #[must_use]
     pub fn lease_end(&self) -> u64 {
+        if self.handed_over
+            && !self
+                .config
+                .variants
+                .contains(Variant::LeaseOutlivesHandOver)
+        {
+            return 0;
+        }
         let trusts_all = self.config.variants.contains(Variant::LeaseTrustsTheClock);
         let of_set = |set: &[ServerId]| -> u64 {
             let mut needed = set.len() / 2 + 1;
@@ -1327,7 +1377,7 @@ impl Raft {
     }
 
     /// Whether the lease holds at `now`: a leader that has committed an entry of
-    /// its term, within the promise of a majority.
+    /// its term and has not handed over in it, within the promise of a majority.
     #[must_use]
     pub fn lease_holds(&self, now: u64) -> bool {
         self.role == Role::Leader && self.commit >= self.first_of_term && now < self.lease_end()
@@ -1498,7 +1548,8 @@ impl Raft {
     }
 
     /// Leadership transfer (thesis §3.10): the target gets TimeoutNow as soon as its
-    /// log matches the leader's, and starts an election without a pre-vote.
+    /// log matches the leader's, and starts an election without a pre-vote. The lease ends
+    /// when TimeoutNow leaves, not when the operator asks.
     fn on_transfer(&mut self, to: ServerId) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
@@ -1518,8 +1569,13 @@ impl Raft {
         }
     }
 
+    /// Asks `to` to take over, and gives the lease up for the rest of the term. A read the
+    /// lease confirmed before this is still served: it arrived before anyone could be asked
+    /// for a vote.
+    // D-215: a lease ends when its leader hands over.
     fn send_timeout_now(&mut self, to: ServerId) {
         self.transferee = None;
+        self.handed_over = true;
         self.trace(TraceEvent::RaftTransfer {
             server: self.id.0,
             range: self.config.range,
@@ -1529,8 +1585,9 @@ impl Raft {
     }
 
     /// The leader asked this server to take over: an election now, no pre-vote,
-    /// with vote requests marked as the leader's wish. A server that is not a
-    /// voter of the configuration in force cannot win and does not try; a
+    /// with vote requests marked as the leader's wish. If the election ends without a win,
+    /// the next one is an ordinary one, whose requests carry no mark (D-215). A server that
+    /// is not a voter of the configuration in force cannot win and does not try; a
     /// quarantined server never campaigns (RAFT.md §3).
     fn on_timeout_now(&mut self, from: ServerId) {
         if self.quarantined
@@ -1629,6 +1686,7 @@ impl Raft {
         self.granted.clear();
         self.progress.clear();
         self.transferee = None;
+        self.handed_over = false;
         self.transfer = false;
         self.change = None;
         self.drop_reads();
@@ -1905,7 +1963,9 @@ impl Raft {
     }
 
     /// Starts an election: a new term, a vote for itself, both persisted before the
-    /// requests go out.
+    /// requests go out. The mark of a hand-over goes out with the election that the leader
+    /// asked for and with no other: of an election that nobody asked for, the leader in
+    /// office knows nothing, and its lease rests on voters who ignore the request.
     fn become_candidate(&mut self) {
         self.reset_election_timer();
         self.term += 1;
@@ -1918,11 +1978,17 @@ impl Raft {
             self.become_leader();
             return;
         }
+        // D-215: the mark of a hand-over holds for one election.
+        let transfer = if self.config.variants.contains(Variant::HandOverMarkKept) {
+            self.transfer
+        } else {
+            std::mem::take(&mut self.transfer)
+        };
         let message = Message::RequestVote {
             term: self.term,
             last_index: self.last_index(),
             last_term: self.last_term(),
-            transfer: self.transfer,
+            transfer,
         };
         for peer in self.vote_peers() {
             self.send(peer, message.clone());
@@ -1940,6 +2006,7 @@ impl Raft {
         self.granted.clear();
         self.transfer = false;
         self.transferee = None;
+        self.handed_over = false;
         self.change = None;
         self.set_role(Role::Leader);
         let last = self.last_index();
@@ -2360,7 +2427,32 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            for &learner in &learners {
+                self.progress.insert(
+                    learner,
+                    Progress {
+                        // D-196: the learner's first append carries the no-op, or the
+                        // early joint entry where that comes first (D-169).
+                        next: self.last_index() + 1,
+                        matched: 0,
+                        inflight: VecDeque::new(),
+                        probe: None,
+                        promise: None,
+                        active: false,
+                        refused_answered: false,
+                        stream_acked: false,
+                        guard: Guard::default(),
+                        installing: false,
+                        needs_snapshot: false,
+                        quiet_ticks: 0,
+                        incarnation: None,
+                        match_started: false,
+                        echoed_zero: false,
+                    },
+                );
+            }
+            // D-169: the early joint entry waits for no learner.
+            if learners.is_empty() || self.config.joint_before_caught_up {
                 self.append_joint(target);
             } else {
                 // D-196: the learners' first round runs to a no-op of this term,
@@ -2374,27 +2466,6 @@ impl Raft {
                 let noop = self.last_index() + 1;
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
-                    self.progress.insert(
-                        learner,
-                        Progress {
-                            // D-196: the learner's first append carries the no-op.
-                            next: noop,
-                            matched: 0,
-                            inflight: VecDeque::new(),
-                            probe: None,
-                            promise: None,
-                            active: false,
-                            refused_answered: false,
-                            stream_acked: false,
-                            guard: Guard::default(),
-                            installing: false,
-                            needs_snapshot: false,
-                            quiet_ticks: 0,
-                            incarnation: None,
-                            match_started: false,
-                            echoed_zero: false,
-                        },
-                    );
                     tracked.insert(
                         learner,
                         Learner {
