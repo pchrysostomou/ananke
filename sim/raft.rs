@@ -2596,7 +2596,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotOverlapped { server, .. }
         | TraceEvent::RaftSnapshotRestream { server, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
-        | TraceEvent::RaftSnapshotGaveUp { server, .. } => Some(*server),
+        | TraceEvent::RaftSnapshotGaveUp { server, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { server, .. } => Some(*server),
         _ => None,
     }
 }
@@ -3358,6 +3360,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotRestream { range, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
         | TraceEvent::RaftSnapshotGaveUp { range, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { range, .. }
         | TraceEvent::RaftMatchStarted { range, .. }
         | TraceEvent::RaftLearnerRound { range, .. }
         | TraceEvent::RaftChangeAccepted { range, .. } => Some(*range),

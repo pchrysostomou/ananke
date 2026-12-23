@@ -34,8 +34,8 @@ use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, ranges_as_found, seeds, sweep, variant_violation, verdict,
-    write_trace,
+    VariantOutcome, assert_decided, lin, node_as_found, ranges_as_found, seeds, sweep,
+    variant_violation, verdict, write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -2314,11 +2314,12 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]). Such a run takes its range set from
+/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed of the
+/// node is off as well ([`node_as_found`]), and such a run takes its range set from
 /// [`ranges_as_found`].
-// D-195
+// D-195, D-220
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`pinned`] as its seed was found ([`as_found`]).

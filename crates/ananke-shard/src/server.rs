@@ -871,7 +871,7 @@ pub struct ServerHost<E: Environment> {
     // D-109: a re-seeded node's placeholders' installs are quarantined.
     on_a_reseed: bool,
     /// Shared with the `apply` task and the `snapshot` task: a switched range's hold
-    /// against its split's apply is let go here, at `Switched` (PROPOSED D-133).
+    /// against its jobs is let go here, at `Switched` (PROPOSED D-133, D-220).
     switching: Arc<install::SwitchOrSplit>,
 }
 
@@ -1331,7 +1331,8 @@ impl<E: Environment> ServerHost<E> {
         //
         // It moves it *up* to the snapshot and never back. The `snapshot` task set it
         // to the snapshot at the switch, and this runs later, when the `raft` task
-        // steps `Switched`; between the two the `apply` task may have run a job the
+        // steps `Switched`. On the correct node no job of the range runs between the two
+        // (D-220). Under `JobsRunInsideTheSwitch` the `apply` task may have run one that the
         // replaced core queued before the hold and applied entries past the snapshot
         // (issue #113). Taken back to the snapshot, the task applies them a second time
         // when the new replica's first `Apply` names them; and where a record that
@@ -2286,9 +2287,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     None => self.released(*range, *decided),
                 };
                 // The range's applied index is restated, in the store and in the `apply`
-                // task's state: the switch's hold against the range's split's apply is let
-                // go here and not at the switch, or an entry past the snapshot applied in
-                // between would be applied again after the restate (PROPOSED D-133).
+                // task's state: the switch's hold against the range's jobs is let go here and
+                // not at the switch, or an entry past the snapshot applied in between would be
+                // applied again after the restate (PROPOSED D-133, D-220).
                 self.switching.switched(*range);
                 work
             }
@@ -2727,8 +2728,8 @@ struct ServerApplier<E: Environment> {
     id_block: u64,
     /// The cores' parameters, for the right half's core at a split (D-100).
     raft: RaftConfig,
-    /// Shared with the `snapshot` task: a range's switch and its split's apply exclude
-    /// each other (PROPOSED D-133), and so do an install into a placeholder and a split whose
+    /// Shared with the `snapshot` task: a range's switch and its jobs exclude each other
+    /// (PROPOSED D-133, D-220), and so do an install into a placeholder and a split whose
     /// right half shares a key with it (D-214).
     switching: Arc<install::SwitchOrSplit>,
     /// What this node keeps of the ranges that it has left, which the `snapshot` task raises
@@ -2744,6 +2745,39 @@ struct ServerApplier<E: Environment> {
 }
 
 impl<E: Environment> ServerApplier<E> {
+    /// Holds `range` for one job of it, an entry, a take or a record, against the range's
+    /// install and its collection (`install::SwitchOrSplit`). The caller asks the applied index
+    /// after this and lets go once the job has ended. So the job runs before a switch of the
+    /// range reads what it replaces, or after the host has stepped `Switched`. An entry that the
+    /// install covers is skipped then, and one past it is applied once. A take or a record is of
+    /// what was installed.
+    ///
+    /// `None` where the node has left the range since the job took `store`: a collection waited
+    /// for here took the store out of the host's table, and the job has nothing to write to.
+    ///
+    /// `JobsRunInsideTheSwitch` and `SplitAppliesInsideTheSwitch` hold nothing here.
+    // D-220
+    async fn hold(&self, range: RangeId, store: &Arc<RaftStore<E>>) -> Option<install::Inside> {
+        let holds_none = [
+            NodeVariant::JobsRunInsideTheSwitch,
+            NodeVariant::SplitAppliesInsideTheSwitch,
+        ];
+        if holds_none
+            .iter()
+            .any(|variant| self.node_variants.contains(*variant))
+        {
+            return Some(install::Inside::of_none(range));
+        }
+        let inside = self
+            .switching
+            .enter_and_say(&self.env, self.id, range, false)
+            .await;
+        let here = lock(&self.stores)
+            .get(&range)
+            .is_some_and(|here| Arc::ptr_eq(here, store));
+        here.then_some(inside)
+    }
+
     /// The range's span, from its descriptor as the host holds it.
     fn span_of(&self, range: RangeId) -> Option<std::ops::Range<Bytes>> {
         lock(&self.descriptors)
@@ -2847,26 +2881,28 @@ impl<E: Environment> ServerApplier<E> {
     /// there: the parent's, or that of a range the parent came of, which gives the span up at a
     /// split that its own log has yet to bring.
     ///
-    /// `None` is the entry left to an install: a non-voter's removal waited for the
-    /// engine while P's own live install switched P past `index`, which then carries
-    /// the entry's effect, and nothing was written here (D-107); or the apply
-    /// waited out P's own switch, which moved the store to or past `index` (PROPOSED
-    /// D-133).
+    /// **P is held against its install's switch** by the caller, from before it asked P's
+    /// applied index until the apply has ended ([`hold`](Self::hold), D-220): a switch of P in
+    /// flight is waited out before the read of P's descriptor here, and a switch that reaches
+    /// its own reads while this apply is in flight waits for it (`install::SwitchOrSplit`). So
+    /// the apply lands before the switch reads the table and the store, or after the host has
+    /// stepped the install's `Switched` and restated P's applied index. It never lands between
+    /// the engine's numbering of the switch and the switch, where it wrote its batch over the
+    /// switch and narrowed the table after the switch had read it, and the switch removed the
+    /// right half's keys (seed 13283 of the sharded sweep, #225). Nor does it land between the
+    /// switch and `Switched`, where the job's next entry applied before the restate and again
+    /// after it. `SplitAppliesInsideTheSwitch` does not hold P. Under `JobsRunInsideTheSwitch`
+    /// the split takes the hold itself, from here until both halves' descriptors are in the
+    /// table.
     ///
-    /// **P is held against its install's switch** from the read of P's descriptor to both
-    /// halves' descriptors in the host's table: a switch of P in flight is waited out
-    /// before the read, and a switch that reaches its own reads while this apply is in
-    /// flight waits for it (`install::SwitchOrSplit`). So the apply lands before the
-    /// switch reads the table and the store, or after the host has stepped the install's
-    /// `Switched` and restated P's applied index, and never between the engine's numbering
-    /// of the switch and the switch, where it wrote its batch over the switch and narrowed
-    /// the table after the switch had read it, and the switch removed the right half's keys
-    /// (seed 13283 of the sharded sweep, #225), nor between the switch and `Switched`, where
-    /// the job's next entry applied before the restate and again after it.
-    /// `SplitAppliesInsideTheSwitch` does not hold P.
+    /// `None` is the entry left to an install of P that moved the store to or past `index` while
+    /// this waited, for the engine on a node that is no voter (D-107) or for the switch
+    /// (PROPOSED D-133), and nothing was written here. It happens under those two variants
+    /// alone: no install of P runs while the caller holds P.
     // PROPOSED(D-133)
     // D-214: the right half that is here already.
     // D-211: the right half that this node has left.
+    // D-220: P is held by the caller, as for every entry.
     async fn split(
         &self,
         range: RangeId,
@@ -2875,12 +2911,14 @@ impl<E: Environment> ServerApplier<E> {
         right: u64,
         store: &Arc<RaftStore<E>>,
     ) -> io::Result<Option<(ApplyEffect, Outcome)>> {
+        // The hold as D-133 built it, under the variant that has no other.
         let inside = if self
             .node_variants
-            .contains(NodeVariant::SplitAppliesInsideTheSwitch)
+            .contains(NodeVariant::JobsRunInsideTheSwitch)
+            && !self
+                .node_variants
+                .contains(NodeVariant::SplitAppliesInsideTheSwitch)
         {
-            None
-        } else {
             let inside = self.switching.enter(&self.env, range).await;
             // P's switch moved the store while this waited: the entry is the install's,
             // as the apply loop skips an entry the store is past (D-083).
@@ -2888,6 +2926,8 @@ impl<E: Environment> ServerApplier<E> {
                 return Ok(None);
             }
             Some(inside)
+        } else {
+            None
         };
         let prefix = KeyPrefix::group(range.get());
         let held = store
@@ -3104,8 +3144,9 @@ impl<E: Environment> ServerApplier<E> {
         // awaits, so a simulated schedule is the same.
         // D-114
         put_split_descriptors(&self.descriptors, left, makes.then_some(created));
-        // The store and the table are the split's: a switch of P waiting on it reads them
-        // now (PROPOSED D-133), and so does an install into a placeholder in R's span (D-214).
+        // The store and the table are the split's: an install into a placeholder in R's span
+        // reads them now (D-214). So does a switch of P where the hold of P is this apply's own
+        // (PROPOSED D-133).
         drop(inside);
         drop(beside);
         if !makes {
@@ -3189,8 +3230,19 @@ impl<E: Environment> ServerApplier<E> {
     /// directory: one engine holds every range on the node, and a take that copied all
     /// of it would stream three other ranges' state to a follower of this one
     /// ([`NodeVariant::TakeCheckpointsTheWholeNode`]).
+    ///
+    /// **The range is held against its install** from before the applied index is read until
+    /// the record and the checkpoint are written ([`hold`](Self::hold), D-220). One that lands
+    /// inside the switch writes a record below the snapshot over the one that the install wrote.
+    /// The log starts past the snapshot, so a node that crashes then cannot open the range's
+    /// store. After a wait the record is at the index of the install, and the core that the
+    /// switch built takes the answer as its own.
     // PROPOSED(D-083): a take checkpoints the range's spans, not the node's store.
+    // D-220
     async fn take(&self, range: RangeId, store: &Arc<RaftStore<E>>, checkpoint: bool) {
+        let Some(_inside) = self.hold(range, store).await else {
+            return;
+        };
         // D-047: the take is decided when the task takes the job; the record, the
         // checkpoint and the answer follow.
         let took = self.env.decision();
@@ -3461,14 +3513,16 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
             };
             for entry in entries {
+                // Held to the end of this pass, so an install of the range switches before
+                // the entry or after it, and the question below has one answer until the
+                // entry is applied (D-220). An entry that passed it and reached the store after
+                // an install had moved it was refused ("applying N after N") and failed the
+                // range (D-126 section 7, #225).
+                let Some(_inside) = self.hold(range, &store).await else {
+                    return;
+                };
                 // The store's own applied index wins when it is ahead: a live install
                 // moved it inside a manifest switch, without an apply (D-083).
-                //
-                // Not closed here: an entry of a job the replaced core queued before the
-                // hold that passes this head before the `snapshot` task restates the
-                // store to the snapshot, and reaches `RaftStore::apply` after it past an
-                // await below, is refused ("applying N after N") and fails the range.
-                // That is PROPOSED D-126 section 7's window, #225's.
                 let applied = lock(&self.applied)
                     .get(&range)
                     .map_or(0, |state| state.index)
@@ -3586,7 +3640,12 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     Payload::Config(config) if !range.is_system() => Some(config),
                     _ => None,
                 };
-                let _configuration_hold = if config.is_some() {
+                // The holds of a change of voters and of a registration as they stood before
+                // the one above, under the variant that has not got it.
+                let late = self
+                    .node_variants
+                    .contains(NodeVariant::JobsRunInsideTheSwitch);
+                let _configuration_hold = if late && config.is_some() {
                     let hold = self.switching.enter(&self.env, range).await;
                     if store.applied() >= entry.index {
                         continue;
@@ -3616,7 +3675,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 } else if let Some((node, address, draining)) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
-                    let _hold = self.switching.enter(&self.env, range).await;
+                    let _hold = if late {
+                        Some(self.switching.enter(&self.env, range).await)
+                    } else {
+                        None
+                    };
                     if store.applied() >= entry.index {
                         continue;
                     }
@@ -3658,7 +3721,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // The entry is P's own install's, which moved the store past it
                         // while a non-voter's removal waited for the engine, or while the
                         // apply waited out P's switch: skipped, as one the store is past at
-                        // the head of the loop (PROPOSED D-107, D-133).
+                        // the head of the loop (PROPOSED D-107, D-133). Under the two variants
+                        // that do not hold P from there (D-220).
                         Ok(None) => continue,
                         Err(error) => {
                             self.env.trace(TraceEvent::RaftServerFailed {
@@ -3929,6 +3993,7 @@ fn put_split_descriptors(
 // PROPOSED(D-133): and the period a range's switch and its split's apply ask again at
 // while the other holds the range (`install::SwitchOrSplit`).
 // D-214: and a right half's install and its parent's split, for the right half.
+// D-220: and a range's switch and every other job of the range.
 pub(crate) const INSTALL_RETRY: Duration = Duration::from_millis(1);
 
 /// Whether `error` is the engine refusing an install because another runs, which
@@ -3947,7 +4012,9 @@ fn install_in_progress(error: &io::Error) -> bool {
 /// the `apply` task (`install.rs`, the switch's re-check) — and switch P past it, and
 /// the entry is then the install's, as the apply loop skips an entry the store is past
 /// (D-083). Asking the engine again there failed "applying `index` after" the install's
-/// index, a server failure on correct code (#166's review).
+/// index, a server failure on correct code (#166's review). The split holds P against its
+/// install since D-133, so the install that this waits for is another range's, and `false` is
+/// `SplitAppliesInsideTheSwitch`'s alone.
 // D-107
 async fn apply_removing_unless_installed<E: Environment>(
     env: &E,
@@ -4826,8 +4893,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // a restart: a placeholder holds nothing durable.
     // D-109
     let placeholders: Arc<Mutex<BTreeSet<RangeId>>> = Arc::default();
-    // A range's switch and its split's apply, held against each other across the `apply`
-    // task, the `snapshot` task and the host (PROPOSED D-133).
+    // A range's switch and its jobs, held against each other across the `apply` task, the
+    // `snapshot` task and the host (PROPOSED D-133, D-220).
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
@@ -5474,6 +5541,10 @@ fn install_creates(held: bool, applied: Index, last_index: Index, snapshot: (Ind
 /// below the snapshot is the replaced replica's and moves up to the snapshot, which is
 /// D-086's restatement. [`NodeVariant::SwitchForgetsLateApplies`] keeps nothing.
 ///
+/// On the correct node no such job runs between a switch's numbering and `Switched`: it waits
+/// (`ServerApplier::hold`, D-220). So nothing is ever past the snapshot there, and this is
+/// asked for the node that lets one in ([`NodeVariant::JobsRunInsideTheSwitch`]).
+///
 /// The `snapshot` task's own restatement, right after the switch, reads it too: a job
 /// that applied past the snapshot while `install_spans` was in flight wrote above the
 /// switch, and is kept there as here (#113's review, F1). That such an index was applied
@@ -5564,9 +5635,12 @@ pub(crate) struct SplitBy {
 /// A split's apply as the `apply` task makes it, for `install.rs`'s directed tests of what
 /// lands around a switch: the real [`ServerApplier::split`] of `parent` at `index`, cutting
 /// at `key`, on a voter of three, over `store`, the host's `table`, the `snapshot` task's
-/// `snaps` and the node's `switching`, under `variants`. Whether the split took.
+/// `snaps` and the node's `switching`, under `variants`. The parent is held for it as the loop
+/// holds it ([`ServerApplier::hold`]), and an entry that the store is past is skipped as the
+/// loop skips it. Whether the split took.
 // D-132
 // PROPOSED(D-133): the exclusion shared with the task, and the node's variants.
+// D-220: the loop's hold.
 #[cfg(test)]
 pub(crate) async fn split_applied<E: Environment>(
     env: &E,
@@ -5605,7 +5679,7 @@ pub(crate) async fn split_applied_by<E: Environment>(
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
-        stores: Arc::default(),
+        stores: Arc::new(Mutex::new([(parent, store.clone())].into())),
         replicas: Arc::default(),
         local: Queue::new(),
         snaps,
@@ -5631,6 +5705,10 @@ pub(crate) async fn split_applied_by<E: Environment>(
         marks: by.marks,
         configured: Arc::new(by.configured),
     };
+    let _inside = applier.hold(parent, store).await.expect("the store stays");
+    if store.applied() >= index {
+        return false;
+    }
     matches!(
         applier
             .split(parent, index, &Bytes::from_static(key), right.get(), store)
@@ -5642,6 +5720,9 @@ pub(crate) async fn split_applied_by<E: Environment>(
 
 #[cfg(test)]
 mod collection_tests;
+
+#[cfg(test)]
+mod switch_tests;
 
 #[cfg(test)]
 mod tests {

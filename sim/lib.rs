@@ -26,6 +26,7 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
 use ananke_raft::invariants::Traced;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
 pub mod collection;
@@ -81,13 +82,33 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
-/// as well. The node set of such a run is the test files' own `as_found` (D-195).
+/// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
+/// (D-195).
 // D-211, D-214
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
     RANGES_AS_FOUND
         .iter()
         .fold(range, |range, variant| range.with(*variant))
+}
+
+/// The same for the node: its variants that keep it as it was before the decisions that moved
+/// the sweeps' schedules. A client's request for a range that the node holds no replica of has
+/// its own place, the test files' `as_found` (D-195).
+// D-220
+pub const NODE_AS_FOUND: &[NodeVariant] = &[
+    // D-220
+    NodeVariant::JobsRunInsideTheSwitch,
+];
+
+/// The node set of a run as its seed or its rate was found: `node` with [`NODE_AS_FOUND`] on as
+/// well.
+// D-220
+#[must_use]
+pub fn node_as_found(node: NodeVariants) -> NodeVariants {
+    NODE_AS_FOUND
+        .iter()
+        .fold(node, |set, variant| set.with(*variant))
 }
 
 /// The default number of seeds a sweep runs.

@@ -80,8 +80,8 @@ use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, variant_violation,
-    verdict, violations, write_trace,
+    VariantOutcome, assert_decided, node_as_found, ranges_as_found, seeds, sweep, tally,
+    variant_violation, verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -108,11 +108,12 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]). Such a run takes its range
-/// set from [`ranges_as_found`].
-// D-195
+/// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions changed
+/// of the node is off as well ([`node_as_found`]), and such a run takes its range set from
+/// [`ranges_as_found`].
+// D-195, D-220
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`buggy`] as its seed was found ([`as_found`]).
