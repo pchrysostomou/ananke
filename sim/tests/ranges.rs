@@ -27,6 +27,14 @@
 //! (`ranges::placeholder`, SHARD.md §5, D-180), each with a pair that is seen to fail: its
 //! rejection reaches the leader and teaches its node no address, a leader is told by it that
 //! it can confirm no read, and a stream the node cannot answer takes no receive slot.
+//!
+//! So has a split that a node's log brings it after the right half, or a part of it, has come
+//! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
+//! the rule it makes the right half over it, or removes its keys.
+//!
+//! So has an install that meets the deletes of its range that still wait in its node's queue
+//! (`ranges::queued`, SHARD.md §5, D-220): the snapshot's keys stay, and without the rule a late
+//! delete takes them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +43,10 @@ use ananke_raft::core::Variants;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
+use ananke_sim::ranges::queued;
+use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
@@ -1254,4 +1265,157 @@ fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
         placeholder::three_streams(seed, node)?.starved()
     });
     slots("UnanswerableStreamTakesASlot", &caught);
+}
+
+/// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
+/// under `range`, asks `verdict` of each run, and prints what the splits found and left.
+// D-214
+fn beside(
+    seeds: u64,
+    case: Case,
+    range: RangeVariants,
+    verdict: fn(&Beside) -> Result<Found, String>,
+) {
+    let found = each(seeds, |seed| verdict(&held::beside(seed, case, range)?));
+    println!(
+        "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
+         most a seed, the node's range {:?} entries past the split, {:?} of its {} keys on the \
+         node's disk at the end; it followed its leader on {}",
+        spread(&found, |f| f.ahead),
+        spread(&found, |f| f.kept as u64),
+        case.keys().len(),
+        found.iter().filter(|f| f.follows).count(),
+    );
+}
+
+/// A split that a node's log brings it after its right half has (`held::beside`). The node lost
+/// its store, the right half's leader reached it first, and the right half it holds is past the
+/// split. The split's apply changes the parent and leaves that right half as it is: one replica
+/// of it, every key of it on the disk, and it follows its leader. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Voter, correct, Beside::check);
+}
+
+/// The same where the node starts again before the split reaches it, so it holds the right half
+/// from that start. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_its_node_started_with() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Restarted, correct, Beside::check);
+}
+
+/// The same where the right half has split since, and has left the node: what reached the node
+/// first is the right half's own right half, and the right half does not come. The split's apply
+/// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
+/// half from there. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_part_of_its_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Part, correct, Beside::check);
+}
+
+/// The same on a node that was no voter of the parent at the split, whose apply removes the keys
+/// of the right half's span where the node holds none of it. Here it holds the right half, or
+/// a part of it alone. The parent's log then holds a change of its voters below the split, and
+/// that change's apply gives the parent its whole old span beside what is there. Check 8 names
+/// it on every seed, before the split: **asserted open**.
+// D-214
+#[test]
+fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::NonVoter, correct, Beside::check);
+    beside(share(), Case::NonVoterPart, correct, Beside::check);
+}
+
+/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
+/// split makes the right half a second time, under the core that the install gave it. The node
+/// refuses the next entry the right half commits, and applies nothing of it from there. Check
+/// 8's created-twice clause names it, and no other fold does. Where a part of the right half is
+/// there, the split makes the right half over it, and the overlap clause alone names the two.
+/// On every seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_makes_one_over_it() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::Voter, Case::Restarted, Case::Part] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// The same pair on a node that was no voter of the parent: the split removes every key that the
+/// node holds of the right half, or of a part of it. Check 8's install clause names it. On every
+/// seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_removes_its_keys() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::NonVoter, Case::NonVoterPart] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// Prints what the installs left whose nodes still had deletes of their range to apply, and
+/// returns how the two sides waited for each other.
+// D-220
+fn beside_deletes(what: &str, found: &[queued::Found]) -> SwitchWaits {
+    let mut waits = SwitchWaits::default();
+    found.iter().for_each(|f| waits.add(f.waits));
+    let runs = |of: fn(&queued::Found) -> bool| found.iter().filter(|f| of(f)).count();
+    println!(
+        "ranges: an install beside {} deletes that wait, {what}, on {} seeds: least and most a \
+         seed, {:?} of them applied once the switch had its number, {:?} keys lost and {:?} found \
+         missing by a client; {} seeds lost a key, a client found one missing on {}, and the \
+         store refused an entry on {}; a job waited for the install {}, and the install for a \
+         job {}",
+        queued::KEYS,
+        found.len(),
+        spread(found, |f| f.late as u64),
+        spread(found, |f| f.lost as u64),
+        spread(found, |f| f.unread as u64),
+        runs(|f| f.lost > 0),
+        runs(|f| f.unread > 0),
+        runs(|f| f.refused),
+        waits.jobs,
+        waits.for_jobs,
+    );
+    waits
+}
+
+/// An install that meets deletes of its range in its node's queue (`queued::queued`). The
+/// snapshot has every deleted key again. The deletes wait for the install, or it waits for them,
+/// so every key is on the node at the end and a client reads each there once the node leads. On
+/// every seed, and every tier has both waits.
+// D-220
+#[test]
+fn an_install_keeps_the_keys_whose_deletes_wait_on_its_node() {
+    let found = each(seeds(), |seed| {
+        queued::queued(seed, NodeVariants::correct())?.check()
+    });
+    let waits = beside_deletes("the correct node", &found);
+    assert!(
+        waits.jobs.times > 0 && waits.for_jobs.times > 0,
+        "one of the two sides never waited: {waits}"
+    );
+}
+
+/// The pair, `JobsRunInsideTheSwitch`, the hold before D-220. The deletes that run once the
+/// engine has numbered the switch stay on top of the snapshot's keys, and those keys are gone, on
+/// every seed. A client that reads them there breaks linearizability, and no fold over the log
+/// sees it. On the other seeds a delete still runs when the install ends, and the range fails on
+/// that node.
+// D-220
+#[test]
+fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
+    let node = NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]);
+    let found = each(share(), |seed| queued::queued(seed, node)?.caught());
+    beside_deletes("JobsRunInsideTheSwitch", &found);
+    assert!(
+        found.iter().any(|f| f.unread > 0) && found.iter().any(|f| f.refused),
+        "no client read there, or the store refused nothing: {found:?}"
+    );
 }
