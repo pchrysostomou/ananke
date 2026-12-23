@@ -2273,6 +2273,8 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
+        // Issue 348: the leader's word on a follower whose store was lost.
+        | TraceEvent::RaftFenced { server, .. }
         | TraceEvent::RaftProposed { server, .. }
         | TraceEvent::RaftRefused { server, .. }
         | TraceEvent::RaftServerFailed { server, .. }
@@ -3031,6 +3033,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
+        // Issue 348: the leader's word on a follower whose store was lost.
+        | TraceEvent::RaftFenced { range, .. }
         | TraceEvent::RaftRecovered { range, .. }
         | TraceEvent::RaftProposed { range, .. }
         | TraceEvent::RaftInboxDropped { range, .. }

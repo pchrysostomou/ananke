@@ -2117,6 +2117,7 @@ impl<E: Environment> Task<E> {
             vote: None,
             tail: Vec::new(),
             quarantined: self.on_a_reseed,
+            settled: false,
             incarnation,
         };
         let batch = snapshot::repair_writes(
@@ -4124,6 +4125,7 @@ mod tests {
                     vote: None,
                     tail: Vec::new(),
                     quarantined: false,
+                    settled: false,
                     incarnation: 7,
                 };
                 task.finish(R2, from, repair, env.decision()).await;
@@ -4230,6 +4232,7 @@ mod tests {
             vote: None,
             tail: Vec::new(),
             quarantined: false,
+            settled: false,
             incarnation: 7,
         }
     }
@@ -5122,6 +5125,7 @@ mod tests {
                         vote: None,
                         tail: Vec::new(),
                         quarantined: false,
+                        settled: false,
                         incarnation: 7,
                     };
                     task.finish(R2, from, repair, env.decision()).await;
