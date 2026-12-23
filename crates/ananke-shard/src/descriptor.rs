@@ -56,7 +56,10 @@ impl RangeDescriptor {
     /// The voters after one move from a live user range. System ranges have fixed voters.
     #[must_use]
     pub fn moved_voters(&self, from: ServerId, to: ServerId) -> Option<Vec<ServerId>> {
-        if self.range.is_system() || self.state != RangeState::Live || self.voters.contains(&to) {
+        if self.range.get() < crate::system::FIRST_USER_RANGE
+            || self.state != RangeState::Live
+            || self.voters.contains(&to)
+        {
             return None;
         }
         let mut voters = self.voters.clone();

@@ -30651,551 +30651,217 @@ collection and re-adds.
 
 ---
 
-## D-192 — Check 16 lets a descriptor named on a restatement wait for the first value of its generation, and fails one still waiting where a run ends (SHARD.md §8, check 16; decided under the owner's delegation)
+## D-166 — Collect a silent replica after the range leader confirms its removal (Q27)
 
-Seed 1 of Astra's directed `restart_before_first_split_trace` trips check 16 on the
-correct system (#266, 7883558759). Range 2's leader commits a split, makes the apply's
-batch durable, and crashes before tracing it. At its start it restates both halves. As
-range 2's leader again, it sends range 2's descriptor at generation 2: §1's repair of "an
-update lost with a leader that crashed between its apply and its send". Meta applies that
-descriptor before any replica traces the split, and check 16 failed there with "which
-check 7 had not traced before it".
+After ten maximum election timeouts without an append, transfer or snapshot from
+a leader of a user range, the replica looks up its start key in meta. It asks
+the voters in that result for the range's descriptor. Only the range leader
+can complete that read. The range, generation, voters, local incarnation and
+last contact are checked before the core is held. An old answer, an equal
+generation, a different range or a descriptor still naming this node gives
+no authority to delete. An unanswered read is tried again after another ten
+timeouts. A self-leading range has heard from its leader at every tick.
 
-The system is right. §1 lets any holder of a real descriptor send it, and §5 restarts from
-the committed batch. A split queues its meta update only after its trace, and a start
-fills the descriptor table and traces the restatement before the host that sends exists,
-so what the node sent is what it restated. "Traced before the meta apply" came from
-D-098, so that check 7's map "holds what it names when it is folded". That was a
-convenience of the fold, not a property of §1, and a crash between a durable apply and
-its trace breaks it. D-113 found two other readers of this window to be check defects
-(seed 88's payload oracle, and check 20 at seed 3291), and D-162 has check 14 accept a
-descriptor first seen at a restart.
+The apply queue drains first. The snapshot task holds the range against a
+split and checks the span against the other local descriptors. Stage A's
+synced multi-span delete removes its Raft prefix and its user interval in
+one manifest switch. A switch that quiesces the shared engine stops the
+node for recovery. The node traces collection after the switch. Any old
+checkpoints left by a crash are swept at restart.
 
-SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
-chat on 2026-12-10, relayed on the board in 7602855745:
+The initial configuration cannot decide whether a moved range still lives
+on this node. Before deletion, sync a per-range name beside the engine
+generations. It means “discover this replica from its descriptor.” If the
+node crashes before deletion its descriptor still opens it. After deletion
+the descriptor is gone. A re-add's installed descriptor opens it again. A
+refused engine cannot supply descriptors, so a marked range returns only
+through a placeholder and an install, as a split-created range does under
+D-109. System replicas still reconstruct their original index-zero catalog.
+With only an in-engine tombstone, a whole-store refusal after collection
+restated the retired range. The directed test reproduced this failure.
 
-> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+On the four-node fixture the old follower stayed isolated during its removal.
+After the heal it collected 3.965995568 s after the configuration commit.
+A crash within 1 ms, followed separately by an ordinary restart and by a
+whole-store refusal, restated no such replica. A return move gave it a new
+incarnation and the last written value. This exercises the rule for an older
+replica. When the old leader applied its own removal, its descriptor and
+the authoritative descriptor both had generation 2 and voters [2,3,4].
+It retains its state until a higher generation supplies the exclusion (§7).
 
-Claude decided this one on the board in 7886723075, after one researcher and two
-independent skeptics read `2b8cda1`. Astra reserved this number in 7886738066.
+Collection uses a separate ranged request tag for its location and descriptor
+reads. A receiver with a read still waiting for the same collector, socket
+and command discards another poll until the first registration is gone.
+Each answer keeps its original request sequence. A collector which has
+superseded that query discards its reply and asks again on its next interval.
+Ordinary lookup and client read admission keep their established semantics.
 
-### The rule
+In the split-after-reseed scenario, seed 1's meta leader previously
+accumulated 39 outstanding registrations during a partition. Two collectors
+were polling several quiet ranges every two seconds. Its high-water mark
+with the collection envelope is eight, and all twenty seeds pass the
+original quarantine assertion with the read-registration bound of 38.
 
-For each descriptor a meta apply names:
+On the membership run for seeds 0 through 19, OneGroup's twenty traces were
+unchanged. All twenty Node traces changed. Seed 0 first diverged at the
+existing meta task's poll at 3.395140138 s and collected six replicas.
+Across the twenty Node seeds, 112 collections followed the first observed
+commit covering the applied exclusion by 1.737–2.186 s (median 2.098 s).
+The timer counts from leader contact. The 260 accepted changes all followed
+their leader's first apply. The dedicated collection-crash variant and the
+move workload's hold measurement belong to the next slices.
 
-1. If check 7 has traced a value for its (range, generation), it is judged against the
-   first such value at once, as before.
-2. Otherwise, if a restatement or an install traced before the meta apply stated that
-   (range, generation) with the same start, end and voters, the descriptor waits. It is
-   judged against check 7's first value of that generation, on the record that puts the
-   value. The `Checker` folds check 7 first, so the value is in the map when check 16
-   reads it. While it waits, the descriptor takes part in the never-falls clause from its
-   own index.
-3. Otherwise it is a violation at the meta apply, as before. That includes a
-   descriptor some replica stated at its (range, generation) with another span or other
-   voters. The words now name the span and voters, and end "which check 7 had not traced
-   before it and no replica had stated exactly".
-4. A descriptor still waiting where a run ends is a violation there: "names range R at
-   generation G, which no apply traced by the run's end; only a statement held it". It is
-   asked of a whole run that was not stopped, and never of a prefix.
-   `MetaNeverGoesBack::ended` and `Checker::ended` ask it, and so does `invariants::all`,
-   which every whole-run check calls: the node and sharded sweeps' `check`, after their
-   `stopped` test, and the scenarios'. `Checker::verdict`, which stops a run, and every
-   fold's own verdict do not, so D-106's prefix equivalence is unchanged. This amends
-   D-106 where it says `Checker::verdict` is "what `invariants::all` returns": `all` now
-   returns `Checker::ended`, which is `Checker::verdict` and then this clause. What stops a
-   run is unchanged.
+Q27's reads also move four older pins. In the unchanged draw of seed 522,
+node 1 creates range 14 once, by the split at index 54. Keep every fault
+and shorten the quiet before the first split from 608 to 15 ms. The
+overlap variant now creates it by the split at 16.261915 s and by the
+install at 16.281609 s. Check 8 first fails on the second creation. The
+Raft checker stays green. The correct node refuses before its split at
+that timing and refuses after its split with 14.5 ms of quiet. Both make
+the right half once. None of the first thousand unchanged node schedules
+gave the variant a split-first double creation.
 
-A statement is never the value a descriptor is held to. It only defers the verdict.
+On seed 8, range 3's right half now wedges on k3 and the left completes
+k2. The drawn schedule's earliest pending write is outside the end
+exemption. With only the last quiet shortened from 538 to 100 ms and
+the full 2.2 s settle, all k3 writes fall within the end exemption but the
+right half last committed 9.307 s before the end. On seed 1137 the drawn
+last crash loses a table and leaves nodes 2 and 3 impaired. Delaying that
+crash 100 ms keeps node 2 able to vote and restores the one-quarantined-
+voter case. On seed 20 only range 3 splits. The old meta overwrite on
+range 4 at index 57 disappears. Seeds 12 and 30 retain a higher meta
+index with a lower descriptor generation under MetaOverwritesByArrival.
 
-### Why
+## D-167 — Crash the outgoing replica at collection (SHARD.md §10, move shape c)
 
-- **Clause 4.** Without it, a wrong statement at a generation that no apply ever traces
-  would pass. A skeptic built such a schedule. Node 3 restates range 2 at generation 2
-  with wrong voters, compacts, takes office, and sends the descriptor, which meta
-  applies. Nodes 1 and 2 are then fed its snapshot, so every install is a statement and
-  no replica traces the split. The old check caught this at the meta apply; clause 2
-  alone would lose it.
-- **What clause 4 costs.** Nothing on a run that passed before. A descriptor waits only
-  where the old check failed at once, so a run that was green has nothing waiting, and
-  the new rule fails a subset of what the old one failed. If a correct run ever ends with
-  a descriptor waiting, check 7 is missing a value. Check 18 would trip on the same gap
-  at the range's next change, and the fix would be committed-entry evidence in check 7,
-  not an exemption.
-- **Clause 3 stays exact.** On the correct system every write to a node's descriptor
-  table is traced first, or in the same step: a split, a `C_new`, an install, a
-  placeholder install, and a start. Merges are not built. A merge apply will have to
-  keep the same order: trace, then table, then send.
-- **D-136's limit.** D-136 found D-113's check 20 relaxation too strong, because it hid
-  placeholder grants on refused nodes. Statements are never pruned here either:
-  `Descriptors::push` handles neither `RaftRefused` nor `RangeRemoved`. A refused node's
-  statement can still let a descriptor wait, but it only defers the verdict, and clause 4
-  bounds the deferral by the run.
+Move the first user range from node 3 to node 4 after eight completed puts
+have compacted its leader's log. Isolate node 3 across the change, then heal
+it so its old generation can obtain the committed exclusion. No user request
+follows the puts. On the independent `collect-crash` stream, sample an interval
+from 250 to 5,000 microseconds. Crash node 3 on the first observation of its
+own collection, restart it, and require the trace to show the crash within
+five milliseconds of collection and a subsequent boot restatement.
 
-### Not chosen
+The correct collector syncs the deletion. The test variant writes unsynced
+tombstones for the same key spans in one batch and reports the removal. In
+the first twenty seeds both arms fired every time. Check 14 found committed
+evidence for every removal. Check 21 found the retired replica again on six
+variant restarts, first on seed 2, and on zero correct restarts. At 1,000
+seeds both arms fired on every seed. The unsynced deletion was lost on 505
+restarts while every synced deletion survived. The same
+records go through the whole-trace and incremental checks at eight prefixes
+on the first hundred seeds of a tier, including check 22's first-entry rule.
 
-- **(a) The replicated entries' payloads as evidence.** This would put a second model of
-  the apply inside one fold. It would decode `MessageSent`, recompute entry hashes, take
-  commit evidence from `ananke-raft`'s checker, and re-derive the split from a base the
-  same window can leave missing. If that evidence is ever wanted, it belongs in check 7
-  as a source of values.
-- **(b) A trace event for a restated split.** It changes the trace and its export, and
-  without (a) it is one more statement.
-- **A wait with no statement required.** It gives up the immediate catch of a descriptor
-  no replica held.
-- **Accepting a matching statement outright.** The `Checker`'s verdict would be the
-  same, but check 16's own fold would pass D-107's counterexample. D-106 keeps each
-  fold's own power.
+## D-168 — Keep the replication factor during a move (SHARD.md §8 check 15)
 
-### Tests
+A sharded placement or move checks the configuration in force on each range's
+leader. Once the range has its three voters, a plain configuration and both
+sides of a joint configuration must retain at least three distinct voters.
+A follower may receive an entry that never takes effect on a leader. Keep its
+local configuration for a subsequent election. The raw Raft membership
+scenario can grow and shrink its own voter sets independently of placement.
 
-Unit tests in `crates/ananke-shard/src/invariants.rs`, one for each point of the ruling:
+In move (a), compact X on nodes 1 to 3, register node 4 and ask the range
+leader to replace 3 with 4. At the leader's first plain configuration without
+3, limit all three incoming paths to node 4 to 1,024-byte frames and crash
+the other stayer. Submit a put to X on a separate client socket, then lift
+the limits and restart the stayer. The trace must show the stayer down for
+the entire hold and the three limits on the right links.
 
-1. Seed 1's shape, by hand. The descriptor waits, agrees with the value that node 2's
-   apply of the split puts (the parent's `RangeDescriptor` after its `RangeSplit`), and
-   leaves nothing waiting.
-2. D-107's counterexample, with meta naming range 6 as `[m, y)`. Named before node 2's
-   split, it waits on node 1's wrong restatement and fails on the right half's
-   `RangeCreated`, the record on which check 7 fails the statement. Named after the
-   split, it fails at once. The same crash restating the true span waits and agrees. A
-   restatement wrong only in its start, or only in its voters, waits and fails when the
-   value lands.
-3. A descriptor whose start, end, voters, generation or range matches no statement fails
-   at the meta apply, `[m, z)` included when only `[m, y)` was stated.
-4. A statement traced after the meta apply does not let it wait.
-5. An install as the statement, three descriptors waiting on one key, and a waiting
-   descriptor in the never-falls clause.
-6. D-136's shape: a statement from a node refused later only delays the verdict.
-7. Clause 4 on the never-landing schedule, with wrong voters, with a gappy span, and with
-   the true descriptor. Each is `Ok` at every prefix and `Err` at the run's end. The
-   true descriptor is the case the trace cannot tell apart without (a).
-8. `a_meta_apply_names_only_descriptors_check_7_traced_before_it` keeps its assertions.
-   Over seed 1's shape, the verdict is `Ok` at every prefix, and `ended` is `Err` on
-   exactly the prefixes where the descriptor waits. Fed in pieces of one, two and three
-   records, the checker's verdicts, `ended` and waiting counts equal the fold's over each
-   prefix.
+Measured over twenty seeds with a one-second hold, the correct write took
+37.885 ms at the median and 47.429 ms at most from the crash. A 200 ms
+hold completed the same twenty writes. The removal-first operator instead
+asks for [1,2], then [1,2,4] after it reads the reduced configuration.
+Check 15 caught its joint entry on every seed and all twenty writes stayed
+pending through the hold. After the heal the addition completed. The
+removal-first variant had no seed with both a dropped X snapshot and an
+X append delivered to node 4 during the hold. At 1,000 seeds every correct
+write finished (median 12.662 ms, maximum 51.237 ms). Removal first tripped
+check 15 and stalled the write on all 1,000. The two other move variants
+are measured separately.
 
-Seed 1's pin lands with `restart_before_first_split_trace`, which is only on Astra's
-branches from `d326665` on. It asserts that every fold is green with nothing waiting; the
-order: node 3's commit of the split, its crash, its restatement of range 2 at generation
-2, the meta apply naming it, then the first `RangeSplit`; and the old reading, pinned as
-D-113 pinned seed 3291: with node 3's restated `RangeDescriptor`s removed, check 16's own
-verdict fails at the meta apply with "had not traced before it".
+## D-169 — Admit an incoming voter only after its catch-up round (SHARD.md §8 check 13)
 
-### Measured
+The `JointBeforeCaughtUp` variant appends the joint entry through the
+ordinary Raft path as soon as the leader accepts the replacement. It skips
+the learner round. The range layer configures this switch at startup, split,
+placeholder install and snapshot restore. The existing Raft variant bits
+and the ordinary operator request keep their meaning.
 
-Over seeds 0 to 999 in release, on this entry's checker, counting the descriptors that
-waited (`MetaNeverGoesBack::waited`) beside each run's own verdict:
+In move (a), the correct leader completes the learner's round before its
+joint entry. The early-joint leader admits voter 4 with no completed round
+on every one of 1,000 seeds. Check 13 observes this at the joint entry.
+The test compares its independent verdict at eight replay prefixes on the
+first hundred seeds, in pieces of 37 records. Check 15 and the first-entry
+clause of check 22 remain green. After the stayer crashes, all 1,000 early-
+joint writes stay pending throughout the measured 200 ms hold. All 1,000
+correct writes complete. No early-joint seed in this set both drops an X
+snapshot to node 4 and delivers an X append there during the hold.
 
-| Run | Runs that fail | Their verdict names check 16 | Seeds where a descriptor waited |
-|---|---|---|---|
-| node, correct | 0 | 0 | 0 |
-| node, `MetaOverwritesByArrival` | 33 | 33 | 0 |
-| node, `IdBlockResumed` | 794 | 1 (seed 984) | 0 |
-| sharded, correct | 0 | 0 | 0 |
-| sharded to the end, `MetaOverwritesByArrival` | 357 | 357 | 0 |
+## D-170 — Check the log behind a placeholder’s acknowledgement (SHARD.md §5, Q22)
 
-A run in which nothing waited folds check 16 exactly as before this entry. So on these
-5,000 runs every verdict is the old one, words included, and so are the pins and
-comparisons drawn from them: `META_REORDER_PINNED`'s seeds 12 and 20, and the sharded
-thousand's 357 catches, which are PROPOSED D-150's figure. `IdBlockResumed`'s one check 16
-verdict, seed 984, names a descriptor that check 7 holds with another span, which is
-judged at once. Check 8's created-twice clause trips on 382 of these seeds, against the
-630 that D-116 measured; the schedules have moved since, and the verdicts there are check
-18 on 321, check 7 on 20, state machine safety on 20, log matching on 9, commit on 7,
-check 9 on 4 and check 16 on 1.
+In directed move (a), the placeholder variant answers an append as matched
+through its last entry, or through its previous index on an empty append.
+The reply carries no incarnation or lease promise. The regular placeholder
+refuses the append and asks the sender to start at index one.
 
-On Astra's branch `astra/retry-applied-refill` at `31265e2`, with this entry's checker
-applied, `restart_before_first_split_trace` ran on seeds 0 to 99. Every seed ran and
-passed the shard checks, `invariants::all` included. A descriptor waited on 9 seeds: 1,
-9, 26, 28, 35, 45, 73, 78 and 98, three on seeds 35 and 98. Every one agreed with the
-first value of its generation, and none was left waiting at the end. The old check failed
-each of those 9 seeds at the meta apply where its first descriptor now waits.
+On 1,000 seeds all regular writes completed during the hold and check 3
+passed on their complete traces. The variant violated check 3 on 1,000
+seeds and completed the hold write on 1,000. For every violation the
+trace identifies a success delivered from node 4 to that leader in the
+commit term, covering the index check 3 rejected. At the commit, node 4
+had neither created X nor appended an entry of X. The first catch was
+seed 0: `commit majority: leader 1 committed index 11 of group 2 (term 1) in term 1 with it durable on [1, 3] of voters [1, 2, 3] joint with [1, 2, 4]`.
 
-The correct runs cannot move: a descriptor waits only where the old check failed at once,
-and they passed it. No trace record or draw is added, so no schedule moves.
+On 0 seeds the network both dropped an X snapshot and delivered an
+X append to node 4 during the hold. A placeholder can acknowledge its
+first probe before a snapshot starts. The test reports the transport
+seeds and requires a catch at the measured rate tier.
 
----
+## D-171 — Keep a departing replica across an uncommitted exclusion (SHARD.md §7, check 14)
 
-## D-196 — A change that adds servers appends a no-op, the learners' first round target, and a round is judged on the answer's own match (RAFT.md §1; amends D-029, D-032, D-069's round target and item 5, and D-155's test; decided under the owner's delegation)
+Move compacted X from node 3 to node 4 with node 3 as its leader.
+At the first durable plain configuration excluding itself, isolate node 3
+from the three other servers. The trace must show all six directed cuts,
+the old leader's append and its term. No other node may append that entry
+and node 3 may never commit it. The majority side must elect a leader
+that appends and commits a different entry at the same index in its new
+term. The operator stays connected.
 
-A success from a removed replica's old store can end the catch-up round of the store that
-replaces it, and the joint entry then names a server that holds nothing. The schedule,
-from §7 of Claude's #312 ruling:
+The variant sends the local collector the position of an exclusion when
+the corresponding append becomes durable. Before the delete, the core
+checks that the same configuration is still in force and uncommitted.
+The target descriptor, incarnation and span checks and the synced
+physical deletion are the same as for normal collection. Only the
+variant treats the local append as authority. Ordinary collection
+requires the range leader's higher-generation applied descriptor.
 
-1. Leader L of term T removes `n`. `C_new` takes `n` out of L's replication peers, but L
-   still answers whatever `n` sends (`replicate(from, reset)` at the end of
-   `on_append_entries_response`), so its answer to `n`'s acknowledgement of the joint
-   entry sends `n` `C_new`. `n`'s success for it, of term T and match `c`, `C_new`'s
-   index, is held on the wire.
-2. `n` collects its replica, and `MoveDriver` adds `n` back. `on_change` takes it on as a
-   learner, with fresh progress and a round whose target is L's last index, `c`.
-3. The held success arrives. The success handler raises the fresh `matched` from 0 to `c`
-   and hands it to `note_learner_round`, which ends the round, caught up. The joint entry
-   names `n`, whose new store holds nothing.
+Both arms replaced the uncommitted entry on all 1,000 seeds. The regular
+system retained node 3's replica throughout the partition. Every variant
+run deleted it without committed evidence, which check 14 identified at
+the deletion. Compare whole and incremental folds at eight prefixes on
+the first hundred seeds, including checks 21 and 22.
 
-It needs the success held for ten election timeouts and the replica collected. Main
-collects no replica. #312 does, and that makes the schedule reachable.
+## D-172 — Reissue an abandoned replacement after the learner installed (SHARD.md §7, step 6)
 
-The owner left choices of this kind to Claude in chat on 2026-12-10, relayed on the board
-in 7602855745:
+The first admission probes the destination and requires an empty replica inventory. The attempt keeps its original descriptor and the registered address that answered the probe. After abandonment, a retry checks the current root record, probes that address again and reads the descriptor from the range leader. The destination must be empty or hold the original descriptor. A drained or changed address, a different local descriptor, or a changed authoritative descriptor prevents the retry. A successful retry starts a new observation bound and traces a new beginning. An unavailable observation leaves the abandoned handle available to its caller.
 
-> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+On seed 159 node 4 installs X at generation one. Its donor crashes before the joint entry. A fresh operator refuses the occupied destination. The operator holding the abandoned attempt sees the old placement from the new leader and completes the retry. In the paired case the voters split X while node 4 stays isolated from them. Node 4 still reports exactly the old descriptor. The leader reports generation two and no second move begins.
 
-Claude ruled on #312 on the board in 7889183470. The ruling's §7 is this entry's change,
-to land as its own PR before #312's rework.
+## D-173 — Check the parent’s committed voters when a learner replays a split (SHARD.md §5, §8)
 
-### The rule
+Check 8 reads the parent’s configuration at the split index from its committed configuration history. A candidate configuration from a competing log cannot supply the voters. The right half’s own creation record supplies the node and split index. Its claimed voters cannot authorize its creation.
 
-1. When `on_change` takes on a change that adds servers, with no change in flight
-   (`self.change` was `None`), the leader appends a `Payload::Noop` of its term, and each
-   learner's first round runs to the no-op's index. Each learner's progress starts with
-   `next` at the no-op, so its first append carries it.
-2. A request for the voters of the change under way (D-029) appends nothing. A change that
-   a step-down or a new leader abandoned (D-032) and that is asked again is taken on anew
-   and gets a no-op of its own, in the term of the leader that takes it on. An abort
-   (#309-2) must clear the change in the same way, so that the next acceptance appends a
-   fresh no-op: a change left in place would take a request for its voters as the change
-   under way, and append nothing. A change that only removes servers proposes the joint
-   entry at once, as before, with no no-op.
-3. The no-op goes to every replication peer at once, as every entry a leader appends does
-   (`become_leader`, `on_propose`, `append_joint`). A leader that is a quorum alone
-   commits it on the same step, as `become_leader` commits its own.
-4. `note_learner_round` is given the answer's own `match_index`, not the leader's running
-   `matched`. A round ends on an answer that acknowledges its target. A slow round starts
-   the next one, from that answer's match to the leader's last index then.
+The five-node sharded fixture draws a destination, source voter and split key from the named `move-after-split` stream. It puts a real key on the right, forces a checkpoint before the split, then splits and moves the parent. Both arms must install a snapshot below the split index on the incoming node and replay that index. The regular learner range-deletes the exact right span without creating the right-hand replica. The variant writes and creates the replica instead. Check 8 identifies that node, range, parent, index and committed voter set.
 
-The learners, their rounds and the target voters stay leader-local and volatile (D-032).
-The no-op is the catch-up's one mark on the log.
+The incoming learner replayed the split on all 1,000 seeds. On every seed the regular arm passed the range and Raft checks, including commit by majority. The variant violated check 8 on all 1,000. The first hundred seeds compare whole and incremental checks at eight prefixes. This measurement is for the directed split-then-move schedule.
 
-### Why a no-op
+## D-174 — Replay election timers under the local configuration in force (SHARD.md §8)
 
-- Within term T only L makes entries, and L appends the no-op as it accepts the change. An
-  answer's match is the last index of the request it answers (deviation D1), not the
-  follower's own last index. So an answer at or past the no-op answers an append L sent
-  after the acceptance, which a replica collected before it cannot have received. An
-  answer to an earlier append acknowledges at most the index before the no-op. A later
-  round's target is at or past the no-op, so no such answer ends any round.
-- The no-op excludes only answers sent before the acceptance: a store that answers the
-  no-op append and is collected afterwards is #312's to exclude, through its `InChange`
-  refusal and void and the collector's `still_quiet` check (the ruling's §2-§3), and
-  #312's directed test should cover that order.
-- Why the answer's own match: any success raises `matched`, the held one included, and so
-  does an install. Judged on `matched`, a round can end on what another answer or an
-  install acknowledged. Judged on the answer, it ends only on an answer that itself
-  acknowledges the target, and the next round starts from that answer's match (the
-  second fix bullet of the ruling's §7, board comment 7889183470). With the no-op as the
-  target, no answer sent before the acceptance reaches it either way. Where it matters is
-  a late answer whose own match lies below the target after `matched` has reached the
-  target some other way: through another answer, across a slow round (test 5 below), or
-  through an install (test 6). An install still judges no round, as before: the round
-  then ends on the first success after the install that acknowledges the target, an
-  append's or a heartbeat's.
-- Quarantined and re-seeded learners report true match indices, so their rounds end on
-  their first success at or past the no-op. Only their echo is 0 (D-035, D-109).
+The timer replay reads each replica’s own configuration. A voter on either side of a joint configuration owes an election. Excluding a voter ends its obligation. Re-admitting it starts a fresh window, and a repeated statement of the same configuration leaves that window running. A range creation supplies the initial voters until the core states its configuration. Collection retires the replica across restarts and stale term or configuration records until the next creation. A sibling range on the same server keeps its own deadline.
 
-### Not chosen
-
-- **The lease echo as the round's evidence.** D-109's quarantined followers echo 0, so an
-  echo cannot tell an answer to a request sent after the acceptance from one sent before.
-- **A round epoch**, carried on the append and echoed back. It would also work, but it
-  adds a field to two messages and their codec, and the no-op needs neither.
-- **The no-op to the learners alone**, the voters taking it with the next heartbeat or
-  entry. It would save one AppendEntries per voter for each accepted change that adds
-  servers. But the no-op would be the one entry a leader does not send at once, and its
-  commit would wait for that next message. One message per voter was judged cheaper than
-  that exception.
-
-### The re-add window
-
-The held success still raises the fresh progress's `matched` from 0 to `c` and traces
-`RaftMatchStarted` on the collected incarnation: SHARD.md §8's re-add window (D-165). It
-is harmless. Its match lies below the no-op, so it ends no round, and the new store's
-first answer carries another incarnation, which resets the progress (D-042). If the held
-success arrives after the new store has answered, its own incarnation resets the progress
-instead, and the new store's next answer resets it again. Tests 1 and 8 below assert the
-two orders. How SHARD.md §8 and D-166, which #312 adds, name this path is #312's rework,
-not this entry's.
-
-### What it amends
-
-- **D-032.** D-032 decided that "The catch-up phase is leader-local and not replicated".
-  The no-op is replicated now, the catch-up's one entry in the log. What D-032 keeps
-  leader-local and volatile, the learners, their rounds and the target voters, stays so.
-  A change abandoned during its catch-up now leaves its no-op in the log, kept or
-  truncated like any entry, so it no longer vanishes "without a trace entry beyond the
-  request's `Done`", as D-032's consequences put it.
-- **D-029 and D-069.** The first round's target is the no-op. A later round's target is
-  the leader's last index when it starts, as before. `RaftLearnerRound`'s `to_index` is
-  the no-op's index for a first round, and a later round's `from_index` is the match of
-  the answer that ended the round before it. RAFT.md §1's catch-up paragraph, its
-  `RaftLearnerRound` row and the event's field docs say so.
-- **D-069 item 5.** "The learner branch traces in the same place, before any of the
-  change's entries exist" no longer holds. In the accepting step, the no-op's `RaftAppend`
-  comes before `RaftChangeAccepted`, and on a leader of one so does its `RaftCommit`, as
-  the joint entry's records come before it in the branch without learners. Every later
-  entry of the change still follows it.
-- **D-155's test.** Its states move by one index (below). D-155's own list of them is not
-  edited.
-
-SHARD.md §7, step 1 of a move, says a learner starts at `next = last + 1`, and §5 says
-the same. That still holds with `last` read before the no-op: the learner's first append
-carries the no-op. SHARD.md is the owner's text, and its wording is left to #312's
-rework, with §8's.
-
-Astra's commit 53e4475, `JointBeforeCaughtUp`, is not on main. It changes the condition
-on the line of `on_change` just before this entry's change, so the two will meet in a
-merge. Under that variant the joint entry is proposed at once, so there is no round and
-no no-op.
-
-### Tests
-
-All in `crates/ananke-raft/tests/membership.rs`. The `Group` harness gains four things.
-It stamps a store incarnation on each server's AppendEntries answers as they are sent
-(D-042). The harness numbers a server's stores 0, 1, ...: 0 for its first store, and the
-next number after each `reseed`. A server numbers its first store 1
-(`FIRST_INCARNATION`), but the core reads only whether the number changed (D-087), so the
-harness's numbers serve. `reseed` gives a server a new, empty store. `rounds` lists the
-rounds the trace shows ending for a learner. `incarnation` reads the number a server's
-answers carry from here.
-
-1. `a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one` is the schedule
-   above, at the core, with `re_added_behind_a_held_success` building it up to the
-   re-add. Leader 1 of {1, 2, 3} removes 3, and 3's success for `C_new`, at 3, is held. 3
-   is re-seeded and added back, and the held success is then delivered, before the new
-   store has answered. No round ends, no joint entry is appended, and the no-op of the
-   leader's term is at 4. The held success traces `RaftMatchStarted` for 3 on the
-   collected store's incarnation, 0, at 3. The new store then catches up. Its first
-   answer traces `RaftProgressReset` for 3 on its own incarnation, 1, before the
-   `RaftLearnerRound` that ends the round, and one round ends, from 0 to 4, caught up.
-   The new store's `RaftAppend` of the no-op comes before the joint entry that names 3.
-   The change completes, the new store holds the leader's log, and `invariants::all` and
-   `commit_majority` pass. On main's core it fails at the first assertion after the
-   held success is delivered: "assertion `left == right` failed: the held success ends
-   no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
-2. `a_change_asked_again_appends_a_no_op_only_when_taken_on_anew`. A change that adds
-   server 4 puts a no-op at 2, and the same request again appends nothing. Server 2 is
-   elected and then server 1 again, which abandons the change. The request then gets a
-   new no-op, of the new term, and asked again it appends nothing. The learner's one round
-   runs to the new no-op, and the change completes.
-3. `a_quarantined_learner_that_echoes_zero_ends_its_round_at_the_no_op`: a learner on a
-   quarantined store. Each AppendEntries in flight is given a send time, so the voters'
-   successes echo it and the learner's echo 0. The learner's one round runs to the no-op,
-   and the change completes.
-4. `a_slow_catch_up_round_starts_another_and_a_fast_one_promotes` gains assertions on its
-   rounds: from 0 to the no-op at 7, slow, then from 7 to 7, caught up.
-5. `a_success_held_across_a_slow_round_ends_no_round`, for rule 4. It starts as test 4
-   does, with the no-op at 7, and the outputs of the step that accepts the change hold
-   an AppendEntries carrying the no-op to each voter, 2 and 3 (rule 3). The learner's
-   success at 6, the index below the no-op, is held while the slow first round ends at
-   7. The next round runs from 7 to 7, which `matched` already covers. The held success
-   then ends no round, and the next heartbeat's success ends the round, caught up.
-6. `a_success_held_across_an_install_ends_no_round`, for rule 4. With a snapshot
-   threshold of 2, the learner's success for its first entry is held. The learner goes
-   quiet and is designated snapshot-fed (D-037), and the leader compacts to the no-op at
-   3 and installs the snapshot there, which raises `matched` to 3 and judges no round.
-   The test records the install's `RaftSnapshot`, with `taken: false`, so that
-   `invariants::all` sees the learner's floor. The held success, at 1, then ends no
-   round. The heartbeats' successes end a slow round from 0 to 3 and then a fast one
-   from 3 to 3, and the change completes.
-7. `a_leader_of_one_commits_the_changes_no_op_on_the_accepting_step`, for rule 3. The
-   leader of {1} accepts a change that adds 2. After the accepting step the commit index
-   is the no-op's, 2, and among that step's events the no-op's `RaftCommit` comes before
-   `RaftChangeAccepted`.
-8. `a_success_held_past_the_new_stores_first_answer_ends_no_round` is test 1 in the other
-   order. The new store rejects the no-op's append first, and the leader only records
-   its incarnation. The held success then traces `RaftProgressReset` and
-   `RaftMatchStarted` for 3 on the collected store's incarnation, the latter at 3, and
-   ends no round. The new store's next answer resets the progress again, before the one
-   round, from 0 to 4, ends caught up. The change completes, and the invariants pass.
-
-The new tests fail with what they pin planted out. Each plant ran in a private export
-of this entry's tree, with `ananke-raft`'s whole suite:
-- `note_learner_round` given the running `matched` again, as before rule 4. Tests 5 and
-  6 fail, and nothing else. Test 5: "assertion `left == right` failed: the held success
-  ends no round", with `left: [(0, 7, false), (7, 7, true)]` and
-  `right: [(0, 7, false)]`. Test 6: "assertion `left == right` failed: a success that
-  acknowledges the first entry ends no round run to the no-op", with
-  `left: [(0, 3, false)]` and `right: []`.
-- The no-op sent to the learners alone. Test 5 fails at the accepting step's sends: "the
-  accepting step sends voter 2 the no-op". Test 6 ("the voters took the no-op") and
-  `an_election_while_joint_needs_majorities_of_both_voter_sets` ("uncommitted
-  everywhere") fail too, each with a commit of 2 for 3, on what the voters lack.
-- No commit on the accepting step for a leader of one. Test 7 fails, and nothing else:
-  "assertion `left == right` failed: a leader of one commits the change's no-op on the
-  accepting step", with `left: 1` and `right: 2`.
-- Main's core. Test 8 fails as test 1 does: "assertion `left == right` failed: the held
-  success ends no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
-
-Pinned expectations that moved:
-- `grown_to_joint`: the joint entry is at 4, not 3. Its catch-up now lets every link carry
-  what is not a configuration entry, not only the leader's links to the learners, so the
-  voters take the no-op. The joint entry is then again the one uncommitted entry, with
-  the commit at `joint - 1`. The three tests built on it assert what they asserted.
-- `a_change_is_under_way_from_its_acceptance_until_its_c_new_commits` (D-155), whose
-  catch-up changes as `grown_to_joint`'s does. As (membership index, commit, last
-  index): the accepted change is `(0, 2, 3)`, not `(0, 2, 2)`, and the joint state is
-  `(4, 3, 4)`, not `(3, 2, 3)`. The `C_new` states, which the test derives from
-  `joint + 1`, are `(5, 4, 5)`, `(5, 5, 5)` and `(5, 5, 6)`, not `(4, 3, 4)`, `(4, 4, 4)`
-  and `(4, 4, 5)`. D-155's answer to Astra's control for PR-J (#266, comment 7603259604)
-  now sits one index further on: the first refuses, and the other two do not.
-
-### Measured
-
-Over seeds 0 to 99 in release, one uncommitted test file ran each scenario that adds
-servers, on main (`b65e193`) and on this entry's tree: the membership scenario on the
-one-group servers and on the node, the install scenario, and its joiner re-seed. Each
-seed was judged as the sweeps judge it.
-
-| Scenario | Seeds passing, main / D-196 | Trace hash moved | Driver's record moved, times aside |
-|---|---|---|---|
-| membership, one group | 100 / 100 | 100 | 51: the second partition's aim |
-| membership, node | 100 / 100 | 100 | 25: the second partition's aim |
-| install | 100 / 100 | 100 | 0 |
-| joiner re-seed | 100 / 100 | 100 | 86; the votes the joiner answered differ on each |
-
-Every run accepts a change that adds servers, so every trace moves. Every record decided
-before the first acceptance is the same in both trees, on every seed of every scenario,
-apart from when it became durable. On seeds 12, 13 and 16 of the two install scenarios,
-two such records made durable after the acceptance trade places in the record order. The
-first record that differs comes at the accepting step. On main its sends and
-`RaftChangeAccepted` are recorded at once. Here they follow the no-op's WAL write: on
-every seed where this tree's acceptance falls within the 40 records compared after the
-first acceptance's time, a `WalSynced` and a `RaftAppend` of its node come before it.
-From there the sends and syncs come at other times, and the network's and the disk's
-random draws fall to other messages and writes. Separating the no-op's own records and
-the index shift from the rest is therefore not practical.
-
-The driver's record was compared without its times; with them, it differs on 83
-one-group seeds and 58 node seeds. In the membership scenario, the first
-partition's aim, the transfers, the grow's and the shrink's completion and the
-compaction fallbacks are the same on every seed. The second partition is aimed at the
-range's leader when it is made, and that leader differs on 51 one-group seeds and 25
-node seeds; the range and the movers are the same. In the install scenario, which
-servers installed, took and streamed snapshots of which ranges, the replicas installs
-created and the writes before the join are the same on every seed, and so are the
-counts of leaders elected, of learner rounds and of joint configurations. The no-op
-appends traced across the servers are 20 more on 98 seeds, the four ranges' changes on
-five replicas each, and 18 more on the other 2. In the joiner re-seed, the ranges the
-joiner was a voter of and the node crashed are the same on every seed. The vote and
-pre-vote requests the joiner answered after its refusal differ in number on 86 seeds,
-a mean of 8.10 on main and 8.32 here, and are above 0 on every seed of both.
-
-The pinned traces do not move. The seed 42 trace and the echo trace make no membership
-change, and both pins pass, with the workspace's tests at 20 seeds.
+Two regression histories exposed the previous replay. It reported a missed election on both ranges of a node when only one remained eligible, and it re-armed a deleted replica on a subsequent term record. The tests also exercise both sides of a joint configuration, repeated admission, a snapshot-created learner, and a fresh incarnation after deletion.
 
 ---
 
-## D-190 — Count live snapshot installs on split halves separately from restart records (#296)
-
-The node sweep asks whether a live snapshot replaced a half's span after a split.
-A reopening replica can trace `RaftSnapshot { taken: false }` for a checkpoint it
-already holds. `SplitCoverage::halves_installed` counts both. For the live-only
-count, `splits_of` uses the existing `Restating` fold over all records in order.
-The sweep reports both counts and how many seeds had a live install. Only a live
-install can satisfy the existing coverage assertion.
-
-On `b8058b7` with the new counter, the correct node sweep at seeds 0–999 counted
-5,447 matching records. Of these, 2,584 were live installs and 2,863 were restart
-records. At least one live install occurred on 850 of the 1,000 seeds, above D-061's
-5% threshold for the gate and CI. The earlier combined total on `b8058b7` was also
-5,447.
-
-Seed 13 had one matching record. Node 1 reopened range 38 at index 33 at
-9.578121406 s, immediately after its own truncation, with no storage switch.
-Seed 1 had four live installs, each with a storage switch in its decision interval.
-For example, node 2 installed range 4 at index 50 between 12.274012229 s and
-12.442619859 s. The regression test exercises both cases and includes a record
-from another node between the truncation and the restatement.
-
----
-
-## D-194 — Exercise the confirmed index on descriptor reads (D-161, #315)
-
-D-161 recorded the serving-index rule, but none of the traces fed to the payload
-oracle contained a descriptor read. The five-node test read an idle range, where
-the engine had already applied the confirmed index. It established the final voters
-and generation without exercising the oracle's stale-read case.
-
-The registration and move tests now pass their traces through the oracle. The
-registration test also checks that the follower names node 4 as leader. In a separate
-trace test, both lease and read-index confirmations at index 9 accept applied index
-9 and reject applied index 8. Allowing a one-entry lag made that test fail.
-
----
-
-## D-200 — What happens when a real environment task panics (#112, decided under the owner's delegation)
-
-**Question.** Should an uncaught panic in a task spawned through `RealEnv` terminate
-the host process, including when a library user supplied the Tokio runtime?
-
-At `b65e193`, the simulator polls the future on the caller's thread. A detached
-task that slept for one millisecond of virtual time and panicked caused the scenario
-process to exit with status 101. In the corresponding real-environment probe, the
-default panic hook printed the panic. A guard confirmed that the task unwound, then
-a second task spawned on the same environment completed and the process exited 0.
-The issue is continued service after the failure. The default hook already reports it.
-
-`RealEnv::spawn` holds the Tokio join handle only for cancellation.
-`TaskHandle` promises that dropping it detaches the task. The storage engine detaches
-its flusher in `Engine::open`. A caller waiting for the result of a retained handle
-could therefore miss the failure of the flusher. The real server enters through
-`RealEnv::run`. The library also exposes `RealEnv::from_handle`, where the runtime
-and other tasks may belong to the embedding program.
-
-**Recommendation.** Stop the process when a panic escapes a spawned environment
-task. Apply this to both constructors and document the consequence for embedders.
-Report the environment task's static name and id at error severity before aborting,
-and make that identity visible with the default logging configuration. Retain the
-existing panic diagnostic. Perform the escalation at the failing task so it still
-works after detachment and during runtime shutdown. A future that returns normally,
-a dropped handle and ordinary task cancellation keep their existing behavior.
-
-The alternative is a supervised engine or node failure. It needs a supervisor that
-owns intake, can stop every sibling that serves from affected state, and propagates
-failure to both entry points. There is no such boundary on `Environment::spawn`
-today. The process boundary also covers the server's non-storage tasks. Its cost
-is that every component sharing the embedding process stops with it.
-
-**Acceptance if chosen.** Exercise first-poll and post-await panics in a child
-process through the public environment, including a detached task. Check for the
-specified termination and task identity. A swallowed panic must fail the test.
-In separate cases, normal return, explicit cancellation, dropping a handle and
-cancelling still-pending tasks at runtime shutdown must succeed. Pin the simulator
-with the same intentional panic and check that its original payload reaches the
-scenario caller. Keep the scope at `Environment::spawn`. The filesystem's blocking
-operations return I/O errors, and transport-internal Tokio workers have their own
-lifecycles.
-
-**Decided 2026-12-20.** Claude chose the process boundary on both entry points
-under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
-kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
-[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
-and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891357167).
-
-A panic escaping the poll or destruction of a task started by `RealEnv` through
-`Environment::spawn` writes its id
-and static name to stderr and calls `std::process::abort()`. This applies even
-to a detached task and when Tokio cancels a pending future. Rust's panic hook has
-already handled the original panic. If a destructor unwinds while handling an
-earlier panic, Rust aborts before the boundary can write a naming line. A failed
-write of the naming line still leads to the abort. The policy belongs to each environment task, so an embedder's
-own tasks and the simulator retain their panic handling. The transport tasks and
-blocking filesystem operations use Tokio directly. Once the process aborts,
-service requires restart and recovery as after a crash. A node whose flusher
-died cannot continue to serve indefinitely.
-
-For both constructors the child tests require SIGABRT and exactly one copy
-each of the panic message and the line naming the task. They cover first poll,
-a later poll and a destructor that panics on cancellation. In the first two
-cases a sender drops during unwinding and wakes a sibling. On the test's single
-worker the boundary aborts before the sibling can run again. On a multithreaded
-runtime a peer on another worker can run between the unwind and the abort.
-Each constructor also aborts with a broken stderr. A caller of `from_handle`
-can still catch its own panic. The simulator delivers the original panic to its
-caller. The real controls cover ordinary return, cancellation and pending work
-at runtime shutdown.
-
----
-
-_Next entry: D-203. Add one before implementing anything not covered above._
+_Next entry: D-180. Add one before implementing anything not covered above._
