@@ -30,7 +30,7 @@ if [[ ${1:-} == --ci ]]; then
     group_column=5
     shift
     if [[ ${1:-} == rest ]]; then
-        test_command=(cargo test)
+        test_command=(cargo test --no-fail-fast)
     fi
 else
     tier=nightly
