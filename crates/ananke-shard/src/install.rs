@@ -82,6 +82,10 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
+    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
+    SweepRetired(RangeId),
+    /// Delete this incarnation after its Raft core is held and earlier applies finish.
+    Collect(crate::collection::RemovalProof),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -471,7 +475,8 @@ fn step_for(status: SnapshotStatus, restarts: u32, variants: NodeVariants) -> St
         SnapshotStatus::Installed => Step::Done,
         SnapshotStatus::Waiting => Step::Wait,
         // D-110: the overlap rule's refusal, counted against no bound.
-        SnapshotStatus::Overlaps => Step::Overlapped,
+        // PROTOTYPE(readd-vote): the tombstone's refusal is handled as the overlap's.
+        SnapshotStatus::Overlaps | SnapshotStatus::Outdated => Step::Overlapped,
         SnapshotStatus::Restart if bounded && restarts >= STREAM_RESTARTS => Step::Unusable,
         SnapshotStatus::Restart => Step::Restart,
     }
@@ -530,6 +535,7 @@ fn refusal(status: SnapshotStatus, term: Term, at: (Index, Term)) -> Message {
         SnapshotStatus::Waiting => snapshot::waiting(term, at),
         // D-110: the overlap rule's refusal says so on the wire.
         SnapshotStatus::Overlaps => snapshot::overlaps(term, at),
+        SnapshotStatus::Outdated => snapshot::outdated(term, at),
         _ => snapshot::start_over(term, at),
     }
 }
@@ -727,15 +733,18 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+        lock(&self.state).held.insert(range).then(|| Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if lock(&self.state).held.insert(range) {
-                return Inside {
-                    owner: Some(self.clone()),
-                    range,
-                };
+            if let Some(inside) = self.try_enter(range) {
+                return inside;
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
@@ -836,10 +845,16 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
+    pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
+    /// For each range this node was proved to have left, the highest generation at which:
+    /// no replica of it is made here from a state below that.
+    // PROTOTYPE(readd-vote)
+    pub(crate) departed: crate::collection::Departed,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
     engine_dir: PathBuf,
+    pub(crate) base_dir: PathBuf,
     /// The host's descriptors: a switched range's span is read here (SHARD.md §3;
     /// D-100, where the node's ranges stopped being configuration's).
     descriptors: Arc<std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
@@ -942,9 +957,12 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
+            quiet: None,
+            departed: crate::collection::Departed::default(),
             stores,
             config,
             variants,
+            base_dir: engine_dir.clone(),
             engine_dir,
             descriptors,
             applied,
@@ -1013,6 +1031,17 @@ impl<E: Environment> Task<E> {
     /// One job.
     async fn job(&mut self, job: SnapJob) {
         match job {
+            SnapJob::SweepRetired(range) => {
+                if !lock(&self.stores).contains_key(&range) {
+                    self.sweep_versions(range, &BTreeSet::new()).await;
+                }
+            }
+            SnapJob::Collect(proof) => {
+                let range = proof.candidate.descriptor.range;
+                let result = self.collect(proof).await;
+                self.local
+                    .push(crate::server::Local::CollectionFinished { range, result });
+            }
             SnapJob::Stream {
                 range,
                 to,
@@ -1038,6 +1067,116 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range } => self.sweep(range).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
+    }
+
+    /// The apply queue drained before this job and the Raft core remains held.
+    /// Serialize the switch with split applies and with this task's installs.
+    ///
+    /// The replica goes in this order: its keys and its Raft state, durably and in one
+    /// switch; then its store and its descriptor, out of the host's tables; then its core,
+    /// once the host steps the `CollectionFinished` this ends in. A request for the range
+    /// that arrives in between waits behind the hold, and is answered as one that arrives
+    /// later is, by what the tables hold for a range with no core
+    /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
+    /// replica being created here, and the client would hear `NotLeader` for as long as it
+    /// stayed.
+    // D-166, D-195
+    async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
+        let candidate = &proof.candidate;
+        let descriptor = &candidate.descriptor;
+        let range = descriptor.range;
+        let Some(_hold) = self.switching.try_enter(range) else {
+            return Ok(false);
+        };
+        // What the collector asked of the leader's answer, asked again where the deletion
+        // starts: an answer of a generation below the replica's own is behind what it applied,
+        // and one of the same generation proves nothing for a replica whose own descriptor
+        // still names this node.
+        // D-166
+        if self.id != candidate.node
+            || proof.excluded_at < descriptor.generation
+            || (proof.excluded_at == descriptor.generation && descriptor.voters.contains(&self.id))
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let Some(store) = lock(&self.stores).get(&range).cloned() else {
+            return Ok(false);
+        };
+        if store.incarnation() != candidate.incarnation {
+            return Ok(false);
+        }
+        // PROTOTYPE(readd-vote): the answer's generation and the replica's own term and vote,
+        // durable before the deletion. The core is held, so what the store has is the last it
+        // promised.
+        let kept = crate::collection::Kept {
+            excluded_at: proof.excluded_at,
+            term: store.term(),
+            vote: store.vote(),
+        };
+        let marked = crate::collection::mark_dynamic(&self.env, &self.base_dir, range, kept)
+            .await
+            .is_ok();
+        if marked {
+            self.departed.raise(range, kept);
+        }
+        if !marked
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let spans = vec![
+            store.prefix().span(),
+            descriptor.start.clone()..descriptor.end.clone(),
+        ];
+        if let Err(error) = store.engine().delete_ranges(spans).await {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
+        self.env.trace(TraceEvent::RangeRemoved {
+            range: range.get(),
+            generation: descriptor.generation,
+            incarnation: candidate.incarnation,
+            cause: ananke_env::RangeRemovedCause::Collected,
+        });
+        let staged: Vec<_> = self
+            .receiving
+            .keys()
+            .filter(|(r, _)| *r == range)
+            .map(|&(_, peer)| self.plan.staging(range, peer))
+            .collect();
+        self.plan.forget(range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.overlapped.retain(|&(r, _), _| r != range);
+        for dir in staged {
+            self.clear(&dir).await;
+        }
+        self.sweep_versions(range, &BTreeSet::new()).await;
+        Ok(true)
+    }
+
+    fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
+        let inventory = lock(&self.descriptors);
+        inventory.get(&local.range) == Some(local)
+            && !inventory.values().any(|other| {
+                other.range != local.range && other.start < local.end && local.start < other.end
+            })
     }
 
     /// Every stream whose chunk is past its deadline: resent from where its receiver
@@ -2076,6 +2215,18 @@ impl<E: Environment> Task<E> {
             Ok(Some(bytes)) => RangeDescriptor::decode(bytes).ok(),
             Ok(None) | Err(_) => None,
         };
+        // PROTOTYPE(readd-vote): a state from before the node was proved out of the range is
+        // no state to come back from.
+        if let Some(streamed) = &descriptor
+            && self.departed.refuses(range, streamed.generation)
+            && !self
+                .range_variants
+                .contains(RangeVariant::ReturnsBelowRemoval)
+        {
+            return self
+                .placeholder_refused(range, from, &install, StartOver::Outdated)
+                .await;
+        }
         // A stream that carries no descriptor says nothing of the span it would install,
         // and nothing can be checked against it: no take of this tree makes one. The
         // range itself initialised meanwhile — this node applied the split that makes it
@@ -2112,9 +2263,19 @@ impl<E: Environment> Task<E> {
         };
         // The incarnation belongs to the new local replica (Q26).
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
+        // PROTOTYPE(readd-vote): the replica goes on from the term and the vote of the one this
+        // node collected.
+        let (term, vote) = if self
+            .range_variants
+            .contains(RangeVariant::ReturnsBelowRemoval)
+        {
+            (at.term, None)
+        } else {
+            self.departed.hard_state(range, at.term)
+        };
         let repair = Repair {
-            term: at.term,
-            vote: None,
+            term,
+            vote,
             tail: Vec::new(),
             quarantined: self.on_a_reseed,
             incarnation,
@@ -2258,10 +2419,10 @@ impl<E: Environment> Task<E> {
         self.clear(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
-        let status = if reason == StartOver::Overlaps {
-            SnapshotStatus::Overlaps
-        } else {
-            SnapshotStatus::Restart
+        let status = match reason {
+            StartOver::Overlaps => SnapshotStatus::Overlaps,
+            StartOver::Outdated => SnapshotStatus::Outdated,
+            _ => SnapshotStatus::Restart,
         };
         self.refuse(
             range,
@@ -2354,6 +2515,10 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
+        self.sweep_versions(range, &keep).await;
+    }
+
+    async fn sweep_versions(&self, range: RangeId, keep: &BTreeSet<(Index, u64)>) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
             return;
         };
@@ -2361,7 +2526,7 @@ impl<E: Environment> Task<E> {
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
-        for name in self.plan.sweep(&names, range, &keep) {
+        for name in self.plan.sweep(&names, range, keep) {
             self.clear(&self.engine_dir.join(&name)).await;
         }
     }
@@ -2839,7 +3004,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R2: RangeId = RangeId(2);
@@ -3574,7 +3739,7 @@ mod tests {
     }
 
     /// Runs `body` on one simulated node, and hands back its result and the trace.
-    fn on_a_node<T, F>(
+    pub(crate) fn on_a_node<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3587,7 +3752,7 @@ mod tests {
     /// [`on_a_node`] on a disk whose every operation takes a millisecond or two, so that a
     /// switch takes tens of them and a task spawned beside it runs inside it.
     // PROPOSED(D-133)
-    fn on_a_node_with_a_disk<T, F>(
+    pub(crate) fn on_a_node_with_a_disk<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3715,6 +3880,189 @@ mod tests {
                 Message::InstallSnapshotResponse { status, .. } => Some(status),
                 _ => None,
             })
+    }
+
+    /// The switch asks the collector's question of a proof again before it deletes anything. It
+    /// takes one of a later generation than the replica's descriptor, and one of the same
+    /// generation for a replica whose own descriptor leaves this node out. It refuses one of an
+    /// earlier generation, and one of the same generation for a replica whose own descriptor
+    /// names this node, and then what the replica holds stays as it was.
+    // D-166
+    #[test]
+    fn a_collection_refuses_a_proof_behind_its_replica_or_that_its_replica_contradicts() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let (named, left_out) = ([1, 2, 3], [2, 3, 4]);
+        for (voters, excluded_at, collects) in [
+            (named, 3, true),
+            (named, 2, false),
+            (named, 1, false),
+            (left_out, 3, true),
+            (left_out, 2, true),
+            (left_out, 1, false),
+        ] {
+            let what = format!("voters {voters:?} at generation 2, a proof at {excluded_at}");
+            let (_, trace) = on_a_node({
+                let what = what.clone();
+                move |env| async move {
+                    let held = RangeDescriptor {
+                        voters: voters.map(ServerId).to_vec(),
+                        ..described(R2, "k0", "k9", 2)
+                    };
+                    let (mut task, store, _, _follower) =
+                        task_on(&env, R2, std::slice::from_ref(&held)).await;
+                    let mut writes = ananke_storage::WriteBatch::new();
+                    writes.put(store.prefix().descriptor_key(), held.encode());
+                    store.apply(1, writes).await.expect("an apply");
+                    let last_contact = env.clock().now();
+                    let quiet = QuietRanges::silent_since(R2, last_contact);
+                    task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                    let proof = RemovalProof {
+                        excluded_at,
+                        candidate: Candidate {
+                            descriptor: held.clone(),
+                            node: ServerId(1),
+                            incarnation: store.incarnation(),
+                            last_contact,
+                        },
+                    };
+                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    assert_eq!(collected, collects, "{what}");
+                    let kept = (!collects).then_some(held);
+                    assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
+                    assert_eq!(lock(&task.stores).contains_key(&R2), !collects, "{what}");
+                    let key = store.prefix().descriptor_key();
+                    let stored = store.engine().get(&key).await.expect("a read");
+                    assert_eq!(stored, kept.map(|held| held.encode()), "{what}");
+                }
+            });
+            let removed = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .count();
+            assert_eq!(removed, usize::from(collects), "{what}");
+        }
+    }
+
+    /// PROTOTYPE(readd-vote): a node that collected its replica of R2 on an answer of
+    /// generation 4 makes one again from a state of generation 4 or later and from none
+    /// before it, whatever the replica it deleted had applied (2 here). The new replica goes
+    /// on from the deleted one's term and vote, where the stream's term (2 here) is not later.
+    #[test]
+    fn a_range_comes_back_to_a_node_only_at_or_above_its_removal() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let without = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        let correct = RangeVariants::correct();
+        let none: (u64, Option<ServerId>) = (1, None);
+        let voted = |term| (term, Some(ServerId(3)));
+        for (streamed, variants, promised, sent, back) in [
+            (2, correct, none, SnapshotStatus::Outdated, None),
+            (3, correct, none, SnapshotStatus::Outdated, None),
+            (4, correct, none, SnapshotStatus::Installed, Some((2, None))),
+            (5, correct, none, SnapshotStatus::Installed, Some((2, None))),
+            (4, correct, voted(1), SnapshotStatus::Installed, Some((2, None))),
+            (4, correct, voted(2), SnapshotStatus::Installed, Some(voted(2))),
+            (4, correct, (5, None), SnapshotStatus::Installed, Some((5, None))),
+            (4, correct, voted(5), SnapshotStatus::Installed, Some(voted(5))),
+            (2, without, voted(5), SnapshotStatus::Installed, Some((2, None))),
+        ] {
+            let what = format!(
+                "a checkpoint of generation {streamed} under {variants}, after {promised:?}"
+            );
+            let ((answer, stands, staged), trace) = on_a_node(move |env| async move {
+                let held = described(R2, "k0", "k9", 2);
+                let (mut task, store, _, follower) =
+                    task_on(&env, R2, std::slice::from_ref(&held)).await;
+                task.range_variants = variants;
+                let mut writes = ananke_storage::WriteBatch::new();
+                writes.put(store.prefix().descriptor_key(), held.encode());
+                store.apply(1, writes).await.expect("an apply");
+                let hard = ananke_raft::core::Persist {
+                    term: promised.0,
+                    vote: promised.1,
+                    truncate_from: None,
+                    append: Vec::new(),
+                    config: None,
+                    compact_to: None,
+                };
+                store.persist(&hard).await.expect("a persist");
+                let last_contact = env.clock().now();
+                let quiet = QuietRanges::silent_since(R2, last_contact);
+                task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                let proof = RemovalProof {
+                    excluded_at: 4,
+                    candidate: Candidate {
+                        descriptor: held.clone(),
+                        node: ServerId(1),
+                        incarnation: store.incarnation(),
+                        last_contact,
+                    },
+                };
+                assert!(task.collect(proof).await.expect("the engine stays up"));
+                // A message of the range makes a placeholder of it.
+                lock(&task.placeholders).insert(R2);
+                task.host_as(R2, true);
+                let source = PathBuf::from("/n1/staging-r2-s3");
+                let at_streamed = RangeDescriptor {
+                    generation: streamed,
+                    ..held
+                };
+                checkpoint_of(&env, R2, 40, Some(&at_streamed), &source).await;
+                let install = Install {
+                    range: R2,
+                    from: FOLLOWER,
+                    at: Identity {
+                        term: 2,
+                        last_index: 40,
+                        last_term: 2,
+                    },
+                    source: source.clone(),
+                    spans: vec![KeyPrefix::group(R2.get()).span()],
+                    repair_in_switch: true,
+                    reopens_engine: false,
+                    adopted: false,
+                };
+                task.install_placeholder(R2, FOLLOWER, install).await;
+                let stands = lock(&task.stores)
+                    .get(&R2)
+                    .map(|store| (store.term(), store.vote()));
+                let staged = env.fs().read_dir(&source).await.is_ok_and(|l| !l.is_empty());
+                (answered(&env, &follower).await, stands, staged)
+            });
+            let made = trace.iter().any(|record| {
+                matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == R2.get())
+            });
+            assert_eq!((answer, stands), (Some(sent), back), "{what}");
+            assert_eq!(made, back.is_some(), "{what}");
+            assert!(!staged, "{what}: the staged bytes are gone");
+        }
+    }
+
+    /// PROTOTYPE(readd-vote): the leader's side. The refusal ends the stream and counts
+    /// against no bound, as the overlap rule's does.
+    #[test]
+    fn an_outdated_refusal_ends_the_stream_and_counts_nothing() {
+        let correct = NodeVariants::correct();
+        for restarts in 0..=STREAM_RESTARTS {
+            let step = step_for(SnapshotStatus::Outdated, restarts, correct);
+            assert_eq!(step, Step::Overlapped);
+            let counted = Counted {
+                resends: 1,
+                restarts,
+            };
+            assert_eq!(booked(step, counted), counted);
+        }
+        assert!(matches!(
+            refusal(SnapshotStatus::Outdated, 4, (40, 3)),
+            Message::InstallSnapshotResponse {
+                term: 4,
+                last_index: 40,
+                last_term: 3,
+                status: SnapshotStatus::Outdated,
+                ..
+            }
+        ));
     }
 
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it

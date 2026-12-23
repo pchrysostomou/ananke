@@ -101,14 +101,6 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
-Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
-premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
-(`nightly.yml`, `tier=both`, D-154). Every sweep builds in the `sweep` profile, release with
-debug assertions and overflow checks on (D-197, D-205). CI's test groups run at once, and one
-CI run is 6 to 10 minutes of work instead of 33 to 45 (D-205). The linearizability checker
-verifies each order that its search finds (D-199).
-
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
@@ -116,11 +108,10 @@ restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
 **2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
 configuration of the core restored by a snapshot install before reporting recovery.
 The membership workload distinguishes that statement from a completed change.
-On seeds 0–15, 48, 292, 374 and 519 the trace changed by 161 installed
-configuration records: eight joiner installs on every seed, and one retained voter
-on seed 374, whose voters had not changed. So the four historical #235 seeds no
-longer reach a retained voter's stale membership on main. All other timed records
-and driver draws matched main.
+On seeds 0–15, 48, 292, 374 and 519 the trace changed by eight installed
+configuration records per seed. All eight on each seed are joiner installs.
+The four historical #235 seeds no longer reach a retained voter's stale membership
+on main. All other timed records and driver draws matched main.
 
 **2026-12-20, system range IDs (#212).** The server and simulator use
 `RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
@@ -131,6 +122,11 @@ recover from the log.
 abort the process if a spawned task panics. The child-process tests check SIGABRT,
 the original panic and the task identity for an initial poll, a later poll and
 a panic during cancellation. The simulator still propagates the panic to its caller.
+
+**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
+leader located through meta for a strictly newer exclusion. Its synced delete
+survives a restart and a later refusal of the shared store. The four-node
+test then moves the range back and checks the incarnation and the data.
 
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
