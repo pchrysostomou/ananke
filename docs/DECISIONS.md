@@ -33756,4 +33756,362 @@ the mean machine, so none of them decides the longest job.
 
 ---
 
+## D-180 — A placeholder's rejection goes back to the sender of the append where its node has no route to the leader, and a stream the node cannot answer takes no receive slot (SHARD.md §5, Q22; amends D-159; decided under the owner's delegation)
+
+**Question.** A node that holds no replica of a range rejects an AppendEntries for it, and
+the rejection asks for a snapshot (§5, Q22; D-109). It goes to the leader by server id.
+Where does it go when the node has no address for that id?
+
+A node reaches a bootstrap node at the address in its configuration, and any other node at
+the address range 0 registered (D-159). It asks range 0 for that one, and a restart forgets
+it. With neither, the frame was dropped, and nothing was traced or counted. The placeholder
+was then silent, and that has two costs:
+
+- The leader starts no snapshot stream, because silence asks for none.
+- The leader counts the silent follower as able to confirm its reads (D-129). It goes on
+  registering reads that no round can confirm. §5 already says that a leader counts a
+  placeholder as unable once it has answered.
+
+Two runs met it.
+
+- **Seed 833 of Stage D's ordinary sharded sweep**, whose driver draws replica moves and is
+  not on main yet. Node 4 leads range 28 with voters 2, 3 and 4. Nodes 2 and 1 lost their
+  stores first and were re-seeded, so node 2 echoes zero. Then node 3 loses its store, and
+  range 0 elects no leader for the rest of the run. Node 3 comes back as a placeholder, and
+  nobody can give it node 4's address. Node 4 ends with 39 registered reads, over its bound
+  of 38, and stops.
+- **A five-node cut.** A learner is cut off from all three bootstrap nodes. In one second
+  it takes 49 appends from node 4, asks for node 4's address 30 times and sends node 4
+  nothing. That is an ordinary fault: every bootstrap node in one zone, and that zone cut
+  off.
+
+Astra proposed that the rejection go back to where the append came from
+([7883113320](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7883113320)).
+**Decided 2026-12-20** by Claude, after one researcher and two skeptics had read the code
+([7886723360](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7886723360)),
+under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+### The rule
+
+1. **The sender** is the identity the transport attaches to the frame that carried the
+   append: the address `recv` returns (D-015), or the authenticated peer once Phase 6 has
+   them. It is never an address that a Raft frame carries.
+2. **Routes come first**, the configured address and then the registered one, as before.
+   The rejection goes back to the sender only where there is neither, and that miss still
+   asks range 0. So nothing moves where a route exists.
+3. **What the message says decides**, and not which code sends it. Only a rejection that is
+   refused, with an echo of 0, a match of 0, a hint of 1 and incarnation 0 may go back. It
+   must answer exactly one append taken from that sender, with the same range, term and
+   previous index. A placeholder that wrongly acknowledges never reaches a leader this way.
+4. **It leaves in the round that takes the append**, in a frame of such rejections to that
+   sender alone. It is not batched with anything else, kept past the round or sent again.
+5. **Nothing is learned from it.** No map holds the address and no later send uses it.
+   Every other message, a chunk's answer and an acknowledgement included, still waits for
+   range 0's record.
+6. **A stream the node cannot answer takes no receive slot.** The rejection draws such a
+   stream. Only the receiver frees a slot, at the install or the stream's restart, so two
+   such streams would hold a node's two slots for as long as their leader led.
+7. **Each use is traced.** The frames dropped for want of a route are counted as a node
+   measurement and not traced.
+8. **A node variant drops the rejection**, as the node did before.
+9. **Anything wider needs a new entry**: a chunk's answer, an acknowledgement, or another
+   `READS_OUTSTANDING`. The one-group server is unchanged.
+
+**Why the rejection alone.** It can only make the leader more careful: it resets the
+follower's progress (D-042), marks it unable to confirm and starts its snapshot. A late or
+misdelivered copy does no more than a late routed one. An answer to a chunk is different.
+`Installed` clears the follower's zero echo and raises its match, so the leader would count
+it as able while it still could not answer an append. That is seed 833 one step later.
+
+**It amends D-159**, which drops every frame without a route. D-127's `Waiting` was the
+first message to leave without one, for the sender of the chunk it answers. This rejection
+is the second. Neither teaches the node an address.
+
+### SHARD.md
+
+SHARD.md is the owner's text (#165). The two edits are owner-level and made under the
+delegation quoted above, word for word as the ruling gives them:
+
+1. **§5, after Q22's paragraph:** "Where the rejection goes (D-180)".
+2. **Stage D's builds:** a placeholder's rejection reaches a leader its node holds no
+   record of through the frame it answers.
+
+§8's table of events gains no row, since the ruling gives none. The new event is defined
+here, as `RangeUnheldAnswered` is in D-195.
+
+### What was built
+
+- **The event**, `PlaceholderRefusalReturned { server, leader, range, term, prev_index }`,
+  exported as `ananke.range.refusal-returned`. The ruling's example has no `leader`. It is
+  added because one node can hold placeholders for ranges of different leaders.
+- **One question about routes** (`registry.rs`). `route` gives the configured address, then
+  the registered one, and otherwise asks range 0. The `raft` task, the return path and the
+  `snapshot` task all ask it, so they cannot disagree.
+- **One writer of the cache** (`registry.rs`). `PeerLookup::new` now returns two halves.
+  `PeerLookup` reads. `RootAnswers` alone can learn an address, there is one, it cannot be
+  copied, and the `meta` task holds it for range 0's answers.
+- **The sender travels with the message** (`inbox.rs`, `round.rs`), from `recv` to the
+  round that takes it. Work held for a core drops it.
+- **The gate** (`returned.rs`). `Taken` is one append off the socket. Its `rejection` checks
+  the whole message as it leaves, stamped, and uses the `Taken` up, so that one append sends
+  back one rejection. `Returns` builds the frames and holds nothing but such rejections. A
+  sender owed more than a frame carries gets a second frame in the same round.
+- **The node** (`node.rs`). It answers for its placeholders before the round's flush, and
+  sends the returned frames straight after it, before the round's syncs.
+- **The receive slot** (`install.rs`). A chunk whose sender has no route is dropped and
+  counted before anything is made of it.
+- **The measurements**: `Frames::unrouted`, `Frames::returned` and `Streams::unrouted`.
+- **Two variants.** `PlaceholderRefusalDropped`, bit 57, is point 8's.
+  `UnanswerableStreamTakesASlot`, bit 58, is point 6's: the slot rule is a second change,
+  and without its own pair nothing would show that it matters. Five bits are left.
+
+### Tests
+
+The directed runs are in `sim/ranges/placeholder.rs`, on five nodes whose network drops no
+message at random. Each builds its state on every seed. Every verdict covers the whole run:
+checks 1 to 4, the range layer's folds and the payloads. The correct arms run every seed of
+the tier, and the pairs a tenth of them and never fewer than twenty.
+
+- **The cut** (`cut`). Node 5 starts again cut off from nodes 1 to 3, and node 4 takes it
+  into a range as a learner. Node 5 also holds a replica of another range that node 4 leads.
+  - `a_placeholder_without_a_route_is_heard_and_its_node_learns_none`. The rejections reach
+    node 4, each answering one append that had reached node 5, and draw a stream inside the
+    cut. Until range 0 answers, node 5 sends node 4 those rejections and nothing else: no
+    answer to a chunk, and not even its replica's acknowledgement. The ruling excepts D-127's
+    `Waiting` here, and the check does not. The `net` task sends one only while the node
+    makes an install, and node 5 takes no chunk before it has a route. The snapshot installs
+    only after the heal.
+  - `a_placeholder_with_a_configured_route_is_fed_without_range_zero`, the control. With
+    node 4's address in its configuration, node 5 sends nothing back, acknowledges, and is
+    fed inside the cut.
+  - `a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf`, the pair. Node 4
+    hears nothing and opens no stream.
+- **The lost voter** (`lost_voter`), seed 833's state built on purpose. Node 5 is a voter
+  of a range node 4 leads, and loses its store while range 0 has no leader. The third voter
+  is quarantined, and clients read.
+  - `a_lost_voters_leader_is_told_that_it_can_confirm_no_read`. At the instant node 5's
+    first frame arrives, node 4 traces `RaftProgressReset { incarnation: 0 }` and
+    `RaftReadsConfirmable { confirmable: false }`, and drops the reads that wait. It refuses
+    every later read, stays within its bound and goes on committing. Node 5 sends it
+    rejections and nothing else.
+  - `a_lost_voters_leader_that_is_told_nothing_keeps_every_read`, the pair. Node 4 stops
+    with "holds 39 registered reads, over the 38".
+- **The three streams** (`three_streams`), at a receive cap of two. Node 5 loses its store
+  in the same outage, and node 4's two streams reach it before node 1's.
+  - `streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can`. Node 1's is fed
+    whole and never told to wait. Node 4 may be, by D-127's `Waiting`, while node 5 makes
+    that install: 349 times over 100 seeds
+    ([run](https://github.com/pchrysostomou/ananke/actions/runs/51323272331)).
+  - `streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots`, the pair. It
+    waits for as long as the run lasts.
+- **Unit tests** in `returned.rs`, `registry.rs`, `round.rs`, `node.rs`, `server.rs` and
+  `install.rs`. `a_rejection_sent_back_teaches_the_node_no_address` reads the cache itself:
+  after a returned rejection `PeerLookup::address` still gives nothing, and one lookup was
+  asked. With a configured or a registered address nothing goes back.
+  `streams_without_a_route_leave_both_receive_slots_to_one_with` holds point 6 for streams
+  to placeholders, and for streams to replicas the node holds.
+- **The driver.** `sim/tests/parallel.rs` holds the three runs to the same trace inside the
+  parallel driver as outside it.
+
+### Plants
+
+Each breaks one rule alone. Every one was caught, and the controls beside them passed
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). The two in
+the leader's core did not build there and ran again, beside their control
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51318766195)).
+
+| what it breaks | what caught it |
+|---|---|
+| point 3: one field of the gate left unread, for each of eight fields | `only_a_placeholders_rejection_of_the_append_it_answers_may_go_back` |
+| point 3: the leader left unread; the content left unread | that test, and `only_one_rejection_of_an_append_goes_back_whatever_a_placeholder_sends` |
+| point 3: one append sends back every rejection given for it | `only_one_rejection_of_an_append_goes_back_whatever_a_placeholder_sends` |
+| point 3: a rejection put in its frame twice | that test, `a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`, and the cut |
+| point 3: a placeholder that acknowledges | the cut: node 4 hears nothing from it. With the content left unread too, the acknowledgement gets through and node 5 is never fed |
+| point 2: the route is not asked | two unit tests, and the cut's control |
+| point 2: the registered address before the configured one; no lookup on a miss | `a_route_is_the_configured_address_then_the_registered_one`, and others |
+| point 4: the frames kept for the next round | `a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`, and the cut |
+| point 5: the sender's address learned | `a_rejection_sent_back_teaches_the_node_no_address`, and the cut: node 5 is fed inside it |
+| point 7: a use not traced; a drop not counted | the unit tests, and the cut for the trace |
+| D-042: the leader keeps its progress for a store that is gone | the lost voter |
+| D-129: the leader keeps the reads (`UnconfirmableReadKept`) | the lost voter |
+| point 5: a chunk answered `Waiting` to a leader without a route | the cut, and the lost voter |
+| point 6: the rule kept for a placeholder's stream alone; for a replica's alone | `streams_without_a_route_leave_both_receive_slots_to_one_with` |
+| D-129: the leader passes the first frame of rejections over and acts on the next | the lost voter, and the core's `a_refused_followers_echo_of_zero_counts_as_a_quarantined_ones` |
+| D-129: the leader passes one rejection over | that core test. The lost voter too, on the 130 of 1000 seeds whose first frame holds a single rejection ([count](https://github.com/pchrysostomou/ananke/actions/runs/51340227624)) |
+
+The last four came with the review of this change, and each was caught
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51339531302)). Before it the
+`Waiting` and the rule for a placeholder's stream alone got past the shard crate's tests, the
+simulation library's and the `ranges` suite
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51323653671)), and the frame
+passed over got past the lost voter. The checks are sharper now.
+
+### Measured
+
+**Where a route exists nothing moves.** 21 scenarios of the node, among them the node,
+sharded, split, re-seed and install sweeps of this branch, ran on seeds 0 to 999 before and
+after the change, and every trace record was hashed, times included. All 21,000 traces,
+2,715,567,607 records, came out the same, and no rejection went back in any of them
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51301944461),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51303222236)). No pin of
+this branch moves.
+
+**The seven runs at 1000 seeds**
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51305986037)). Every run reached
+its state on every seed. The correct arms passed on all 1000 and the pairs were caught on all
+1000, so every test asserts each seed at every tier. The review sharpened two of the checks,
+and the seven ran again on all 1000 with the same verdicts and figures
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51339531302)). The least and
+the most a seed gave:
+
+| run | what it gave |
+|---|---|
+| the cut | node 5 rejects 100 to 109 appends in the cut's two seconds. Node 4 hears 100 to 114 rejections, since the network delivers some twice, and opens 7 streams of 32 to 38 chunks in all. Node 5's replica takes 100 to 108 appends and answers none. Node 5 asks range 0 54 to 57 times |
+| the cut, with a configured route | one stream, 100 to 108 acknowledgements from the replica, no lookup |
+| the cut, `PlaceholderRefusalDropped` | 100 to 108 appends, no rejection and no stream |
+| the lost voter | node 4 hears node 5 37 to 65 ms after its restart, drops 8 to 13 reads and refuses 102 to 112. It never holds more than 13 at once |
+| the lost voter, `PlaceholderRefusalDropped` | none refused, and 110 to 118 held at once |
+| the three streams | 108 to 119 chunks dropped for want of a route, no `Waiting` to node 1, and node 1's stream installed after 141 to 199 ms |
+| the three streams, `UnanswerableStreamTakesASlot` | 48 to 54 `Waiting`s to node 1, and nothing installed in three seconds |
+
+**The pairs on this path keep their rates**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51306065884),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51306954100)). Each prints the
+same line on both trees. `UnconfirmableReadKept` is caught on 20 of 20 seeds. The correct
+leader of its shape refuses 20,405 reads over 200 seeds and holds 10 at most.
+`UninitialisedReplicaVotes` is caught on 93 of 100 seeds of the node sweep and on 100 of 100
+of the sharded sweep, with 13,271 grants over 1000 seeds there and 3,041 on the split.
+`SilentWhileInstalling` is caught on 19 of 32. D-159's four registration tests pass.
+`PlaceholderAcknowledges` came with D-170 and is on the Stage D stack, where its test catches
+it on 1000 of 1000 seeds before and after
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51307003232),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51307050514)).
+
+**Stage D's ordinary sweep.** The driver that draws replica moves is not on main, so these
+are measurements and not tests. The node code of this entry was put on `0694b1a`, the
+Stage D stack, on a private copy.
+
+**101 of its 1000 seeds change their trace**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51303186544),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)). With both variants
+on, all 1000 traces are the ones from before. The 101 are of two kinds, by where the two
+traces part:
+
+- **60 part at a returned rejection.** A node met a leader on node 4 or 5 whose address it did
+  not hold. Its placeholder used to be silent there. Now it answers.
+- **41 part within 53 ms of a snapshot chunk that the node had no route to answer**, the
+  first of its stream each time
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51312249973)). The node used to
+  stage the chunk, which is disk work. Now it drops the chunk. On 5 of them a rejection goes
+  back later in the run.
+
+So a rejection goes back on 65 seeds: 3,554 in all, 7 on the middle seed and 1,439 on seed 938.
+Each run was judged by the sweep's whole verdict and the right-half check. Before the change,
+seed 833 failed. After it, all 1000 pass.
+
+**Seed 833 there** ([run](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)).
+Node 3 is refused at 10.539664 s.
+
+| | with D-180 | `PlaceholderRefusalDropped` |
+|---|---|---|
+| first rejection sent back | 10.582723 s, taken by node 4 at 10.616477 s | none |
+| rejections sent back, delivered | 363, 355 | 0, 0 |
+| reads of range 28 refused | 42, the first at 10.726539 s | 0 |
+| most registered at once | 2 | 45 |
+| `RaftSnapshotGaveUp` toward node 3 | 25, of 25 streams | 12, of 12 |
+| node 3 installs range 28 before the end | no | no |
+| the run's verdict | passes | "range 28 holds 39 registered reads, over the 38", at 16.247440 s |
+| the right-half check | passes | passes |
+
+At 10.616477 s, in the step that takes the first rejection, node 4 traces
+`RaftProgressReset { follower: 3, incarnation: 0 }` and `RaftReadsConfirmable { follower: 3,
+confirmable: false, dropped: 1 }`. It confirms no read of the range after that. Node 3 is
+not fed because range 0 has no leader for the rest of the run.
+
+**The nightly's rows** (D-206). Each of the eight tests ran alone at 1000 seeds beside the
+fixed test, on three machines
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51347725856)). A test's three
+weights are within 15 % of their mean. The heaviest row went first, and each into the lightest
+shard. The eight are 4,704.9 s together, and the table then has 270 rows in shards of 5,140 to
+7,819 s.
+
+| tests | CPU s at 10 000 seeds | shard |
+|---|---|---|
+| the three streams, and their pair | 1985.8, 206.4 | 5, 8 |
+| the cut, its pair and its control | 1365.1, 136.9, 134.6 | 6, 9, 10 |
+| the lost voter, and its pair | 798.9, 76.7 | 7, 11 |
+| seed 833's pin, which runs one seed at every tier | 0.5 | 12 |
+
+### For the PR that brings the moves
+
+The ruling wants seed 833 pinned on its mechanism, and the pin needs that driver. It lands
+with it, and asserts of the ordinary sweep's seed 833:
+
+1. Node 4's step that takes node 3's first returned rejection traces
+   `RaftReadsConfirmable { confirmable: false, follower: 3, dropped: n }` and, in the same
+   step, `RaftProgressReset { follower: 3, incarnation: 0 }`.
+2. Every later read of range 28 is `RaftReadRefused`.
+3. `RaftReadsOutstanding` of range 28 stays at or below 38.
+4. The full verdict and the right-half check pass.
+5. `PlaceholderRefusalDropped` fails with "range 28 holds 39 registered reads".
+
+Until then `seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas`
+asserts that the situation is absent from seed 833. The sweep of this branch moves no
+replica, so nodes 4 and 5 hold nothing, and every node has every other's address in its
+configuration. The test fails on the stack
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51338268180)). So the PR that
+brings the moves cannot leave the pin out: there it takes that test's place.
+
+**One pin of the stack must move.** The stack's node, sharded, split, re-seed, install and
+`ranges` suites ran with this change
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)), and one of their
+tests fails. Three of the ordinary seeds that its pins run changed their trace
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51310868162)):
+
+- **Seed 0**, `seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range`, has to move
+  ([both traces](https://github.com/pchrysostomou/ananke/actions/runs/51309393043)). Node 1
+  loses its store at 8.892 s, and its placeholder now answers node 4 at 8.940 s. After that,
+  node 3's crash loses nothing, so no current voter of range 35 is re-seeded, and the pin's
+  situation is gone. Seeds 73, 352 and 685 have it, of 1000, and pass
+  ([after](https://github.com/pchrysostomou/ananke/actions/runs/51309302893)). Before the
+  change it was those three and seed 0
+  ([before](https://github.com/pchrysostomou/ananke/actions/runs/51310615765)).
+- **Seed 20**, `seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection`,
+  still has its mechanism, which the pin asserts.
+- **Seed 73**. Its pin runs another schedule, and asserts that its situation is absent from
+  the ordinary one. It is still absent.
+
+**One assertion of the stack's sweep test fails at 1000 seeds, with this change and without it**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51312017201),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51311979802)).
+`every_key_still_asked` wants a majority up in every range that serves a written key, wherever
+the first range has one. On seeds 467 and 942 a later range has none. The test stops there,
+before it reads any seed's verdict, so seed 833 does not show in it. Both runs left out seed
+0's pin, and the stack's other 50 sharded tests pass in both.
+
+### Left as it is
+
+- **Routes across restarts and outages of range 0** are #320. A restart still forgets every
+  learned route, so a replica on a restarted node stays silent toward a leader that is no
+  bootstrap node while range 0 has no leader. The options there are to resolve from the
+  node's own root replica first, a follower-served lookup of the write-once record, and
+  addresses kept on disk. D-129's question about reads that expire stays open.
+- **Phase 6's list.** Answering "the authenticated peer" needs an inbound connection that
+  can carry the answer, or an authenticated listen address. Inbound connections are
+  read-only today. Each new destination also gets a peer task that is never removed, as
+  client answers already do.
+- **A transfer that does not hold.** The runs above ask again for a lead that a transfer did
+  not move. When they asked once, 24 of 2,000 could not be built, 11 of the cut's 1000 seeds
+  and 13 of the three streams'
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51303105278)). In the four that
+  were read, the old leader heard of the new term from an answer, before the vote request
+  reached it. Its election timer had run through all of its own term, so it campaigned at its
+  next tick, and it won the lead back. It costs an election and no safety. It is the core's
+  behaviour at main and is not changed here.
+
+---
+
 _Next entry: D-209. Add one before implementing anything not covered above._

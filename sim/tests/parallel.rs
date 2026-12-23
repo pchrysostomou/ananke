@@ -13,6 +13,7 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
     echo, engine, install, membership, quorum, raft, ranges, reseed, shard, split, sweep, wal,
 };
@@ -129,6 +130,19 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     });
     same_inside_the_driver("the node scenario", |seed| {
         ranges::run(seed, cores, node).checked.jsonl()
+    });
+    // D-180
+    same_inside_the_driver("a placeholder cut off from range 0", |seed| {
+        let run = placeholder::cut(seed, Arm::Correct).expect("the cut is built");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
+        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("three streams at two receive slots", |seed| {
+        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        format!("{:?}", run.records)
     });
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()

@@ -5209,6 +5209,33 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
     );
 }
 
+/// Seed 833, where Stage D's driver of replica moves found D-180: a voter lost its store while
+/// range 0 had no leader, and its placeholder held no address for the node that led its range.
+/// The placeholder was silent, and the leader kept reads no round could confirm until its node
+/// stopped. That driver is not on main. This sweep moves no replica, so nodes 4 and 5 hold
+/// nothing, and every node has every other's address in its configuration. So no placeholder
+/// is without a route, and none sends its rejection back to an append's sender. The situation
+/// is absent, asserted, with that reason.
+///
+/// The PR that brings the driver brings the situation, and this fails there. The test is then
+/// upgraded to the pin the ruling asks for. D-180 lists what that pin asserts, under "For the PR
+/// that brings the moves".
+// D-180
+#[test]
+fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas() {
+    let report = shard::run(833);
+    report.check().unwrap();
+    let returned = report
+        .records()
+        .iter()
+        .find(|record| matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. }));
+    assert!(
+        returned.is_none(),
+        "seed 833 reaches a placeholder without a route: pin it on its mechanism, as D-180 lists \
+         it for the PR that brings the moves (CLAUDE.md): {returned:?}"
+    );
+}
+
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
 }
