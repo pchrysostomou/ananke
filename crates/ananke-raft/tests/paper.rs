@@ -1030,6 +1030,7 @@ fn a_read_index_read_needs_acknowledgements_sent_after_it() {
         Input::Read {
             id: 7,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1078,6 +1079,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 1,
             now: cluster.now,
+            by_lease: true,
         },
     );
     // PROPOSED(D-069): `lease: true` is on the output the core hands the server,
@@ -1099,6 +1101,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 2,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1114,6 +1117,177 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
             }
         )),
         "a round was started instead"
+    );
+}
+
+/// A read that the lease may not answer, at `now` by the leader's clock.
+// D-211
+fn ask_for_a_round(cluster: &mut Cluster, leader: ServerId, id: u64, now: u64) -> Vec<Output> {
+    cluster.step(
+        leader,
+        Input::Read {
+            id,
+            now,
+            by_lease: false,
+        },
+    )
+}
+
+/// A read that the lease may not answer waits for a round of its own, though the lease
+/// holds (RAFT.md §1).
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_read_that_asks_for_a_round_is_not_served_by_the_lease() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let commit = cluster.commit(s(1));
+    let now = cluster.now;
+    assert!(cluster.cores[&s(1)].lease_holds(now), "the lease holds");
+    let out = ask_for_a_round(&mut cluster, s(1), 3, now);
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::ReadReady { .. })),
+        "the lease answered it: {out:?}"
+    );
+    cluster.settle();
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 3, commit, false)],
+        "the round answers it, once"
+    );
+}
+
+/// The only voter of a group is a majority by itself. Nobody acknowledges anything to it, so
+/// it confirms such a read at once (RAFT.md §1).
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
+    let mut cluster = Cluster::new(&[s(1)], &config(Variant::Correct), &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    let commit = cluster.commit(s(1));
+    cluster.step(s(1), Input::Applied(commit));
+    let now = cluster.now;
+    ask_for_a_round(&mut cluster, s(1), 4, now);
+    assert_eq!(cluster.reads, vec![(s(1), 4, commit, false)]);
+}
+
+/// A leader of `{1, 2, 3}` with a lease goes to sleep, as a suspended machine does, and the
+/// other two elect a new leader that commits. Returns when it fell asleep, by its own clock,
+/// and what it had committed. Nothing reaches it and nothing leaves it until `heal`.
+// D-211
+fn asleep_while_the_others_commit(cluster: &mut Cluster, members: &[ServerId]) -> (u64, Index) {
+    let old_commit = cluster.commit(s(1));
+    let asleep = cluster.now;
+    assert!(
+        cluster.cores[&s(1)].lease_end() > asleep + 1,
+        "it falls asleep with a lease"
+    );
+    cluster.isolate(s(1), members);
+    for _ in 0..400 {
+        cluster.tick(s(2), 1);
+        cluster.tick(s(3), 1);
+        cluster.settle();
+        if [s(2), s(3)]
+            .map(|id| cluster.role(id))
+            .contains(&Role::Leader)
+        {
+            break;
+        }
+    }
+    let new = if cluster.role(s(2)) == Role::Leader {
+        s(2)
+    } else {
+        s(3)
+    };
+    assert_eq!(cluster.role(new), Role::Leader, "the others have a leader");
+    assert!(cluster.term(new) > cluster.term(s(1)));
+    cluster.propose(new, "written while the old leader slept");
+    cluster.settle();
+    assert!(cluster.commit(new) > old_commit, "and it commits");
+    assert_eq!(cluster.role(s(1)), Role::Leader, "server 1 knows nothing");
+    (asleep, old_commit)
+}
+
+/// The harm that a round prevents (RAFT.md §1). A leader whose clock stood still while its
+/// machine was suspended finds its lease good when it wakes, whatever the others committed
+/// since. By the lease it answers from its old state. A read that asks for a round is never
+/// answered: the first word that reaches it says that it leads no more.
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_leader_whose_clock_stood_still_answers_by_its_lease_and_not_by_a_round() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let (asleep, old_commit) = asleep_while_the_others_commit(&mut cluster, &members);
+    // It wakes a nanosecond later, by its own clock.
+    cluster.reads.clear();
+    cluster.step(
+        s(1),
+        Input::Read {
+            id: 1,
+            now: asleep + 1,
+            by_lease: true,
+        },
+    );
+    ask_for_a_round(&mut cluster, s(1), 2, asleep + 1);
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 1, old_commit, true)],
+        "the lease answers from the old state, and the round has not been heard"
+    );
+    cluster.heal();
+    cluster.settle();
+    for _ in 0..50 {
+        for id in [s(1), s(2), s(3)] {
+            cluster.tick(id, 1);
+        }
+        cluster.settle();
+    }
+    assert_ne!(cluster.role(s(1)), Role::Leader, "it has heard");
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 1, old_commit, true)],
+        "the read that asked for a round was served"
+    );
+}
+
+/// The round is judged by the leader's own clock: sent at or after the read's reading (RAFT.md
+/// §1). Answers to a heartbeat from before the leader slept do not confirm a read that comes a
+/// nanosecond later. They do confirm one that comes at the same reading, so a clock that has
+/// not moved by the time the read arrives is the one thing a round does not see through.
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn answers_from_before_the_sleep_confirm_only_a_read_at_the_same_reading() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    // One more heartbeat, whose answers stay on the wire.
+    cluster.inbox.clear();
+    while cluster.inbox.is_empty() {
+        cluster.tick(s(1), 1);
+    }
+    for (from, to, message) in std::mem::take(&mut cluster.inbox) {
+        cluster.deliver(from, to, message);
+    }
+    let late = std::mem::take(&mut cluster.inbox);
+    assert_eq!(late.len(), 2, "both followers have answered");
+    let (asleep, old_commit) = asleep_while_the_others_commit(&mut cluster, &members);
+    // It wakes. The read's own round reaches nobody, and the old answers arrive.
+    let mut served = Vec::new();
+    for (id, now) in [(1, asleep + 1), (2, asleep)] {
+        cluster.reads.clear();
+        ask_for_a_round(&mut cluster, s(1), id, now);
+        cluster.inbox.clear();
+        for (from, to, message) in late.clone() {
+            cluster.step(to, Input::Message { from, message, now });
+        }
+        served.push(cluster.reads.clone());
+    }
+    assert_eq!(
+        served,
+        vec![Vec::new(), vec![(s(1), 2, old_commit, false)]],
+        "a nanosecond later the read waits for its own round"
     );
 }
 
@@ -1185,6 +1359,7 @@ fn check_quorum_steps_a_leader_down_that_hears_from_no_majority() {
         Input::Read {
             id: 9,
             now: cluster.now,
+            by_lease: true,
         },
     );
     let min = cluster.cores[&s(1)].config().election_ticks.0;
@@ -1734,7 +1909,14 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
 // D-129
 fn read(cluster: &mut Cluster, id: u64) -> Vec<Output> {
     let now = cluster.local_clock(s(1));
-    cluster.step(s(1), Input::Read { id, now })
+    cluster.step(
+        s(1),
+        Input::Read {
+            id,
+            now,
+            by_lease: true,
+        },
+    )
 }
 
 /// Whether the step refused the read, naming nobody.
