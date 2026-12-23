@@ -6058,19 +6058,7 @@ mod tests {
     // D-211
     #[test]
     fn a_split_applied_again_owes_no_right_half_that_its_node_left_later() {
-        let leaves = |node: u64, range: u64, at: u64| {
-            let mut removal = removed(node, range);
-            let TraceEvent::RangeRemoved { kept, .. } = &mut removal.event else {
-                unreachable!()
-            };
-            *kept = Some(ananke_env::RemovalKept {
-                seq: 1,
-                excluded_at: at,
-                term: 2,
-                vote: None,
-            });
-            vec![removal]
-        };
+        let leaves = |node: u64, range: u64, at: u64| vec![removed_at(node, range, at)];
         let cut = |at: u64| {
             vec![
                 crashed(3),
@@ -6438,7 +6426,7 @@ mod tests {
     // D-107
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
-        /// It applies the split.
+        /// It applies the split, and makes the right half, unless it has left it.
         Applies,
         /// It crashes, and its start states range 2 at this index, if at all, and the right
         /// half or not.
@@ -6448,7 +6436,7 @@ mod tests {
         /// It removes its replica of this range.
         Removes(u64),
         /// It removes the right half, and a crash cuts that from the trace. Its start states range
-        /// 2 at this index, if at all, and names the right half as left, at generation 3.
+        /// 2 at this index, if at all, and names the right half as left.
         // D-211
         RemovalCut(Option<u64>),
         /// An install puts its replica of this range at this index.
@@ -6462,16 +6450,24 @@ mod tests {
         AnotherSplits,
     }
 
-    /// What node 1 has: range 2 at this index, if at all, and the right half or not. The last
-    /// is whether its start is still open, so that a crash has to cut it.
+    /// What node 1 has: range 2 at this index, if at all, and the right half or not. Then whether
+    /// its start is still open, so that a crash has to cut it, and the generation at which it left
+    /// the right half last, if it has. Each of its starts says that.
     // D-107
-    type Has = (Option<u64>, bool, bool);
+    // D-211: the last.
+    type Has = (Option<u64>, bool, bool, Option<u64>);
+
+    /// The generation of node 1's right half: the split's, or one above its last removal.
+    // D-211
+    fn right_at(left: Option<u64>) -> u64 {
+        left.map_or(2, |left| left + 1)
+    }
 
     /// Every step node 1 can take, with what it has after the step. The last says whether a
     /// correct node takes it, which loses no right half at a start.
     // D-107
-    fn steps((parent, right, open): Has) -> Vec<(Step, Has, bool)> {
-        let has = (parent, right, open);
+    fn steps((parent, right, open, left): Has) -> Vec<(Step, Has, bool)> {
+        let has = (parent, right, open, left);
         let mut steps = vec![
             (Step::AnotherApplies, has, true),
             (Step::AnotherSplits, has, true),
@@ -6480,37 +6476,40 @@ mod tests {
         let mut found = vec![(parent, right)];
         if !open {
             if right {
-                steps.push((Step::Removes(6), (parent, false, false), true));
-                steps.push((Step::RemovalCut(parent), (parent, false, false), true));
+                let gone = (parent, false, false, Some(right_at(left) + 1));
+                steps.push((Step::Removes(6), gone, true));
+                steps.push((Step::RemovalCut(parent), gone, true));
             } else if parent != Some(5) {
-                steps.push((Step::Installs(6, 12), (parent, true, false), true));
+                steps.push((Step::Installs(6, 12), (parent, true, false, left), true));
             }
             if parent.is_some() {
-                steps.push((Step::Removes(2), (None, right, false), true));
+                steps.push((Step::Removes(2), (None, right, false, left), true));
                 found.push((None, right));
             }
             if parent == Some(5) {
-                steps.push((Step::Applies, (Some(12), true, false), true));
-                found.push((Some(12), true));
+                let makes = left.is_none();
+                steps.push((Step::Applies, (Some(12), makes, false, left), true));
+                found.push((Some(12), makes));
             }
             let below = (parent.is_none() && !right).then_some(5);
             let past = (parent != Some(12)).then_some(12);
             for at in below.into_iter().chain(past) {
-                let put = (Some(at), right, false);
+                let put = (Some(at), right, false, left);
                 steps.push((Step::Installs(2, at), put, true));
                 steps.push((Step::InstallCut(at, right), put, true));
             }
         }
         for (parent, right) in found {
-            steps.push((Step::Restarts(parent, right), (parent, right, false), true));
+            let (closed, cut) = ((parent, right, false, left), (parent, right, true, left));
+            steps.push((Step::Restarts(parent, right), closed, true));
             if let Some(at) = parent {
-                steps.push((Step::StartCut(at, false), (parent, right, true), true));
+                steps.push((Step::StartCut(at, false), cut, true));
             }
             if right {
                 let lost = Step::Restarts(parent, false);
-                steps.push((lost, (parent, false, false), false));
+                steps.push((lost, (parent, false, false, left), false));
                 if let Some(at) = parent {
-                    steps.push((Step::StartCut(at, true), (parent, right, true), true));
+                    steps.push((Step::StartCut(at, true), cut, true));
                 }
             }
         }
@@ -6518,18 +6517,18 @@ mod tests {
             // It has lost range 2 with it, or has it from below the split.
             for parent in [None, Some(5)] {
                 let lost = Step::Restarts(parent, false);
-                steps.push((lost, (parent, false, false), false));
+                steps.push((lost, (parent, false, false, left), false));
             }
         }
         steps
     }
 
-    /// What `step` traces, where node 1 has range 2 or not before it.
+    /// What `step` traces, where node 1 has this before it.
     // D-107
-    fn traced_by(step: Step, has_parent: bool) -> Vec<TraceRecord> {
+    fn traced_by(step: Step, (had, _, _, left): Has) -> Vec<TraceRecord> {
         // Range 2 ends at the split's key once it is past the split.
         let span = |at: u64| if at < 9 { (b"z", 1) } else { (b"m", 2) };
-        let start_leaving = |parent: Option<u64>, right: bool, departed: &[(u64, u64)]| {
+        let start_leaving = |parent: Option<u64>, right: bool, left: Option<u64>| {
             let (mut records, mut ranges) = (vec![crashed(1)], Vec::new());
             if let Some(at) = parent {
                 let (end, generation) = span(at);
@@ -6539,15 +6538,16 @@ mod tests {
             }
             if right {
                 records.push(recovered(1, 6, 12));
-                records.push(stated(1, 6, 12, b"m", b"z", 2));
+                records.push(stated(1, 6, 12, b"m", b"z", right_at(left)));
                 ranges.push(6);
             }
-            records.push(restated_leaving(1, &ranges, departed));
+            let departed: Vec<(u64, u64)> = left.map(|at| (6, at)).into_iter().collect();
+            records.push(restated_leaving(1, &ranges, &departed));
             records
         };
-        let start = |parent: Option<u64>, right: bool| start_leaving(parent, right, &[]);
+        let start = |parent: Option<u64>, right: bool| start_leaving(parent, right, left);
         match step {
-            Step::Applies => a_split_on(1, true),
+            Step::Applies => a_split_on(1, left.is_none()),
             Step::AnotherApplies => a_split_on(2, true),
             Step::AnotherSplits => split_records(2, 2, 20, 2, b"g", b"a", b"m", 2, 8),
             Step::Restarts(parent, right) => start(parent, right),
@@ -6556,19 +6556,20 @@ mod tests {
                 records.pop();
                 records
             }
+            Step::Removes(6) => vec![removed_at(1, 6, right_at(left) + 1)],
             Step::Removes(range) => vec![removed(1, range)],
-            Step::RemovalCut(parent) => start_leaving(parent, false, &[(6, 3)]),
+            Step::RemovalCut(parent) => start_leaving(parent, false, Some(right_at(left) + 1)),
             Step::InstallCut(at, right) => {
                 let switch = switched(1, vec![raft_span(2), keys(b"a", span(at).0)]);
                 [vec![switch], start(Some(at), right)].concat()
             }
             Step::Installs(range, at) => {
                 let (from, to, generation) = match (range, span(at)) {
-                    (6, _) => (b"m", b"z", 2),
+                    (6, _) => (b"m", b"z", right_at(left)),
                     (_, (end, generation)) => (b"a", end, generation),
                 };
                 let mut records = vec![switched(1, vec![raft_span(range), keys(from, to)])];
-                if range == 6 || !has_parent {
+                if range == 6 || had.is_none() {
                     records.push(installed_as_created(1, range, at, from, to, generation));
                 }
                 records.push(snapshot_installed(1, range, at));
@@ -6581,7 +6582,8 @@ mod tests {
     /// The right half's clause fails exactly the traces no correct node leaves. Every trace
     /// of up to five steps of node 1 is asked, the split known from the first step that traces
     /// it: from then on the clause fails if a start lost a right half, however long before,
-    /// and holds if none did. A start that names the right half as left has lost none.
+    /// and holds if none did. A start that names the right half as left has lost none, and a node
+    /// that left it makes none when it applies the split again.
     ///
     /// Where no start lost it, node 1 waits for the right half once at most, whatever range 2
     /// is split into later, and waits for none that it has while it is up.
@@ -6590,10 +6592,16 @@ mod tests {
     #[test]
     fn the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half() {
         let mut first = OneOwnerPerKey::default();
-        for record in traced_by(Step::Restarts(Some(5), false), false) {
+        for record in traced_by(Step::Restarts(Some(5), false), (None, false, false, None)) {
             first.push(&record);
         }
-        let start = (first, (Some(5), false, false), true, false, Vec::new());
+        let start = (
+            first,
+            (Some(5), false, false, None),
+            true,
+            false,
+            Vec::new(),
+        );
         let mut open = std::collections::VecDeque::from([start]);
         let (mut traces, mut caught) = (0, 0);
         while let Some((owners, has, sound, known, before)) = open.pop_front() {
@@ -6606,7 +6614,7 @@ mod tests {
                     continue;
                 }
                 let mut owners = owners.clone();
-                for record in traced_by(step, has.0.is_some()) {
+                for record in traced_by(step, has) {
                     owners.push(&record);
                 }
                 let trace = [before.clone(), vec![step]].concat();
@@ -6614,7 +6622,7 @@ mod tests {
                 let known = known || matches!(step, Step::Applies | Step::AnotherApplies);
                 let verdict = owners.right_half_verdict();
                 assert_eq!(verdict.is_ok(), sound || !known, "{trace:?}: {verdict:?}");
-                let (_, right, starting) = after;
+                let (_, right, starting, _) = after;
                 let waits = owners.installed_voters().iter();
                 let waits: Vec<_> = waits.filter(|wait| wait.right == 6).collect();
                 let waiting = waits.iter().any(|wait| wait.ended.is_none());
@@ -6627,7 +6635,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((traces, caught), (35_539, 3_559));
+        assert_eq!((traces, caught), (35_459, 3_543));
     }
 
     /// The first index past a split that a replica was seen at says how it came past it.
@@ -8123,6 +8131,22 @@ mod tests {
                 kept: None,
             },
         )
+    }
+
+    /// [`removed`], by a node that keeps the generation `at` of the answer.
+    // D-211
+    fn removed_at(node: u64, range: u64, at: u64) -> TraceRecord {
+        let mut removal = removed(node, range);
+        let TraceEvent::RangeRemoved { kept, .. } = &mut removal.event else {
+            unreachable!()
+        };
+        *kept = Some(ananke_env::RemovalKept {
+            seq: 1,
+            excluded_at: at,
+            term: 2,
+            vote: None,
+        });
+        removal
     }
 
     fn readmission(server: u64, range: u64, term: u64) -> TraceRecord {
