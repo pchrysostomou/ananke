@@ -64,8 +64,9 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7, 8, 9, 10, 16, 17, 18, 19 and 20, in one incremental checker that stops the run
-//! at its first violation and again over the whole trace (D-046); linearizability of
+//! checks 7 to 10 and 14 to 23 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
+//! draws none yet (D-168) — in one incremental checker that stops the run at its first
+//! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
 //! safety under drift, as Phase 2 built it; pre-vote's property per (range, server);
 //! and, on uniformly scheduled seeds, the timer check and the write bound, per key and
@@ -1538,7 +1539,7 @@ struct Watch {
 impl Watch {
     /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
     fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::of_descriptors();
+        let mut checks = raft::Watch::for_moves();
         checks.stops = stops;
         Self {
             checks,
@@ -4043,6 +4044,41 @@ mod tests {
         )
     }
 
+    /// The watch over a run asks check 15 at every look: a leader's three voters let the run go
+    /// on, and two in their place stop it.
+    // D-168
+    #[test]
+    fn the_watch_stops_a_run_whose_leader_is_left_with_two_voters() {
+        let mut sim = Sim::new(SimConfig::new(0));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let holds = |voters: &[u64]| {
+            env.trace(TraceEvent::RaftConfig {
+                server: 1,
+                range: FIRST_RANGE,
+                index: 1,
+                old: voters.to_vec(),
+                new: Vec::new(),
+                joint: false,
+                learners: Vec::new(),
+            });
+        };
+        let mut watch = Watch::new(true);
+        holds(&[1, 2, 3]);
+        env.trace(TraceEvent::RaftLeader {
+            server: 1,
+            range: FIRST_RANGE,
+            term: 1,
+            last_index: 1,
+        });
+        watch.look(&sim);
+        assert_eq!(watch.checks.stopped, None);
+        holds(&[1, 2]);
+        watch.look(&sim);
+        let why = watch.checks.stopped.expect("two voters are too few");
+        assert!(why.starts_with("replication factor: "), "{why}");
+    }
+
     /// D-092's asker read from the last fault's heal, on what #216's review found the check
     /// could not say when it was read from the liveness window's start.
     // D-113: read from the heal, §8.
@@ -5033,6 +5069,7 @@ mod tests {
                 generation: 2,
                 incarnation: 1,
                 cause: RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         records.extend(installed_quarantined(40));
