@@ -34982,20 +34982,25 @@ passed over, and server 3 came next. The updates and the refill each had these t
 The updates are one errand and the refill is another. Each has its own target (`Target`), and
 for each:
 
-1. The task remembers what the answers have said since the errand's last tick: nothing, that
-   the server asked knows no leader, or who leads.
-2. Only a tick gives a server up. If the task has heard who leads, the target stays. If not, a
-   name is dropped, and the turn goes to the next voter that is not the server just asked.
-   Then every outstanding request of the errand goes out again.
+1. The task remembers what the last answer since the errand's last tick said: who leads, or
+   that the server asked knows no leader.
+2. Only a tick gives a server up. If the last answer said who leads, the target stays. If it
+   did not, or none came, a name is dropped and the turn goes to the next voter. The turn
+   passes over the server that the tick before asked, or at the first tick the one that the
+   errand began with. That one had the whole period to answer. Then every outstanding request
+   of the errand goes out again.
 3. The errand ticks once a period, counted on the node's own clock from the request that began
    it, for as long as one of its requests is outstanding. Nothing sent or heard in between puts
    a tick off.
 4. A request handed over between two ticks goes out at once, to the target of that moment. A
    name counts at once.
 
-So a server that says nothing for a whole period is left at its end, and one failed attempt
-moves the target once. A name does not change the turn. So whatever names come between, every
-voter has been asked once three ticks have moved the target.
+So one failed attempt moves the target once, and a server that says nothing for a whole period
+is left at its end. There is one exception. The late answer of a server asked before can name
+this one, or be an outcome. It says who leads, so the target stays for one period more.
+
+A name does not change the turn, and the turn passes over no voter but the one just asked. So
+whatever names come between, every voter has been asked once three ticks have moved the target.
 
 ### What the ruling's first form did not cover
 
@@ -35012,9 +35017,22 @@ its timer. Four schedules go wrong under that.
   the last tick and not from the last send.
 - **The server just asked could be the next in turn.** Server 1 names 2, and 2 says nothing.
   The voter after 1 is 2, so it would be asked for a second period. The turn passes over it.
-- **An acknowledgement names nobody, but it comes from the leader.** Several updates go out
+
+  The server just asked is not the target of the moment. Say that server 3 leads and 2 names it.
+  Server 1 knows no leader, and its answer takes a period and a half. The node asks 1, and at the
+  first tick 2. Server 2 names 3, and then the answer of 1 comes and names nobody. The target is 3
+  now, and nothing has gone there. A tick that passes over 3 asks 1 again, and then 2, and the same
+  two answers come in the same order. Server 3 is never asked.
+
+  Nor is it the server of the last request. An update handed over after the name goes to 3 alone.
+  If the tick passed over 3 for that, the older updates would not go there, and a node that hands
+  over an update in every period could keep them from it for good. A tick sends all of an errand's
+  requests, and so does its beginning. So the errand notes the server there and nowhere else.
+- **An acknowledgement names nobody, but it comes from a server that led.** Several updates go out
   together, and one can be acknowledged before the others. Read as an answer that names nobody,
-  it would move the others away from the leader. An outcome keeps the target.
+  it would move the others away from the leader. An outcome keeps the target. Only a server that
+  proposed the request gives one, when the entry applies. If that server leads no more by then,
+  the target stays with it for one period too long.
 - **A grant read back could end the wrong refill.** A node with a replica of range 0 looks into
   its lease record at each tick, in case the grant was applied and the answer lost (D-099). The
   record holds the last grant of the run, and the task took it for the answer even when the
@@ -35211,12 +35229,14 @@ The other commands may not. A client's write that applies twice is two writes, a
 ### Cost
 
 One entry in the range's log for each copy that reaches the leader after the last entry
-applied, and for a refill a block of ids too. That happens in two cases:
+applied, and for a refill a block of ids too. That happens in three cases:
 
+- One answer is lost. The next copy costs one entry, and its answer ends it.
 - The link from the leader to the node is cut, and the link from the node to the leader is not.
   The task leaves a silent server (D-209) and the next voter names it again, so a copy arrives
-  every second period: one for the refill, and one for each update outstanding. The first
-  answer that gets through ends it.
+  every second period: one for the refill, and one for each update outstanding. A node that is a
+  voter of the range hears no leader in such a cut. It names nobody when its turn comes to itself,
+  so a copy arrives every third period there. The first answer that gets through ends it.
 - A copy was on its way when the answer left, or the network made one. Each costs one entry.
 
 So what bounds it is the length of the cut over two periods. The leader's log is compacted as
@@ -35260,7 +35280,7 @@ snapshot record first and lists the directories after. Over 1,000 seeds of the n
 of the sharded one, 3 of 86,522 clean-ups did. Each came before the take had written a file, so
 nothing was lost, and no stream opened without its table
 ([51382781332](https://github.com/pchrysostomou/ananke/actions/runs/51382781332)). This entry does not
-change that. It needs a repair of its own.
+change that. #363 has it, and #364 asks for the check that would have caught the installs above.
 
 ### SHARD.md
 
@@ -35293,7 +35313,8 @@ with `AppliedCopyDropped` (bit 24), which drops the copy as before:
   variant node 3 still sends it two seconds after the cut.
 
 `a_copy_of_an_applied_refill_or_meta_update_is_proposed_again_and_of_no_other_command`, a unit test,
-holds the rule for every command, before and after its entry applies.
+holds the rule for every command, before and after its entry applies, and at a server that proposed
+the request and leads no more.
 
 **Each line taken out**, in the run of D-209's table
 ([51367196797](https://github.com/pchrysostomou/ananke/actions/runs/51367196797)):
