@@ -5533,6 +5533,9 @@ pub(crate) struct SplitBy {
     pub(crate) range_variants: RangeVariants,
     /// What configuration names, for a parent that holds no descriptor.
     pub(crate) configured: BTreeMap<RangeId, RangeDescriptor>,
+    /// The marks of the ranges that the node has left.
+    // D-211
+    pub(crate) marks: Marks,
 }
 
 /// A split's apply as the `apply` task makes it, for `install.rs`'s directed tests of what
@@ -5553,6 +5556,7 @@ pub(crate) async fn split_applied<E: Environment>(
         id: ServerId(1),
         range_variants: RangeVariants::correct(),
         configured: BTreeMap::new(),
+        marks: Marks::default(),
     };
     split_applied_by(env, store, wired, by, ranges, at).await
 }
@@ -5601,7 +5605,7 @@ pub(crate) async fn split_applied_by<E: Environment>(
         id_block: 8,
         raft: RaftConfig::default(),
         switching,
-        marks: Marks::default(),
+        marks: by.marks,
         configured: Arc::new(by.configured),
     };
     matches!(

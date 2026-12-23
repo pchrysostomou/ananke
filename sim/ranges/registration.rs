@@ -705,6 +705,60 @@ fn a_first_start_on_an_emptied_engine_places_no_range_its_node_has_left() {
     assert!(*emptied.lock().unwrap() > 0, "the engine had files");
 }
 
+/// A node that finds a mark which it cannot read does not start. It left a range, and it does not
+/// know at which generation, so it could refuse no state of it. It says which file that is.
+// D-211
+#[test]
+fn a_node_that_cannot_read_what_it_left_does_not_start() {
+    use ananke_env::OpenOptions;
+    let Collected {
+        mut cluster,
+        departing,
+        victim,
+        cfg,
+        ..
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let from = cluster.sim.trace_len();
+    let stopped = Arc::new(Mutex::new(None));
+    let env = cluster.sim.env(victim);
+    env.clone().spawn("starts beside a mark it cannot read", {
+        let stopped = stopped.clone();
+        async move {
+            // A mark that says the range and none of its numbers.
+            let mut mark = cfg.engine.dir.clone().into_os_string();
+            mark.push("-dynamic-r3");
+            let options = OpenOptions::new().write(true).create(true);
+            let file = env.fs().open(mark.as_ref(), options).await;
+            file.expect("a file beside the engine");
+            let ended = ananke_shard::server::run(env, cfg).await;
+            *stopped.lock().unwrap() = Some(ended.map_err(|why| why.to_string()));
+        }
+    });
+    cluster.sim.run_for(Duration::from_millis(500));
+    let why = stopped.lock().unwrap().take().expect("the node stopped");
+    let why = why.expect_err("it stopped for the mark");
+    assert!(
+        why.contains("-dynamic-r3") && why.contains("cannot be read"),
+        "{why}"
+    );
+    let said: Vec<_> = cluster
+        .sim
+        .trace_from(from)
+        .into_iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
+            // It came to nothing that it holds.
+            TraceEvent::RangesRestated { .. } if record.node == Some(victim) => {
+                Some((departing, "it restated its ranges".to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, [(departing, why)]);
+}
+
 fn collect_and_restart(lose_store: bool) {
     use ananke_env::RebalancePhase;
     let Collected {

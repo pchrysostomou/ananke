@@ -4366,6 +4366,111 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a collection asks before it writes the mark it asks again after that: a file and its
+    /// directory take the disk's time to become durable. A replica that heard its leader
+    /// meanwhile stays, and so does one whose span another range's replica came to stand in. The
+    /// mark stays beside it, and the replica's next removal raises it. A replica whose mark cannot
+    /// be written stays too, and there is no mark then.
+    // D-211
+    #[test]
+    fn a_collection_asks_again_after_the_mark_what_it_asked_before_it() {
+        #[derive(Clone, Copy, Debug)]
+        enum Meanwhile {
+            Nothing,
+            ALeaderIsHeard,
+            AnotherRangeStandsThere,
+            TheMarkHasNoDirectory,
+        }
+        let mark = |excluded_at| Mark {
+            excluded_at,
+            term: 5,
+            vote: Some(ServerId(3)),
+        };
+        for (meanwhile, collects, marked) in [
+            (Meanwhile::Nothing, true, true),
+            (Meanwhile::ALeaderIsHeard, false, true),
+            (Meanwhile::AnotherRangeStandsThere, false, true),
+            (Meanwhile::TheMarkHasNoDirectory, false, false),
+        ] {
+            let what = format!("{meanwhile:?}");
+            let (found, trace) = on_a_node_with_a_disk(move |env| async move {
+                let (mut task, _follower, proof, held) =
+                    out_at_four(&env, (5, Some(ServerId(3)))).await;
+                let store = lock(&task.stores)[&R2].clone();
+                let quiet = task.quiet.clone().expect("a clock for each range");
+                let heard = {
+                    let (env, quiet) = (env.clone(), quiet.clone());
+                    let descriptors = task.descriptors.clone();
+                    let heard: Arc<std::sync::Mutex<Option<ananke_env::Instant>>> = Arc::default();
+                    let at = heard.clone();
+                    env.clone().spawn("meanwhile", async move {
+                        env.clock().sleep(Duration::from_micros(500)).await;
+                        let now = env.clock().now();
+                        match meanwhile {
+                            Meanwhile::Nothing | Meanwhile::TheMarkHasNoDirectory => {}
+                            Meanwhile::ALeaderIsHeard => lock(&quiet).heard(R2, now),
+                            Meanwhile::AnotherRangeStandsThere => {
+                                let beside = described(R9, "k5", "k7", 3);
+                                lock(&descriptors).insert(R9, beside);
+                            }
+                        }
+                        *lock(&at) = Some(now);
+                    });
+                    heard
+                };
+                let base = task.base_dir.clone();
+                if let Meanwhile::TheMarkHasNoDirectory = meanwhile {
+                    task.base_dir = PathBuf::from("/gone/n1");
+                }
+                let started = env.clock().now();
+                let first = task.collect(proof.clone()).await.expect("the engine is up");
+                task.base_dir = base;
+                let between = lock(&heard).is_some_and(|at| at > started);
+                let holds = |task: &Task<ananke_env::sim::SimEnv>| {
+                    let table = lock(&task.descriptors).contains_key(&R2);
+                    (
+                        table && lock(&task.stores).contains_key(&R2),
+                        task.marks.of(R2),
+                    )
+                };
+                let after = holds(&task);
+                let stored = store.engine().get(&store.prefix().descriptor_key()).await;
+                let stored = stored.expect("a read") == Some(held.encode());
+                // The leader falls silent again, or the other range's replica goes, and the range
+                // answers a later question at a later generation.
+                lock(&task.descriptors).remove(&R9);
+                let mut later = proof;
+                later.excluded_at = 6;
+                if let (Meanwhile::ALeaderIsHeard, Some(at)) = (meanwhile, *lock(&heard)) {
+                    later.candidate.last_contact = at;
+                }
+                let second = task.collect(later).await.expect("the engine is up");
+                let names = env.fs().read_dir(Path::new("/")).await.expect("a listing");
+                let marks: Vec<String> = names
+                    .iter()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| name.contains("dynamic"))
+                    .collect();
+                (between, first, after, stored, second, holds(&task), marks)
+            });
+            let (between, first, after, stored, second, last, marks) = found;
+            assert!(between || !marked, "{what}: while the mark is written");
+            assert_eq!(first, collects, "{what}");
+            assert_eq!(after, (!collects, marked.then(|| mark(4))), "{what}");
+            assert_eq!(stored, !collects, "{what}: the engine's own descriptor");
+            // The later question finds the replica that stayed, and nothing where it went.
+            let at = if collects { 4 } else { 6 };
+            assert_eq!(second, !collects, "{what}");
+            assert_eq!(last, (false, Some(mark(at))), "{what}");
+            assert_eq!(marks, [format!("n1-dynamic-r2-g{at}-t5-v3")], "{what}");
+            let removed = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .count();
+            assert_eq!(removed, 1, "{what}");
+        }
+    }
+
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it
     /// at `index`: its snapshot record and, where given, its descriptor.
     async fn checkpoint_of<E: Environment>(
@@ -5763,6 +5868,7 @@ pub(crate) mod tests {
                             id,
                             range_variants,
                             configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                            marks: task.marks.clone(),
                         };
                         let (env, store, took) = (env.clone(), store.clone(), took.clone());
                         async move {
@@ -5937,6 +6043,7 @@ pub(crate) mod tests {
                     id: ServerId(1),
                     range_variants: RangeVariants::correct(),
                     configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                    marks: task.marks.clone(),
                 };
                 let (env, store, took) = (env.clone(), store.clone(), took.clone());
                 async move {
@@ -6003,6 +6110,109 @@ pub(crate) mod tests {
             "R9 is not made again"
         );
         assert!(free, "nothing is held at the end");
+    }
+
+    /// A split and the removal of its right half meet on one node (D-211). R9 is here at
+    /// generation 4, and its range has left the node out at generation 5. R2 came back to the
+    /// node by its log, which reaches the split that made R9 at generation 2. The split begins
+    /// while the removal writes its mark. It waits for R9's hold, and asks only then whether R9
+    /// is here and what the mark says. So it makes no R9, and writes R2's half alone.
+    // D-211
+    #[test]
+    fn a_split_that_waits_for_the_removal_of_its_right_half_makes_none() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        const SPLIT: Index = 9;
+        let ((collected, waited, took, left, right, table), trace) =
+            on_a_node_with_a_disk(|env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                for index in 1..SPLIT {
+                    store
+                        .apply(index, ananke_storage::WriteBatch::new())
+                        .await
+                        .expect("an apply");
+                }
+                let prefix = KeyPrefix::group(R9.get());
+                let held = described(R9, "k5", "k9", 4);
+                let (r9, _) = store
+                    .open_sibling(prefix.clone())
+                    .await
+                    .expect("R9's store");
+                let r9 = Arc::new(r9);
+                let mut writes = ananke_storage::WriteBatch::new();
+                writes.put(prefix.descriptor_key(), held.encode());
+                r9.apply(1, writes).await.expect("an apply");
+                lock(&task.stores).insert(R9, r9.clone());
+                lock(&task.descriptors).insert(R9, held.clone());
+                let last_contact = env.clock().now();
+                let quiet = QuietRanges::silent_since(R9, last_contact);
+                task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                let proof = RemovalProof {
+                    excluded_at: 5,
+                    seq: 18,
+                    candidate: Candidate {
+                        descriptor: held,
+                        node: ServerId(1),
+                        incarnation: r9.incarnation(),
+                        last_contact,
+                    },
+                };
+                // Whether the split began inside the removal, and then whether it took.
+                let began: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+                let took: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+                env.spawn("split", {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        task.switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let (env, store) = (env.clone(), store.clone());
+                    let (began, took) = (began.clone(), took.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_micros(500)).await;
+                        *lock(&began) = Some(wired.2.holds(R9));
+                        let (ranges, at) = ((R2, R9), (SPLIT, b"k5".as_slice()));
+                        let applied =
+                            crate::server::split_applied_by(&env, &store, wired, by, ranges, at)
+                                .await;
+                        *lock(&took) = Some(applied);
+                    }
+                });
+                let collected = task.collect(proof).await.expect("the engine stays up");
+                let waited = *lock(&began) == Some(true) && lock(&took).is_none();
+                while lock(&took).is_none() {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                let took = *lock(&took);
+                let stored = |range: RangeId| {
+                    let key = KeyPrefix::group(range.get()).descriptor_key();
+                    let engine = store.engine().clone();
+                    async move {
+                        let bytes = engine.get(&key).await.expect("a read");
+                        bytes.map(|bytes| RangeDescriptor::decode(bytes).expect("a descriptor"))
+                    }
+                };
+                let (left, right) = (stored(R2).await, stored(R9).await);
+                let table: Vec<RangeId> = lock(&task.descriptors).keys().copied().collect();
+                (collected, waited, took, left, right, table)
+            });
+        assert!(collected && waited, "the split waits for the removal");
+        assert_eq!(took, Some(true), "the split takes");
+        let left = left.expect("R2 has a descriptor now");
+        assert_eq!((left.generation, left.end), (2, key("k5")));
+        assert_eq!(right, None, "nothing of R9 is made again");
+        assert_eq!(table, [R2], "the host's table");
+        let made = |record: &&ananke_env::sim::TraceRecord| {
+            matches!(record.event, TraceEvent::RangeCreated { .. })
+        };
+        assert_eq!(trace.iter().filter(made).count(), 0);
     }
 
     /// Route 2 of #225, **which D-133 does not close, asserted open**: #215's related window.
