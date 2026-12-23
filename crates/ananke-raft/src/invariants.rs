@@ -435,6 +435,24 @@ pub struct IncomingJudged {
     pub gone_on: usize,
 }
 
+impl std::ops::AddAssign for IncomingJudged {
+    fn add_assign(&mut self, other: Self) {
+        self.voters += other.voters;
+        self.gone_on += other.gone_on;
+    }
+}
+
+impl std::fmt::Display for IncomingJudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "check 13 compared the logs of {} incoming voters with their round's target, {} of \
+             them as they were before a later term",
+            self.voters, self.gone_on
+        )
+    }
+}
+
 /// Check 13's fold (SHARD.md §8). A successful round is evidence for one leader term until
 /// the next plain configuration, and only where the learner's log held the round's target
 /// under that leader.

@@ -73,6 +73,7 @@ use ananke_env::RecoveredAs;
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
@@ -9342,10 +9343,14 @@ fn membership_node(seed: u64, variants: impl Into<Variants>) -> membership::Repo
 /// nothing (CLAUDE.md): a run where the four changes never overlapped, or where the
 /// joiners were admitted to one range and not four, has not run the scenario this
 /// binary claims to run, and must say so rather than pass.
+///
+/// It answers with the replicas that stated a live install and with what check 13 judged,
+/// which is every joiner's log on every range where the grow completed.
 // PROPOSED(D-084): the membership scenario on the node, four ranges on every node.
-fn membership_checked(report: &membership::Report) -> Result<usize, String> {
+// D-216: what check 13 judged.
+fn membership_checked(report: &membership::Report) -> Result<(usize, IncomingJudged), String> {
     let seed = report.seed;
-    report.check()?;
+    let incoming = report.checked()?;
     // Issue #46's extension the node makes possible: a change of a range while
     // another range **on the same node** is changing. One group has one range and no
     // overlap to have, which is why this could not be asserted before.
@@ -9386,8 +9391,14 @@ fn membership_checked(report: &membership::Report) -> Result<usize, String> {
                 }
             }
         }
+        if incoming.voters < 2 * held.len() {
+            return Err(format!(
+                "seed {seed}: the grow completed on {} ranges, and {incoming}",
+                held.len()
+            ));
+        }
     }
-    Ok(installed.len())
+    Ok((installed.len(), incoming))
 }
 
 /// What the correct node's membership runs saw, over a tier.
@@ -9940,13 +9951,15 @@ impl NodeMembershipCoverage {
 #[test]
 fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     let coverage = std::sync::Mutex::new(NodeMembershipCoverage::default());
+    let judged = std::sync::Mutex::new(IncomingJudged::default());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         let checked = membership_checked(&report);
-        if let Ok(count) = &checked {
+        if let Ok((count, incoming)) = &checked {
             mine.replicas_stating_a_live_install = *count;
+            *tally(&judged) += *incoming;
         }
         tally(&coverage).merge(mine);
         checked
@@ -9961,6 +9974,7 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
          virtual second against a TRACE_CAP of {}",
         membership::TRACE_CAP
     );
+    eprintln!("node membership: {}", judged.into_inner().unwrap());
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
@@ -10148,14 +10162,21 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
     }
 }
 
-/// The correct move of shape (a) on one seed: one change, every check to the run's end, and
-/// the hold's write answered while the stayer was down. How long the write took. With
-/// `compare` the folds are compared too, and none is in violation.
+/// The correct move of shape (a) on one seed: one change, every check to the run's end, check
+/// 13 with node 4's log to judge, and the hold's write answered while the stayer was down.
+/// How long the write took. With `compare` the folds are compared too, and none is in
+/// violation.
 fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Duration, String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;
-    run.check()?;
+    // D-216: the move took one voter on, whose log check 13 compared.
+    let incoming = run.checked()?;
+    if incoming.voters != 1 {
+        return Err(format!(
+            "seed {seed}: {system} took node 4 on, and {incoming}"
+        ));
+    }
     if compare {
         compare_moves_folds(system, &run, None)?;
         compare_moves_raft_checks(system, &run, [Ok(()), Ok(())])?;

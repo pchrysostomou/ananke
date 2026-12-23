@@ -1084,8 +1084,8 @@ fn step_traced(step: Step, entries: u64) -> Vec<TraceEvent> {
 
 /// Check 13 compares the target with the log the learner had under the leader, on every
 /// history of up to four steps. The leader leads term 2 and its round's target is index 2.
-/// The learner starts in term 2 with an empty log. Each step takes it to a later term, moves
-/// its log, restarts it with any term and log its disk can hold, or loses its store.
+/// The learner starts in term 1 or 2 with an empty log. Each step takes it to a later term,
+/// moves its log, restarts it with any term and log its disk can hold, or loses its store.
 ///
 /// The rule is asked of the history itself, each store as the terms and logs it went
 /// through, and the fold of the events. Beside it stand the two claims the rule is made of.
@@ -1109,13 +1109,17 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
         ),
         (1, joint(1, A, &[1, 2, 4])),
     ];
-    let first = vec![
-        (1, leader(1, A, 2)),
-        (4, recovered(4, A, 2)),
-        (4, role(4, A, 2, "follower")),
-    ];
     // The learner's stores, each as the (term, entries) it went through, and the events.
-    let mut open = vec![(vec![vec![(2, 0)]], first, 0)];
+    let mut open: Vec<_> = [1, 2]
+        .map(|term| {
+            let first = vec![
+                (1, leader(1, A, 2)),
+                (4, recovered(4, A, term)),
+                (4, role(4, A, term, "follower")),
+            ];
+            (vec![vec![(term, 0)]], first, 0)
+        })
+        .into();
     let (mut histories, mut failed) = (0, 0);
     let (mut cut_after, mut grown_after) = (0, 0);
     while let Some((stores, events, taken)) = open.pop() {
@@ -1165,6 +1169,6 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
             open.push((stores, events, taken + 1));
         }
     }
-    assert_eq!((histories, failed), (7_571, 5_297));
-    assert_eq!((cut_after, grown_after), (991, 927));
+    assert_eq!((histories, failed), (22_174, 16_341));
+    assert_eq!((cut_after, grown_after), (2_094, 2_767));
 }
