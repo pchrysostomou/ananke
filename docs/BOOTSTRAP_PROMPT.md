@@ -101,6 +101,11 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, undecided histories (D-204, #92).** A run whose history search ran out of
+its budget is neither a catch nor a pass. A test that claims that a variant is not caught
+now fails if one of its runs was undecided, and names it. What a sweep's inputs say is
+printed after the last of them, in input order, from the thread that ran the sweep.
+
 **2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
 input, its simulation's seed and what it said, in input order. The first five leave
 their traces, and the lowest input's panic reaches the test. Inputs take the locks they

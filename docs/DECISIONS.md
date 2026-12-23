@@ -31338,4 +31338,118 @@ file names; a repeated name takes no suffix; an old file is not cut.
 
 ---
 
-_Next entry: D-203. Add one before implementing anything not covered above._
+## D-204 — An undecided history proves nothing: what a test does with one, and how its message reaches the reader (#92, decided under the owner's delegation)
+
+**Question.** The history search (`sim/lin.rs`) stops after 2,000,000 states of one key.
+A search that stops there has found no order for the operations, and it has not shown
+that there is none. Until #92 a variant's test counted such a run as a catch. #92 gave a
+run three outcomes: passed, violation and undecided. Two points were open. What does a
+test do with an undecided run if it claims that nothing was caught? And how does the
+reader learn which run was undecided?
+
+**What was wrong after #92.** The review planted a budget of 1, so that no history was
+decided ([run](https://github.com/pchrysostomou/ananke/actions/runs/51290936484)).
+
+- `d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold`
+  claims that two variants are caught on no seed. It passed with all 20 seeds undecided.
+- The message could be lost. A sweep's closures run on Rayon's workers, and libtest gives
+  what a worker prints to the test that started the pool (D-198). With two failing sweeps
+  in one process, the second test's 20 messages were in neither test's output. The first
+  test's came in the order in which the workers finished.
+
+**Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+"re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos
+kane to kalitero". The
+[ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7986486910):
+
+1. A search that runs out of its budget ends its run as *undecided*. That is neither a
+   catch of a variant nor a pass of the correct node.
+2. A test of the correct node fails on an undecided run, as it does today.
+3. A test that counts a variant's catches keeps an undecided run in the denominator and
+   out of the catches. That can only make a floor harder to meet.
+4. A test that claims a variant is not caught needs every run it rests on to be decided.
+   It fails if one was not, and names the seed.
+5. The test that ran a sweep prints each undecided run once, with its seed and the
+   search's own message, in seed order. The closures hand their lines to the sweep, which
+   prints them after it has finished, on the thread that called it.
+
+The search and its budget do not change. An undecided run can lower the rate that a test
+prints but never raise it, and it can make a floor fail but never make one pass.
+
+**Built 2026-12-23,** on D-198's sweep driver (`sim/parallel.rs`).
+
+*A closure that has a line to print gives it to `say`.* The sweep keeps the line with the
+input that said it. After the last input, the thread that called the sweep prints the
+lines, the inputs in order, and then D-198's report of the panics. The lines of an input
+that panicked are printed too. An undecided run's message goes this way. Outside a sweep
+`say` prints at once. An input that says nothing allocates nothing and takes no lock.
+
+A sweep can run inside another sweep's closure. Its lines then count as lines of the
+outer input, and so does its report of panics, which a worker printed until now. While
+the outer input waits, Rayon can run another outer input on the same worker. So each
+input has a list of its own, and the one that waited gets its list back.
+
+*A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
+the claim rests on. If some were undecided it fails and names them: "this test rests on
+every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Sixteen tests
+make such a claim: twelve in `sim/tests/node.rs`, two in `shard.rs`, and one each in
+`raft.rs` and `ranges.rs`. They say that a variant is caught on no seed, that one check
+and no other catches it, that a pair of bugs is caught on the seeds of one of its halves,
+or, for seed 248, that a check which the run asks after the history did not fail.
+Thirteen of them took an undecided run for a pass. The other three failed on one already,
+in two phrases of their own.
+
+*A positive control names every undecided run.* `verdict` gave the message of the first
+failing seed and only the numbers of the others. What the search said of each other
+undecided run now follows, a line for each. A test that takes the verdict through
+`expect` or `unwrap` shows the line breaks as `\n`. The two sweeps of the check-quorum
+scenario do not use `verdict`. They print through `say`, and their positive controls call
+`assert_decided`.
+
+**What it does not do.** A sweep that never ends prints none of its lines, and neither
+does one whose process dies. Two tests in `raft.rs` go through a list of pinned seeds and
+stop at the first that fails, so they name one undecided run and not all of them:
+`the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` and
+`the_nightlies_removed_catches_meet_the_sweeps_assertions`.
+
+**What was checked,** on GitHub and in release.
+
+- *The two defects, again*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301266157)). With a budget
+  of 1 the D-049 test fails and names its 20 seeds, with one worker and with several. With
+  a budget of 16 the search decides seed 18, and the test names the other 19. With
+  `assert_decided` planted out it passes again. Two failing sweeps in one process each
+  show their own 20 messages, in seed order. With the message printed from the closure
+  again, the second test shows none.
+- *Every test of the node, raft, ranges, shard and split files, at 20 seeds*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301216765)). Each search
+  was made to say how it ended. At its own budget all 193 tests pass and none of the 1,292
+  searches runs out. With a budget of 1 all 1,210 do, 104 tests fail and 89 pass. 27 of
+  the 89 had an undecided run. None of them claims an absence. They ask for at least one
+  catch, at this tier or at a higher one, or they read a fold or only print. 63 tests had
+  no undecided run. 126 name each of theirs once, in seed order. The other four are the
+  two above and two pins of one seed, which fail in words of their own.
+- *Each of the sixteen claims, on an undecided run.* With a budget of 1 eleven of them
+  fail in `assert_decided`. The other five do not get that far: in three every run at 20
+  seeds is caught before the search, and in two the floor fails first. So a plant read
+  every violation of an even seed as undecided
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
+  and name those seeds. With `assert_decided` planted out as well they pass.
+- *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
+  With `ANANKE_SEEDS` at 1,000 the sixteen tests pass. With 10,000 three of them were run,
+  and they pass. No run was undecided. This was before the change to `verdict`, which none
+  of the sixteen uses.
+- *Eleven mistakes planted in the driver, one at a time*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301192365)). Each one makes
+  a unit test of the driver fail. An undecided run is printed from the closure. `say` prints
+  at once inside a sweep. The lines come in the order in which the inputs finish. Each
+  worker has one list, so a nested sweep's lines go to the wrong input. The input that
+  waited does not get its list back. The lines of an input that panicked are dropped. A
+  worker prints the panic report of a nested sweep. A line said outside a sweep is kept.
+  `assert_decided` lets an undecided run through. `verdict` leaves out the search's words.
+  A message that only quotes the word counts as undecided.
+
+---
+
+_Next entry: D-205. Add one before implementing anything not covered above._
