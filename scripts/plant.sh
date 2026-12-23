@@ -7,7 +7,9 @@
 #   test    the arguments of `cargo test`, split at spaces, for example
 #           "--release -p ananke-sim --lib lin:: -- --nocapture"
 #   expect  "fail": the tests must fail, and the output must say why; "pass": they must pass
-#   says    texts the output must contain, a list; a case that expects "fail" needs one
+#   fails   tests that must fail, a list of full names, as libtest prints them
+#   says    texts the output must contain, a list
+#           a case that expects "fail" gives one of the two, or both
 #   patch   base64 of the gzip of a patch for `git apply`; absent for none
 #   seeds   ANANKE_SEEDS, digits; absent for the default
 # BASE is a patch in the same form that is applied first, or empty.
@@ -52,9 +54,10 @@ main() {
     *) export ANANKE_SEEDS=$seeds ;;
     esac
 
-    local says
+    local says fails
     says=$(jq -r '(.says // [])[]' <<<"$CASE")
-    [ "$expect" = pass ] || [ -n "$says" ] || report 3 "a case that is to fail must say what the output shows"
+    fails=$(jq -r '(.fails // [])[]' <<<"$CASE")
+    [ "$expect" = pass ] || [ -n "$says$fails" ] || report 3 "a case that is to fail must name the tests or say what the output shows"
 
     local args=() build=() arg
     read -ra args <<<"$(field test)" || true
@@ -90,6 +93,11 @@ main() {
     while IFS= read -r text; do
         [ -z "$text" ] || grep -qF -- "$text" "$work/output" || report 1 "NOT AS EXPECTED: the output does not say: $text"
     done <<<"$says"
+    # The list that ends libtest's output, a name to a line. Another test's output can split
+    # the line `test NAME ... FAILED`, so a text in `says` cannot stand for it.
+    while IFS= read -r text; do
+        [ -z "$text" ] || grep -qxF -- "    $text" "$work/output" || report 1 "NOT AS EXPECTED: this test did not fail: $text"
+    done <<<"$fails"
     report 0 "as expected: exit $status, $passed passed, $failed failed"
 }
 

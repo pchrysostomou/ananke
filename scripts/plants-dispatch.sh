@@ -10,7 +10,8 @@
 #     "cases": [
 #       {"name": "control", "expect": "pass", "test": "-p ananke-sim --lib lin::"},
 #       {"name": "witness reported as a violation", "expect": "fail", "patch": "p1.patch",
-#        "says": ["a_bad_witness_panics"], "test": "-p ananke-sim --lib lin::"}
+#        "fails": ["lin::tests::a_bad_witness_panics_and_is_never_a_violation"],
+#        "test": "-p ananke-sim --lib lin::"}
 #     ]
 #   }
 # scripts/plant.sh gives the fields of a case, but that here "base" and "patch" name files,
@@ -43,8 +44,8 @@ jq -e '
   and ([.cases[].name] | length == (unique | length))
   and all(.cases[];
     (.name | type == "string" and length > 0) and (.test | type == "string" and length > 0)
-    and (.expect == "pass" or (.expect == "fail" and (.says // [] | length > 0)))
-    and (keys - ["name", "test", "expect", "says", "patch", "seeds"] == []))
+    and (.expect == "pass" or (.expect == "fail" and ((.says // []) + (.fails // []) | length > 0)))
+    and (keys - ["name", "test", "expect", "fails", "says", "patch", "seeds"] == []))
 ' "$manifest" > /dev/null || fail "$manifest is not a manifest: see the fields in scripts/plant.sh"
 
 title=$(jq -r .title "$manifest")
@@ -67,4 +68,5 @@ size=$((${#title} + ${#base} + ${#cases}))
 echo "plants-dispatch.sh: $count cases on $ref, $size characters of inputs (base ${#base})"
 [ "$size" -le 65000 ] || fail "too large for one run: split the manifest, or push the base to a branch"
 [ "${3:-}" != --print ] || exit 0
+cd "$(dirname "$0")/.."
 gh workflow run plants.yml --ref "$ref" -f title="$title" -f base="$base" -f cases="$cases"
