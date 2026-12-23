@@ -14,7 +14,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 scripts/check-direct-io.sh
 cargo doc --workspace --no-deps --all-features
-cargo test --profile sweep --workspace --all-features --all-targets
-scripts/check-nightly-shards.sh --profile sweep
-cargo test --profile sweep --workspace --all-features --doc
+failed=""
+cargo test --profile sweep --workspace --all-features --all-targets --no-fail-fast || failed="$failed tests"
+scripts/check-nightly-shards.sh --profile sweep || failed="$failed shard-list"
+cargo test --profile sweep --workspace --all-features --doc || failed="$failed doctests"
+echo "trial: failed:$failed"
+[ -z "$failed" ] || exit 1
 echo "gate: green"
