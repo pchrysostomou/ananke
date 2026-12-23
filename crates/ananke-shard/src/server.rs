@@ -2851,16 +2851,18 @@ impl<E: Environment> ServerApplier<E> {
     /// **A right half that this node holds already is left as it is** (D-214). Both steps
     /// above act on R by the parent's log alone, which is right only where the node holds no R
     /// yet. A node that lost its store can hold one. The parent, a range configuration names,
-    /// comes back by its log from the first entry and holds no descriptor until this apply
-    /// (PROPOSED D-138), so the overlap rule lets R's leader install R beside it first (D-128).
-    /// That R stands at the split or past it, with votes and a log of its own. Where R has split
-    /// since, one of the ranges it split into can come first, and R later or never.
+    /// comes back by its log from the first entry. It holds no descriptor until that log brings
+    /// one: this split's, an earlier split's (PROPOSED D-138), or that of a change of its voters
+    /// (D-160). Till then the overlap rule lets R's leader install R beside it (D-128). That R
+    /// stands at the split or past it, with votes and a log of its own. Where R has split since,
+    /// one of the ranges it split into can come first, and R later or never.
     ///
-    /// So the apply first looks for either in the host's table, which names every initialised
-    /// replica of the node ([`right_half_is_held`]). If one is there, the batch holds the
-    /// parent's half alone: nothing is made, nothing is deleted, and no core is handed over. A
-    /// quarantined replica counts, and so does one whose store did not open. A placeholder does
-    /// not. It holds nothing, and R is made or its span removed as above.
+    /// So the apply first looks for either in the host's table ([`right_half_is_held`]). It names
+    /// every initialised replica of the node, one that an install initialises from that install's
+    /// switch on (D-220). If one is there, the batch holds the parent's half alone: nothing is
+    /// made, nothing is deleted, and no core is handed over. A quarantined replica counts, and so
+    /// does one whose store did not open. A placeholder does not. It holds nothing, and R is made
+    /// or its span removed as above.
     ///
     /// Where a part of R is here without R, R comes as that part did, by its own leader's
     /// stream. What the parent's replay wrote in the rest of R's span stays until an install of
@@ -3956,8 +3958,8 @@ fn descriptors_for(
 /// Along the owners of a key generations strictly rise (SHARD.md §1). So a range of a later
 /// generation got its key after the parent had it, and only R and the ranges it split into do.
 /// The table can also have a range that the parent itself came of, over a span that it gives
-/// up at a split its own log has not brought it to yet: a change of its voters below that
-/// split gives it a descriptor (D-160). That one is older, and no R.
+/// up at a split its own log has not brought it to yet: an earlier split of its own gives it a
+/// descriptor, or a change of its voters does (D-160). That one is older, and no R.
 // D-214
 fn right_half_is_held(
     parent: &RangeDescriptor,
@@ -8307,6 +8309,10 @@ mod tests {
         traced: Vec<TraceEvent>,
         /// How many `Local::RangeAdded` the apply queued for the `raft` task.
         added: usize,
+        /// The ranges the apply queued for the `snapshot` task with their spans, in order: what
+        /// a take of each covers from there on.
+        // D-214
+        hosted: Vec<(RangeId, Vec<KeyRange<Bytes>>)>,
         /// R's store, where the apply opened one beside P's: its applied index and its
         /// current term.
         right_store: Option<(Index, Term)>,
@@ -8602,6 +8608,12 @@ mod tests {
                         .get(&range)
                         .map(|store| (store.applied(), store.term()))
                 };
+                let mut hosted = Vec::new();
+                while let Some(job) = applier.snaps.remove_first(|_| true) {
+                    if let SnapJob::Host { range, spans } = job {
+                        hosted.push((range, spans));
+                    }
+                }
                 *lock(&found) = Some(SplitOn {
                     answered,
                     left,
@@ -8616,6 +8628,7 @@ mod tests {
                     added: applier
                         .local
                         .count(|local| matches!(local, Local::RangeAdded { .. })),
+                    hosted,
                     right_store: stands(r),
                     here_store: here.and_then(stands),
                 });
@@ -8951,10 +8964,10 @@ mod tests {
     /// a voter of {1, 2, 3} at the split, and on node 4, which is none. The node holds R, by an
     /// install at 20 while P held no descriptor, or only the right half of a later split of R.
     /// It is the same for a range that is quarantined, and for one whose store did not open. The
-    /// split takes, P's left half is written, traced and in the host's table, and nothing else
-    /// changes: every key under the range's prefix, its user keys, its descriptor in the table
-    /// and its store are what they were, and so are the other keys of R's span. No creation is
-    /// traced, and no core is queued.
+    /// split takes. P's left half is written, traced, in the host's table and with the `snapshot`
+    /// task, whose next take of P holds no key of R. Nothing else changes: every key under the
+    /// range's prefix, its user keys, its descriptor in the table and its store are what they
+    /// were, and so are the other keys of R's span. No creation is traced, and no core is queued.
     ///
     /// Under `SplitIgnoresHeldRightHalf`, the apply as it was built, node 1 makes R. If R was
     /// here, that is a second time: its applied index goes from 20 back to 9, its term from 3 to
@@ -8966,6 +8979,7 @@ mod tests {
     fn a_split_leaves_a_right_half_the_node_holds_as_it_is() {
         let case = split_case();
         let p = case.parent.range;
+        let left = case.after[&p].start.clone()..case.after[&p].end.clone();
         let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
         // P narrowed, and these beside it.
         let table = |others: &[&RangeDescriptor]| {
@@ -9039,6 +9053,11 @@ mod tests {
                 );
                 assert_eq!(found.added, 0, "{what}: no core is queued");
                 assert_eq!(
+                    found.hosted,
+                    [(p, vec![KeyPrefix::group(p.get()).span(), left.clone()])],
+                    "{what}: the `snapshot` task has P's left half"
+                );
+                assert_eq!(
                     split_traced(&found.traced),
                     (true, false),
                     "{what}: RangeSplit, and no RangeCreated"
@@ -9058,6 +9077,7 @@ mod tests {
                 let what = format!("{what}, as built");
                 assert_eq!(built.answered, found.answered, "{what}");
                 assert_eq!(built.left, found.left, "{what}");
+                assert_eq!(built.hosted, found.hosted, "{what}");
                 let [before, after] = &built.here;
                 if id == ServerId(1) {
                     assert_eq!(
