@@ -279,6 +279,8 @@ def refusals(s):
     yield refused("a list", [control], shape)
     yield refused("no JSON", "{", shape)
     yield refused("an empty file", "", shape)
+    yield refused("two manifests in one file", json.dumps(good) + "\n" + json.dumps(good), shape)
+    yield refused("two manifests, the first with a misspelt key", json.dumps({**good, "bsae": "work.patch"}) + "\n" + json.dumps(good), shape)
     yield refused("no file", None, shape)
     for count in (0, 1001, 10000, 1.5, -1, 99999999999999999999999, True, False, None, [20], "", "0", "00", "01", "0020", "0000001000", "010000", "10000", "18446744073709551616", "abc", "+5", " 5", "5\n", "10\n00", "\u00b2", "\u0661"):
         yield refused(f"seeds {json.dumps(count)}", {"title": "t", "cases": [{**control, "seeds": count}]}, shape)
@@ -337,14 +339,17 @@ MUTANTS = [
     ("plant.sh", 'git apply --index "$work/$1.patch" || report 3 "the $1 patch does not apply"', 'git apply --index "$work/$1.patch" || :'),
     ("plant.sh", '    apply base "${BASE:-}"\n', ""),
     ("plant.sh", '[ "$expect" = pass ] || [ -n "$says$fails" ] || report 3', '[ "$expect" = pass ] || [ -n "$says$fails" ] || : report 3'),
-    ("plants-dispatch.sh", '(keys - ["title", "base", "cases"] == [])\n  and ', ""),
+    ("plants-dispatch.sh", '(keys - ["title", "base", "cases"] == [])\n    and ', ""),
+    ("plants-dispatch.sh", "length == 1 and (.[0] | manifest)", ".[0] | manifest"),
+    ("plants-dispatch.sh", "length == 1 and (.[0] | manifest)", "all(.[]; manifest)"),
+    ("plants-dispatch.sh", " and all(.[]; case)", ""),
     ("plants-dispatch.sh", '(keys - ["name", "test", "expect", "fails", "says", "patch", "seeds"] == [])\n    and ', ""),
     ("plants-dispatch.sh", ' and absent_or("base"; line)', ""),
     ("plants-dispatch.sh", ' and absent_or("patch"; line)', ""),
     ("plants-dispatch.sh", 'absent_or("fails"; lines) and ', ""),
     ("plants-dispatch.sh", ' and absent_or("says"; lines)', ""),
     ("plants-dispatch.sh", ' and (test("[\\\\r\\\\n]") | not)', ""),
-    ("plants-dispatch.sh", '    and absent_or("seeds"; tostring | test("\\\\A([1-9][0-9]{0,2}|1000)\\\\z")))', "    )"),
+    ("plants-dispatch.sh", '    and absent_or("seeds"; tostring | test("\\\\A([1-9][0-9]{0,2}|1000)\\\\z"));', "    ;"),
     ("plants-dispatch.sh", "\\\\A([1-9][0-9]{0,2}|1000)\\\\z", "^([1-9][0-9]{0,2}|1000)$"),
     ("plants-dispatch.sh", "\\\\A([1-9][0-9]{0,2}|1000)\\\\z", "\\\\A([0-9]{1,3}|1000)\\\\z"),
     ("plants-dispatch.sh", "\\\\A([1-9][0-9]{0,2}|1000)\\\\z", "\\\\A[1-9][0-9]{0,3}\\\\z"),
@@ -360,8 +365,8 @@ MUTANTS = [
     ("plants-dispatch.sh", 'def run: [.test, (.seeds // "" | tostring)];', "def run: [.test, .seeds];"),
     ("plants-dispatch.sh", 'all($controls[]; . != $run)', 'any($controls[]; . != $run)'),
     ("plants-dispatch.sh", '[ -z "${2:-}" ]', "[ $# -lt 2 ]"),
-    ("plants-dispatch.sh", 'and length <= 256)', "and length <= 9999)"),
-    ("plants-dispatch.sh", '  and ([.cases[].name] | length == (unique | length))\n', ""),
+    ("plants-dispatch.sh", "and length <= 256 and", "and length <= 9999 and"),
+    ("plants-dispatch.sh", '\n    and ([.cases[].name] | length == (unique | length));', ";"),
     ("plants-dispatch.sh", '[ "$size" -le 65000 ] || fail', '[ "$size" -le 65000 ] || : fail'),
     ("plants-dispatch.sh", '[ "${3:-}" != --print ] || exit 0', ":"),
 ]
