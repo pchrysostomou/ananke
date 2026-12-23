@@ -403,6 +403,11 @@ fn a_replica_goes_on_in_its_nodes_kept_term_with_its_vote() {
 /// Clause 5 compares across a removal only. Node 4's new replica stood in term 9 when its engine
 /// was lost, and a leader of term 6 feeds it again. It starts at 6, above the kept term 5, and
 /// that is right. Below the kept term it is not, because the mark is not in the engine.
+///
+/// Where the node never left the range, the start itself makes the lost replica again, and the
+/// leader's log can fill it. No `RangeCreated` says so. If the node leaves then, it keeps no vote
+/// of a term in which the lost replica had voted, since it knows of none. The refusal alone has
+/// to end that comparison here: the new replica's first statement, term 0, is left out.
 #[test]
 fn a_lost_engine_ends_the_comparison_with_the_lost_replica_and_not_with_the_mark() {
     for (term, breaks) in [
@@ -435,4 +440,16 @@ fn a_lost_engine_ends_the_comparison_with_the_lost_replica_and_not_with_the_mark
         ]);
         check_23(&format!("fed again in term {term}"), &records, breaks);
     }
+    let mut made_by_the_start = held();
+    made_by_the_start.extend([
+        granted(2, 3, false),
+        crashed(4),
+        refused(4),
+        restated(4, &[]),
+        stood(2, "follower"),
+        stated(4, 6, 9, b"a", b"z", 4),
+        answered(4, 6, READ, 5, false),
+        collected(Some(KEPT)),
+    ]);
+    check_23("made again by the start", &made_by_the_start, None);
 }
