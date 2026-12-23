@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ananke_env::sim::{PanicTrace, SimulationPanic, catch_sim_panic};
 use rayon::prelude::*;
@@ -165,10 +165,7 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
             match result {
                 Ok(value) => Some(value),
                 Err(panic) => {
-                    failures
-                        .lock()
-                        .expect("seed panic collection")
-                        .add(input, panic);
+                    tally(&failures).add(input, panic);
                     None
                 }
             }
@@ -179,6 +176,20 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
         failures.report(&site, payload);
     }
     results
+}
+
+/// Locks a tally that the inputs of one [`sweep`] share. Every lock they share is taken
+/// here (D-198).
+///
+/// An input that panics while it holds the tally poisons it. Taking the poison as an
+/// error would fail every input that reaches the tally later. Which ones those are
+/// depends on the workers, and [`sweep`] would name them and resume the lowest one's
+/// payload in place of the failure's. Nobody reads the half-written tally: [`sweep`]
+/// resumes the panic before it returns. The poison stays on the lock, so a test that
+/// takes the tally out with `into_inner().unwrap()` still refuses one that a closure
+/// left half written when it caught its own panic.
+pub fn tally<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The verdict of a positive control over per-seed results in seed order: `Ok`
@@ -347,6 +358,26 @@ mod tests {
                 );
                 return;
             }
+            if case == "tally" {
+                // Only input 40 is at fault. The inputs that reach the tally after it, a
+                // different set for each worker count, must not be named beside it.
+                let shared = Mutex::new(0u64);
+                let payload = catch_unwind(|| {
+                    sweep(64, |input| {
+                        let mut held = tally(&shared);
+                        assert!(input != 40, "input 40 failed under the tally");
+                        *held += 1;
+                    })
+                })
+                .expect_err("the panic under the tally must reach the test");
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"input 40 failed under the tally")
+                );
+                assert_eq!(*tally(&shared), 63);
+                assert!(shared.is_poisoned(), "the poison must stay on the lock");
+                return;
+            }
             diagnostic_fixture(&case);
             if case == "unwritable" {
                 return;
@@ -420,6 +451,10 @@ mod tests {
                 .iter()
                 .all(|line| line.contains("trace omitted"))
         );
+        let tallied = run("tally", "1");
+        assert_eq!(tallied, run("tally", "4"));
+        assert_eq!(tallied.len(), 1, "{tallied:?}");
+        assert!(tallied[0].ends_with(" input 40: no simulator started"));
         let nested = run("nested", "4");
         assert_eq!(nested.len(), 9);
         assert!(
