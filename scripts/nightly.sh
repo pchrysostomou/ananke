@@ -36,6 +36,13 @@ shift
 extra=("$@")
 table=scripts/nightly-shards.txt
 export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
+# With PREMERGE_ENV_RECORD set, as the nightly workflow's premerge step sets it,
+# scripts/premerge-env.sh records the environment cargo runs in to the file it names, here,
+# after the export above and before cargo, and a record that cannot be taken or written
+# fails the job (D-154). Unset, nothing is recorded.
+if [ -n "${PREMERGE_ENV_RECORD+set}" ]; then
+    scripts/premerge-env.sh > "$PREMERGE_ENV_RECORD"
+fi
 
 if [ "$shard" = rest ]; then
     set -- "${harness[@]}" ${extra[@]+"${extra[@]}"}
