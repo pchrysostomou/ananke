@@ -1308,9 +1308,9 @@ impl Report {
     ///
     /// # Errors
     ///
-    /// A completed install failed to state its effective membership immediately
-    /// before recovery, or the trace ended before a live switch could be verified.
-    /// The latter also occurs when the observation ends with the switch in flight.
+    /// A second live switch began on the same replica before recovery, recovery
+    /// lacked its preceding membership statement, or the trace ended between
+    /// snapshot read-back and recovery.
     pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
         let mut pending = BTreeMap::new();
         let mut completed = BTreeSet::new();
@@ -1929,12 +1929,12 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
-                // Count adoptions of log entries. Both an install and startup state
-                // the restored configuration immediately before recovery. Today each
-                // node starts once, at index zero. After compaction a restart could
-                // instead state old voters at a positive floor and advance the driver
-                // early. A committed final configuration already has adoption records
-                // from its quorum, independently of any recovery statements.
+                // On the node, a joiner's install states the initial voters, the
+                // shrink's target, at a positive floor. Startup also states its
+                // voters before recovery. Each node starts once at index zero here.
+                // A compacted restart could state old voters at a positive floor.
+                // A committed final change has adoption records from its quorum.
+                // The driver can still count outsiders and truncation reverts (#202).
                 && !(self.cluster == Cluster::Node && matches!(
                     records.peek().map(|next| &next.event),
                     Some(TraceEvent::RaftRecovered { server: who, range: which, .. })
