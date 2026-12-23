@@ -4,7 +4,7 @@
 //! A node applies the entries of all its ranges one at a time, in the order in which it learned
 //! that they are committed. So a range's entries can wait behind many of another's. Here a node
 //! is cut off from the two others, which lead a range each. A client of the first range deletes
-//! [`KEYS`] keys and puts every one of them again. The other range takes [`BACKLOG`] writes. Then
+//! [`KEYS`] keys and puts every one of them again. The other range takes `BACKLOG` writes. Then
 //! the node is fed the whole log of the other range, and of the first range one message, which
 //! has the deletes and no more. It is cut off from the first range's leader again. It knows that
 //! the deletes are committed, and they wait behind the other range's entries. The leader gives
@@ -272,7 +272,7 @@ fn committed(
 /// The install beside the waiting deletes, for `seed`, every node under `variants`.
 ///
 /// The cut heals once the leader has compacted its log past the puts and the node has only a few
-/// entries of the other range to apply before the deletes, fewer than [`LEFT`]. [`Found`] says
+/// entries of the other range to apply before the deletes, fewer than `LEFT`. [`Found`] says
 /// what met.
 ///
 /// # Errors
