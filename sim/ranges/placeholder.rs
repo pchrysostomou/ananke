@@ -534,9 +534,10 @@ impl Cut {
     /// - each rejection answers one append of its range, term and previous index that had
     ///   reached node 5, and no append is answered twice;
     /// - until range 0 answers node 5, every message is a rejection, traced at the time its
-    ///   frame left. D-127's `Waiting` may leave without a route too, but none does here: a
-    ///   node sends it only while it makes an install, and node 5 takes no chunk before it
-    ///   has a route. So a `Waiting` is held to the rule as any answer to a chunk is;
+    ///   frame left. D-127's `Waiting` may leave without a route too, but none does here: the
+    ///   `net` task sends it only while the node makes an install, and node 5 takes no chunk
+    ///   before it has a route. So a `Waiting` is held to the rule as any answer to a chunk
+    ///   is;
     /// - once range 0 has answered, and at all times in the control, nothing is sent back
     ///   for want of a route.
     fn traffic(&self) -> Result<Traffic, String> {

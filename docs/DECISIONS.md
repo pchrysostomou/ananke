@@ -32478,9 +32478,9 @@ the tier, and the pairs a tenth of them and never fewer than twenty.
     node 4, each answering one append that had reached node 5, and draw a stream inside the
     cut. Until range 0 answers, node 5 sends node 4 those rejections and nothing else: no
     answer to a chunk, and not even its replica's acknowledgement. The ruling excepts D-127's
-    `Waiting` here, and the check does not. A node sends one only while it makes an install,
-    and node 5 takes no chunk before it has a route. The snapshot installs only after the
-    heal.
+    `Waiting` here, and the check does not. The `net` task sends one only while the node
+    makes an install, and node 5 takes no chunk before it has a route. The snapshot installs
+    only after the heal.
   - `a_placeholder_with_a_configured_route_is_fed_without_range_zero`, the control. With
     node 4's address in its configuration, node 5 sends nothing back, acknowledges, and is
     fed inside the cut.
