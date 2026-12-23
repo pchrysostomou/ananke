@@ -41,6 +41,7 @@
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
+//! | `RaftFenced` / `RaftReseedSettled`       | `log` `ananke.raft.fenced` / `.reseed-settled` |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
@@ -52,6 +53,7 @@
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
+//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -996,7 +998,7 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
             ];
-            // D-049: written only when a refused follower went uncounted, so a
+            // D-049: written only when a follower that answered went uncounted, so a
             // step-down the rule did not touch exports as it did before.
             if !uncounted.is_empty() {
                 fields.push((
@@ -1182,6 +1184,36 @@ fn convert(
                 ("range", int(*range)),
                 ("follower", int(*follower)),
                 ("incarnation", int(*incarnation)),
+            ])),
+        ),
+        // D-212: a re-seeded follower counts behind a fence.
+        TraceEvent::RaftFenced {
+            server,
+            range,
+            term,
+            follower,
+            index,
+        } => log(
+            "ananke.raft.fenced",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("index", int(*index)),
+            ])),
+        ),
+        // D-212: a re-seeded follower counts behind a fence.
+        TraceEvent::RaftReseedSettled {
+            server,
+            range,
+            term,
+        } => log(
+            "ananke.raft.reseed-settled",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
             ])),
         ),
         // D-043: snapshot versions and the streams pinned to them.
@@ -1444,6 +1476,23 @@ fn convert(
         TraceEvent::RangeReplicaCreated { range } => log(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
+        ),
+        // D-180
+        TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            term,
+            prev_index,
+        } => log(
+            "ananke.range.refusal-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("leader", int(*leader)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("prev_index", int(*prev_index)),
+            ])),
         ),
         TraceEvent::RangeSplit {
             range,

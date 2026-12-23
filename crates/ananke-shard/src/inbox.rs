@@ -71,6 +71,7 @@
 //! Q41's, a later stage's.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -291,8 +292,14 @@ use slots::{Pair, Slots};
 pub struct Received {
     /// The range the message is about (Q10).
     pub range: RangeId,
-    /// The sender.
+    /// The sender, as its Raft frame names it.
     pub from: ServerId,
+    /// The transport sender of the frame the message came in: the address `recv`
+    /// returned with it (D-015), and never one a Raft frame carries. A placeholder's
+    /// rejection goes back to it where the node holds no route to `from` (SHARD.md §5;
+    /// D-180). Nothing else reads it, and no other send is addressed by it.
+    // D-180
+    pub sender: SocketAddr,
     /// The message.
     pub message: Message,
     /// The frame bytes it occupied — its tag, its own length, and for the first
@@ -313,14 +320,16 @@ pub struct Received {
 }
 
 impl Received {
-    /// A message off the wire, `received` being the `net` task's stamp for the frame
-    /// it came in.
+    /// A message off the wire: `sender` is the address `recv` returned for the frame it
+    /// came in, and `received` the `net` task's stamp for that frame.
     // PROPOSED(D-118)
+    // D-180: and the frame's sender.
     #[must_use]
-    pub fn stamped(tagged: Tagged, received: Decision) -> Self {
+    pub fn stamped(tagged: Tagged, sender: SocketAddr, received: Decision) -> Self {
         Self {
             range: tagged.range,
             from: tagged.frame.from,
+            sender,
             message: tagged.frame.message,
             bytes: tagged.bytes,
             received,
@@ -688,12 +697,19 @@ mod tests {
         })
     }
 
+    /// The transport sender every message here carries: the inbox carries it and never
+    /// reads it.
+    fn sender() -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, 1], 7000))
+    }
+
     /// A message of `bytes` bytes against the bound, tagged `range`: neither a
     /// heartbeat nor a carrier, which is the ordinary arrival the bound is about.
     fn message(range: u64, term: u64, bytes: usize) -> Received {
         Received {
             range: RangeId(range),
             from: ServerId(1),
+            sender: sender(),
             message: Message::TimeoutNow { term },
             bytes,
             received: stamp(),
@@ -705,6 +721,7 @@ mod tests {
         Received {
             range: RangeId(range),
             from: ServerId(from),
+            sender: sender(),
             message: Message::AppendEntries {
                 term: 3,
                 prev_index: 7,
@@ -712,6 +729,7 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             bytes,
             received: stamp(),
@@ -724,6 +742,7 @@ mod tests {
         Received {
             range: RangeId(range),
             from: ServerId(from),
+            sender: sender(),
             message: Message::AppendEntries {
                 term: 3,
                 prev_index: 7,
@@ -735,6 +754,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             bytes,
             received: stamp(),
@@ -825,6 +845,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
@@ -836,6 +857,7 @@ mod tests {
         let big = || Received {
             range: RangeId(9),
             from: ServerId(1),
+            sender: sender(),
             message: frame.message.clone(),
             bytes: cost,
             received,
@@ -904,6 +926,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
@@ -912,6 +935,7 @@ mod tests {
         let big = || Received {
             range: RangeId(9),
             from: ServerId(1),
+            sender: sender(),
             message: frame.message.clone(),
             bytes: cost,
             received,
@@ -1319,6 +1343,7 @@ mod tests {
                 entries: vec![entry(index)],
                 commit: 6,
                 sent: 1,
+                settled: false,
             },
         };
         let mut builder = Builder::new(ananke_env::MAX_FRAME_LEN);
@@ -1345,7 +1370,7 @@ mod tests {
         let inbox = Inbox::new(room);
         let admitted: Vec<_> = messages
             .into_iter()
-            .map(|tagged| inbox.admit(Received::stamped(tagged, stamp())))
+            .map(|tagged| inbox.admit(Received::stamped(tagged, sender(), stamp())))
             .collect();
         assert!(admitted[0].is_admitted());
         assert!(admitted[1].is_admitted());
