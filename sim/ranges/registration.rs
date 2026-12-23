@@ -637,6 +637,74 @@ fn a_node_that_collected_its_replica_refuses_a_request_as_one_that_holds_none() 
     ananke_shard::invariants::all_for_moves(&cluster.sim.trace()).unwrap();
 }
 
+/// A node that has left a range and finds its engine's directory empty is fresh again (#43), and
+/// it writes its initial state from configuration. The range that it left is not in it. Written
+/// there, a descriptor of the first generation would lie in the engine without a replica at this
+/// start, and the next one would find it and open a voter from before the removal. So the node
+/// starts twice here, and holds the range after neither. What the configuration says of the other
+/// ranges it holds after both.
+// D-211
+#[test]
+fn a_first_start_on_an_emptied_engine_places_no_range_its_node_has_left() {
+    let Collected {
+        mut cluster,
+        victim,
+        cfg,
+        ..
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let emptied = Arc::new(Mutex::new(0));
+    let env = cluster.sim.env(victim);
+    env.clone().spawn("empties the engine's directory", {
+        let (emptied, cfg) = (emptied.clone(), cfg.clone());
+        async move {
+            let dir = &cfg.engine.dir;
+            // Every file of the engine. The directories of old checkpoints beside them stay.
+            for name in env.fs().read_dir(dir).await.expect("the directory") {
+                if env.fs().remove_file(&dir.join(name)).await.is_ok() {
+                    *emptied.lock().unwrap() += 1;
+                }
+            }
+            env.fs().sync_dir(dir).await.expect("the directory");
+            ananke_shard::server::run(env, cfg).await.unwrap();
+        }
+    });
+    let mut cursor = cluster.sim.trace_len();
+    for again in [false, true] {
+        if again {
+            cluster.sim.crash(victim);
+            cluster.sim.restart(victim);
+            cursor = cluster.sim.trace_len();
+            start(&cluster.sim, victim, cfg.clone());
+        }
+        cluster.sim.run_for(Duration::from_millis(500));
+        let started: Vec<_> = cluster
+            .sim
+            .trace_from(cursor)
+            .into_iter()
+            .filter(|record| record.node == Some(victim))
+            .filter_map(|record| match record.event {
+                TraceEvent::RangesRestated {
+                    ranges, departed, ..
+                } => Some((ranges, departed)),
+                _ => None,
+            })
+            .collect();
+        let others: Vec<u64> = raft::Cluster::Node
+            .hosted()
+            .into_iter()
+            .filter(|range| *range != FIRST_RANGE)
+            .collect();
+        assert_eq!(
+            started,
+            [(others, vec![(FIRST_RANGE, FIRST_GENERATION + 1)])],
+            "started again: {again}"
+        );
+    }
+    assert!(*emptied.lock().unwrap() > 0, "the engine had files");
+}
+
 fn collect_and_restart(lose_store: bool) {
     use ananke_env::RebalancePhase;
     let Collected {

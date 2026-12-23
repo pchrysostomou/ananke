@@ -255,19 +255,28 @@ pub fn bootstrap_is_three(bootstrap: &[ServerId]) -> Result<(), String> {
 
 /// The initial state a fresh bootstrap node writes (SHARD.md §2), computed from
 /// configuration alone, as one batch, and the descriptors range 1's first record
-/// names for the trace: for every hosted range its configuration at index 0 and its
+/// names for the trace: for every range in `hosted` its configuration at index 0 and its
 /// first incarnation ([`initial_state_into`]) and its descriptor at generation 1
 /// with the bootstrap nodes as voters (§1); in range 0's state the meta range's
-/// descriptor, the range-id counter one past the highest hosted id with no block
+/// descriptor, the range-id counter one past the highest configured id with no block
 /// leased (§5, Q17), one node record per bootstrap node (Q8) and the digest of the
 /// bootstrap configuration (Q7); in range 1's state a record per user range, keyed by
 /// end key (§1, Q4). Every bootstrap node computes the same bytes from the same
 /// configuration, which is what check 7 reads off their creations.
+///
+/// `configured` is every range that configuration names, and `hosted` those of them that this
+/// node may hold. They are the same on a node that has left none. The state of ranges 0 and 1 is
+/// theirs on every node, so it names every configured range. The state of a replica is the
+/// node's own. A node that has left a range and lost its engine's directory finds itself fresh
+/// again, and a descriptor written for that range would be a replica at the first generation,
+/// from before the removal. The next start would find it in the engine and open it.
 // D-096
+// D-211: no replica of a range that the node has left.
 #[must_use]
 pub fn initial_state(
     bootstrap: &[ServerId],
     servers: &[(ServerId, SocketAddr)],
+    configured: &[Range],
     hosted: &[Range],
 ) -> (WriteBatch, Vec<MetaDescriptor>) {
     let mut batch = WriteBatch::new();
@@ -280,8 +289,8 @@ pub fn initial_state(
             bootstrap_descriptor(range, bootstrap).encode(),
         );
     }
-    root_state_into(bootstrap, servers, hosted, &mut batch);
-    let meta_descriptors = meta_state_into(bootstrap, hosted, &mut batch);
+    root_state_into(bootstrap, servers, configured, &mut batch);
+    let meta_descriptors = meta_state_into(bootstrap, configured, &mut batch);
     (batch, meta_descriptors)
 }
 
@@ -4625,7 +4634,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // (SHARD.md §8; D-098).
     let mut bootstrap_meta: Option<Vec<MetaDescriptor>> = None;
     if bootstrapped_now {
-        let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges);
+        // D-211: no replica of a range that the node has left. An empty store discovers none, so
+        // `hosted` is what configuration places here less those.
+        let (batch, descriptors) = initial_state(&bootstrap, &servers, &bootstrap_ranges, &hosted);
         engine_of_node.write(batch, true).await?;
         bootstrap_meta = Some(descriptors);
     }
