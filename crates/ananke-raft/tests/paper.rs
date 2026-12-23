@@ -748,6 +748,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -828,6 +829,7 @@ fn a_replayed_success_response_does_not_move_match_index_back() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -885,6 +887,8 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
                     local: 0,
                     incarnation: 7,
                     refused: false,
+                    // Issue 348: a re-seeded store says so in every answer.
+                    reseeded: true,
                 },
             },
         );
@@ -923,8 +927,9 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
             );
         } else {
             assert!(!reset, "the leader as built forgets nothing");
+            // What it sends is the fence, from the stale match on (issue 348).
             assert!(
-                probes.is_empty(),
+                probes.iter().all(|&prev| prev >= 6),
                 "the leader as built probes only above its stale match: {outputs:?}"
             );
         }
@@ -935,7 +940,8 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
             cluster.tick(s(1), 2);
             cluster.settle();
         }
-        assert_eq!(cluster.commit(s(1)), 7);
+        // Entry 7 is the fence the leader appended when it heard of the lost store.
+        assert_eq!(cluster.commit(s(1)), 8);
         invariants::all(&cluster.events).unwrap();
     }
 }
@@ -1232,8 +1238,32 @@ fn leader_beside_a_follower_answering_as(
     let mut cluster = Cluster::new(&members, &config(variants), &[]);
     cluster.elect(s(1));
     cluster.settle();
-    cluster.isolate(s(3), &members);
+    // Issue 348: whichever answer it is, server 2's store is a re-seed's. The leader hears
+    // of it while server 3 is there and commits its fence, and server 3 goes away after.
+    let term = cluster.term(s(1));
+    let now = cluster.local_clock(s(1));
+    cluster.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::AppendEntriesResponse {
+                term,
+                success: false,
+                prev_index: cluster.log(s(1)).last().map_or(0, |entry| entry.index),
+                match_index: 0,
+                hint: 1,
+                echo: 0,
+                local: 0,
+                incarnation,
+                refused,
+                reseeded: true,
+            },
+            now,
+        },
+    );
     cluster.down.push(s(2));
+    cluster.settle();
+    cluster.isolate(s(3), &members);
     for tick in 0..ticks {
         cluster.tick(s(1), 1);
         let term = cluster.term(s(1));
@@ -1256,6 +1286,7 @@ fn leader_beside_a_follower_answering_as(
                             local: 0,
                             incarnation,
                             refused,
+                            reseeded: true,
                         },
                         now,
                     },
@@ -1698,6 +1729,9 @@ fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) 
                 local: 0,
                 incarnation,
                 refused: false,
+                // Issue 348: who echoes 0 is quarantined, and a quarantined store says it
+                // is a re-seed's.
+                reseeded: echo == 0,
             },
         },
     )
@@ -1725,6 +1759,8 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
                 local: 0,
                 incarnation: 0,
                 refused: true,
+                // Issue 348: a refused server's store is gone.
+                reseeded: true,
             },
         },
     )
@@ -1779,12 +1815,18 @@ fn a_leader_refuses_a_read_it_can_never_confirm_and_names_nobody() {
         Vec::new(),
         "one follower left is a majority"
     );
+    // Issue 348: server 3 stores server 2's fence before it loses its own store, and server
+    // 2, which counts from then on, stores server 3's.
+    let echo = cluster.local_clock(s(1));
+    answered(&mut cluster, s(3), echo, 0);
     answered(&mut cluster, s(3), 0, 0);
     assert_eq!(
         sides(&cluster),
         vec![(false, 3, 0)],
         "the second one shows it"
     );
+    answered(&mut cluster, s(2), 0, 0);
+    assert_eq!(cluster.commit(s(1)), cluster.log(s(1)).len() as Index);
 
     cluster.inbox.clear();
     let out = read(&mut cluster, 1);
@@ -2086,6 +2128,8 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    // Issue 348: server 3 answers as a node that never had the range does.
+                    reseeded: echo == 0 && from == s(2),
                 },
             },
         );
@@ -2101,8 +2145,29 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
         vec![(s(1), 2)],
         "server 2 confirmed read 1 while it could, and only the no-op stands in its way"
     );
-    // Commit the no-op through the same two followers.
-    answered(&mut cluster, s(2), 0, 0);
+    // Commit the no-op, and server 2's fence with it, through server 3.
+    let term = cluster.term(s(1));
+    let now = cluster.local_clock(s(1));
+    let match_index = cluster.log(s(1)).len() as Index;
+    cluster.step(
+        s(1),
+        Input::Message {
+            from: s(3),
+            now,
+            message: Message::AppendEntriesResponse {
+                term,
+                success: true,
+                prev_index: match_index,
+                match_index,
+                hint: 0,
+                echo: 0,
+                local: 0,
+                incarnation: 0,
+                refused: false,
+                reseeded: false,
+            },
+        },
+    );
     let commit = cluster.commit(s(1));
     assert!(commit >= 1);
     cluster.step(s(1), Input::Applied(commit));
