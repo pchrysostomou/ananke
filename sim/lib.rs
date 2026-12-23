@@ -33,6 +33,7 @@ pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
@@ -40,6 +41,7 @@ pub mod quorum;
 pub mod raft;
 pub mod ranges;
 pub mod reseed;
+pub mod reseed_cut_short;
 pub mod shard;
 pub mod split;
 pub mod wal;

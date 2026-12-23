@@ -1583,7 +1583,8 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 }
 
@@ -2208,10 +2209,7 @@ pub fn run_on_with_node(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = s.lock().unwrap();
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
+        clients_total.add(&s.lock().unwrap());
     }
     Report {
         seed,
