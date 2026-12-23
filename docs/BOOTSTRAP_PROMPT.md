@@ -120,13 +120,15 @@ time, or removed its keys. It now looks there first for the right half, or for a
 range that it has split into since, and leaves what it finds. An install into a
 placeholder asks the overlap rule once more right before its switch, and the two
 wait for each other. Check 8 takes a voter that applied a split beside a part of
-its right half for an installed voter. The node and the sharded sweep print how
-often a split finds something there. In 1,000 seeds of each it never did, and none
-of 4,100 whole traces moved. A pin found before the decision turns
-`SplitIgnoresHeldRightHalf` on with `ranges_as_found`. Two holes on such a node
-stay open. The parent's replay writes its old values over the right half's newer
-ones (#248, window 2). And a change of voters below the split gives the parent its
-whole old span back, so that a later snapshot of it removes the right half's keys.
+its right half for an installed voter, and the exception of #220 takes it for one
+that cannot vote. The node and the sharded sweep print how often a split finds
+something there. In 1,000 seeds of each it never did, and none of 4,100 whole
+traces moved. A pin found before the decision turns `SplitIgnoresHeldRightHalf` on
+with `ranges_as_found`. Two holes on such a node stay open. The parent's replay
+writes its old values over the right half's newer ones (#248, window 2). And an
+earlier split of the parent, or a change of its voters below the split, gives the
+parent a descriptor over the right half's keys. A later snapshot of the parent then
+removes them.
 
 **2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
