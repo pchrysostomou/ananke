@@ -145,7 +145,10 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          echo "nightly tier, shard $SHARD: ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=${ANANKE_RELEASED_SEEDS-unset} ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS='$RUSTFLAGS'"
+          # RUSTFLAGS prints as the premerge step prints it: any other value as `<unexpected>`.
+          rustflags="<unexpected>"
+          if [ "${RUSTFLAGS-}" = "-D warnings" ]; then rustflags="'-D warnings'"; fi
+          echo "nightly tier, shard $SHARD: ANANKE_SEEDS=$ANANKE_SEEDS ANANKE_RELEASED_SEEDS=${ANANKE_RELEASED_SEEDS-unset} ANANKE_DEEP_SEEDS=${ANANKE_DEEP_SEEDS-unset} RUSTFLAGS=$rustflags"
           scripts/nightly.sh "$SHARD"
       - name: Upload the traces of failing seeds
         # A job that reaches its limit is cancelled, not failed; its traces still upload.

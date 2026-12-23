@@ -31158,7 +31158,8 @@ D-200 and D-201 are Astra's (#266, 7890432787, 7890703297, 7890753110, 789131251
    7602557581 and 7602576602): `stdout.txt`, `stderr.txt`, `status.txt`, `settings.txt` and
    `env.txt`. `settings.txt` gives the shard, the commit, the tree and the step's settings
    line, which prints `RUSTFLAGS='-D warnings'` only when the value is exactly that, and
-   `RUSTFLAGS=<unexpected>` otherwise. A re-run of a job replaces its upload.
+   `RUSTFLAGS=<unexpected>` otherwise. The nightly step's own line gives `RUSTFLAGS` by the
+   same rule. A re-run of a job replaces its upload.
 
    `env.txt` is the environment record, `scripts/premerge-env.sh`'s record of the
    environment cargo runs in. `scripts/nightly.sh` and `scripts/premerge.sh` take it
@@ -31418,7 +31419,8 @@ the board, #266, 7891069193).
    record, the profile, the counts compared, what was set aside and what was rewritten, each
    job's premerge-step time with its headroom under the step's 60 minutes, and the
    comparison script itself with its sha256, so that a reviewer who reads only GitHub can
-   run it. The report gives no value outside the record's vocabulary (the design, 4).
+   run it. The report gives no environment value outside the record's vocabulary (the
+   design, 4), but for `RAYON_NUM_THREADS` on the Linux run.
 5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
@@ -31454,8 +31456,11 @@ the board, #266, 7891069193).
   With no `RUSTFLAGS` in the step's environment, `env.txt` still gave
   `RUSTFLAGS=-D warnings`, `scripts/nightly.sh`'s own, so the record is taken after that
   export; the settings line gave `<unexpected>`. With `RUSTFLAGS='-L /x'`, the settings
-  line gave `<unexpected>` and `env.txt` gave `unexpected: RUSTFLAGS`, and neither the log
-  nor any uploaded file held `/x`. With `CARGO_REGISTRY_TOKEN`,
+  line gave `<unexpected>` and `env.txt` gave `unexpected: RUSTFLAGS`, and neither the
+  step's own output nor any uploaded file held `/x`. On GitHub the runner itself prints a
+  step's `env:` values, and what earlier actions exported, in the step's header before the
+  step starts; the public workflow and its actions set all of those. With
+  `CARGO_REGISTRY_TOKEN`,
   `CARGO_REGISTRIES_ACME_TOKEN`, `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`,
   `RUSTC_WRAPPER`, `CARGO_PROFILE_RELEASE_DEBUG` and `RUST_LOG` added, `env.txt` gave each
   of them as `unlisted: NAME`, and no uploaded file held a value of theirs. With `env.txt`
@@ -31477,8 +31482,13 @@ the board, #266, 7891069193).
   unlisted value appeared in its output or on its stderr.
 - It exited nonzero, writing nothing, with its stdout closed (`1>&-`), open only for
   reading, a file that could not grow (a file-size limit of 0) or a pipe whose reader had
-  gone, and with a `sort` that exits 2 first on `PATH`, or none there: 1 each time, or 141
-  when the broken pipe's signal killed it.
+  gone, and with a `sort` that exits 2 first on `PATH`, or none there: 1 each time, or the
+  signal's status where one killed it, 141 for the broken pipe and 153 for the size limit.
+- It sets `LC_ALL=C` for itself. Under `ko_KR.eucKR`, `ja_JP.eucJP` and `zh_CN.eucCN`, with
+  a variable named `RUST` and the byte `0xFF` beside one named `RustSecretName`, it gave
+  one line for each variable of the families and nothing for `RustSecretName`. Without
+  that line, the byte took the newline after it in all three, and `RustSecretName` came out
+  as a line of its own. No value was written in either case.
 - `scripts/premerge.sh` and `scripts/nightly.sh rest` ran under `env -i` with a stand-in
   `cargo` first on `PATH`, which recorded each call with its environment. Where
   `PREMERGE_ENV_RECORD` named a writable file, each wrote the record there, and it gave
