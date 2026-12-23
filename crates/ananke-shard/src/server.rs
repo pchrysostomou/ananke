@@ -2837,18 +2837,16 @@ impl<E: Environment> ServerApplier<E> {
     /// (D-035), so its leader, on another node, answers the client and tells the meta range of
     /// both halves, and R's leader told it of R when it took office (`took_office`).
     ///
-    /// **A right half that this node has left is not made again** (SHARD.md §7, D-211). Only
-    /// where the node holds no R does the apply ask R's mark, under the same hold, which a
-    /// collection of R keeps to its end. A mark above the split's generation says that the node
+    /// **A right half that this node has left is not made again** (SHARD.md §7, D-211). Where
+    /// nothing of the node stands in R's span the apply asks R's mark, under the same hold, which
+    /// a collection of R keeps to its end. A mark above the split's generation says that the node
     /// held a later R and was told that it is out, so this is a replay on a node that lost its
-    /// store. An R made here would stand at the split again, with the configuration of the
-    /// split, and vote in it. The batch then holds the parent's half alone as well.
-    ///
-    /// The right span's keys stay there, though the node has no R. They are what the parent's
-    /// replay wrote, and they are in no replica's span until an install that takes the span
-    /// replaces them. Removing the span, as below, would not be safe: R can have split since,
-    /// and the node can hold its right half, which came by a stream while the parent had no
-    /// descriptor.
+    /// store. An R made here would stand at the split again, with the configuration of the split,
+    /// and vote in it. The node takes the step of a replica that is no voter instead: the parent's
+    /// shrunk descriptor, and the range delete of the right span. The keys there are what the
+    /// parent's replay wrote, and no replica of the node holds them. The mark is asked last for
+    /// that reason: R can have split since, and where the node holds a range that R split into,
+    /// the rule above has left those keys alone already.
     ///
     /// `None` is the entry left to an install: a non-voter's removal waited for the
     /// engine while P's own live install switched P past `index`, which then carries
@@ -3020,9 +3018,8 @@ impl<E: Environment> ServerApplier<E> {
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
-        if right_is_here || right_was_left {
-            // P's half alone. The state and the keys of what is here are its own (D-214). Where
-            // the node has left R it makes none, and leaves R's span as it is (D-211).
+        if right_is_here {
+            // P's half alone. The state and the keys of what is here are its own (D-214).
             store.apply(index, batch).await?;
         } else if makes {
             batch.put(right_prefix.descriptor_key(), created.encode());
@@ -3036,16 +3033,16 @@ impl<E: Environment> ServerApplier<E> {
             );
             store.apply(index, batch).await?;
         } else {
-            // Not a voter of the parent's configuration at the split: no right half
-            // here, and the right span's keys go, so this node holds no R outside R's
-            // configuration (SHARD.md §5, Q23) — **in the batch's own step**: the
-            // batch rides as the repair of the range delete, one manifest switch for
-            // both, where it was a second engine call after the synced batch and a
-            // crash between the two left R's keys on a node whose P no longer covers
-            // them and which holds no R, which nothing collects (issue #139). The
-            // engine runs one install at a time, so another install on this node is
-            // waited out, and an entry P's own install moves the store past is left
-            // to it (`apply_removing_unless_installed`).
+            // Not a voter of the parent's configuration at the split, or a node that has left
+            // a later R (D-211): no right half here, and the right span's keys go, so this
+            // node holds no R outside R's configuration (SHARD.md §5, Q23) — **in the batch's
+            // own step**: the batch rides as the repair of the range delete, one manifest
+            // switch for both, where it was a second engine call after the synced batch and a
+            // crash between the two left R's keys on a node whose P no longer covers them and
+            // which holds no R, which nothing collects (issue #139). The engine runs one
+            // install at a time, so another install on this node is waited out, and an entry
+            // P's own install moves the store past is left to it
+            // (`apply_removing_unless_installed`).
             // D-107
             if !apply_removing_unless_installed(&self.env, store, index, &batch, right_span).await?
             {
@@ -8803,19 +8800,20 @@ mod tests {
     /// A split does not make a right half again that its node has left at a later generation than
     /// the split gives it (SHARD.md §7, D-211). This is P's log on a node that lost its store: it
     /// comes back to the split that made R, after the node was told that it is out of a later R.
-    /// The apply takes, P's left half is written, and nothing else changes, on a voter at the
-    /// split and on a node that was none. At the split's own generation, which is the first that
-    /// R has, the mark refuses nothing.
+    /// The apply takes, P's left half is written, and R's keys, which P's replay wrote and no
+    /// replica holds, go in the same step. A voter at the split does what a node that was none
+    /// does. At the split's own generation, which is the first that R has, the mark refuses
+    /// nothing.
     ///
-    /// **The right span is left as it is.** R has split too since, and the node holds R's right
-    /// half, which came by a stream while P had no descriptor. The keys of that replica stay.
-    /// The deletion that a node outside the configuration makes would take them.
+    /// **Not where a part of R stands.** R has split too since, and the node holds a range of its
+    /// own in R's span, which came by a stream while P had no descriptor. The apply then writes
+    /// P's half alone, mark or no mark (D-214). The keys of that replica stay.
     ///
     /// Under `ReturnsBelowRemoval` the voter makes R from the split again, with the
     /// configuration of that time.
     // D-211
     #[test]
-    fn a_split_makes_no_right_half_its_node_has_left_and_deletes_nothing() {
+    fn a_split_makes_no_right_half_that_its_node_has_left() {
         let case = split_case();
         let born = case.right.generation;
         let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
@@ -8823,20 +8821,17 @@ mod tests {
         let below = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
         let (voter, other) = (ServerId(1), ServerId(4));
         let all = kept(split_on_keys());
-        let gone = |from: usize| {
-            let mut keys = all.clone();
-            keys[from..].fill(None);
-            keys
-        };
+        let mut gone = all.clone();
+        gone[5..].fill(None);
         for (id, removed_at, variants, makes, keeps) in [
             (voter, None, correct, true, all.clone()),
             (voter, Some(born), correct, true, all.clone()),
-            (voter, Some(born + 1), correct, false, all.clone()),
+            (voter, Some(born + 1), correct, false, gone.clone()),
             (voter, Some(born + 1), below, true, all.clone()),
-            (other, None, correct, false, gone(5)),
-            (other, Some(born), correct, false, gone(5)),
-            (other, Some(born + 1), correct, false, all.clone()),
-            (other, Some(born + 1), below, false, gone(5)),
+            (other, None, correct, false, gone.clone()),
+            (other, Some(born), correct, false, gone.clone()),
+            (other, Some(born + 1), correct, false, gone.clone()),
+            (other, Some(born + 1), below, false, gone.clone()),
         ] {
             let what = format!("node {}, out at {removed_at:?}, under {variants}", id.0);
             let left = removed_at.map(|excluded_at| Mark {
@@ -8871,7 +8866,7 @@ mod tests {
             assert_eq!(found.beside, kept(beside_keys()), "{what}: range 5's keys");
         }
 
-        // With R's own right half on the node.
+        // With a part of R on the node.
         let part = Held {
             part: true,
             quarantined: true,
@@ -8895,7 +8890,7 @@ mod tests {
             assert_eq!(
                 found.values,
                 kept(keys.clone()),
-                "node {}: the keys of R's right half are as they were",
+                "node {}: the keys of the part of R are as they were",
                 id.0
             );
         }

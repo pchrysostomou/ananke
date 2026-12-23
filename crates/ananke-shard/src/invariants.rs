@@ -953,24 +953,25 @@ impl OneOwnerPerKey {
     }
 
     /// Records that `node`'s replica of `parent` applied the split at `index`, at `at`, which
-    /// makes `right` on a voter, unless the voter had left `right` at a later generation than its
-    /// first (D-211). Where the node holds a part of `right` and not `right`, it makes none either
-    /// (D-214): the node is an installed voter from there, if it has not left `right`.
+    /// makes `right` on a voter. Where the node holds a part of `right` and not `right`, it makes
+    /// none (D-214): the node is an installed voter from there. Where nothing of the node stands
+    /// in its span, and the node has left `right` at a later generation than its first, it makes
+    /// none either, and owes none (D-211).
     fn applied_split(&mut self, node: u64, parent: u64, index: u64, right: u64, at: Instant) {
         let holds = self.holds_of(node, right);
-        // D-211
-        let left_later = self
-            .left
-            .get(&(node, right))
-            .is_some_and(|left| self.births.get(&right).is_none_or(|birth| left > birth));
         let account = self.accounts.entry((node, parent)).or_default();
         // D-214
-        if holds == (false, true) && !left_later {
+        if holds == (false, true) {
             account.reach(index, Some(at));
             self.open_installed_voters(node, parent, index..=index);
             return;
         }
         account.applied.insert(index);
+        // D-211
+        let left_later = self
+            .left
+            .get(&(node, right))
+            .is_some_and(|left| self.births.get(&right).is_none_or(|birth| left > birth));
         if !left_later {
             self.owe(node, right);
         }
