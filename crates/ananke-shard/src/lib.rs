@@ -80,6 +80,12 @@ pub mod range;
 pub mod range_variant;
 pub mod registry;
 pub mod reseed;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod rev_fix;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod rev_main;
 pub mod round;
 pub mod server;
 pub mod snapshot;
