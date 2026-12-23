@@ -119,6 +119,7 @@ fn removed(range: u64) -> TraceEvent {
         generation: 1,
         incarnation: 2,
         cause: RangeRemovedCause::Collected,
+        kept: None,
     }
 }
 
@@ -258,6 +259,44 @@ fn a_created_replica_starts_at_the_floor_its_creation_names() {
 
 // --- Check 3: leader completeness, and commit on a majority ---
 
+/// A `RangeCreated` is a new store, and the entries the view held of the store it replaced are
+/// gone with it. Node 1 restarted with its log compacted to 19 and one entry of term 3 at 20,
+/// its store was refused, and the re-seed's floor, 12, lies below both; the view kept 20 with
+/// nothing at 19, so a neighbour's restated 20 read as agreeing with a log that differs at 19.
+/// The sharded sweep's seed 707 (PROPOSED D-131). The new store's own log is held to the rule.
+// PROPOSED(D-131)
+#[test]
+fn a_creation_forgets_the_entries_of_the_store_it_replaced() {
+    let compacted = |server, range, last_index, last_term| TraceEvent::RaftSnapshot {
+        server,
+        range,
+        last_index,
+        last_term,
+        taken: false,
+    };
+    let before = [
+        (1, compacted(1, B, 19, 3)),
+        (1, append(1, B, 20, 3, 0xaa)),
+        (1, refused(1)),
+        (1, created(B, &[1, 2, 3], 12, 3)),
+    ];
+    let mut restated = before.to_vec();
+    restated.extend([
+        (2, append(2, B, 19, 3, 0x19)),
+        (2, append(2, B, 20, 3, 0xaa)),
+    ]);
+    check_nodes(&restated).unwrap();
+    let mut diverged = before.to_vec();
+    diverged.extend([
+        (1, append(1, B, 13, 3, 0xbb)),
+        (2, append(2, B, 13, 3, 0xcc)),
+    ]);
+    assert_eq!(
+        check_nodes(&diverged).unwrap_err(),
+        "log matching: servers 2 and 1 hold index 13 of group 3 in term 3 with different payloads"
+    );
+}
+
 /// Each group's first configuration is its `RangeCreated`'s voters, not servers 1
 /// through the cluster's count (SHARD.md §8, check 3): a group created on servers
 /// 4, 5 and 6 commits on a majority of those three. A checker that takes `1..=3`
@@ -287,6 +326,168 @@ fn a_group_may_not_commit_on_a_minority_of_the_voters_it_was_created_with() {
     assert_eq!(
         invariants::commit_majority(&events, SERVERS).unwrap_err(),
         "commit majority: leader 4 committed index 1 of group 3 (term 1) in term 1 with it durable on [4] of voters [4, 5, 6]"
+    );
+}
+
+/// A group's two creations as issue #105 found them, in both orders the scheduler can
+/// trace them: one naming the group's voters, and one by a node outside the
+/// configuration, which names none.
+fn creations_in_either_order() -> [[TraceEvent; 2]; 2] {
+    [
+        [created(B, &[], 0, 0), created(B, &[4, 5, 6], 0, 0)],
+        [created(B, &[4, 5, 6], 0, 0), created(B, &[], 0, 0)],
+    ]
+}
+
+/// A creation with no voters states that its node holds an empty replica of the
+/// group, and nothing about the group's voters (issue #105): the configuration a
+/// replica with no `RaftConfig` commits on is that of the first creation that names
+/// any, whichever order the two were traced in. Read as the birth, the empty one
+/// gives a majority of nobody, `0 * 2 > 0`, and this commit on two of the three voters
+/// reads "durable on [4, 5] of voters []".
+// PROPOSED(D-125): a creation with no voters is no birth.
+#[test]
+fn a_creation_with_no_voters_is_not_a_groups_first_configuration_in_either_order() {
+    for creations in creations_in_either_order() {
+        let mut events = creations.to_vec();
+        events.extend([
+            append(4, B, 1, 1, 0xbb),
+            append(5, B, 1, 1, 0xbb),
+            leader(4, B, 1),
+            commit(4, B, 1, 1),
+        ]);
+        invariants::commit_majority(&events, SERVERS).unwrap();
+    }
+}
+
+/// And it has widened nothing: a commit short of a majority of the voters the creation
+/// named is the violation it always was, in both orders. A check that reached the case
+/// above by skipping a group with an empty creation would pass it and not this one.
+// PROPOSED(D-125): a creation with no voters is no birth.
+#[test]
+fn a_commit_short_of_the_voters_a_creation_named_is_a_violation_in_either_order() {
+    for creations in creations_in_either_order() {
+        let mut events = creations.to_vec();
+        events.extend([
+            append(4, B, 1, 1, 0xbb),
+            leader(4, B, 1),
+            commit(4, B, 1, 1),
+        ]);
+        assert_eq!(
+            invariants::commit_majority(&events, SERVERS).unwrap_err(),
+            "commit majority: leader 4 committed index 1 of group 3 (term 1) in term 1 with it durable on [4] of voters [4, 5, 6]"
+        );
+    }
+}
+
+/// A group every creation of which names no voters has told the trace nothing of its
+/// voters, and is read as a group whose creation the trace does not hold: servers 1
+/// through the cluster's count (`Checker::new`'s `initial`), on both sides of a
+/// majority of them.
+// PROPOSED(D-125): a creation with no voters is no birth.
+#[test]
+fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
+    let on_two = [
+        created(B, &[], 0, 0),
+        append(1, B, 1, 1, 0xbb),
+        append(2, B, 1, 1, 0xbb),
+        leader(1, B, 1),
+        commit(1, B, 1, 1),
+    ];
+    invariants::commit_majority(&on_two, SERVERS).unwrap();
+    let on_one = [
+        created(B, &[], 0, 0),
+        append(1, B, 1, 1, 0xbb),
+        leader(1, B, 1),
+        commit(1, B, 1, 1),
+    ];
+    assert_eq!(
+        invariants::commit_majority(&on_one, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
+    );
+}
+
+/// Seed 48's historical shape (#235). Servers 3, 4 and 5 are a majority of the
+/// plain five, but only 3 belongs to the shrink's other half, [1, 2, 3].
+/// Omitting the install's statement gives the opposite verdict in each direction.
+#[test]
+fn the_majority_after_install_follows_the_restored_configuration() {
+    let membership = |index, joint| TraceEvent::RaftConfig {
+        server: 3,
+        range: B,
+        index,
+        old: vec![1, 2, 3, 4, 5],
+        new: if joint { vec![1, 2, 3] } else { vec![] },
+        joint,
+        learners: vec![],
+    };
+    for restored_joint in [false, true] {
+        let mut events = vec![
+            membership(7, !restored_joint),
+            TraceEvent::RaftSnapshot {
+                server: 3,
+                range: B,
+                last_index: 18,
+                last_term: 1,
+                taken: false,
+            },
+            membership(18, restored_joint),
+            leader(3, B, 3),
+        ];
+        events.extend((1..=5).map(|server| append(server, B, 19, 3, 0x19)));
+        events.extend([
+            append(3, B, 20, 3, 0xab),
+            append(4, B, 20, 3, 0xab),
+            append(5, B, 20, 3, 0xab),
+            commit(3, B, 3, 20),
+        ]);
+        let check = |trace: &[TraceEvent], joint: bool| {
+            let verdict = invariants::commit_majority(trace, 5);
+            if joint {
+                let why = verdict.expect_err("the shrink's second majority is missing");
+                assert_eq!(
+                    why,
+                    "commit majority: leader 3 committed index 20 of group 3 (term 3) in term 3 with it durable on [3, 4, 5] of voters [1, 2, 3, 4, 5] joint with [1, 2, 3]"
+                );
+            } else {
+                verdict.expect("three of the plain five have the entry");
+            }
+        };
+        check(&events, restored_joint);
+        events.remove(2);
+        check(&events, !restored_joint);
+    }
+}
+
+/// Only the first creation that names voters is the birth: a later one naming others,
+/// as an install's names the descriptor its snapshot carried, does not replace it. A
+/// split's right half traces no `RaftConfig`, so a checker that took the last creation
+/// would read an install's voters as the right half's first configuration. Born on 4,
+/// 5 and 6 and then created naming 1, 2 and 3, the group commits on 4 and 5, and a
+/// commit on 1 and 2 is short of the voters it was born with; a checker that took the
+/// last creation reads both the other way round.
+// PROPOSED(D-125): only the first creation that names voters is the birth.
+#[test]
+fn a_later_creation_naming_other_voters_does_not_replace_the_groups_birth() {
+    let born = [created(B, &[4, 5, 6], 0, 0), created(B, &[1, 2, 3], 0, 0)];
+    let mut on_born = born.to_vec();
+    on_born.extend([
+        append(4, B, 1, 1, 0xbb),
+        append(5, B, 1, 1, 0xbb),
+        leader(4, B, 1),
+        commit(4, B, 1, 1),
+    ]);
+    invariants::commit_majority(&on_born, SERVERS).unwrap();
+    let mut on_later = born.to_vec();
+    on_later.extend([
+        append(1, B, 1, 1, 0xbb),
+        append(2, B, 1, 1, 0xbb),
+        leader(1, B, 1),
+        commit(1, B, 1, 1),
+    ]);
+    assert_eq!(
+        invariants::commit_majority(&on_later, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1, 2] of voters [4, 5, 6]"
     );
 }
 
@@ -485,6 +686,154 @@ fn a_nodes_refusal_ends_every_groups_memory_on_it() {
         refused(1),
         apply(1, A, 1, 1, 0xaa),
         apply(1, B, 1, 1, 0xbb),
+    ])
+    .unwrap();
+}
+
+// SHARD.md §8, check 13: catch-up before promotion.
+
+fn joint(server: u64, range: u64, new: &[u64]) -> TraceEvent {
+    TraceEvent::RaftConfig {
+        server,
+        range,
+        index: 8,
+        old: vec![1, 2, 3],
+        new: new.to_vec(),
+        joint: true,
+        learners: vec![],
+    }
+}
+
+fn learner_round(range: u64, learner: u64, ticks: u64, caught_up: bool) -> TraceEvent {
+    TraceEvent::RaftLearnerRound {
+        range,
+        learner,
+        from_index: 0,
+        to_index: 7,
+        ticks,
+        caught_up,
+    }
+}
+
+fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
+    let mut checker = invariants::Checker::for_membership(SERVERS, 10);
+    checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    let whole = checker.verdict();
+    // D-169: nothing else is wrong in these traces, so check 13's own verdict is the same.
+    assert_eq!(checker.incoming_voters(), whole);
+    whole
+}
+
+#[test]
+fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
+    let initial = [(1, leader(1, A, 3)), (4, append(4, A, 7, 3, 5))];
+    let good = (1, learner_round(A, 4, 9, true));
+    let change = (1, joint(1, A, &[1, 2, 4]));
+    for bad in [
+        (1, learner_round(A, 4, 10, true)),
+        (1, learner_round(A, 4, 9, false)),
+        (1, learner_round(B, 4, 9, true)),
+        (2, learner_round(A, 4, 9, true)),
+        (1, learner_round(A, 5, 9, true)),
+    ] {
+        let all = [initial.as_slice(), &[bad, change.clone()]].concat();
+        assert!(
+            incoming_verdict(&all)
+                .unwrap_err()
+                .starts_with("incoming voters:")
+        );
+    }
+    let all = [initial.as_slice(), &[good.clone(), change.clone()]].concat();
+    incoming_verdict(&all).unwrap();
+    let another = [all.as_slice(), std::slice::from_ref(&change)].concat();
+    incoming_verdict(&another).unwrap();
+    let plain = TraceEvent::RaftConfig {
+        server: 1,
+        range: A,
+        index: 9,
+        old: vec![1, 2, 4],
+        new: vec![],
+        joint: false,
+        learners: vec![],
+    };
+    let subsequent = [all.as_slice(), &[(1, plain), change.clone()]].concat();
+    assert!(
+        incoming_verdict(&subsequent)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let new_term = [
+        initial.as_slice(),
+        &[good.clone(), (1, leader(1, A, 4)), change.clone()],
+    ]
+    .concat();
+    assert!(
+        incoming_verdict(&new_term)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let extra = [initial.as_slice(), &[good, (1, joint(1, A, &[1, 2, 4, 5]))]].concat();
+    assert!(incoming_verdict(&extra).unwrap_err().contains("added 5"));
+}
+
+#[test]
+fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
+    let initial = [(1, leader(1, A, 3)), (1, learner_round(A, 4, 1, true))];
+    let change = (1, joint(1, A, &[1, 2, 4]));
+    for (node, range, index, passes) in [
+        (4, A, 7, true),
+        (4, A, 8, true),
+        (4, A, 6, false),
+        (5, A, 7, false),
+        (4, B, 7, false),
+    ] {
+        let floor = TraceEvent::RaftSnapshot {
+            server: node,
+            range,
+            last_index: index,
+            last_term: 3,
+            taken: false,
+        };
+        let all = [initial.as_slice(), &[(node, floor), change.clone()]].concat();
+        let result = incoming_verdict(&all);
+        if passes {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().starts_with("incoming voters:"));
+        }
+    }
+    let truncated = [
+        initial.as_slice(),
+        &[
+            (4, append(4, A, 7, 3, 5)),
+            (4, truncate(4, A, 7)),
+            change.clone(),
+        ],
+    ]
+    .concat();
+    assert!(
+        incoming_verdict(&truncated)
+            .unwrap_err()
+            .starts_with("incoming voters:")
+    );
+    let restart = [
+        initial.as_slice(),
+        &[
+            (
+                1,
+                TraceEvent::NodeCrashed {
+                    node: ananke_env::NodeId::new(1),
+                },
+            ),
+            change,
+        ],
+    ]
+    .concat();
+    incoming_verdict(&restart).unwrap();
+    incoming_verdict(&[
+        (1, leader(1, A, 3)),
+        (2, joint(2, A, &[1, 2, 4])),
+        (1, joint(1, A, &[1, 2])),
     ])
     .unwrap();
 }

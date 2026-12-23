@@ -53,6 +53,8 @@
 //! keys out, puts the source's in, and carries the receiver's own writes, the repair,
 //! as a table of its own at the number after the install's, all in the one manifest
 //! switch; and [`Engine::delete_ranges`] is the install of nothing over the set.
+//! [`Engine::delete_ranges_traced`] is that delete with an event of its caller's, which the
+//! engine traces at the switch (D-167).
 //!
 //! The [`Variant`]s for the crash sweep: [`Variant::Correct`];
 //! [`Variant::NoWalBeforeMemtable`], which applies and acknowledges a write before
@@ -934,6 +936,8 @@ async fn open_tables<E: Environment>(
                         number: meta.number,
                         first_seq: meta.first_seq,
                         max_seq: meta.max_seq,
+                        first_key: meta.first_key.clone(),
+                        last_key: meta.last_key.clone(),
                         reason,
                     });
                 }
@@ -1716,8 +1720,10 @@ impl<E: Environment> Engine<E> {
     ///   is traced as `InstallCleanupFailed`; the tables left are orphans the next
     ///   open removes, and the segments go with the next flush's.
     ///
-    /// If the install's task ends without an outcome, panicking or dropped with its
-    /// runtime, the future resolves with an error saying so.
+    /// If the install's task ends without an outcome, aborted or dropped with its
+    /// runtime, the future resolves with an error saying so. A panic in the task stops
+    /// the process in the real environment, and in the simulator it reaches the
+    /// scenario's caller (D-200).
     // PROPOSED(D-054): the live install of a span, in one manifest switch.
     pub fn install_span(&self, range: Range<Bytes>, source: SpanSource<E>) -> SpanInstall {
         self.install_spans(vec![range], source, WriteBatch::new())
@@ -1760,7 +1766,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: WriteBatch,
     ) -> SpanInstall {
-        self.begin_install(spans, source, repair.ops, false)
+        self.begin_install(spans, source, repair.ops, false, None)
     }
 
     /// Deletes every key in `range` with one manifest switch, and no tombstone: an
@@ -1779,7 +1785,24 @@ impl<E: Environment> Engine<E> {
     /// [`install_spans`](Self::install_spans)'s rule for the spans (D-068).
     // PROPOSED(D-068): the range delete over several spans, in one manifest switch.
     pub fn delete_ranges(&self, spans: Vec<Range<Bytes>>) -> SpanInstall {
-        self.begin_install(spans, SpanSource::empty(), Vec::new(), true)
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, None)
+    }
+
+    /// [`delete_ranges`](Self::delete_ranges), with an event of the caller's that says the
+    /// spans are gone. The engine traces `event` once, right after the `CurrentSwitched` that
+    /// puts the delete in force. No other record of the node comes between the two. The tables
+    /// and the log segments that the switch let go are deleted after it, which takes time, and a
+    /// crash can fall in that time. So a caller that traced the event itself, once the delete
+    /// resolves, would leave a delete in force that its trace does not say.
+    ///
+    /// A delete that is refused, or whose manifest or switch fails, traces no `event`. After a
+    /// switch that failed it is not known whether the delete is in force, as
+    /// [`install_span`](Self::install_span) says. Nor is it after a crash between the rename of
+    /// `CURRENT` and the end of the directory's sync. The rename can then be on the disk, and
+    /// no `event` is traced.
+    // D-167
+    pub fn delete_ranges_traced(&self, spans: Vec<Range<Bytes>>, event: TraceEvent) -> SpanInstall {
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, Some(event))
     }
 
     /// An install or a range delete, numbered now; see
@@ -1790,6 +1813,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: Vec<(Bytes, Value)>,
         delete: bool,
+        at_the_switch: Option<TraceEvent>,
     ) -> SpanInstall {
         let refused = |why: InstallRefused| SpanInstall {
             seq: None,
@@ -1861,6 +1885,7 @@ impl<E: Environment> Engine<E> {
             source,
             repair,
             delete,
+            at_the_switch,
         };
         // PROPOSED(D-054): the install runs in a task of its own, so a caller that
         // drops its future or leaves it unpolled cannot stop it half-way, with a
@@ -2233,6 +2258,7 @@ impl<E: Environment> Shared<E> {
             source,
             repair,
             delete,
+            at_the_switch,
         } = plan;
         let _turn = self.turnstile.acquire().await;
         if self.quiesced.load(Ordering::SeqCst) {
@@ -2325,9 +2351,8 @@ impl<E: Environment> Shared<E> {
             }
             return Ok(self
                 .finish_install(
-                    seq,
-                    repair_seq,
-                    top,
+                    (seq, repair_seq),
+                    at_the_switch,
                     &removed,
                     skip_memtables,
                     (rewrites, added, keys),
@@ -2445,7 +2470,13 @@ impl<E: Environment> Shared<E> {
             }
         }
         Ok(self
-            .finish_install(seq, repair_seq, top, &removed, skip_memtables, counts)
+            .finish_install(
+                (seq, repair_seq),
+                at_the_switch,
+                &removed,
+                skip_memtables,
+                counts,
+            )
             .await)
     }
 
@@ -2581,19 +2612,26 @@ impl<E: Environment> Shared<E> {
         })
     }
 
-    /// After an install's switch: the tables it took out deleted, and the log
-    /// segments at or below `top`, its last record; an error in either traced and
-    /// the install resolved as made.
+    /// After an install's switch: its caller's event traced, if it has one, then the
+    /// tables it took out deleted, and the log segments at or below its last record; an
+    /// error in either traced and the install resolved as made.
+    ///
+    /// The event comes first, before anything here waits, so it stands right after the
+    /// switch's `CurrentSwitched` ([`Engine::delete_ranges_traced`]).
     // PROPOSED(D-054): an error after the switch does not undo the install.
+    // D-167: the caller's event.
     async fn finish_install(
         &self,
-        seq: Seq,
-        repair_seq: Option<Seq>,
-        top: Seq,
+        (seq, repair_seq): (Seq, Option<Seq>),
+        at_the_switch: Option<TraceEvent>,
         removed: &[u64],
         skip_memtables: bool,
         (rewritten, added, keys): (usize, usize, u64),
     ) -> InstallInfo {
+        if let Some(event) = at_the_switch {
+            self.env.trace(event);
+        }
+        let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
         // resolves as made whatever the deletions do; what they leave is removed as
@@ -2709,6 +2747,9 @@ struct InstallPlan<E: Environment> {
     repair: Vec<(Bytes, Value)>,
     /// Whether it is a range delete.
     delete: bool,
+    /// The caller's event, traced once the switch is in force.
+    // D-167
+    at_the_switch: Option<TraceEvent>,
 }
 
 /// Whether `key` lies in one of `spans`.
@@ -2870,9 +2911,10 @@ struct InstallSlot {
 }
 
 /// What an install's task owns for as long as it runs: the hold on the flusher and
-/// its caller's outcome. However the task ends — its work done, or the task
-/// panicking, aborted or dropped with its runtime — the hold is let go first, and
-/// then the caller gets an outcome and is woken, an error if the work left none.
+/// its caller's outcome. However the task ends — its work done, or the task aborted
+/// or dropped with its runtime — the hold is let go first, and then the caller gets an
+/// outcome and is woken, an error if the work left none. A panic unwinds through here
+/// too, and then stops the process in the real environment (D-200).
 // PROPOSED(D-054): the caller always learns how the install ended.
 struct InstallTask<E: Environment> {
     hold: Option<InstallHold<E>>,

@@ -159,6 +159,30 @@ pub enum Variant {
     /// without this variant nothing in the tree could make the assertion fire.
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
     FollowerNeverCompacts,
+    /// A leader keeps a read it can never confirm, and goes on registering more: the
+    /// core as built before D-129. With its followers' latest answers echoing 0 the
+    /// leader commits, keeps its office under check quorum, and no election can
+    /// succeed (D-035), so nothing ever answers those reads or deposes the leader
+    /// that holds them. The node's bound on a replica's registered reads
+    /// (`READS_OUTSTANDING`) is what catches it, on the directed run that holds a
+    /// leader there with clients reading (`reseed::run_unconfirmable_reads`). The
+    /// leader still traces the state: only the refusal and the drop are gone.
+    // D-129: a leader refuses a read it can never confirm.
+    UnconfirmableReadKept,
+    /// A re-seeded replica of the **root**, range 0, grants votes and pre-votes past
+    /// its quarantine, where every other replica of the node keeps D-035. It still
+    /// never campaigns and still makes no lease promise: the one rule broken is "grants
+    /// no vote". The cut then elects whoever is left on the root, where the keeper alone
+    /// is no majority. Until D-119 this passed ten thousand seeds of the sharded
+    /// quorum scenario, which asked its hold of the user ranges alone (issue #143). A
+    /// server of one group runs range 2 (`node::SINGLE_GROUP`), so this changes nothing
+    /// there: it is a bug a node hosting the root can have and one group cannot.
+    // D-119: the hold clauses ask the system ranges too.
+    ReseededRootReplicaVotes,
+    /// [`Variant::ReseededRootReplicaVotes`] on the **meta range**, range 1, and on no
+    /// other: the second of the two ranges where the cluster's routing lives.
+    // D-119: the hold clauses ask the system ranges too.
+    ReseededMetaReplicaVotes,
 }
 
 impl Variant {
@@ -184,6 +208,9 @@ impl Variant {
         Variant::RefusedCountsForQuorum,
         Variant::RefusedNeverCounts,
         Variant::FollowerNeverCompacts,
+        Variant::UnconfirmableReadKept,
+        Variant::ReseededRootReplicaVotes,
+        Variant::ReseededMetaReplicaVotes,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -210,6 +237,9 @@ impl Variant {
             Variant::RefusedCountsForQuorum => 1 << 14,
             Variant::RefusedNeverCounts => 1 << 15,
             Variant::FollowerNeverCompacts => 1 << 16,
+            Variant::UnconfirmableReadKept => 1 << 17,
+            Variant::ReseededRootReplicaVotes => 1 << 18,
+            Variant::ReseededMetaReplicaVotes => 1 << 19,
         }
     }
 }
@@ -384,6 +414,15 @@ pub struct RaftConfig {
     /// [`SINGLE_GROUP`]: crate::node::SINGLE_GROUP
     // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
     pub range: u64,
+    /// Whether a leader appends the joint entry in the step that accepts a change, before
+    /// the servers it adds have caught up: the mistake of a leader without RAFT.md §1's
+    /// learners-first rule (D-029). Such a change has neither a learner's round nor the
+    /// no-op that D-196 gives the first round as its target. The leader feeds the servers it
+    /// adds from the joint entry on, as it feeds any voter. No correct server sets this. The
+    /// range layer's `JointBeforeCaughtUp` does (SHARD.md §10), and it is not one of
+    /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
+    // D-169
+    pub joint_before_caught_up: bool,
 }
 
 impl Default for RaftConfig {
@@ -401,6 +440,7 @@ impl Default for RaftConfig {
             snapshot_chunk: 256 * 1024,
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
+            joint_before_caught_up: false,
         }
     }
 }
@@ -468,6 +508,12 @@ pub enum Input {
         id: u64,
         /// The server's clock, in nanoseconds, when it arrived.
         now: u64,
+        /// Whether the lease may answer it. A client's read lets it. A question whose
+        /// answer lets a server delete what it holds does not: it is answered only once
+        /// a majority acknowledged a heartbeat round sent at or after `now`, by this
+        /// server's clock.
+        // D-211: only a majority may tell a node that it is out.
+        by_lease: bool,
     },
     /// An operator asks for a membership change (RAFT.md §1, thesis §4.3): make
     /// these servers the voters. The leader catches servers being added up as
@@ -483,7 +529,7 @@ pub enum Input {
     /// half's replica on the node whose parent led at the split's apply. A pre-vote
     /// changes no term, so a repeat disturbs nothing; a quarantined server, a
     /// non-voter and a server that knows a leader do nothing with it.
-    // PROPOSED(D-100)
+    // D-100
     Campaign,
     /// The snapshot task completed a [`SnapshotAction::Take`]: a checkpoint at
     /// `index`, whose entry has `term`, is on disk and recorded (RAFT.md §1).
@@ -649,7 +695,7 @@ struct PendingRead {
     /// The read index.
     index: Index,
     /// When it arrived, by the leader's clock: only acknowledgements of requests
-    /// sent after this confirm it.
+    /// sent at or after this confirm it.
     at: u64,
     /// Followers whose acknowledgement confirmed it.
     acks: Vec<ServerId>,
@@ -720,7 +766,10 @@ impl Guard {
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
 /// (thesis §4.2.1). The state is leader-local and volatile: a leadership change or
 /// a step-down abandons the change, the operator sees no joint entry in the trace
-/// and asks again. D-032: the catch-up phase is not replicated.
+/// and asks again. D-032: the catch-up phase is not replicated. Its one mark on the
+/// log is the no-op the leader appends when it accepts the change, the learners'
+/// first round's target (D-196); the learners, their rounds and the target voters
+/// stay here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     /// The voters the operator asked for.
@@ -730,21 +779,37 @@ struct Change {
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
-/// runs from its start to the acknowledgement covering the leader's then-last
-/// index, and a round shorter than the minimum election timeout ends the catch-up.
+/// runs from its start to an answer acknowledging its target, and a round shorter
+/// than the minimum election timeout ends the catch-up. The first round's target is
+/// the no-op the leader appended when it accepted the change, and a later round's
+/// the leader's last index when that round started (D-196).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
     round_start: u64,
-    /// The learner's match index when the round under way started: the round's
-    /// `from_index` in the trace (SHARD.md §8).
+    /// Where the round under way started from: 0 for the first round, and for a
+    /// later one the match index of the answer that ended the round before it
+    /// (D-196). The round's `from_index` in the trace (SHARD.md §8).
     // PROPOSED(D-069): `RaftLearnerRound`.
     from_index: Index,
-    /// The leader's last index when it started: the acknowledgement that covers it
-    /// ends the round.
+    /// The index an answer must acknowledge to end the round: the change's no-op
+    /// for the first round, the leader's last index when it started for a later one
+    /// (D-196).
     target: Index,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
+}
+
+/// A membership change a leader has accepted and not proposed yet, as
+/// [`Raft::change_in_flight`] shows it.
+// D-166
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeInFlight<'a> {
+    /// The voters the operator asked for, in order.
+    pub new_voters: &'a [ServerId],
+    /// Those of them the configuration in force does not name, which catch up as
+    /// learners first, in order.
+    pub learners: Vec<ServerId>,
 }
 
 /// What a leader knows about a follower.
@@ -808,6 +873,17 @@ struct Progress {
     // PROPOSED(D-069): `RaftMatchStarted`, the first rise of `matched` under an
     // incarnation.
     match_started: bool,
+    /// Whether the follower's latest AppendEntries answer echoed 0: a quarantined
+    /// server's or a refused one's, neither of which ever confirms a read on the
+    /// store it answers from (RAFT.md §1, §3). Set on such an answer, cleared on an
+    /// answer with any other echo, and forgotten with the rest of what the leader
+    /// knew of the store at a new incarnation (D-042), so a store an operator
+    /// replaces can confirm again. It is about answers and nothing else: a crashed,
+    /// partitioned or silent follower keeps what it last said, and one that has said
+    /// nothing yet counts as able, since that transient is the one D-076's bound was
+    /// measured over.
+    // D-129: a leader refuses a read it can never confirm.
+    echoed_zero: bool,
 }
 
 /// One server's protocol state.
@@ -877,7 +953,7 @@ pub struct Raft {
     election_timeout: u64,
     heartbeat_elapsed: u64,
     /// Q21's hurry: repeat the pre-vote every heartbeat interval until a leader is
-    /// heard or the election timer fires (PROPOSED D-100).
+    /// heard or the election timer fires (D-100).
     hurry: bool,
     /// Ticks led since the last election won: a fresh leader defers threshold
     /// snapshots until it has led a while (D-030).
@@ -887,6 +963,14 @@ pub struct Raft {
     /// The index of the current term's first entry, the no-op, on a leader: a read
     /// waits for it to commit (thesis §6.4).
     first_of_term: Index,
+    /// Whether, at the leader's last look — an AppendEntries answer or a completed
+    /// install — it and the followers able to confirm a read formed a majority of
+    /// every voter set in force, so a change of side is traced once
+    /// ([`TraceEvent::RaftReadsConfirmable`]). `on_read` does not read this: it asks
+    /// the question afresh, since a configuration entry can change the answer between
+    /// two looks.
+    // D-129: a leader refuses a read it can never confirm.
+    reads_confirmable: bool,
     reads: Vec<PendingRead>,
     /// The follower a transfer waits to catch up before TimeoutNow is sent.
     transferee: Option<ServerId>,
@@ -1005,6 +1089,7 @@ impl Raft {
             leader_ticks: 0,
             quorum_elapsed: 0,
             first_of_term: 0,
+            reads_confirmable: true,
             reads: Vec::new(),
             transferee: None,
             transfer: false,
@@ -1156,13 +1241,40 @@ impl Raft {
         self.log.get((index - self.snap_index) as usize - 1)
     }
 
-    /// Whether a membership change is under way on this server: the configuration in
-    /// force is joint, or this leader is catching servers up as learners before its
-    /// joint entry (D-032). What a leader refuses a split under (SHARD.md §5, Q23).
-    // PROPOSED(D-100)
+    /// Whether a membership change is under way on this server: this leader is catching
+    /// servers up as learners before its joint entry (D-032), the configuration in force
+    /// is joint, or the configuration in force is not yet committed as this server knows
+    /// it, the latest configuration entry in the log lying past its commit index, as
+    /// `C_new` does from its append until it commits. What a leader refuses a split under
+    /// (SHARD.md §5, Q23): §5 asks the configuration in force plain and committed, and
+    /// `on_change` refuses a change in the same uncommitted state.
+    // D-100
+    // D-155: "committed" asked at proposal (O1 answered (a)); without the third clause a
+    // split was accepted while `C_new` was appended and uncommitted.
     #[must_use]
     pub fn changing(&self) -> bool {
-        self.change.is_some() || self.membership.new_voters.is_some()
+        self.change.is_some()
+            || self.membership.new_voters.is_some()
+            || self.membership_index > self.commit
+    }
+
+    /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
+    /// it was asked for and the learners among them. `None` on a server that leads no such
+    /// change: before one is accepted, on a follower, after a step-down, which abandons
+    /// it, and from the joint entry's append on, where the configuration in force names
+    /// the new voters instead ([`Raft::membership`]). A change that only removes appends
+    /// its joint entry as it is accepted, so it is never here.
+    ///
+    /// Until that joint entry nothing in the log names a server the change adds, so
+    /// whether a range is about to name a server takes both answers.
+    // D-166: a leader refuses the read that would prove a node's replica removed while a
+    // change in flight names that node.
+    #[must_use]
+    pub fn change_in_flight(&self) -> Option<ChangeInFlight<'_>> {
+        self.change.as_ref().map(|change| ChangeInFlight {
+            new_voters: &change.new_voters,
+            learners: change.learners.keys().copied().collect(),
+        })
     }
 
     /// The configuration in force: the latest configuration entry in the log,
@@ -1208,7 +1320,7 @@ impl Raft {
             Input::Propose(command) => self.on_propose(command),
             Input::Transfer(to) => self.on_transfer(to),
             Input::Change(voters) => self.on_change(voters),
-            Input::Read { id, now } => self.on_read(id, now),
+            Input::Read { id, now, by_lease } => self.on_read(id, now, by_lease),
             Input::Applied(index) => {
                 self.applied = self.applied.max(index);
                 self.serve_reads();
@@ -1268,10 +1380,27 @@ impl Raft {
         self.role == Role::Leader && self.commit >= self.first_of_term && now < self.lease_end()
     }
 
-    /// A linearizable read (thesis §6.4): served by the lease when it holds, else
-    /// after a heartbeat round acknowledged by a majority; either way not before
-    /// this term's no-op is committed and the read index is applied.
-    fn on_read(&mut self, id: u64, now: u64) {
+    /// A linearizable read (thesis §6.4): served by the lease when it holds and may
+    /// answer the read (`by_lease`), else after a heartbeat round acknowledged by a
+    /// majority; either way not before this term's no-op is committed and the read
+    /// index is applied.
+    ///
+    /// The lease rests on this server's own clock. A machine that was suspended may
+    /// wake with a clock that stood still and find its lease good, though the others
+    /// elected a leader and committed since. A client then reads an old value once. A
+    /// server that deletes what it holds on such an answer cannot take it back, so its
+    /// question asks for the round (D-211).
+    ///
+    /// A leader refuses a read no round can ever confirm: no lease answers it, and it
+    /// and the followers able to confirm form no majority of some voter set in force
+    /// ([`Raft::can_confirm`]). It answers [`Output::Rejected`] with **no** leader, for
+    /// two reasons. It is not a pointer to anywhere: naming itself, as a follower names
+    /// the leader it knows, tells a client that follows hints to come straight back. And
+    /// with nobody named the one-group server answers `NotLeader { leader: None }`,
+    /// which a client takes as a reason to back off and try elsewhere. The node takes
+    /// the registration back at the same output (`Replica::refuse`, D-076).
+    // D-129: a leader refuses a read it can never confirm.
+    fn on_read(&mut self, id: u64, now: u64, by_lease: bool) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
@@ -1279,7 +1408,23 @@ impl Raft {
             return;
         }
         let index = self.commit.max(self.first_of_term);
-        let lease = self.lease_holds(now);
+        // D-211: only a majority may tell a node that it is out.
+        let lease = by_lease && self.lease_holds(now);
+        if !lease
+            && !self.can_confirm(&[])
+            && !self
+                .config
+                .variants
+                .contains(Variant::UnconfirmableReadKept)
+        {
+            self.trace(TraceEvent::RaftReadRefused {
+                server: self.id.0,
+                range: self.config.range,
+                term: self.term,
+            });
+            self.outputs.push(Output::Rejected { leader: None });
+            return;
+        }
         self.reads.push(PendingRead {
             id,
             index,
@@ -1299,7 +1444,87 @@ impl Raft {
             for peer in self.replication_peers() {
                 self.replicate(peer, true);
             }
+            if !by_lease {
+                // A leader that is a majority by itself hears no acknowledgement: its
+                // lease never ends, so no other read comes here on such a server.
+                self.serve_reads();
+            }
         }
+    }
+
+    /// Whether a read with these acknowledgements can still be confirmed: whether they,
+    /// this server and the followers able to confirm form a majority of every voter set
+    /// in force, of the one set, or of each while a change is joint (thesis §4.3).
+    /// [`Configuration::has_majority`] only counts the members of each set, so a leader
+    /// outside `C_new` counts nothing there for itself, as in [`Raft::serve_reads`].
+    ///
+    /// A follower is able unless its latest AppendEntries answer echoed 0, which is the
+    /// one thing that says it never will: an echo of 0 is a promise not made, and a
+    /// store that answers so is re-seeded and quarantined for good, or refused and on
+    /// its way there (D-035). A follower gone silent has said nothing of the kind, so
+    /// it counts as able, and a read may wait on it for as long as it stays silent.
+    // D-129: a leader refuses a read it can never confirm.
+    fn can_confirm(&self, acks: &[ServerId]) -> bool {
+        let mut on: Vec<ServerId> = self
+            .progress
+            .iter()
+            .filter(|(_, progress)| !progress.echoed_zero)
+            .map(|(&follower, _)| follower)
+            .collect();
+        on.extend_from_slice(acks);
+        on.push(self.id);
+        self.membership.has_majority(&on)
+    }
+
+    /// What the latest word from `follower` just showed about the reads: traces a change
+    /// of side, and drops every pending read no round can now confirm, so its client
+    /// hears `NotLeader` at once rather than never. A read the lease or a majority
+    /// confirmed stays, waiting only for its state; so does a read whose acknowledgements
+    /// still make a majority with those able, since they were sent while it was this
+    /// leader's to confirm, and only the no-op's commit stands between them and a
+    /// confirmation.
+    ///
+    /// Called from the two places that change what a follower can confirm: an
+    /// AppendEntries answer, which sets or clears `echoed_zero`, and a completed install,
+    /// which forgets what the old store said (D-042). An install only ever *clears* the
+    /// flag, so where it changes the side it can only widen it to `true`, and its drop
+    /// pass finds nothing to drop: [`Configuration::has_majority`] counts the members of
+    /// fixed voter sets and so is monotone in what it is given, and every read still held
+    /// either survived the last look or was registered while `can_confirm(&[])` held. The
+    /// one way an install drops a read is a configuration entry taken into force since
+    /// that look, which can narrow a majority with no recompute of its own — and such a
+    /// read is one no round can confirm, which is what the drop is for.
+    // D-129: a leader refuses a read it can never confirm.
+    fn note_reads_confirmable(&mut self, follower: ServerId) {
+        let confirmable = self.can_confirm(&[]);
+        let mut dropped = 0u64;
+        if !confirmable
+            && !self
+                .config
+                .variants
+                .contains(Variant::UnconfirmableReadKept)
+        {
+            for read in std::mem::take(&mut self.reads) {
+                if read.confirmed || self.can_confirm(&read.acks) {
+                    self.reads.push(read);
+                } else {
+                    dropped += 1;
+                    self.outputs.push(Output::ReadDropped { id: read.id });
+                }
+            }
+        }
+        if confirmable == self.reads_confirmable && dropped == 0 {
+            return;
+        }
+        self.reads_confirmable = confirmable;
+        self.trace(TraceEvent::RaftReadsConfirmable {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            confirmable,
+            follower: follower.0,
+            dropped,
+        });
     }
 
     /// Confirms reads a majority has acknowledged since they arrived, and emits
@@ -1530,7 +1755,7 @@ impl Raft {
     }
 
     /// [`Input::Campaign`]: the pre-vote now, and the hurry set until a leader is
-    /// heard or the timer fires (SHARD.md §5, Q21; PROPOSED D-100).
+    /// heard or the timer fires (SHARD.md §5, Q21; D-100).
     fn on_campaign(&mut self) {
         if self.role != Role::Follower || self.leader.is_some() || !self.may_campaign() {
             return;
@@ -1646,7 +1871,7 @@ impl Raft {
                     self.outputs.push(Output::Snapshot(SnapshotAction::Record));
                 }
                 // Q21's hurry: the pre-vote again every heartbeat interval while no
-                // leader is heard, until the timer fires (PROPOSED D-100). Only while
+                // leader is heard, until the timer fires (D-100). Only while
                 // the pre-vote is what is in flight: a candidacy the pre-vote won waits
                 // for its votes under the election timeout, since a pre-vote started
                 // over it a heartbeat later would discard votes on their way and burn a
@@ -1800,10 +2025,12 @@ impl Raft {
                         quiet_ticks: 0,
                         incarnation: None,
                         match_started: false,
+                        echoed_zero: false,
                     },
                 )
             })
             .collect();
+        self.reads_confirmable = true;
         self.trace(TraceEvent::RaftLeader {
             server: self.id.0,
             range: self.config.range,
@@ -1817,6 +2044,11 @@ impl Raft {
         }]);
         for peer in self.replication_peers() {
             self.replicate(peer, true);
+        }
+        // When this voter is a quorum, its no-op can commit on this step.
+        // A first client request to change membership can then await its apply.
+        if self.membership.has_majority(&[self.id]) {
+            self.maybe_commit();
         }
     }
 
@@ -1941,6 +2173,10 @@ impl Raft {
             // incarnation, whether or not the progress itself is reset — the
             // record is what SHARD.md §8's `RaftMatchStarted` is keyed on.
             progress.match_started = false;
+            // D-129: whether the store can confirm a read is what the old
+            // store said, whether or not the progress itself is reset. The answer
+            // this one came with, if it is an AppendEntries answer, says it again.
+            progress.echoed_zero = false;
         }
         if !changed || self.config.variants.contains(Variant::IgnoreIncarnation) {
             return false;
@@ -2017,6 +2253,14 @@ impl Raft {
         // PROPOSED(D-069): an install's answer raises `matched` under the
         // incarnation it carried, as an AppendEntries success does.
         self.note_match_started(to, before);
+        // D-129: an install at a new incarnation forgot what the old store
+        // said of this follower's reads, so the side can change here and is traced
+        // here, as it is at an answer. Placed after `note_incarnation` cleared
+        // `echoed_zero` and after the borrow of `progress` ends, and *before*
+        // `maybe_commit`, which through `after_commit` can take a configuration entry
+        // into force or step this leader down — and a side traced by a server that has
+        // just stopped leading says nothing about reads it no longer holds.
+        self.note_reads_confirmable(to);
         self.maybe_commit();
         self.maybe_compact();
         self.replicate(to, false);
@@ -2133,15 +2377,17 @@ impl Raft {
     }
 
     /// A membership change (RAFT.md §1, thesis §4.3). The servers to add catch up
-    /// as learners first; a change that only removes proposes the joint entry at
-    /// once. One change is in flight at a time, the catch-up phase included: a
-    /// request for different voters while one is under way, or while the latest
-    /// configuration entry is uncommitted, is refused the way a proposal to a
-    /// non-leader is; a request for the voters of the change under way, or for
-    /// the voters already in force, asks for what is already true and changes
-    /// nothing (D-029).
+    /// as learners first, behind a no-op of this term that the leader appends as it
+    /// accepts the change and that is their first round's target (D-196); a change
+    /// that only removes proposes the joint entry at once. One change is in flight
+    /// at a time, the catch-up phase included: a request for different voters while
+    /// one is under way, or while the latest configuration entry is uncommitted, is
+    /// refused the way a proposal to a non-leader is; a request for the voters of
+    /// the change under way, or for the voters already in force, asks for what is
+    /// already true and changes nothing, no-op included (D-029).
     fn on_change(&mut self, voters: Vec<ServerId>) {
-        if self.role != Role::Leader {
+        // Q23 also covers retries and requests for the voters already in force.
+        if self.role != Role::Leader || self.applied < self.first_of_term {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
             });
@@ -2174,37 +2420,51 @@ impl Raft {
                 .copied()
                 .filter(|s| !self.membership.voters.contains(s))
                 .collect();
-            if learners.is_empty() {
+            for &learner in &learners {
+                self.progress.insert(
+                    learner,
+                    Progress {
+                        // D-196: the learner's first append carries the no-op, or the
+                        // early joint entry where that comes first (D-169).
+                        next: self.last_index() + 1,
+                        matched: 0,
+                        inflight: VecDeque::new(),
+                        probe: None,
+                        promise: None,
+                        active: false,
+                        refused_answered: false,
+                        stream_acked: false,
+                        guard: Guard::default(),
+                        installing: false,
+                        needs_snapshot: false,
+                        quiet_ticks: 0,
+                        incarnation: None,
+                        match_started: false,
+                        echoed_zero: false,
+                    },
+                );
+            }
+            // D-169: the early joint entry waits for no learner.
+            if learners.is_empty() || self.config.joint_before_caught_up {
                 self.append_joint(target);
             } else {
-                let last = self.last_index();
+                // D-196: the learners' first round runs to a no-op of this term,
+                // appended now, and not to the last index. Within this term only
+                // this leader makes entries, so an answer acknowledging the no-op
+                // answers an append sent after this acceptance. A success sent
+                // before it cannot end the round: one held on the wire from a
+                // removed replica that the answer path kept feeding, since
+                // collected and now re-added, acknowledges at most the index before
+                // the no-op.
+                let noop = self.last_index() + 1;
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
-                    self.progress.insert(
-                        learner,
-                        Progress {
-                            next: last + 1,
-                            matched: 0,
-                            inflight: VecDeque::new(),
-                            probe: None,
-                            promise: None,
-                            active: false,
-                            refused_answered: false,
-                            stream_acked: false,
-                            guard: Guard::default(),
-                            installing: false,
-                            needs_snapshot: false,
-                            quiet_ticks: 0,
-                            incarnation: None,
-                            match_started: false,
-                        },
-                    );
                     tracked.insert(
                         learner,
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target: last,
+                            target: noop,
                             caught_up: false,
                         },
                     );
@@ -2213,8 +2473,21 @@ impl Raft {
                     new_voters: target,
                     learners: tracked,
                 });
-                for learner in learners {
-                    self.replicate(learner, true);
+                self.append_local(vec![Entry {
+                    term: self.term,
+                    index: noop,
+                    payload: Payload::Noop,
+                }]);
+                // D-196: the no-op goes out at once, as every entry a leader
+                // appends does: the learners' first appends carry it, and the
+                // voters take it behind whatever they have in flight. A leader that
+                // is a quorum alone commits it on this step, as `become_leader`
+                // commits its own.
+                for peer in self.replication_peers() {
+                    self.replicate(peer, false);
+                }
+                if self.membership.has_majority(&[self.id]) {
+                    self.maybe_commit();
                 }
             }
             false
@@ -2258,12 +2531,15 @@ impl Raft {
         self.maybe_commit();
     }
 
-    /// Advances the catch-up of learner `from`, whose acknowledgements now cover
-    /// `matched` (thesis §4.2.1): the round under way ends at the acknowledgement
-    /// covering the leader's last index when it started, a round shorter than the
-    /// minimum election timeout ends the catch-up, and a longer one starts the
-    /// next at the leader's current last index. Once every learner is caught up
-    /// the joint entry is proposed.
+    /// Advances the catch-up of learner `from`, whose answer just acknowledged its
+    /// log through `matched` (thesis §4.2.1). `matched` is that answer's own match
+    /// index, not the leader's running `matched`, which an earlier answer, one from
+    /// another store or an install may have raised (D-196). The round under way ends
+    /// at an answer acknowledging its target — the change's no-op for the first
+    /// round, the leader's last index when it started for a later one — a round
+    /// shorter than the minimum election timeout ends the catch-up, and a longer one
+    /// starts the next from this answer's match to the leader's current last index.
+    /// Once every learner is caught up the joint entry is proposed.
     fn note_learner_round(&mut self, from: ServerId, matched: Index) {
         let last = self.last_index();
         let ticks = self.ticks;
@@ -2584,11 +2860,29 @@ impl Raft {
         }
     }
 
+    /// Whether D-035's quarantine refuses this replica a vote or a pre-vote: it does
+    /// on every re-seeded replica, but for the one range a known-buggy variant names.
+    // D-119: the hold clauses ask the system ranges too.
+    fn quarantine_refuses_votes(&self) -> bool {
+        let votes_anyway = match self.config.range {
+            0 => self
+                .config
+                .variants
+                .contains(Variant::ReseededRootReplicaVotes),
+            1 => self
+                .config
+                .variants
+                .contains(Variant::ReseededMetaReplicaVotes),
+            _ => false,
+        };
+        self.quarantined && !votes_anyway
+    }
+
     /// A pre-vote is granted only by a server that has not heard from a leader within
     /// its minimum election timeout and whose log the candidate's is at least as up
     /// to date as; it changes nothing here.
     fn on_pre_vote(&mut self, from: ServerId, term: Term, last_index: Index, last_term: Term) {
-        let granted = !self.quarantined
+        let granted = !self.quarantine_refuses_votes()
             && term > self.term
             && !self.heard_from_leader()
             && self.log_up_to_date(last_index, last_term);
@@ -2634,7 +2928,7 @@ impl Raft {
     /// up to date; the vote is persisted before the response leaves, and granting it
     /// resets the election timer (moirae rule 5).
     fn on_request_vote(&mut self, from: ServerId, last_index: Index, last_term: Term) {
-        let granted = !self.quarantined
+        let granted = !self.quarantine_refuses_votes()
             && self.vote.is_none_or(|v| v == from)
             && self.log_up_to_date(last_index, last_term);
         if granted {
@@ -2703,12 +2997,11 @@ impl Raft {
         // The response always carries the request's own previous index, so the
         // leader can tell an answer to its outstanding probe from a stale one.
         let request_prev = prev_index;
-        // Entries the compacted prefix covers are committed here, so they match by
-        // definition (RAFT.md §1): a request reaching below the prefix is answered
-        // for its suffix past it, or as already held when it has none.
-        let (prev_index, prev_term, entries) = if prev_index < self.snap_index {
-            let end = prev_index + entries.len() as Index;
-            if end <= self.snap_index {
+        // The last included entry still has a term. A batch that reaches it must
+        // agree there before the follower can acknowledge it or append its suffix.
+        let (prev_index, consistent, entries) = if prev_index < self.snap_index {
+            if (entries.len() as Index) < self.snap_index - prev_index {
+                let end = prev_index + entries.len() as Index;
                 self.send(
                     from,
                     Message::AppendEntriesResponse {
@@ -2725,17 +3018,17 @@ impl Raft {
                 );
                 return;
             }
-            let tail: Vec<Entry> = entries
-                .into_iter()
-                .filter(|e| e.index > self.snap_index)
-                .collect();
-            (self.snap_index, self.snap_term, tail)
+            let mut entries = entries.into_iter();
+            let consistent = entries
+                .find(|e| e.index >= self.snap_index)
+                .is_some_and(|e| e.index == self.snap_index && e.term == self.snap_term);
+            (self.snap_index, consistent, entries.collect())
         } else {
-            (prev_index, prev_term, entries)
-        };
-        let consistent = match self.term_at(prev_index) {
-            Some(t) => t == prev_term,
-            None => false,
+            (
+                prev_index,
+                self.term_at(prev_index) == Some(prev_term),
+                entries,
+            )
         };
         if !consistent {
             let hint = match self.term_at(prev_index) {
@@ -2859,7 +3152,9 @@ impl Raft {
         // timer on the request either way (moirae rule 5). An echo of zero is a
         // quarantined follower's (RAFT.md §3): a sign of life, never a promise and
         // never a read's confirmation, since it grants votes to nobody and a vote
-        // majority need not cross it. A rejection *carrying the refused mark* is a
+        // majority need not cross it: such a follower commits and keeps the leader in
+        // office, and cannot confirm a read for it, so the latest answer is kept
+        // (D-129). A rejection *carrying the refused mark* is a
         // refused server's, one that holds nothing of this log: a sign of life that
         // check quorum counts only beside re-seed progress in the same window. A
         // quarantined follower that holds the log answers without the mark and
@@ -2881,6 +3176,8 @@ impl Raft {
             progress.active = true;
         }
         progress.quiet_ticks = 0;
+        // D-129: a leader refuses a read it can never confirm.
+        progress.echoed_zero = echo == 0;
         if echo != 0 {
             progress.promise = progress.promise.max(Some(echo));
             if let Some(moved) = progress.guard.observe(&self.config, now, echo, local) {
@@ -2891,14 +3188,17 @@ impl Raft {
                     offset_moved: moved,
                 });
             }
-            // A read-index round: an acknowledgement of a request sent after the
-            // read arrived says this server was still leader then.
+            // A read-index round: an acknowledgement of a request sent at or after the
+            // read's arrival, by this server's clock, says it was still leader then.
             for read in &mut self.reads {
                 if !read.confirmed && echo >= read.at && !read.acks.contains(&from) {
                     read.acks.push(from);
                 }
             }
         }
+        // D-129: after this answer's acknowledgement is on the reads it
+        // confirms, so a read it just made confirmable is not dropped.
+        self.note_reads_confirmable(from);
         let Some(progress) = self.progress.get_mut(&from) else {
             return;
         };
@@ -2921,7 +3221,10 @@ impl Raft {
             // PROPOSED(D-069): the first rise of `matched` under the incarnation
             // this answer carried, recorded just above by `note_incarnation`.
             self.note_match_started(from, before);
-            self.note_learner_round(from, matched);
+            // D-196: a learner's round is judged on what this answer itself
+            // acknowledged, not on `matched`, which an answer from before a reset
+            // to fresh progress can have raised.
+            self.note_learner_round(from, match_index);
             self.maybe_commit();
             self.maybe_compact();
             self.serve_reads();

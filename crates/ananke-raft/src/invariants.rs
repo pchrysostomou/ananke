@@ -166,6 +166,15 @@ impl Logs {
                 ..
             } => {
                 if let Some(server) = traced.node {
+                    // A creation is a new store: whatever the view held of the replica was
+                    // the store a refusal lost (D-077), and a re-seed's floor can lie below
+                    // an entry of it. The sharded sweep's seed 707 re-seeds node 1 at 112
+                    // over a log that stopped at 120, whose prefix the restart had already
+                    // compacted to 119: the view kept 120 and lost what is below it, so the
+                    // next leader's 120 read as agreeing with a neighbour that differs at
+                    // 119. Nothing is compared against a store that no longer exists.
+                    // PROPOSED(D-131)
+                    self.logs.remove(&(*range, server));
                     self.snapshot(*range, server, *floor_index, *floor_term, true)?;
                 }
             }
@@ -373,6 +382,82 @@ struct Verdicts {
     committed_never_truncated: Verdict,
     state_machine_safety: Verdict,
     commit_majority: Verdict,
+    incoming_voters: Verdict,
+}
+
+/// A successful round is evidence for one leader term until the next plain configuration.
+#[derive(Default)]
+struct IncomingVoters {
+    minimum_ticks: u64,
+    rounds: BTreeMap<(Group, u64), BTreeMap<u64, (Term, Index)>>,
+}
+
+impl IncomingVoters {
+    fn push(
+        &mut self,
+        traced: Traced<'_>,
+        leaders: &BTreeMap<(Group, u64), Term>,
+        logs: &Logs,
+    ) -> Result<(), String> {
+        match traced.event {
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner,
+                to_index,
+                ticks,
+                caught_up: true,
+                ..
+            } if *ticks < self.minimum_ticks => {
+                if let Some(server) = traced.node
+                    && let Some(term) = leaders.get(&(*range, server))
+                {
+                    self.rounds
+                        .entry((*range, server))
+                        .or_default()
+                        .insert(*learner, (*term, *to_index));
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                old,
+                new,
+                joint: true,
+                ..
+            } => {
+                let key = (*range, *server);
+                let Some(term) = leaders.get(&key) else {
+                    return Ok(());
+                };
+                let rounds = self.rounds.get(&key);
+                for learner in new.iter().filter(|v| !old.contains(v)) {
+                    let Some((_, target)) = rounds
+                        .and_then(|r| r.get(learner))
+                        .filter(|(round_term, _)| round_term == term)
+                    else {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} without a completed catch-up round"
+                        ));
+                    };
+                    if logs.at(*range, *learner, *target) == Cell::Absent {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
+                        ));
+                    }
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                joint: false,
+                ..
+            } => {
+                self.rounds.remove(&(*range, *server));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Every check of this module, folded over the events it is given, with the state
@@ -409,17 +494,18 @@ struct Verdicts {
 /// );
 /// ```
 pub struct Checker {
-    /// The voters of the initial configuration of a group whose `RangeCreated` the
-    /// trace does not hold: servers 1 through `servers`.
+    /// The voters of the initial configuration of a group whose creation the trace
+    /// does not hold, or holds naming no voters: servers 1 through `servers`.
     initial: Vec<u64>,
-    /// Each group's first configuration, from its `RangeCreated` (SHARD.md §8,
-    /// check 3).
+    /// Each group's first configuration, from the first `RangeCreated` of it that
+    /// names voters (SHARD.md §8, check 3; PROPOSED D-125).
     born_with: BTreeMap<Group, Vec<u64>>,
     /// Whether the commit-majority check runs; [`all`] does not ask for it.
     checks_majority: bool,
     /// The logs as the trace shows them, replayed once for every check that reads
     /// them rather than once per check.
     logs: Logs,
+    incoming: Option<IncomingVoters>,
     /// Whether the replay has reported a violation, after which no check that
     /// survives it reads the logs again.
     logs_stopped: bool,
@@ -457,6 +543,20 @@ impl Checker {
         }
     }
 
+    /// Also check SHARD.md §8 rule 13, using the minimum election timeout in
+    /// ticks from the servers' configuration. Supply the recording node on
+    /// learner rounds so the checker can identify their leader.
+    #[must_use]
+    pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
+        Self {
+            incoming: Some(IncomingVoters {
+                minimum_ticks,
+                ..IncomingVoters::default()
+            }),
+            ..Self::new(servers)
+        }
+    }
+
     /// The checker [`all`] drives: every check but the commit-majority one, which
     /// needs a cluster size [`all`] is not given.
     fn without_majority() -> Self {
@@ -465,6 +565,7 @@ impl Checker {
             born_with: BTreeMap::new(),
             checks_majority: false,
             logs: Logs::default(),
+            incoming: None,
             logs_stopped: false,
             is_leader: BTreeMap::new(),
             leaders: BTreeMap::new(),
@@ -490,6 +591,12 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        if self.verdicts.incoming_voters.is_none()
+            && let Some(incoming) = &mut self.incoming
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+        {
+            self.verdicts.incoming_voters = Some(why);
+        }
         self.note_group(traced.event);
         if self.verdicts.election_safety.is_none()
             && let Err(why) = self.election_safety(traced.event)
@@ -557,11 +664,24 @@ impl Checker {
             &self.verdicts.committed_never_truncated,
             &self.verdicts.state_machine_safety,
             &self.verdicts.commit_majority,
+            &self.verdicts.incoming_voters,
         ]
         .into_iter()
         .flatten()
         .next();
         first.map_or(Ok(()), |why| Err(why.clone()))
+    }
+
+    /// Check 13's own verdict (SHARD.md §8), which [`Self::verdict`] gives last, behind any
+    /// other check's. Only a checker made [`Self::for_membership`] asks the check.
+    ///
+    /// # Errors
+    ///
+    /// The first voter that a leader's joint entry took on without a completed catch-up
+    /// round, or before the voter's log reached that round's target.
+    // D-169
+    pub fn incoming_voters(&self) -> Result<(), String> {
+        verdict(&self.verdicts.incoming_voters)
     }
 
     /// Replays one event into the shared view of the logs, which is the first
@@ -594,6 +714,12 @@ impl Checker {
     /// Follows who leads each group, which three of the checks ask of every commit.
     fn track_leader(&mut self, event: &TraceEvent) {
         match event {
+            // A restart restates its configuration before its recovery record.
+            // A joint entry there was already in force when the old leader crashed.
+            TraceEvent::NodeCrashed { node } => {
+                self.is_leader
+                    .retain(|&(_, server), _| server != u64::from(node.get()));
+            }
             TraceEvent::RaftTerm {
                 server,
                 range,
@@ -621,19 +747,34 @@ impl Checker {
 
     /// A group's first configuration, which the commit-majority check takes from
     /// its `RangeCreated` where today it takes servers 1 through `servers`
-    /// (SHARD.md §8, check 3). The first creation traced of a group is its birth:
-    /// every replica of it is created with the same voters, and a later creation on
-    /// another node — an install's — restates them.
+    /// (SHARD.md §8, check 3): the voters of the first creation traced of the group
+    /// that names any. A creation with no voters states that its node holds an empty
+    /// replica of the group, and nothing about the group's voters; read as the birth,
+    /// it would report every commit the fallback reads short of a majority of nobody,
+    /// since `0 * 2 > 0` is false (issue #105). Which node's creation the trace holds
+    /// first is the scheduler's, not the configuration's, so the first that names
+    /// voters is taken whichever order the two were traced in. No creation of this
+    /// tree names none — a bootstrap's names the bootstrap nodes (D-097), a
+    /// split's the voters its parent has in force, an install's the descriptor its
+    /// snapshot carried, and a node that joins holds nothing at its start
+    /// (D-109) — so this is what the check says of a trace the sweeps do not reach, not
+    /// a path they run. Only the first that names voters counts: a later creation is
+    /// another node's of the same birth, or an install's, which names the descriptor
+    /// its snapshot carried.
+    // PROPOSED(D-125): a creation with no voters is no birth.
     fn note_group(&mut self, event: &TraceEvent) {
-        if let TraceEvent::RangeCreated { range, voters, .. } = event {
+        if let TraceEvent::RangeCreated { range, voters, .. } = event
+            && !voters.is_empty()
+        {
             self.born_with
                 .entry(*range)
                 .or_insert_with(|| voters.clone());
         }
     }
 
-    /// The voters a group started with: its `RangeCreated`'s, or the initial
-    /// configuration for a group whose creation the trace does not hold.
+    /// The voters a group started with: its first `RangeCreated`'s that names any, or
+    /// the initial configuration for a group whose creation the trace does not hold
+    /// or holds naming none.
     fn initial_voters(&self, group: Group) -> Vec<u64> {
         self.born_with
             .get(&group)
@@ -1089,13 +1230,14 @@ where
 /// the leader's term and payload at that index — a majority of both voter sets
 /// while the configuration is joint (thesis §4.3). The configuration in force is
 /// followed through `RaftConfig` events, per (group, server); a replica that has
-/// emitted none yet is on its group's first configuration, the voters of its
-/// `RangeCreated`, or servers 1 through `servers` for a group whose creation the
-/// trace does not hold (SHARD.md §8, check 3). A replica whose compacted prefix
-/// reaches the index holds the entry (RAFT.md §2): a snapshot is the durable
-/// committed prefix through its last index. A leader's own compacted prefix likewise
-/// stands in for entries below its first index, which arises when a restarted leader
-/// re-commits from its snapshot's floor.
+/// emitted none yet is on its group's first configuration, the voters of the
+/// group's first `RangeCreated` that names any, or servers 1 through `servers` for a
+/// group whose creation the trace does not hold or holds naming none (SHARD.md §8,
+/// check 3; PROPOSED D-125). A replica whose compacted prefix reaches the index
+/// holds the entry (RAFT.md §2): a snapshot is the durable committed prefix through
+/// its last index. A leader's own compacted prefix likewise stands in for entries
+/// below its first index, which arises when a restarted leader re-commits from its
+/// snapshot's floor.
 ///
 /// # Errors
 ///

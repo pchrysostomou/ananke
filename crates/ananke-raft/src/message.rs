@@ -212,13 +212,19 @@ pub enum SnapshotStatus {
     /// split or merge, since only a newer snapshot can stop overlapping, and otherwise
     /// from the same checkpoint, since the overlap is the receiver's to clear.
     ///
+    /// A receiver that has left the range answers the same to a checkpoint from before that,
+    /// whatever its span (SHARD.md §7). The sender does with it what it does with an overlap,
+    /// and its fresh take is what ends it, so the two share a status. The receiver's own trace
+    /// says which of them it was.
+    ///
     /// A status of its own for the reason [`Waiting`](SnapshotStatus::Waiting) is one:
     /// the checkpoint is sound, so counting the refusal against RAFT.md:210-212's restart
     /// bound would declare it unusable and force a retake that cannot help (#177). The
     /// one-group server holds one group, so no receiver of its ever sends it; its sender,
     /// were it to hear one, ends the stream with no retake and no wait, and its core asks
     /// again at its next replication (`node.rs`). That arm is reached by no run.
-    // PROPOSED(D-110): the overlap rule's refusal is its own status.
+    // D-110: the overlap rule's refusal is its own status.
+    // D-211: and a checkpoint's from before the receiver's removal.
     Overlaps,
 }
 
@@ -966,7 +972,7 @@ mod tests {
     /// trip is a sender told to start over when it was told to wait. `Overlaps` is tag
     /// 4, added by D-110.
     // PROPOSED(D-090): a cap-wait is its own status, so it is its own tag.
-    // PROPOSED(D-110): and so is the overlap rule's refusal.
+    // D-110: and so is the overlap rule's refusal.
     #[test]
     fn every_snapshot_status_round_trips_through_its_tag() {
         let every = [
