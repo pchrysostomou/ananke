@@ -550,6 +550,71 @@ pub fn unheld_answers_of(records: &[TraceRecord]) -> UnheldAnswers {
     out
 }
 
+/// D-195's K3 read off `records`: once a write's client has counted a refusal from a node
+/// with no replica, a `ClientMismatch` that carries no descriptor of the range its last
+/// send under that number named, every later `ClientSend` of the same operation carries
+/// that number and that range, or there is none. The write keeps its number on the
+/// range, waits, or is abandoned as pending (K3, Q11); it never moves on under a fresh
+/// number, nor takes its number to another range. A get, which moves on under a fresh
+/// number, is not read. `ClientRetriesRefuser` and `ClientIgnoresMismatch` fail it.
+///
+/// # Errors
+///
+/// The first send that breaks it, with its client and operation.
+// D-195
+pub fn writes_keep_their_seq(records: &[TraceRecord]) -> Result<(), String> {
+    // Whether each operation, by (client, the number it was invoked under), is a write.
+    let mut writes: BTreeMap<(u64, u64), bool> = BTreeMap::new();
+    // Each number's operation, and the range its last send named, by (client, number).
+    let mut sent: BTreeMap<(u64, u64), (u64, u64)> = BTreeMap::new();
+    // The number and the range each write is held to from its first such refusal, by
+    // (client, operation).
+    let mut kept: BTreeMap<(u64, u64), (u64, u64)> = BTreeMap::new();
+    for record in records {
+        match &record.event {
+            TraceEvent::ClientInvoke { client, seq, op } => {
+                writes.insert((*client, *seq), op.is_write());
+            }
+            TraceEvent::ClientSend {
+                client,
+                seq,
+                range,
+                to,
+                invoked,
+                ..
+            } => {
+                if let Some(&(number, held)) = kept.get(&(*client, *invoked))
+                    && (number, held) != (*seq, *range)
+                {
+                    return Err(format!(
+                        "K3: client {client} sent write {invoked} to server {to} as {seq} under \
+                         range {range}, after a node with no replica of range {held} refused it \
+                         as {number}, where the write keeps its number on the range or sends \
+                         nothing more (SHARD.md §3; D-195)"
+                    ));
+                }
+                sent.insert((*client, *seq), (*invoked, *range));
+            }
+            TraceEvent::ClientMismatch {
+                client,
+                seq,
+                descriptors,
+            } => {
+                let Some(&(invoked, range)) = sent.get(&(*client, *seq)) else {
+                    continue;
+                };
+                if writes.get(&(*client, invoked)).copied().unwrap_or(false)
+                    && !descriptors.iter().any(|(of, ..)| *of == range)
+                {
+                    kept.entry((*client, invoked)).or_insert((*seq, range));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `RangeMismatchSent` over `records`, by where the server saw it (SHARD.md §3): replicas'
 /// refusals, and none from a node with no replica (D-195).
 // D-097
@@ -2149,10 +2214,19 @@ pub struct ClientStats {
     /// range with no replica: only a `NotLeader` hint naming it, followed once (K4).
     // D-195
     pub resent_to_refuser: u64,
-    /// Replies to an operation's sequence number that did not count, because they
-    /// came from another server than the send's target or named another range (K1).
+    /// Refusals and `NotLeader`s to an operation's sequence number that did not count,
+    /// because they came from another server than the send's target or named another
+    /// range (K1). An `Outcome` always counts.
     // D-195
     pub unattributed: u64,
+    /// Writes that sent nothing more after a refusal from a node with no replica, because
+    /// an earlier send of their number had been answered otherwise and might be proposed
+    /// yet, and waited out their deadline for its outcome from any server (K3, as amended).
+    // D-195
+    pub waited_out: u64,
+    /// Of those, the writes an `Outcome` reached while they waited, which returned.
+    // D-195
+    pub returned_waiting: u64,
 }
 
 impl ClientStats {
@@ -2167,6 +2241,8 @@ impl ClientStats {
         self.completed_after_unheld += other.completed_after_unheld;
         self.resent_to_refuser += other.resent_to_refuser;
         self.unattributed += other.unattributed;
+        self.waited_out += other.waited_out;
+        self.returned_waiting += other.returned_waiting;
     }
 }
 
@@ -4320,6 +4396,22 @@ impl Report {
         let seed = self.seed;
         ananke_shard::invariants::folded(&self.records)
             .verdict_of(ananke_shard::invariants::Fold::RightHalf)
+            .map_err(|violation| format!("seed {seed}: {violation}"))
+    }
+
+    /// D-195's K3 read off the run's trace ([`writes_keep_their_seq`]): a write keeps its
+    /// number and range from the first refusal from a node with no replica its client
+    /// counted. Not in [`Report::check`], whose verdict every node scenario and variant
+    /// test reads, the client as built's among them; the node sweep and the sharded sweep
+    /// ask it of the correct system beside that verdict.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the send that breaks it.
+    // D-195
+    pub fn writes_keep_their_seq(&self) -> Result<(), String> {
+        let seed = self.seed;
+        writes_keep_their_seq(&self.records)
             .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
@@ -8887,28 +8979,89 @@ pub(crate) async fn client_over<E: Environment>(
 /// The operations a directed client runs, in order, in place of drawing its own; it
 /// stops after the last.
 // D-195: the directed client tests run the sweep's client on operations they choose.
-pub(crate) type Script = Vec<ClientOp>;
+pub(crate) type Script = Vec<Scripted>;
+
+/// One operation of a [`Script`]: the operation, and the server its first send goes to
+/// when the test names one, in place of the range's hint or the draw. A test that names
+/// none leaves the first target to the client, as the sweeps do.
+// D-195: T5 and T6 send a write first to a server of their choosing, with no hint.
+#[derive(Clone, Debug)]
+pub(crate) struct Scripted {
+    /// The operation.
+    pub(crate) op: ClientOp,
+    /// The server its first send goes to, if the test names one.
+    pub(crate) first: Option<u64>,
+}
+
+impl Scripted {
+    /// `op`, its first target left to the client.
+    pub(crate) fn op(op: ClientOp) -> Self {
+        Self { op, first: None }
+    }
+}
 
 /// What one operation has met of nodes that hold no replica of the range a send named
-/// (SHARD.md §3; D-195, K1-K4): which `(server, range)` pairs refused, and whether a
-/// `NotLeader` hint naming one of them was followed. Empty for every operation that
-/// has met no such refusal, so nothing that reads it moves that operation's schedule.
+/// (SHARD.md §3; D-195, K1-K4): which `(server, range)` pairs refused, whether a
+/// `NotLeader` hint naming one of them was followed, and the sends of the operation's
+/// current number with how many of them such a node refused (K3). The count is kept for
+/// every operation and read only once one has met such a refusal, and the rest is empty
+/// until then, so nothing that reads it moves the schedule of an operation that met none.
 #[derive(Default)]
 struct Refusers {
     refused: BTreeSet<(u64, u64)>,
     hint_followed: bool,
+    /// The number the operation's last send carried, how many of its sends carried it,
+    /// and how many of those a node with no replica of the send's range refused.
+    number: (u64, u64, u64),
 }
 
 impl Refusers {
     /// Whether the operation has met a refusal from a node with no replica: from then
-    /// on every reply counts only if it comes from the send's target and names its
-    /// range (K1), and no send goes past the deadline (K4).
+    /// on every refusal and `NotLeader` counts only if it comes from the send's target
+    /// and names its range (K1), and no send goes past the deadline (K4).
     fn met(&self) -> bool {
         !self.refused.is_empty()
     }
 
     fn has_refused(&self, server: u64, range: u64) -> bool {
         self.refused.contains(&(server, range))
+    }
+
+    /// Records a send under `seq`: the count starts again at each new number.
+    fn sending(&mut self, seq: u64) {
+        if self.number.0 != seq {
+            self.number = (seq, 0, 0);
+        }
+        self.number.1 += 1;
+    }
+
+    /// Records that a node with no replica of the last send's range refused it (K3).
+    fn refused_unheld(&mut self) {
+        self.number.2 += 1;
+    }
+
+    /// Whether a node with no replica of the range refused every send of the current
+    /// number so far, which is definite for each delivery, so that none of them can be
+    /// pending (K3, as amended). A send answered otherwise, or not at all, makes this
+    /// false: a `NotLeader` came from a replica, and the network can bring that replica
+    /// a copy of the request once it leads, which it proposes, knowing no proposal of
+    /// another server's.
+    fn none_pending(&self) -> bool {
+        self.number.1 == self.number.2
+    }
+
+    /// Whether to follow a `NotLeader` hint naming `leader` for `range` (K4): always,
+    /// unless `leader` refused `range` with no replica; then only the first time in the
+    /// operation, since it may hold the range by now and may not.
+    fn follows(&mut self, leader: u64, range: u64) -> bool {
+        if !self.has_refused(leader, range) {
+            return true;
+        }
+        if self.hint_followed {
+            return false;
+        }
+        self.hint_followed = true;
+        true
     }
 
     /// The server to send `range`'s operation to after `target` (K4): the cached
@@ -8949,6 +9102,59 @@ fn unheld_refusal(reply: &Reply, range: u64) -> bool {
     }
 }
 
+/// Whether a reply to the operation's number counts (SHARD.md §3; D-195, K1, as
+/// amended). An `Outcome` counts from any server, as before D-195: within an operation a
+/// number names one range, since every move to another range takes a fresh number, so the
+/// outcome is the operation's own. A refusal or a `NotLeader` counts from any server only
+/// until the operation has `met` a refusal from a node with no replica, and is not such a
+/// refusal itself; from then on, and for such a refusal, only if it is `attributed`, from
+/// the send's target and for its range. The client as built counts every reply.
+fn counts(reply: &Reply, attributed: bool, met: bool, range: u64, as_built: bool) -> bool {
+    let strict =
+        !as_built && !matches!(reply, Reply::Outcome(_)) && (met || unheld_refusal(reply, range));
+    attributed || !strict
+}
+
+/// K3's wait, as amended (SHARD.md §3; D-195): a write that met a refusal from a node
+/// with no replica while a send of its number had been answered otherwise, or not at all,
+/// sends nothing more and waits out its `deadline` for its outcome. Returns the first
+/// `Outcome` for `(process, seq)` that counts (K1), from whichever server sent it, or
+/// `None` at the deadline; every other reply is dropped. `Err` when the socket fails.
+/// `(target, range)` is the last send's, which K1 reads.
+async fn wait_out<E: Environment>(
+    cluster: Cluster,
+    env: &E,
+    sock: &<E::Net as Network>::Socket,
+    (process, seq): (u64, u64),
+    (target, range): (u64, u64),
+    deadline: Instant,
+) -> Result<Option<Outcome>, ()> {
+    loop {
+        let recv = pin!(sock.recv());
+        let timer = pin!(env.clock().sleep_until(deadline));
+        match race(env, recv, timer).await {
+            Either::Left(Ok((from, bytes))) => {
+                let Some((named, response)) = cluster.decode_ranged(bytes) else {
+                    continue;
+                };
+                if response.client != process || response.seq != seq {
+                    continue;
+                }
+                let attributed =
+                    from == server_addr(target) && named.is_none_or(|named| named == range);
+                if !counts(&response.reply, attributed, true, range, false) {
+                    continue;
+                }
+                if let Reply::Outcome(result) = response.reply {
+                    return Ok(Some(result));
+                }
+            }
+            Either::Left(Err(_)) => return Err(()),
+            Either::Right(()) => return Ok(None),
+        }
+    }
+}
+
 /// [`client_over`], on `script`'s operations when one is given (D-195's directed
 /// tests) and on its own draws otherwise. `who` is the client's number and how many
 /// servers it may try.
@@ -8956,16 +9162,23 @@ fn unheld_refusal(reply: &Reply, range: u64) -> bool {
 /// **A refusal from a node with no replica** (SHARD.md §3; D-195), a `RangeMismatch`
 /// for a keyed command that carries no descriptor of the range the send named (K2), is
 /// definite for that delivery alone. From the first in an operation on:
-/// - a reply counts only if it comes from the send's target and names the send's
-///   range (K1);
-/// - a write keeps its sequence number while it stays on the range; if the answer moves
-///   the key to another range, it is abandoned as pending (K3, Q11), and so it is on a
-///   replica's refusal, which always moves it; a get moves on under a fresh number;
+/// - a refusal or a `NotLeader` counts only if it comes from the send's target and names
+///   the send's range, and so does such a refusal itself; an `Outcome` for the number
+///   counts from any server (K1, [`counts`]);
+/// - a write keeps its sequence number and moves on only while every send of that number
+///   so far was refused by a node with no replica, so that none can be pending; if the
+///   answer moves the key to another range, it is abandoned as pending (K3, Q11), and so
+///   it is on a replica's refusal, which always moves it; a get moves on under a fresh
+///   number;
+/// - a write with a send of its number answered otherwise, or not at all, sends nothing
+///   more: it waits out its deadline, taking an `Outcome` for the number from any server,
+///   and is abandoned as pending if none comes, as it is where such a node is silent
+///   (K3, as amended; [`wait_out`]);
 /// - the refuser's hint is cleared and `(refuser, range)` is not sent to again, but
 ///   for a `NotLeader` hint naming it, followed once; the next target is a server not
 ///   yet refused, the cached voters first, chosen with no draw; when none is left, a
-///   write is abandoned as pending and the range marked for a lookup at the next route,
-///   and a get looks it up within its deadline (K4);
+///   write is abandoned as pending, after its wait where it has one, and the range marked
+///   for a lookup at the next route, and a get looks it up within its deadline (K4);
 /// - an empty refusal keeps the cache's entry, and a full one is learned by the
 ///   generation rule (K5);
 /// - no send and no lookup goes past the deadline (K4), and no lookup runs for a write
@@ -8976,7 +9189,12 @@ fn unheld_refusal(reply: &Reply, range: u64) -> bool {
 /// that send no such refusal, as none did before D-195, it runs as it ran.
 /// `RangeVariant::ClientRetriesRefuser` keeps the client as built, which treats every
 /// `RangeMismatch` alike: a fresh number, the entry evicted when it carries nothing,
-/// and the hint kept.
+/// and the hint kept. `RangeVariant::ClientKeepsSeqPastPending` keeps K3 as first ruled:
+/// a write keeps its number and moves on whatever its earlier sends were answered, and
+/// never waits.
+///
+/// A [`Scripted`] operation's first send goes to the server it names, where it names
+/// one, in place of the hint or the draw.
 // D-195
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn client_with<E: Environment>(
@@ -9012,16 +9230,19 @@ pub(crate) async fn client_with<E: Environment>(
     let mut known: BTreeMap<Bytes, Option<Bytes>> = BTreeMap::new();
     // D-195: the client as built, for a refusal from a node with no replica.
     let as_built = range_variants.contains(RangeVariant::ClientRetriesRefuser);
+    // D-195: K3 as first ruled, which keeps a write's number past a send that may be
+    // pending.
+    let keeps_past_pending = range_variants.contains(RangeVariant::ClientKeepsSeqPastPending);
     loop {
         let scripted = match script.as_mut() {
             Some(script) => match script.pop() {
-                Some(op) => Some(op),
+                Some(scripted) => Some(scripted),
                 None => return,
             },
             None => None,
         };
         let key = match &scripted {
-            Some(op) => op.key().clone(),
+            Some(scripted) => scripted.op.key().clone(),
             None => (keys.name)(env.rng().below(keys.count)),
         };
         let (mut range, mut generation) = route_on(
@@ -9043,11 +9264,11 @@ pub(crate) async fn client_with<E: Environment>(
         // (SHARD.md §3, §9; Q10).
         let invoked = seq;
         let value = Bytes::from(format!("{n}.{incarnation}.{invoked}"));
-        let op = match scripted {
-            Some(op) => op,
+        let (op, first) = match scripted {
+            Some(Scripted { op, first }) => (op, first),
             None => {
                 let draw = env.rng().below(10);
-                match (n, draw) {
+                let op = match (n, draw) {
                     (1, 0..=6) | (_, 4..=6) => ClientOp::Get { key: key.clone() },
                     (1, 7) | (_, 0..=3) => ClientOp::Put {
                         key: key.clone(),
@@ -9059,7 +9280,8 @@ pub(crate) async fn client_with<E: Environment>(
                         expect: known.get(&key).cloned().unwrap_or(None),
                         value,
                     },
-                }
+                };
+                (op, None)
             }
         };
         env.trace(TraceEvent::ClientInvoke {
@@ -9074,17 +9296,20 @@ pub(crate) async fn client_with<E: Environment>(
             } else {
                 OP_TIMEOUT
             };
-        let mut target = cache.hint(RangeId(range)).map_or_else(
-            || {
-                let pick = 1 + env.rng().below(servers);
-                if avoid == Some(pick) {
-                    pick % servers + 1
-                } else {
-                    pick
-                }
-            },
-            |leader| leader.0,
-        );
+        // D-195: a scripted operation's first send goes where the test names, if it does.
+        let mut target = first.unwrap_or_else(|| {
+            cache.hint(RangeId(range)).map_or_else(
+                || {
+                    let pick = 1 + env.rng().below(servers);
+                    if avoid == Some(pick) {
+                        pick % servers + 1
+                    } else {
+                        pick
+                    }
+                },
+                |leader| leader.0,
+            )
+        });
         let mut outcome = None;
         // D-195: the refusals this operation met from nodes with no replica.
         let mut refusers = Refusers::default();
@@ -9111,6 +9336,8 @@ pub(crate) async fn client_with<E: Environment>(
                 to: target,
                 invoked,
             });
+            // D-195: K3, the sends of the operation's current number.
+            refusers.sending(seq);
             if sock
                 .send(
                     server_addr(target),
@@ -9138,14 +9365,13 @@ pub(crate) async fn client_with<E: Environment>(
                         {
                             // D-195: K1. Until a refusal from a node with no
                             // replica, a reply matches on the client and the number
-                            // alone, as before D-195; such a refusal, and every reply
-                            // after one, counts only from the send's target and for
-                            // its range.
+                            // alone, as before D-195; such a refusal, and every
+                            // refusal and `NotLeader` after one, counts only from the
+                            // send's target and for its range; an `Outcome` from any.
                             let attributed = from == server_addr(target)
                                 && named.is_none_or(|named| named == range);
-                            let strict = !as_built
-                                && (refusers.met() || unheld_refusal(&response.reply, range));
-                            if attributed || !strict {
+                            if counts(&response.reply, attributed, refusers.met(), range, as_built)
+                            {
                                 got = Some(response.reply);
                                 break;
                             }
@@ -9171,19 +9397,14 @@ pub(crate) async fn client_with<E: Environment>(
                     }
                     match hint {
                         // D-195: K4, a hint naming a refuser is followed once.
-                        Some(l) if refusers.has_refused(l.0, range) && refusers.hint_followed => {
+                        Some(l) if !refusers.follows(l.0, range) => {
                             env.clock().sleep(Duration::from_millis(20)).await;
                             match refusers.next(&cache, range, servers, target) {
                                 Some(next) => target = next,
                                 None => exhausted = true,
                             }
                         }
-                        Some(l) => {
-                            if refusers.has_refused(l.0, range) {
-                                refusers.hint_followed = true;
-                            }
-                            target = l.0;
-                        }
+                        Some(l) => target = l.0,
                         None => {
                             env.clock().sleep(Duration::from_millis(20)).await;
                             if refusers.met() {
@@ -9234,6 +9455,7 @@ pub(crate) async fn client_with<E: Environment>(
                     if !as_built && !decoded.iter().any(|d| d.range.get() == range) {
                         stats.lock().unwrap().unheld_refused += 1;
                         refusers.refused.insert((target, range));
+                        refusers.refused_unheld();
                         if cache.hint(RangeId(range)) == Some(ServerId(target)) {
                             cache.clear_hint(RangeId(range));
                         }
@@ -9249,6 +9471,13 @@ pub(crate) async fn client_with<E: Environment>(
                             // K3: the number stays on the range, or the write is
                             // abandoned as pending.
                             if moved.is_some() {
+                                break;
+                            }
+                            // K3, as amended: and it moves on only while every send of
+                            // its number was refused by a node with no replica, so that
+                            // none can be pending. Otherwise it sends nothing more and
+                            // waits out its deadline, below.
+                            if !keeps_past_pending && !refusers.none_pending() {
                                 break;
                             }
                         } else {
@@ -9271,7 +9500,9 @@ pub(crate) async fn client_with<E: Environment>(
                         // D-195: K3, a write whose number was kept past a refusal from
                         // a node with no replica, refused by a replica whose span no
                         // longer holds the key: the key has moved, and the number may
-                        // be pending on the range, so the write is abandoned as pending.
+                        // be pending on the range, so the write sends nothing more. A
+                        // replica's refusal is no node's with no replica, so it waits out
+                        // its deadline below, and is abandoned as pending.
                         for descriptor in &decoded {
                             cache.learn(descriptor);
                         }
@@ -9329,8 +9560,9 @@ pub(crate) async fn client_with<E: Environment>(
             if exhausted {
                 // D-195: K4. Every server that could take the range refused it with no
                 // replica: the range is looked up at the next route. A write is
-                // abandoned as pending; a get looks it up now, within its deadline,
-                // under a fresh number, and goes on if the lookup names a server left.
+                // abandoned as pending, after its wait where it has one (K3); a get looks
+                // it up now, within its deadline, under a fresh number, and goes on if
+                // the lookup names a server left.
                 cache.mark_stale(RangeId(range));
                 if op.is_write() {
                     break;
@@ -9356,9 +9588,45 @@ pub(crate) async fn client_with<E: Environment>(
                 }
             }
         }
+        // D-195: K3, as amended. A write that met a refusal from a node with no replica,
+        // with a send of its number that was answered otherwise or not at all, sends
+        // nothing more: it waits out its deadline for its outcome from any server, and
+        // is abandoned as pending if none comes. Never reached by an operation that met
+        // no such refusal.
+        if outcome.is_none()
+            && op.is_write()
+            && refusers.met()
+            && !keeps_past_pending
+            && !refusers.none_pending()
+            && env.clock().now() < deadline
+        {
+            stats.lock().unwrap().waited_out += 1;
+            match wait_out(
+                cluster,
+                &env,
+                &sock,
+                (process, seq),
+                (target, range),
+                deadline,
+            )
+            .await
+            {
+                Ok(Some(result)) => {
+                    stats.lock().unwrap().returned_waiting += 1;
+                    outcome = Some(result);
+                }
+                Ok(None) => {}
+                Err(()) => return,
+            }
+        }
         match outcome {
             Some(result) => {
-                cache.set_hint(RangeId(range), ServerId(target));
+                // D-195: never a hint naming a server that refused the range with no
+                // replica, which a wait's outcome from another server leaves as the
+                // target.
+                if !refusers.has_refused(target, range) {
+                    cache.set_hint(RangeId(range), ServerId(target));
+                }
                 match (&op, &result) {
                     (ClientOp::Put { value, .. }, Outcome::Done) => {
                         known.insert(key, Some(value.clone()));
@@ -15476,5 +15744,187 @@ mod refusers {
         assert!(!unheld_refusal(&carrying(&[5, 4]), 4));
         assert!(!unheld_refusal(&Reply::NotLeader { leader: None }, 4));
         assert!(!unheld_refusal(&Reply::Outcome(Outcome::Done), 4));
+    }
+
+    /// K4: a `NotLeader` hint naming a server that refused the range with no replica is
+    /// followed the first time in the operation and never again; a hint naming any other
+    /// server, or the refuser for another range, is always followed.
+    #[test]
+    fn a_hint_naming_a_refuser_is_followed_once() {
+        let mut refusers = Refusers::default();
+        assert!(refusers.follows(4, 2), "no refuser yet");
+        refusers.refused.insert((4, 2));
+        assert!(refusers.follows(1, 2), "not a refuser of the range");
+        assert!(refusers.follows(4, 3), "a refuser of another range only");
+        assert!(refusers.follows(4, 2), "the refuser, the first time");
+        assert!(!refusers.follows(4, 2), "the refuser, the second time");
+        assert!(!refusers.follows(4, 2), "and every time after");
+        assert!(
+            refusers.follows(1, 2),
+            "a server that did not refuse, still"
+        );
+    }
+
+    /// K3, as amended: a write's number may move on only while a node with no replica
+    /// refused every send of it; a send answered otherwise, or not at all, is enough to
+    /// hold it, and each new number starts the count again.
+    #[test]
+    fn a_number_is_clean_only_while_every_send_of_it_was_refused_with_no_replica() {
+        let mut refusers = Refusers::default();
+        refusers.sending(0);
+        refusers.refused_unheld();
+        assert!(refusers.none_pending(), "one send, refused with no replica");
+        refusers.sending(0);
+        assert!(!refusers.none_pending(), "a second send, not yet refused");
+        refusers.refused_unheld();
+        assert!(refusers.none_pending(), "both refused with no replica");
+        refusers.sending(0);
+        refusers.sending(0);
+        refusers.refused_unheld();
+        assert!(
+            !refusers.none_pending(),
+            "one of the two later sends was answered otherwise"
+        );
+        refusers.sending(1);
+        refusers.refused_unheld();
+        assert!(refusers.none_pending(), "a fresh number counts afresh");
+        let mut held = Refusers::default();
+        held.sending(5);
+        held.sending(5);
+        held.refused_unheld();
+        assert!(
+            !held.none_pending(),
+            "a NotLeader, then a refusal with no replica: the first may be pending"
+        );
+    }
+
+    /// K1, as amended: an `Outcome` counts from any server; a refusal or a `NotLeader`
+    /// from another server than the target, or for another range, counts only until the
+    /// operation's first refusal from a node with no replica and is never such a refusal
+    /// itself; the client as built counts every reply.
+    #[test]
+    fn an_outcome_counts_from_any_server_and_a_refusal_only_from_the_target() {
+        let done = Reply::Outcome(Outcome::Done);
+        let redirect = Reply::NotLeader { leader: None };
+        let unheld = Reply::RangeMismatch {
+            descriptors: Vec::new(),
+        };
+        let replica = Reply::RangeMismatch {
+            descriptors: vec![descriptor(4, &[1, 2, 3]).encode()],
+        };
+        for met in [false, true] {
+            assert!(counts(&done, false, met, 4, false), "an outcome, met {met}");
+            assert!(counts(&redirect, true, met, 4, false));
+            assert!(counts(&unheld, true, met, 4, false));
+            assert!(counts(&replica, true, met, 4, false));
+        }
+        assert!(counts(&redirect, false, false, 4, false));
+        assert!(counts(&replica, false, false, 4, false));
+        assert!(!counts(&unheld, false, false, 4, false));
+        assert!(!counts(&redirect, false, true, 4, false));
+        assert!(!counts(&replica, false, true, 4, false));
+        assert!(!counts(&unheld, false, true, 4, false));
+        assert!(counts(&unheld, false, true, 4, true), "as built");
+        assert!(counts(&redirect, false, true, 4, true), "as built");
+    }
+
+    /// The K3 read off the trace: from the first refusal from a node with no replica a
+    /// write's client counted, every later send of it keeps the number and the range; a
+    /// replica's refusal holds it to nothing, and neither does a get's.
+    #[test]
+    fn the_trace_holds_a_write_to_its_number_and_range_from_the_refusal_on() {
+        let key = Bytes::from_static(b"k0");
+        let at = |event: TraceEvent| TraceRecord {
+            at: Instant::ZERO,
+            decided: Instant::ZERO,
+            node: None,
+            event,
+        };
+        let invoke = |seq: u64, write: bool| {
+            at(TraceEvent::ClientInvoke {
+                client: 7,
+                seq,
+                op: if write {
+                    ClientOp::Put {
+                        key: key.clone(),
+                        value: Bytes::from_static(b"v"),
+                    }
+                } else {
+                    ClientOp::Get { key: key.clone() }
+                },
+            })
+        };
+        let send = |seq: u64, range: u64, invoked: u64| {
+            at(TraceEvent::ClientSend {
+                client: 7,
+                seq,
+                range,
+                generation: 1,
+                to: 1,
+                invoked,
+            })
+        };
+        let refused = |seq: u64, ranges: &[u64]| {
+            at(TraceEvent::ClientMismatch {
+                client: 7,
+                seq,
+                descriptors: ranges
+                    .iter()
+                    .map(|range| (*range, 2, Bytes::new(), Bytes::new()))
+                    .collect(),
+            })
+        };
+        let kept = [
+            invoke(0, true),
+            send(0, 2, 0),
+            refused(0, &[]),
+            send(0, 2, 0),
+            send(0, 2, 0),
+        ];
+        assert!(writes_keep_their_seq(&kept).is_ok());
+        let fresh = [
+            invoke(0, true),
+            send(0, 2, 0),
+            refused(0, &[5]),
+            send(1, 2, 0),
+        ];
+        assert!(writes_keep_their_seq(&fresh).is_err(), "a fresh number");
+        let moved = [
+            invoke(0, true),
+            send(0, 2, 0),
+            refused(0, &[5]),
+            send(0, 5, 0),
+        ];
+        assert!(writes_keep_their_seq(&moved).is_err(), "another range");
+        let replica = [
+            invoke(0, true),
+            send(0, 2, 0),
+            refused(0, &[2, 5]),
+            send(1, 5, 0),
+        ];
+        assert!(
+            writes_keep_their_seq(&replica).is_ok(),
+            "a replica's refusal moves the write on"
+        );
+        let get = [
+            invoke(0, false),
+            send(0, 2, 0),
+            refused(0, &[]),
+            send(1, 2, 0),
+        ];
+        assert!(writes_keep_their_seq(&get).is_ok(), "a get moves on");
+        let later = [
+            invoke(0, true),
+            send(0, 2, 0),
+            refused(0, &[2]),
+            send(1, 2, 0),
+            refused(1, &[]),
+            send(1, 2, 0),
+            send(2, 2, 0),
+        ];
+        assert!(
+            writes_keep_their_seq(&later).is_err(),
+            "held from the refusal with no replica, under the number it refused"
+        );
     }
 }

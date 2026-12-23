@@ -401,13 +401,16 @@ struct Coverage {
     /// What nodes with no replica of a range answered clients, a count of its own
     /// beside `mismatches_at`'s replicas' refusals, and what the clients made of them:
     /// the refusals they met, the operations that still returned, the sends to a
-    /// refuser later in the same operation, and the replies they did not count because
-    /// another server or range sent them (SHARD.md §3; D-195). Printed at every tier.
+    /// refuser later in the same operation, the replies they did not count because
+    /// another server or range sent them, and the writes held to a wait for their
+    /// outcome, with those that returned in it (SHARD.md §3; D-195). Printed at every tier.
     unheld_answers: raft::UnheldAnswers,
     unheld_refused: u64,
     completed_after_unheld: u64,
     resent_to_refuser: u64,
     unattributed: u64,
+    waited_out: u64,
+    returned_waiting: u64,
     /// The meta range in use (SHARD.md §1; D-098): lookups served by the
     /// root and the meta range, the clients' lookup rounds, and the meta applies after
     /// the bootstrap — every leader elected sends its descriptor — of which none wins
@@ -580,6 +583,8 @@ impl std::fmt::Debug for Coverage {
             .field("completed_after_unheld", &self.completed_after_unheld)
             .field("resent_to_refuser", &self.resent_to_refuser)
             .field("unattributed", &self.unattributed)
+            .field("waited_out", &self.waited_out)
+            .field("returned_waiting", &self.returned_waiting)
             .field("lookups_served", &self.lookups_served)
             .field("client_lookups", &self.client_lookups)
             .field("meta_applies", &self.meta_applies)
@@ -826,6 +831,8 @@ impl Coverage {
         self.completed_after_unheld += report.clients.completed_after_unheld;
         self.resent_to_refuser += report.clients.resent_to_refuser;
         self.unattributed += report.clients.unattributed;
+        self.waited_out += report.clients.waited_out;
+        self.returned_waiting += report.clients.returned_waiting;
         self.lookups_served += raft::lookups_served_of(&report.records);
         self.client_lookups += report.clients.lookups;
         let (applies, took) = raft::meta_applies_of(&report.records);
@@ -1233,7 +1240,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         let report = correct(seed);
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
-        let outcome = checked(&report).and_then(|()| report.right_half_held());
+        // D-195: and K3 read off the trace, a write's number and range kept from the first
+        // refusal from a node with no replica its client counted.
+        let outcome = checked(&report)
+            .and_then(|()| report.right_half_held())
+            .and_then(|()| report.writes_keep_their_seq());
         coverage.lock().expect("the coverage").add(&report);
         if outcome.is_err() {
             write_trace(&format!("node-{seed}"), &report.jsonl());

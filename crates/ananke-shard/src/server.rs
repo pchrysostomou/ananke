@@ -6123,28 +6123,31 @@ mod tests {
 
     /// What a node with no replica of the range a client named answers (SHARD.md §3;
     /// D-195), asked through the host's `unheld_local` as `Node::local` asks it for a
-    /// range with no core. The node holds R's descriptor, `[k5, kz)`, and no replica,
-    /// store or core of anything, and is asked:
+    /// range with no core. The node holds R's descriptor, `[k5, kz)`, a store of Q and no
+    /// descriptor of Q, and no replica, core or other store, and is asked:
     /// - for P with a key no descriptor it holds covers: `RangeMismatch` carrying nothing;
     /// - for P with a key in R: `RangeMismatch` carrying R, never P;
     /// - for R, whose descriptor is in place and whose core is not, as a split's right
     ///   half is between `put_split_descriptors` and `RangeAdded`: `NotLeader` with no
-    ///   leader, the creation window, as `inspect_local` answers a probe;
+    ///   leader, the creation window;
     /// - for P with a command that names no key: `RangeMismatch` carrying nothing;
+    /// - for Q with a key in R, Q's store in place and its descriptor not, the guard's
+    ///   install case: `NotLeader` with no leader too, and not R, which a node about to
+    ///   hold Q must not answer for it;
     /// - with a local that is not a client's request: no answer.
     ///
     /// Each answer goes to the asker, for the range and `(client, seq)` it asked, is
     /// traced `RangeUnheldAnswered` with what it carried, and is counted; nothing is
-    /// created: no replica, store, placeholder or descriptor. The install's window, a
-    /// store in place before its descriptor, is the same guard's other half and needs an
-    /// engine to build, so it is not built here.
+    /// created: no replica, store, placeholder or descriptor.
     // D-195
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_node_with_no_replica_answers_a_request_at_receipt_and_creates_nothing() {
         use ananke_env::sim::{Sim, SimConfig};
 
         const P: RangeId = RangeId(2);
         const R: RangeId = RangeId(5);
+        const Q: RangeId = RangeId(6);
 
         let mut sim = Sim::new(SimConfig::new(7));
         let node = sim.add_node();
@@ -6158,11 +6161,20 @@ mod tests {
                     .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
                     .await
                     .expect("a bind");
-                *lock(&bound) = Some(sock);
+                let (store, _) = RaftStore::open_dir(
+                    env.clone(),
+                    EngineConfig::new(PathBuf::from("/n4")),
+                    KeyPrefix::group(Q.get()),
+                )
+                .await
+                .expect("the store opens");
+                *lock(&bound) = Some((sock, Arc::new(store)));
             }
         });
-        sim.run_for(Duration::from_millis(1));
-        let sock = lock(&bound).take().expect("the socket is bound");
+        sim.run_for(Duration::from_secs(1));
+        let (sock, store) = lock(&bound)
+            .take()
+            .expect("the socket is bound and the store open");
         let right = RangeDescriptor {
             range: R,
             start: user_key(b"k5"),
@@ -6199,6 +6211,8 @@ mod tests {
             on_a_reseed: false,
             switching: Arc::default(),
         };
+        // An install's window: Q's store in place, its descriptor not yet.
+        lock(&host.stores).insert(Q, store);
         let ask = |range: RangeId, seq: u64, command: Command| -> Option<RangedResponse> {
             host.unheld_local(Local::Request {
                 range,
@@ -6266,6 +6280,12 @@ mod tests {
             )),
             "a command that names no key carries nothing"
         );
+        assert_eq!(
+            ask(Q, 5, get(b"k6")),
+            Some(answered(Q, 5, Reply::NotLeader { leader: None })),
+            "Q's store is in place and its descriptor is not: the install's window, and R, \
+             which covers k6, is not named"
+        );
         host.unheld_local(Local::Applied { range: P, index: 3 });
         host.unheld_local(Local::ConfigurationApplied { range: P, index: 3 });
         assert!(
@@ -6273,9 +6293,13 @@ mod tests {
             "a local that is no request has no one to answer"
         );
 
-        assert_eq!(lock(&host.gaps).requests_for_ranges_not_held, 4);
+        assert_eq!(lock(&host.gaps).requests_for_ranges_not_held, 5);
         assert!(lock(&host.replicas).is_empty(), "no replica was created");
-        assert!(lock(&host.stores).is_empty(), "no store was created");
+        assert_eq!(
+            lock(&host.stores).keys().copied().collect::<Vec<_>>(),
+            [Q],
+            "no store was created beside Q's"
+        );
         assert!(
             lock(&host.placeholders).is_empty(),
             "no placeholder was created"
@@ -6308,6 +6332,7 @@ mod tests {
                 (P.get(), 2, false, vec![(R.get(), 2)]),
                 (R.get(), 3, true, vec![]),
                 (P.get(), 4, false, vec![]),
+                (Q.get(), 5, true, vec![]),
             ],
             "each answer is traced as a node with no replica's, with what it carried"
         );

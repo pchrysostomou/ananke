@@ -223,9 +223,12 @@ fn seen_of(seed: u64) -> Seen {
     let report = shard::run(seed);
     // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the correct
     // system beside the sweep's own checks.
+    // D-195: and K3 read off the trace, a write's number and range kept from the first
+    // refusal from a node with no replica its client counted.
     let verdict = report
         .check()
-        .and_then(|()| report.checked.right_half_held());
+        .and_then(|()| report.checked.right_half_held())
+        .and_then(|()| report.checked.writes_keep_their_seq());
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
     }
@@ -467,7 +470,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         "shard: nodes with no replica of the range answered {} client requests, {} carrying \
          nothing, {} carrying other ranges, {} while creating the range, on {} seeds; the \
          clients met {} such refusals, completed {} operations after one, sent {} times to a \
-         refuser after its refusal, and left {} replies uncounted (D-195)",
+         refuser after its refusal, left {} replies uncounted, and held {} writes to a wait, \
+         {} of which returned in it (D-195)",
         unheld.total(),
         unheld.empty,
         unheld.carrying,
@@ -477,6 +481,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         clients.completed_after_unheld,
         clients.resent_to_refuser,
         clients.unattributed,
+        clients.waited_out,
+        clients.returned_waiting,
     );
 
     // #45: the refusals by the loss that made them, and what a dropped table touches.
@@ -3848,9 +3854,15 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
 /// replica of, the clients' traffic and the schedule changed. So the pin runs the seed as it was
-/// found ([`as_found`]: such a request dropped, as before D-195), and asserts node 3's range 51
-/// made by the split's apply absent from the correct node's run on the same schedule, so that the
-/// day that run reaches it again this says so and the pin is upgraded back to it (CLAUDE.md).
+/// found ([`as_found`]: such a request dropped, as before D-195), and asserts the situation, a
+/// right half excused from the meta bound by a voter's quarantine under D-130 alone, absent from
+/// the correct node's run on the same schedule, so that the day that run reaches it again this
+/// says so and the pin is upgraded back to it (CLAUDE.md). The situation is the excuse and not
+/// range 51's id: on D-195's tree, with the clients' writes held to a wait for their outcome after
+/// a refusal from a node with no replica (K3, as amended), the correct node's run still has node 3
+/// refused, its range 2 stated quarantined, and every range node 3 makes by a split's apply from
+/// there on stated quarantined, a range 51 among them, of range 36 at 131; but nodes 1 and 2 make
+/// that range 51 by the same split, and no right half is excused by the quarantine.
 // D-142
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
@@ -3861,23 +3873,12 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     // D-195: the situation, absent from the correct node's run.
     let now = shard::run(seed);
     now.check().unwrap();
+    now.meta_converges().unwrap();
     moved_by_d195(
         &report,
         &now,
-        "node 3's range 51 made by the split's apply",
-        |report| {
-            report.records().iter().any(|record| {
-                node_of(record) == Some(3)
-                    && matches!(
-                        record.event,
-                        TraceEvent::RangeCreated {
-                            range: 51,
-                            cause: RangeCause::Split,
-                            ..
-                        }
-                    )
-            })
-        },
+        "a right half excused from the meta bound by a voter's quarantine under D-130 alone",
+        |report| !report.meta_lags_excused_by_the_quarantine().is_empty(),
     );
     assert!(
         report
@@ -4324,8 +4325,18 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 /// `Fault::MetaReorder` moved the restart arm's split off its `NoRangeId` (PROPOSED D-135; the Stage
 /// C integration, D-137 beside D-135), and under the variant no asker is asked of there. The pin
 /// asserts that absence ([`absent_from_the_sweep_of`], the variant on the sweep's schedule).
+///
+/// **D-195 moved the seed off the shape**: on the correct node's run of the schedule it was found
+/// on, a client took an `Outcome` from another server than its send's target after a refusal from
+/// a node with no replica, which counts since K1's amendment and did not before it, the schedule
+/// moved with it, and no asker of the restart arm's split is asked of, under the variant or not. So both halves run the
+/// seed as it was found ([`as_found`]: such a request dropped, as before D-195), and the pin
+/// asserts the situation absent from the correct node's runs of that schedule, the variant's
+/// ([`moved_by_d195`]) and the correct half's, so that the day either reaches it again this says
+/// so and the pin is upgraded back to it (CLAUDE.md).
 // PROPOSED(D-137)
 // PROPOSED(D-135): on the shaped schedule, as the correct half; the situation absent from the sweep's.
+// D-195: run as found; the situation asserted absent from the correct node's runs.
 #[test]
 fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
     let refill = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
@@ -4333,20 +4344,31 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
         992,
         shard::Schedule::shaped(992),
         Variants::default(),
-        NodeVariants::correct(),
+        as_found(NodeVariants::correct()),
         refill,
     );
+    let what = "an asker asked of under `RefusedAfterRefill` and refused `NotLive`";
+    let refused_not_live = |report: &shard::Report| {
+        report
+            .retries_asked()
+            .iter()
+            .any(|retried| retried.refusal == Some(SplitRefusal::NotLive))
+    };
     absent_from_the_sweep_of(
         &report,
         &shard::run_of(992, Variants::default(), NodeVariants::correct(), refill),
-        "an asker asked of under `RefusedAfterRefill` and refused `NotLive`",
-        |report| {
-            report
-                .retries_asked()
-                .iter()
-                .any(|retried| retried.refusal == Some(SplitRefusal::NotLive))
-        },
+        what,
+        refused_not_live,
     );
+    // D-195: the situation, absent from the correct node's run of the same schedule.
+    let now = shard::run_with(
+        992,
+        shard::Schedule::shaped(992),
+        Variants::default(),
+        NodeVariants::correct(),
+        refill,
+    );
+    moved_by_d195(&report, &now, what, refused_not_live);
     let asked = report.retries_asked();
     assert_eq!(
         asked.len(),
@@ -4378,8 +4400,19 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, NodeVariants::correct());
+    let correct = shaped_of(992, as_found(NodeVariants::correct()));
     correct.check().unwrap();
+    // D-195: on the correct node's run of the same schedule that asker is not asked of.
+    let now = shaped_of(992, NodeVariants::correct());
+    now.check().unwrap();
+    assert!(
+        !now.retries_asked()
+            .iter()
+            .any(|asker| (asker.range, &asker.key) == (retried.range, &retried.key)),
+        "seed 992: the same split's asker is asked of on the correct node's run again: run the \
+         correct half there (CLAUDE.md): {:?}",
+        now.retries_asked()
+    );
     assert!(
         correct.retries_asked().iter().any(|asker| {
             (asker.range, &asker.key) == (retried.range, &retried.key)

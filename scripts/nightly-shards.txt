@@ -12,6 +12,12 @@
 # T2 60.76 + 1.77 = 62.5, the `UnheldLocalDropped` pair 48.68 + 1.13 = 49.8 and the
 # `ClientRetriesRefuser` pair 19.80 + 0.56 = 20.4 cpu s; placed heaviest first into the lightest
 # nightly group and the lightest CI group.
+# D-195's review added four more `split` rows, weighed the same way on its tree under load average
+# 2.9 to 6.3: T6, the late copy a replica that answered the write `NotLeader` proposes, 72.85 user
+# + 2.22 sys = 75.1, T5, the copy at P's leader, 39.81 + 0.72 = 40.5, the lookup past a node with
+# no replica of the system ranges 29.93 + 0.97 = 30.9 and the write every server refuses 20.89 +
+# 0.45 = 21.3 cpu s; placed heaviest first into the lightest nightly group, 15, 16, 1 and 2, and
+# the lightest CI group, 2, 4, 3 and 5.
 #
 # Historical six-shard measurements and placement notes through 4df3698.
 # The nightly's shards (D-064): every test of ananke-sim's integration binaries, sim/tests/*.rs,
@@ -906,9 +912,10 @@
 # 1442.9 and takes the first, and shard 4 at 1462.4 takes the second.
 #
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
-# shard 1: 930.9 cpu s
+# shard 1: 961.8 cpu s
 1	node	839.2	every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms	2
 1	reseed	37.7	a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined	6
+1	split	30.9	a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_next_server	3
 1	node	27.0	the_range_layers_folds_agree_one_by_one_and_check_19_trips_under_split_leaves_gap	5
 1	node	17.2	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep	3
 1	shard	6.4	a_split_that_leaves_its_key_in_no_range_is_caught_by_check_19_on_the_sharded_sweep	5
@@ -920,12 +927,13 @@
 1	raft	0.2	seed_21_a_refused_followers_zero_opens_no_window	5
 1	echo	0.1	same_seed_gives_byte_identical_trace	4
 1	ranges	0.1	a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs	2
-# shard 2: 930.9 cpu s
+# shard 2: 952.2 cpu s
 2	node	675.2	a_leader_that_trusts_the_clock_is_caught_on_the_node	1
 2	raft	87.0	on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count	1
 2	node	60.1	the_range_layers_folds_agree_one_by_one_on_the_correct_node	5
 2	node	48.1	the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps	6
 2	engine	27.4	an_install_whose_repair_follows_its_switch_is_caught	3
+2	split	21.3	a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next	5
 2	shard	17.4	clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal	4
 2	reseed	9.1	a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound	5
 2	raft	6.2	the_nightlies_removed_catches_meet_the_sweeps_assertions	6
@@ -1140,11 +1148,12 @@
 14	engine	0.3	same_seed_gives_byte_identical_trace	1
 14	shard	0.3	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
 14	shard	0.2	seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant	5
-# shard 15: 930.8 cpu s
+# shard 15: 1005.9 cpu s
 15	shard	257.7	every_seed_passes_on_the_correct_sharded_sweep	1
 15	node	243.4	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
 15	engine	148.9	the_range_delete_crash_test_passes_every_seed	3
 15	split	113.8	every_seed_of_the_vote_shape_passes_on_the_correct_node	6
+15	split	75.1	a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once	2
 15	node	59.4	a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone	5
 15	node	40.3	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span	4
 15	engine	30.1	an_install_whose_repair_precedes_its_switch_is_caught	1
@@ -1158,12 +1167,13 @@
 15	shard	0.3	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
 15	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
 15	node	0.1	the_nodes_arms_aim_at_every_range_and_not_at_one	4
-# shard 16: 930.8 cpu s
+# shard 16: 971.3 cpu s
 16	raft	257.2	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 16	raft	253.8	a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused	5
 16	shard	146.3	a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep	2
 16	node	109.0	a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused	5
 16	node	57.4	a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node	6
+16	split	40.5	a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once	4
 16	engine	39.6	an_install_that_keeps_its_sources_numbers_is_caught	3
 16	node	33.4	a_server_without_pre_vote_is_caught_on_the_node	3
 16	reseed	18.4	a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught	5
