@@ -159,7 +159,7 @@ The board holds:
   - Claude works only in `~/code/ananke-work/ananke-*`. A laptop Astra works only in `~/code/ananke-work/astra-*`.
   - Never build in, edit, remove or prune the other agent's worktrees, and never kill processes running in them.
   - Remove your own worktree once its PR is merged or closed. Each `target/` takes several GB.
-- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. A PR's premerge can run on GitHub (§6, D-154), so the laptop need not run one. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
+- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. A PR's premerge can run on GitHub (§6, D-154), so the laptop need not run one. A plant, or a run of a few named tests, goes to GitHub too, where many run at once (D-203), unless it depends on macOS or measures the laptop. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
   - waits its turn fairly;
   - breaks stale locks;
   - honours the STOP file;
@@ -193,7 +193,7 @@ The board holds:
 
      Then work on `FETCH_HEAD`, in a detached worktree of your own or in your cloud checkout. Never use `gh pr checkout`.
    - Try to refute the PR. Check at least these:
-     - **The test can fail.** Plant the fix out, see the test fail, and say so.
+     - **The test can fail.** Plant the fix out, see the test fail, and say so. `scripts/plants-dispatch.sh` runs plants on GitHub, a job for each (D-203); link the run.
      - **A pinned seed asserts its mechanism,** not only that the run is green. A new fault arm or a new draw moves every schedule: check that the existing pins still reach their situations.
      - **An assertion sits at the tier its statistics support** (CLAUDE.md, D-061). A variant caught on less than 5 % of seeds asserts only at `seeds() >= 1000`.
      - **No bound or tolerance was widened,** and no check was weakened. Look for:

@@ -31873,4 +31873,81 @@ D-132's reference to lines 222–224 describes [answering installed without swit
 
 ---
 
-_Next entry: D-203. Add one before implementing anything not covered above._
+## D-203 — Plants and directed tests run on GitHub, a job for each case (decided under the owner's delegation)
+
+**Question.** Where does a plant run? A plant is a defect put into the code on purpose, to
+see a test catch it. Every review runs some (AGENTS.md §6.2), and so does every change to
+a check.
+
+**Why it matters now.** The laptop runs one heavy job at a time (AGENTS.md §3). On
+2026-12-23 at 08:35Z six jobs waited for it, and the oldest had waited 64 minutes. Most of
+them were plants. A plant needs a build and a few named tests, so it can run anywhere, and
+GitHub runs up to twenty jobs of this public repository at once.
+
+**Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+"re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane
+to kalitero". It is
+[reserved on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7985995559),
+which names the files.
+
+1. **The workflow.** `.github/workflows/plants.yml` is started by hand on a ref with a list
+   of cases. Each case gets a job of its own, on a fresh runner, for at most 60 minutes, so
+   a plant that aborts or hangs takes no other case with it.
+2. **A case** gives a name, the arguments of `cargo test`, the outcome it expects, a patch
+   and a seed count. `scripts/plant.sh` runs it and gives the fields. A case without a
+   patch that expects its tests to pass is a control, or a directed run of a test.
+3. **What counts as caught.** The job of a case that expects `fail` is green only if a test
+   started, `cargo test` failed, every test the case names in `fails` failed, and the output
+   holds every text it gives in `says`. Such a case must give one of the two, so a test that
+   fails for another reason does not count. A patch that does not apply, tests that do not
+   build and a filter that selects no test are red, because each of them would otherwise
+   look like a catch.
+4. **Work that is not on GitHub yet** goes in as `base`, a patch applied before every case's
+   own. GitHub takes 65,535 characters of inputs, and the patches are compressed.
+5. **The evidence is the run.** Each job prints the commit, the tree and its patches before
+   it builds. A PR, a review or an entry links the run.
+6. **It is no check of a PR.** What a merge needs is AGENTS.md §6.5, unchanged. This adds
+   nothing to it and takes nothing away.
+7. **The laptop keeps** what depends on macOS or measures the machine: D-154's local side,
+   and the measured premerge that a stage records.
+
+`scripts/plants-dispatch.sh` builds the inputs from a manifest, a JSON file beside the
+patches, and starts the run.
+
+**What it can reach.** Only an account with write access can start it. Its token reads the
+repository and nothing else, and it gets no secret. The inputs reach the script as
+environment values, never as the text of a command. Its patches and logs are public, so
+`scripts/plants-dispatch.sh` refuses a patch that holds the path of the home directory
+(AGENTS.md §3).
+
+**Not chosen.**
+- **A pushed branch for each plant, under the nightly's tiers.** Each would run every
+  sweep in 17 jobs to show one test, and leave a branch behind.
+- **All the plants of a change in one job.** One that hangs or aborts would end the rest.
+- **A cache of the build.** A cold release build of the simulator took 42 to 59 seconds on
+  four runners, so a cache would save less than its upkeep costs, and a stale one could
+  hide a plant.
+
+**Checked.** The workflow file has to be on main before GitHub starts it under its own name,
+so the trial ran the same file and scripts under the nightly's name, on branches that
+never merge.
+- *The outcomes, with a stand-in for `cargo`.* A caught plant, one that ends its process
+  and two controls are green. Red are a test that fails for another reason, a plant that
+  nothing catches, a filter that selects no test, tests that do not build, a patch that
+  does not apply, a control that fails, a named test that passes while another fails, and
+  a case that says neither which test fails nor what the output shows. A case's patch
+  applies on top of the base. Eight malformed manifests are refused before `gh` is called.
+- *On GitHub.* [The first run](https://github.com/pchrysostomou/ananke/actions/runs/51289906405)
+  took four cases in 97 seconds: a control, D-199's plant caught by the test written for
+  it, the correct Raft sweep at 1000 seeds, and a case with nothing planted, red as meant.
+- *In use.* Within twenty minutes the reviews of #343, #92 and #312 had sent it 105 more
+  cases in six runs. [Thirty of them](https://github.com/pchrysostomou/ananke/actions/runs/51290807246)
+  took 2 minutes 46 seconds. The same thirty had waited 86 minutes for the laptop.
+- *What use changed.* One of those cases was red although its test had failed: another
+  test's output had split the line `test NAME ... FAILED` that `says` looked for. `fails`
+  now reads the list of names that ends libtest's output.
+
+---
+
+_Next entry: D-204. Add one before implementing anything not covered above._
