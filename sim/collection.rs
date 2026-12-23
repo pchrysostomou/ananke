@@ -81,6 +81,12 @@
 //! leader in the same term, and then the acknowledgement arrives: the driver sends its bytes
 //! again. It lies below the no-op the change waits for (D-196), so it ends no round, and the
 //! re-add window sees it.
+//!
+//! **A range that comes back** ([`Shape::Back`], #346). `n` deleted its replica of X, and is given
+//! another one: by the operator, by a stream that arrives late, or by a split that its log brings
+//! again. It takes none from before its removal, and what it kept of the old replica goes on in
+//! the new one. [`Back`] has the schedules, among them the one in which a leader whose clock all
+//! but stands still may not tell a voter that it is out (D-211).
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,7 +103,7 @@ use ananke_env::{
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::RaftConfig;
+use ananke_raft::core::{RaftConfig, Variant};
 use ananke_raft::invariants;
 use ananke_raft::message::{self, Message};
 use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
@@ -111,6 +117,9 @@ use bytes::Bytes;
 use crate::raft::{self, ClientStats, admin_addr, election_max, server_addr, spread_addr};
 use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
 use crate::split;
+
+mod back;
+pub use back::Back;
 
 /// The nodes: three bootstrap nodes and one that joins.
 pub const NODES: u64 = split::NODES;
@@ -249,11 +258,14 @@ pub enum Shape {
     Unheld,
     /// A success of the replica that is gone.
     HeldSuccess,
+    /// A range that comes back to a node that left it (#346).
+    // D-211
+    Back(Back),
 }
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 26] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -271,6 +283,15 @@ impl Shape {
         Shape::SplitBorn(SplitBorn::CreatedLate),
         Shape::Unheld,
         Shape::HeldSuccess,
+        Shape::Back(Back::TakenInTheMove),
+        Shape::Back(Back::TakenBefore),
+        Shape::Back(Back::LateStream),
+        Shape::Back(Back::LateAppend),
+        Shape::Back(Back::Restarted),
+        Shape::Back(Back::StoreLost),
+        Shape::Back(Back::SplitAgain),
+        Shape::Back(Back::LaterTerm),
+        Shape::Back(Back::SlowLeader),
     ];
 
     /// The shape's name: its stream of draws, and its failing seeds' traces.
@@ -294,6 +315,7 @@ impl Shape {
             Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
             Shape::Unheld => "collection-unheld",
             Shape::HeldSuccess => "collection-held-success",
+            Shape::Back(how) => how.name(),
         }
     }
 
@@ -301,8 +323,15 @@ impl Shape {
         match self {
             Shape::Replayed | Shape::Installed => THRESHOLD,
             Shape::Restarted => LAG_THRESHOLD,
+            Shape::Back(how) => how.threshold(),
             _ => NO_CHECKPOINT,
         }
+    }
+
+    /// Whether the asker loses its store in this shape. Elsewhere a node that refuses its store
+    /// fails the run.
+    fn loses_the_store(self) -> bool {
+        matches!(self, Shape::Back(how) if how.loses_the_store())
     }
 }
 
@@ -334,6 +363,13 @@ pub enum Mark {
     Retried,
     /// The bytes of the lost success were sent again.
     Released,
+    /// The asker and the voter that knows nothing of its removal hear nobody but each other.
+    // D-211
+    Cut,
+    /// The network is whole again.
+    Healed,
+    /// The asker applied the split of X again.
+    SplitAgain,
 }
 
 /// One node's replica of a range, as its last statement of its descriptor has it.
@@ -652,6 +688,54 @@ impl Report {
         held
     }
 
+    /// Check 23's verdict on what the nodes kept of the replicas that they deleted, and on what
+    /// they made after that.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    // D-211
+    pub fn returned(&self) -> Result<(), String> {
+        ananke_shard::invariants::folded(&self.records).verdict_of(Fold::ReturnAfterRemoval)
+    }
+
+    /// Raft's checks under membership changes.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    pub fn raft_checks(&self) -> Result<(), String> {
+        let mut checker = invariants::Checker::for_membership(
+            BOOTSTRAP as usize,
+            RaftConfig::default().election_ticks.0,
+        );
+        checker.extend(crate::traced(&self.records));
+        checker.verdict()
+    }
+
+    /// The first of the asker and the third voter of before the change to lead the range while
+    /// they were alone ([`Mark::Cut`]), and its term. X's leader and node 4 are on the other
+    /// side.
+    // D-211
+    #[must_use]
+    pub fn led_alone(&self) -> Option<(u64, u64)> {
+        let until = self.marks.get(&Mark::Healed).copied();
+        let apart = self.at(Mark::Cut)..until.unwrap_or(self.records.len());
+        self.records[apart]
+            .iter()
+            .find_map(|record| match record.event {
+                TraceEvent::RaftLeader {
+                    server,
+                    range,
+                    term,
+                    ..
+                } if range == self.range && ![self.leader, JOINER].contains(&server) => {
+                    Some((server, term))
+                }
+                _ => None,
+            })
+    }
+
     /// Check 14's verdict on what leaders answered and on what a collection rests on.
     ///
     /// # Errors
@@ -700,18 +784,15 @@ impl Report {
                 TraceEvent::RaftServerFailed { server, reason } => {
                     return fail(format!("server {server} failed: {reason}"));
                 }
-                TraceEvent::RaftRefused { server, reason } => {
+                TraceEvent::RaftRefused { server, reason }
+                    if *server != self.asker || !self.shape.loses_the_store() =>
+                {
                     return fail(format!("server {server} refused its store: {reason}"));
                 }
                 _ => {}
             }
         }
-        let mut checker = invariants::Checker::for_membership(
-            BOOTSTRAP as usize,
-            RaftConfig::default().election_ticks.0,
-        );
-        checker.extend(crate::traced(&self.records));
-        if let Err(violation) = checker.verdict() {
+        if let Err(violation) = self.raft_checks() {
             return fail(violation);
         }
         if let Err(violation) = ranges(&self.records) {
@@ -876,9 +957,16 @@ async fn converse<E: Environment>(
     }
 }
 
-/// Sends `bytes` to server `to` from the `n`th address of its own: a frame the network held.
-async fn release<E: Environment>(env: E, n: u64, to: u64, bytes: Bytes) {
-    if let Ok(sock) = env.net().bind(spread_addr(n)).await {
+/// Sends `frames` to server `to` from the `n`th address of its own, in their order: frames the
+/// network held. Each arrives before the next is sent.
+async fn release<E: Environment>(env: E, n: u64, to: u64, frames: Vec<Bytes>) {
+    let Ok(sock) = env.net().bind(spread_addr(n)).await else {
+        return;
+    };
+    for (at, bytes) in frames.into_iter().enumerate() {
+        if at > 0 {
+            env.clock().sleep(IN_FLIGHT).await;
+        }
         let _ = sock.send(server_addr(to), bytes).await;
     }
 }
@@ -943,11 +1031,23 @@ struct Seen {
     committed: BTreeMap<(u64, u64), (u64, u64)>,
     /// The last index each replica applied, by (server, range).
     applied: BTreeMap<(u64, u64), u64>,
+    /// The term and the role each replica stated last, by (server, range).
+    // D-211
+    stands: BTreeMap<(u64, u64), (u64, &'static str)>,
 }
 
 impl Seen {
     fn push(&mut self, record: &TraceRecord) {
         match &record.event {
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } => {
+                self.stands.insert((*server, *range), (*term, *role));
+            }
             TraceEvent::RaftLeader {
                 server,
                 range,
@@ -1042,6 +1142,7 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
         Shape::SplitBorn(how) => bench.split_born(how),
         Shape::Unheld => bench.unheld(),
         Shape::HeldSuccess => bench.held_success(),
+        Shape::Back(how) => bench.back(how),
     };
     bench.pump();
     bench.report.unbuilt = driven.err();
@@ -1054,7 +1155,14 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
 impl Bench {
     fn new(seed: u64, shape: Shape, range_variants: RangeVariants) -> Self {
         let mut sim = Sim::with_panic_decoder(config(seed), &message::studio);
-        let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
+        let nodes: Vec<NodeId> = (1..=NODES)
+            .map(|id| match shape {
+                Shape::Back(Back::SlowLeader) if id == back::SLOW => {
+                    sim.add_node_with_clock(0, back::SLOW_DRIFT)
+                }
+                _ => sim.add_node(),
+            })
+            .collect();
         let operator = sim.add_node();
         let run = sim.run_header();
         let bench = Self {
@@ -1094,12 +1202,26 @@ impl Bench {
     }
 
     fn start(&self, id: u64) {
+        self.start_after(id, false);
+    }
+
+    /// Starts node `id`, whose store is marked lost first where `lost` says so.
+    fn start_after(&self, id: u64, lost: bool) {
         let mut config =
             split::server_config_of(id, self.report.range_variants, split::Shape::Vote);
         config.raft.snapshot_threshold = self.report.shape.threshold();
+        if self.report.shape == Shape::Back(Back::SlowLeader) {
+            config.raft.variants = Variant::LeaseTrustsTheClock.into();
+        }
         let env = self.sim.env(self.node(id));
         let inner = env.clone();
         env.spawn("node", async move {
+            if lost {
+                let dir = &config.engine.dir;
+                ananke_raft::store::mark_store_lost(&inner, dir, "lost")
+                    .await
+                    .expect("the store's directory is there");
+            }
             let _ = ananke_shard::server::run(inner, config).await;
         });
     }
@@ -1521,22 +1643,23 @@ impl Bench {
         .map(|(at, ())| at)
     }
 
-    /// The record at which `node` makes its replica of X from a checkpoint, which has to be the
-    /// one at `checkpoint` where the shape names one.
+    /// The record at which `node` makes its replica of the range from a checkpoint, which has to
+    /// be the one at `checkpoint` where the shape names one.
     fn created(
         &mut self,
         from: usize,
         node: u64,
         checkpoint: Option<u64>,
     ) -> Result<usize, String> {
-        let what = format!("node {node} makes its replica of X from a checkpoint");
+        let of = self.report.range;
+        let what = format!("node {node} makes its replica of range {of} from a checkpoint");
         let (at, floor) = self.until(from, STEP, &what, |record| match record.event {
             TraceEvent::RangeCreated {
-                range: X,
+                range,
                 cause: RangeCause::Snapshot,
                 floor_index,
                 ..
-            } if node_of(record) == Some(node) => Some(floor_index),
+            } if range == of && node_of(record) == Some(node) => Some(floor_index),
             _ => None,
         })?;
         match checkpoint {
@@ -1772,10 +1895,8 @@ impl Bench {
         self.mark(Mark::Retired, retired);
         let added = self.change(X, &[l, m, n])?;
         self.mark(Mark::Added, added);
-        let below = RangeVariant::ReturnsBelowRemoval;
-        if self.report.range_variants.contains(below) {
-            let created = self.created(added, n, Some(checkpoint))?;
-            self.mark(Mark::Created, created);
+        let created = self.returns(added, n, Some(checkpoint))?;
+        if self.asks_no_mark() {
             // The leader sends n the log past the checkpoint, the change that dropped it
             // included.
             self.until(
@@ -1793,13 +1914,8 @@ impl Bench {
                         .then_some(())
                 },
             )?;
-        } else {
-            // The leader's next checkpoint is of after the change that dropped n.
-            let refused = self.outdated(added, n)?;
-            self.mark(Mark::Refused, refused);
-            let created = self.created(refused, n, None)?;
-            self.mark(Mark::Created, created);
         }
+        // Otherwise it was made from the leader's next checkpoint, which is of after that change.
         // What n says from here on is lost, so its round does not end.
         self.block(n, l);
         self.reaches(&[n], X, 2)?;
@@ -2144,13 +2260,7 @@ impl Bench {
         self.cast(if led { m } else { l }, n);
         self.place(l, m)?;
         self.writes(X, &[l, m, n])?;
-        // A leader names a right half from its node's block of range ids, which the root grants
-        // it. It has one before the cut: asked for from a node that is cut off, none comes.
-        self.until(0, STEP, "a block of range ids for X's leader", |record| {
-            matches!(record.event, TraceEvent::RangeIdsLeased { node, .. } if node == l)
-                .then_some(())
-        })?;
-        self.run_for(IN_FLIGHT);
+        self.leases_ids(l)?;
         if !led {
             self.part(n, &[l, m]);
         }
@@ -2186,6 +2296,18 @@ impl Bench {
         let restarted = self.reboot(n)?;
         self.mark(Mark::Restarted, restarted);
         self.writes(X, &[l, m, n])?;
+        Ok(())
+    }
+
+    /// X's leader `l` has a block of range ids. It names a right half from its node's block, which
+    /// the root grants it. It has one before a cut: asked for from a node that is cut off, none
+    /// comes.
+    fn leases_ids(&mut self, l: u64) -> Result<(), String> {
+        self.until(0, STEP, "a block of range ids for X's leader", |record| {
+            matches!(record.event, TraceEvent::RangeIdsLeased { node, .. } if node == l)
+                .then_some(())
+        })?;
+        self.run_for(IN_FLIGHT);
         Ok(())
     }
 
@@ -2333,7 +2455,7 @@ impl Bench {
         let released = self.now();
         self.mark(Mark::Released, released);
         let env = self.sim.env(self.operator);
-        env.clone().spawn("relay", release(env, 1, l, held));
+        env.clone().spawn("relay", release(env, 1, l, vec![held]));
         self.serves(&[l, m, n], generation + 1)?;
         Ok(())
     }

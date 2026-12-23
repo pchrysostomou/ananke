@@ -13,6 +13,10 @@
 //! is a rate, which each tier prints with its seeds and holds to a floor. The race is one only
 //! where the lease answers (`LeaseAnswersACollector`, D-211). A leader that waits for a round
 //! sends the asker, which it names, a heartbeat before anyone can acknowledge it.
+//!
+//! The runs of a range that comes back to a node that left it ([`Shape::Back`]) are at the end.
+//! Each has the correct node, and one that leaves out the part of D-211 that the run is about:
+//! check 23 names what that node did, on every seed.
 // D-166
 
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
@@ -20,7 +24,7 @@ use ananke_raft::client::Reply;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
-    self, Abandoned, Collection, Dropped, Mark, Moved, Report, Shape, SplitBorn,
+    self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
 };
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, verdict, write_trace,
@@ -892,8 +896,9 @@ fn a_change_that_leaves_the_read_it_finds_waiting_is_caught() {
 /// right half after the range dropped it, so it collects on a later one. Either way it goes on
 /// applying what the left half writes. Then `n` restarts, and restates the left half and not the
 /// right one. Check 8's clause on the right half (D-107), which no verdict of a run asks, passes:
-/// `n` removed what it owed. With the removal left out of the trace the clause takes the right
-/// half for lost.
+/// `n` removed what it owed. It passes with the removal's record left out of the trace too, as a
+/// crash can leave it out, since the start says which ranges its node has left (D-211). With that
+/// left out as well the clause takes the right half for lost.
 #[test]
 fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
     for (how, own, answered) in [(SplitBorn::LedOut, 3, 3), (SplitBorn::CreatedLate, 2, 3)] {
@@ -921,12 +926,18 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
                 return Err(format!("the asker came back with {restated:?}"));
             }
             invariants::folded(&report.records).verdict_of(Fold::RightHalf)?;
-            let kept: Vec<_> = report
+            let mut kept: Vec<_> = report
                 .records
                 .iter()
                 .filter(|record| !matches!(record.event, TraceEvent::RangeRemoved { .. }))
                 .cloned()
                 .collect();
+            invariants::folded(&kept).verdict_of(Fold::RightHalf)?;
+            for record in &mut kept {
+                if let TraceEvent::RangesRestated { departed, .. } = &mut record.event {
+                    departed.clear();
+                }
+            }
             let lost = format!(
                 "at its restatement it holds no replica of the right half {}",
                 report.range
@@ -934,8 +945,8 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
             match invariants::folded(&kept).verdict_of(Fold::RightHalf) {
                 Err(words) if words.contains(&lost) => Ok(latency),
                 other => Err(format!(
-                    "with the removal left out check 8's right half's clause says {other:?}, and \
-                     not that {lost}"
+                    "with the removal left out, and the start's word for it, check 8's right \
+                     half's clause says {other:?}, and not that {lost}"
                 )),
             }
         });
@@ -1149,5 +1160,368 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
         "collection-held-success: {} seeds, the re-add window's violation on every one and no \
          round ended by it",
         rounds.len()
+    );
+}
+
+/// `shape` with `variant` on: check 23 refuses every run, for `says` of it. What of each run
+/// `holds` then gives comes back in seed order.
+// D-211
+fn returned_wrongly<T: Send>(
+    shape: Shape,
+    variant: RangeVariant,
+    says: impl Fn(&Report) -> String + Sync + Send,
+    holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
+) -> Vec<T> {
+    let held = swept(shape, RangeVariants::of(&[variant]), |report| {
+        report.built()?;
+        let outcome = VariantOutcome::reported(report.returned());
+        let says = says(report);
+        match outcome.violation() {
+            Some(words) if words.contains(&says) => Ok((holds(report)?, outcome)),
+            _ => Err(format!("check 23 says {outcome:?}, and not that {says}")),
+        }
+    });
+    let (held, outcomes): (Vec<T>, Vec<VariantOutcome>) = held.into_iter().unzip();
+    assert_decided(&outcomes);
+    held
+}
+
+/// What check 23 says of a node that made its replica from before its removal.
+fn from_before(report: &Report, cause: &str, made: u64, left: u64) -> String {
+    format!(
+        "node {} made a replica of range {} at generation {made} (cause: {cause}), and it had \
+         left the range at generation {left}",
+        report.asker, report.range
+    )
+}
+
+/// The asker, and the voter of before the change that knows nothing of it, elected nobody while
+/// they heard only each other.
+fn nobody_led_alone(report: &Report) -> Result<(), String> {
+    match report.led_alone() {
+        None => Ok(()),
+        Some((server, term)) => Err(format!(
+            "node {server} leads range {} in term {term} with the voters of before the change",
+            report.range
+        )),
+    }
+}
+
+/// How many replicas of the range the asker made between two records, and how many streams it
+/// refused as from before its removal.
+fn made_and_refused(report: &Report, within: std::ops::Range<usize>) -> (usize, usize) {
+    let (mut made, mut refused) = (0, 0);
+    for record in &report.records[within] {
+        if record.node.map(|node| u64::from(node.get())) != Some(report.asker) {
+            continue;
+        }
+        match &record.event {
+            TraceEvent::RangeCreated { range, .. } if *range == report.range => made += 1,
+            TraceEvent::RaftSnapshotStartOver {
+                range,
+                reason: StartOver::Outdated,
+                ..
+            } if *range == report.range => refused += 1,
+            _ => {}
+        }
+    }
+    (made, refused)
+}
+
+/// The claim of #346 on whole nodes, with the correct node. `n` left X at generation 2, which
+/// ended the change that `m` knows nothing of. It takes no checkpoint of before that. Where the
+/// operator adds it back, it is made from its leader's next one, after one refusal. Where a late
+/// stream or a late append brings the old checkpoint, it holds nothing. Then `m` and `n` hear only
+/// each other, and elect nobody. The network heals, and X serves.
+// D-211
+#[test]
+fn a_range_comes_back_to_a_node_only_from_its_removal_on() {
+    for how in [Back::TakenInTheMove, Back::TakenBefore] {
+        let shape = Shape::Back(how);
+        let made = correct(shape, |report| {
+            comes_back_at_its_removal(report)?;
+            nobody_led_alone(report)?;
+            Ok(made_after(report))
+        });
+        println!(
+            "{}: {} seeds, one stream refused as outdated on each, and the replica made {} ms \
+             after the change",
+            shape.name(),
+            made.len(),
+            spread_of(made.into_iter().flatten())
+        );
+    }
+    for how in [Back::LateStream, Back::LateAppend] {
+        let shape = Shape::Back(how);
+        let refused = correct(shape, |report| {
+            nobody_led_alone(report)?;
+            let alone = report.at(Mark::Retired)..report.at(Mark::Healed);
+            match made_and_refused(report, alone) {
+                (0, refused) if refused > 0 => Ok(refused),
+                other => Err(format!(
+                    "the asker made {} replicas and refused {} streams as outdated",
+                    other.0, other.1
+                )),
+            }
+        });
+        println!(
+            "{}: {} seeds, no replica made, and {} streams refused as outdated",
+            shape.name(),
+            refused.len(),
+            refused.iter().sum::<usize>()
+        );
+    }
+}
+
+/// The same with a node that asks no mark (`ReturnsBelowRemoval`). Its replica is a voter of the
+/// configuration from before the change, with none of what committed since. Check 23 names it on
+/// every seed. `m` and `n` then elect one of them, which leads without the committed entry.
+// D-211
+#[test]
+fn a_node_that_asks_no_mark_revives_the_voters_of_before_its_removal() {
+    for how in [
+        Back::TakenInTheMove,
+        Back::TakenBefore,
+        Back::LateStream,
+        Back::LateAppend,
+    ] {
+        let shape = Shape::Back(how);
+        let led = returned_wrongly(
+            shape,
+            RangeVariant::ReturnsBelowRemoval,
+            |report| from_before(report, "snapshot", 1, 2),
+            |report| match (report.led_alone(), report.raft_checks()) {
+                (None, Ok(())) => Ok(false),
+                (Some(_), Err(why)) if why.starts_with("leader completeness:") => Ok(true),
+                (led, checks) => Err(format!(
+                    "{led:?} led alone, and Raft's checks say {checks:?}"
+                )),
+            },
+        );
+        let lost = led.iter().filter(|led| **led).count();
+        println!(
+            "{} under ReturnsBelowRemoval: {} seeds, caught by check 23 on every one; the two \
+             elect a leader without the committed entry on {lost} ({:.1} %)",
+            shape.name(),
+            led.len(),
+            100.0 * lost as f64 / led.len() as f64
+        );
+        assert!(
+            lost * 2 >= led.len(),
+            "{}: on {lost} of {}",
+            shape.name(),
+            led.len()
+        );
+    }
+}
+
+/// The mark is beside the engine. It outlives a restart of the node, and the loss of its whole
+/// store: the start finds it, and the range comes back only at or above it.
+// D-211
+#[test]
+fn a_node_that_restarted_or_lost_its_store_knows_what_it_left() {
+    for how in [Back::Restarted, Back::StoreLost] {
+        let shape = Shape::Back(how);
+        let made = correct(shape, |report| {
+            let started = &report.records[report.at(Mark::Restarted)].event;
+            match started {
+                TraceEvent::RangesRestated {
+                    ranges, departed, ..
+                } if !ranges.contains(&report.range) && *departed == [(report.range, 2)] => {}
+                other => return Err(format!("the asker came back with {other:?}")),
+            }
+            comes_back_at_its_removal(report)?;
+            Ok(made_after(report))
+        });
+        println!(
+            "{}: {} seeds, one stream refused as outdated on each, and the replica made {} ms \
+             after the change",
+            shape.name(),
+            made.len(),
+            spread_of(made.into_iter().flatten())
+        );
+        returned_wrongly(
+            shape,
+            RangeVariant::ReturnsBelowRemoval,
+            |report| from_before(report, "snapshot", 1, 2),
+            |_| Ok(()),
+        );
+    }
+}
+
+/// A node leaves a right half and loses its store. X comes back to it from a checkpoint of
+/// before the split, and the log brings the split again. A node that asks its mark makes no right
+/// half of it, which would be a voter of what the range was when it began. The right half comes
+/// back when its leader feeds it, and applies what the range writes then.
+// D-211
+#[test]
+fn a_split_that_comes_again_makes_no_right_half_that_its_node_left() {
+    let shape = Shape::Back(Back::SplitAgain);
+    let runs = correct(shape, |report| {
+        let (split, added) = (report.at(Mark::SplitAgain), report.at(Mark::Added));
+        let (made, _) = made_and_refused(report, report.at(Mark::Restarted)..added);
+        if made > 0 || split > added {
+            return Err(format!("the split made {made} right halves again"));
+        }
+        let Some(TraceEvent::RangeCreated { generation, .. }) = report
+            .marks
+            .get(&Mark::Created)
+            .map(|at| &report.records[*at].event)
+        else {
+            return Err("the right half did not come back".to_owned());
+        };
+        if *generation < 3 {
+            return Err(format!(
+                "the right half came back at generation {generation}"
+            ));
+        }
+        Ok(())
+    });
+    println!("{}: {} seeds", shape.name(), runs.len());
+    returned_wrongly(
+        shape,
+        RangeVariant::ReturnsBelowRemoval,
+        |report| from_before(report, "split", 2, 3),
+        |_| Ok(()),
+    );
+}
+
+/// The term and the vote that the asker's removal says its node keeps.
+fn kept_of(report: &Report) -> Result<(u64, Option<u64>), String> {
+    match &report.records[report.at(Mark::Retired)].event {
+        TraceEvent::RangeRemoved {
+            kept: Some(kept), ..
+        } => Ok((kept.term, kept.vote)),
+        other => Err(format!("the asker's removal says nothing kept: {other:?}")),
+    }
+}
+
+/// `n` stood for X in a term that the group never reached, and voted for itself in it. It leaves
+/// X and comes back. Its new replica goes on in that term. Its leader hears of it and gives up its
+/// office once, and the change with it. The operator asks again, and `n` is a voter. The leader
+/// had no checkpoint from before the removal, so nothing is refused.
+///
+/// A node that drops the term (`ReturnsInTheStreamsTerm`) starts in its leader's, below one in
+/// which it has voted. Check 23 names it on every seed.
+// D-211
+#[test]
+fn a_replica_comes_back_in_the_last_term_of_the_one_before_it() {
+    let shape = Shape::Back(Back::LaterTerm);
+    let stepped = correct(shape, |report| {
+        let (term, vote) = kept_of(report)?;
+        let (added, created) = (report.at(Mark::Added), report.at(Mark::Created));
+        if vote != Some(report.asker) || made_and_refused(report, added..created) != (0, 0) {
+            return Err(format!("the asker kept term {term} and the vote {vote:?}"));
+        }
+        let of_the_group = report.records[..added]
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RaftLeader { range, term, .. } if range == report.range => Some(term),
+                _ => None,
+            })
+            .max();
+        let starts = report.records[created..]
+            .iter()
+            .find_map(|record| match record.event {
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    term,
+                    ..
+                } if (server, range) == (report.asker, report.range) => Some(term),
+                _ => None,
+            });
+        if of_the_group >= Some(term) || starts != Some(term) {
+            return Err(format!(
+                "the group was in term {of_the_group:?}, the asker kept {term}, and its new \
+                 replica started in {starts:?}"
+            ));
+        }
+        let terms = report.records[created..]
+            .iter()
+            .filter(|record| {
+                matches!(record.event, TraceEvent::RaftLeader { range, .. }
+                    if range == report.range)
+            })
+            .count();
+        let end = report
+            .records
+            .iter()
+            .position(|record| {
+                matches!(&record.event, TraceEvent::RangeDescriptor { range, generation: 3, .. }
+                    if *range == report.range)
+            })
+            .ok_or("the change did not end")?;
+        let took = report.records[end]
+            .at
+            .duration_since(report.records[added].at);
+        Ok((terms, took.as_millis()))
+    });
+    println!(
+        "{}: {} seeds, {} new leaders after the return, and the change took {} ms",
+        shape.name(),
+        stepped.len(),
+        span_of(stepped.iter().map(|(terms, _)| *terms as u128)),
+        spread_of(stepped.iter().map(|(_, took)| *took))
+    );
+    returned_wrongly(
+        shape,
+        RangeVariant::ReturnsInTheStreamsTerm,
+        |report| {
+            format!(
+                "node {}'s new replica of range {} starts in term",
+                report.asker, report.range
+            )
+        },
+        |_| Ok(()),
+    );
+}
+
+/// A leader whose clock all but stands still answers `n`, which its group has taken back since
+/// and whose word has committed an entry. It is cut off from the others. Its lease is good by its
+/// own clock, but no round of its comes back, so it answers nothing and `n` keeps its replica.
+///
+/// Where the lease may answer (`LeaseAnswersACollector`), `n` deletes it. It is made again from a
+/// checkpoint of the very generation that it was told, so the mark does not see it. Node 4 leads
+/// without the entry that `n`'s word had committed. Check 23 names the lease on every seed.
+// D-211
+#[test]
+fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
+    let shape = Shape::Back(Back::SlowLeader);
+    let runs = correct(shape, |report| {
+        collected_nothing(report, 0)?;
+        match report
+            .rulings(report.at(Mark::Asked))
+            .into_iter()
+            .find(|ruling| ruling.server == report.leader && ruling.ruled.is_ok())
+        {
+            None => Ok(()),
+            Some(ruling) => Err(format!("the slow leader answered: {ruling:?}")),
+        }
+    });
+    println!("{}: {} seeds, nothing collected", shape.name(), runs.len());
+    returned_wrongly(
+        shape,
+        RangeVariant::LeaseAnswersACollector,
+        |report| {
+            format!(
+                "node {} left range {} at generation 2 on an answer that its leader gave by its \
+                 lease",
+                report.asker, report.range
+            )
+        },
+        |report| {
+            let alone = &report.records[report.at(Mark::Cut)..];
+            let led = alone.iter().any(|record| {
+                matches!(record.event, TraceEvent::RaftLeader { server: JOINER, range, .. }
+                    if range == report.range)
+            });
+            match report.raft_checks() {
+                Err(why) if led && why.starts_with("leader completeness:") => Ok(()),
+                other => Err(format!(
+                    "node 4 led: {led}, and Raft's checks say {other:?}"
+                )),
+            }
+        },
     );
 }
