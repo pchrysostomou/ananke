@@ -183,6 +183,23 @@ pub enum Variant {
     /// other: the second of the two ranges where the cluster's routing lives.
     // D-119: the hold clauses ask the system ranges too.
     ReseededMetaReplicaVotes,
+    /// A follower's store that a re-seed built counts for commits and for check quorum
+    /// from its first answer on: the whole of D-212 left out, as the server was built
+    /// before it. No replica marks its answers, no leader puts a fence behind a loss, and
+    /// none tells a follower that its loss is settled. The store that the follower lost may
+    /// have voted for a candidate that has not taken office yet. A leader that commits
+    /// through the rebuilt store then acknowledges an entry which the later leader does not
+    /// hold, and which it overwrites (#348). [`crate::invariants::commit_majority`] sees
+    /// the commit, whether or not a rival follows.
+    // D-212: a re-seeded follower counts behind a fence.
+    ReseededCountsAtOnce,
+    /// The leader tells a re-seeded follower that its loss is settled with its first
+    /// append after the fence, before the fence is committed. The follower's mark then goes
+    /// before the danger does. If the leader falls before the commit, a later one counts
+    /// the follower at once, for it reads no mark. With five voters the store that was lost
+    /// can still elect a rival over it.
+    // D-212: a re-seeded follower counts behind a fence.
+    ReseededToldAtOnce,
 }
 
 impl Variant {
@@ -211,6 +228,8 @@ impl Variant {
         Variant::UnconfirmableReadKept,
         Variant::ReseededRootReplicaVotes,
         Variant::ReseededMetaReplicaVotes,
+        Variant::ReseededCountsAtOnce,
+        Variant::ReseededToldAtOnce,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -240,6 +259,8 @@ impl Variant {
             Variant::UnconfirmableReadKept => 1 << 17,
             Variant::ReseededRootReplicaVotes => 1 << 18,
             Variant::ReseededMetaReplicaVotes => 1 << 19,
+            Variant::ReseededCountsAtOnce => 1 << 20,
+            Variant::ReseededToldAtOnce => 1 << 21,
         }
     }
 }
@@ -585,6 +606,12 @@ pub struct Persist {
     /// Entries at or below this index deleted: the log compacted to a snapshot
     /// (RAFT.md §1). Never overlaps `append`.
     pub compact_to: Option<Index>,
+    /// The step took the leader's word that this store's loss is settled
+    /// ([`Raft::settled`]): kept with the quarantine mark, in the same synced batch as
+    /// `term`. The word without its term would let a restarted replica answer an older
+    /// leader without the mark, and that leader has no fence for it.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
 }
 
 /// What the core wants done, in order.
@@ -712,6 +739,9 @@ struct Ack {
     /// The refused mark the answer carried (D-049, PROPOSED D-087): the answerer
     /// holds nothing of this log and can commit nothing until its re-seed does.
     refused: bool,
+    /// The re-seeded mark the answer carried (D-212): the answerer runs on a store that a
+    /// re-seed built, and no leader has told that store that its loss is settled.
+    reseeded: bool,
     now: u64,
 }
 
@@ -866,6 +896,15 @@ struct Progress {
     /// measured over.
     // D-129: a leader refuses a read it can never confirm.
     echoed_zero: bool,
+    /// The index of the no-op that this leader appended when the follower first answered
+    /// it with the re-seeded mark. The follower is in no majority, for commits or for check
+    /// quorum, until the commit index has reached it ([`Raft::counts`]). From then on the
+    /// leader's appends tell the follower that its loss is settled. None for a follower that
+    /// has answered this leader with no mark. A store that is lost again under the same
+    /// leader needs no second fence: only the first store of a follower can have voted, and
+    /// the fence was appended after its loss (RAFT.md §1).
+    // D-212: a re-seeded follower counts behind a fence.
+    fence: Option<Index>,
 }
 
 /// One server's protocol state.
@@ -923,9 +962,18 @@ pub struct Raft {
     /// This server runs on a re-seeded store (RAFT.md §3): the state it lost may
     /// have included a vote, so it grants no vote and no pre-vote, never
     /// campaigns, and makes no lease promise, for the rest of its life on that
-    /// store. It still replicates, applies and counts for commit majorities.
+    /// store. It still replicates and applies. It counts for commit majorities and for
+    /// check quorum once its leader has a fence behind the loss (RAFT.md §1, D-212).
     // D-035: re-seeded servers are quarantined from voting for good.
     quarantined: bool,
+    /// Whether a leader has told this re-seeded store that its loss is settled: the fence
+    /// that the leader appended after it heard of the loss is committed, so the vote that
+    /// the lost store may have given can elect nobody any more. Until then every
+    /// AppendEntries answer carries the re-seeded mark ([`Raft::marked`]). It is durable
+    /// with the quarantine mark, it belongs to this store alone, and it ends nothing else of
+    /// the quarantine. Always false on a store that is not quarantined.
+    // D-212: a re-seeded follower counts behind a fence.
+    settled: bool,
     commit: Index,
     applied: Index,
     /// Votes or pre-votes granted in the round under way, this server included.
@@ -966,6 +1014,9 @@ pub struct Raft {
     hard_state_changed: bool,
     /// Whether the step under way changed the configuration in force.
     config_changed: bool,
+    /// Whether the step under way took the leader's word that this store's loss is
+    /// settled (D-212).
+    settled_changed: bool,
     /// The step's log changes.
     truncate_from: Option<Index>,
     appended: Vec<Entry>,
@@ -1005,7 +1056,9 @@ impl Raft {
     /// configuration entry, committed or not (RAFT.md §1), and when compaction has
     /// swallowed the entry itself the snapshot's record is where it survives. With
     /// `quarantined` the server runs on a re-seeded store and grants no vote, no
-    /// pre-vote and no lease promise for good (RAFT.md §3).
+    /// pre-vote and no lease promise for good (RAFT.md §3). If the store holds the word
+    /// that its loss is settled, the caller says so with [`Raft::settle`] before the first
+    /// step.
     #[must_use]
     #[expect(clippy::too_many_arguments, reason = "a restart states everything")]
     pub fn restore_compacted(
@@ -1058,6 +1111,7 @@ impl Raft {
             taken: (snap_index > 0).then_some((snap_index, snap_term)),
             take_pending: false,
             quarantined,
+            settled: false,
             // Everything the snapshot covers is committed and applied by
             // construction (RAFT.md §1).
             commit: snap_index,
@@ -1079,6 +1133,7 @@ impl Raft {
             outputs: Vec::new(),
             hard_state_changed: false,
             config_changed: false,
+            settled_changed: false,
             truncate_from: None,
             appended: Vec::new(),
             compacted_to: None,
@@ -1150,6 +1205,35 @@ impl Raft {
         self.quarantined
     }
 
+    /// Whether a leader has told this re-seeded store that its loss is settled (RAFT.md
+    /// §1): its answers carry no re-seeded mark any more, and no leader needs a fence for
+    /// it. False on a store that is not quarantined, which has no loss to settle.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Restores [`Raft::settled`] from the store, on a core that was just restored: the
+    /// word belongs to the store that holds it, over restarts and over installs. It does
+    /// nothing on a store that is not quarantined.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub fn settle(&mut self) {
+        self.settled = self.quarantined;
+    }
+
+    /// Whether this server's AppendEntries answers carry the re-seeded mark: it runs on a
+    /// store that a re-seed built, and no leader has told that store that its loss is
+    /// settled. `refused` says that there is nothing of the log here yet. This one stays
+    /// after the log has come, for what it speaks of is a vote and not an entry.
+    /// [`Variant::ReseededCountsAtOnce`] is the server before the mark, and sets none.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn marked(&self) -> bool {
+        self.quarantined
+            && !self.settled
+            && !self.config.variants.contains(Variant::ReseededCountsAtOnce)
+    }
+
     /// Whether this server is a **refused** one: it lost its state, it is running on
     /// what a re-seed put in its place, and **nothing of this log is in it yet** —
     /// no entry, no snapshot. Its rejections are the ones D-049's rule is about, and
@@ -1158,7 +1242,8 @@ impl Raft {
     /// The two conjuncts are each necessary and neither is sufficient.
     /// `quarantined` alone is **permanent** (D-035, and durable): a re-seeded
     /// replica that has long since been caught up is still quarantined, and D-049
-    /// says in as many words that such a follower "counts as any follower does".
+    /// says in as many words that such a follower "counts as any follower does",
+    /// which it does once its fence is committed (D-212).
     /// An empty log alone is a server that never had anything, which is a re-seed
     /// ask (RAFT.md §3) and not a refusal. Together they are exactly the window the
     /// one-group server spends answering from no store at all, and exactly the
@@ -1566,6 +1651,7 @@ impl Raft {
         let mut out = Vec::with_capacity(self.outputs.len() + 1);
         if self.hard_state_changed
             || self.config_changed
+            || self.settled_changed
             || self.truncate_from.is_some()
             || self.compacted_to.is_some()
             || !self.appended.is_empty()
@@ -1579,9 +1665,11 @@ impl Raft {
                     .config_changed
                     .then(|| (self.membership_index, self.membership.clone())),
                 compact_to: self.compacted_to.take(),
+                settled: self.settled_changed,
             }));
             self.hard_state_changed = false;
             self.config_changed = false;
+            self.settled_changed = false;
         }
         out.append(&mut self.outputs);
         out
@@ -1869,9 +1957,13 @@ impl Raft {
     /// stream stays stalled with no commit possible and no election either.
     /// [`Variant::RefusedCountsForQuorum`] counts every rejection, the leader as
     /// built; [`Variant::RefusedNeverCounts`] counts none, the alternative D-049
-    /// rejected.
+    /// rejected. None of it counts before the follower's fence is committed
+    /// ([`Raft::counts`]): the leader needs the others for that commit, and a leader that
+    /// hears only from a follower which cannot help it has no quorum. Such a follower is
+    /// named among those that did not count.
     // D-049: a refused follower counts for check quorum only while its re-seed
     // stream progresses.
+    // D-212: a re-seeded follower counts behind a fence.
     fn heard_this_window(&self) -> (Vec<ServerId>, Vec<u64>) {
         let variants = self.config.variants;
         let mut heard = Vec::new();
@@ -1884,9 +1976,9 @@ impl Raft {
             } else {
                 progress.refused_answered && progress.stream_acked
             };
-            if progress.active || refused_counts {
+            if self.counts(progress) && (progress.active || refused_counts) {
                 heard.push(follower);
-            } else if progress.refused_answered {
+            } else if progress.active || progress.refused_answered {
                 uncounted.push(follower.0);
             }
         }
@@ -1976,6 +2068,7 @@ impl Raft {
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
+                        fence: None,
                     },
                 )
             })
@@ -2143,6 +2236,64 @@ impl Raft {
             incarnation,
         });
         true
+    }
+
+    /// Puts a fence behind the loss of `from`, which answered with the re-seeded mark: a
+    /// no-op of this term at the end of the log. The follower is in no majority until the
+    /// commit index has reached it ([`Raft::counts`]). The other followers are asked for it
+    /// at once, so where one of them is up the wait is one round trip. The follower itself
+    /// gets the no-op with what it is due.
+    ///
+    /// The store that `from` lost may have voted for a candidate that has not taken office
+    /// yet. That vote was given before this leader heard of the loss, on a log that the
+    /// candidate had before this no-op existed. So once the no-op is committed without
+    /// `from`, no such candidate can win any more: the winner would have to hold it
+    /// (RAFT.md §1). One fence is enough for a leader and a follower, however often that
+    /// follower loses a store: no later store votes (D-035), so only the first can have
+    /// given such a vote.
+    ///
+    /// [`Variant::ReseededCountsAtOnce`] puts none.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn fence(&mut self, from: ServerId) {
+        if self.config.variants.contains(Variant::ReseededCountsAtOnce) {
+            return;
+        }
+        let index = self.last_index() + 1;
+        match self.progress.get_mut(&from) {
+            Some(progress) if progress.fence.is_none() => progress.fence = Some(index),
+            _ => return,
+        }
+        self.trace(TraceEvent::RaftFenced {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            follower: from.0,
+            index,
+        });
+        self.append_local(vec![Entry {
+            term: self.term,
+            index,
+            payload: Payload::Noop,
+        }]);
+        for peer in self.replication_peers() {
+            if peer != from {
+                self.replicate(peer, false);
+            }
+        }
+        // A leader that is a majority alone, as with one voter and a learner that lost its
+        // store, commits the fence on this step.
+        if self.membership.has_majority(&[self.id]) {
+            self.maybe_commit();
+        }
+    }
+
+    /// Whether a follower may be in a majority, for commits and for check quorum: it has no
+    /// fence, or the commit index has reached it. The two counts ask the same question.
+    /// With five voters a leader that stayed in office on answers which cannot commit would
+    /// hold up the election of one that can.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn counts(&self, progress: &Progress) -> bool {
+        progress.fence.is_none_or(|fence| self.commit >= fence)
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
@@ -2391,6 +2542,7 @@ impl Raft {
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
+                        fence: None,
                     },
                 );
             }
@@ -2569,14 +2721,23 @@ impl Raft {
     /// `next` falls at or below the compacted prefix, or one designated
     /// snapshot-fed, is fed the snapshot instead (RAFT.md §1): the core asks the
     /// snapshot task to stream the last checkpoint, or to take one first.
+    ///
+    /// Once the fence behind a follower's loss is committed, every AppendEntries to it says
+    /// that the loss is settled. [`Variant::ReseededToldAtOnce`] says it with the first one
+    /// after the fence is appended.
     fn replicate(&mut self, to: ServerId, heartbeat: bool) {
         let last = self.last_index();
         let commit = self.commit;
         let term = self.term;
         let (max_batch, max_inflight) = (self.config.max_batch, self.config.max_inflight);
+        let at_once = self.config.variants.contains(Variant::ReseededToldAtOnce);
         let Some(progress) = self.progress.get(&to) else {
             return;
         };
+        // D-212: a re-seeded follower counts behind a fence.
+        let settled = progress
+            .fence
+            .is_some_and(|fence| at_once || commit >= fence);
         if progress.installing || progress.needs_snapshot || progress.next <= self.snap_index {
             if !progress.installing {
                 match self.taken {
@@ -2607,6 +2768,7 @@ impl Raft {
                     entries: Vec::new(),
                     commit,
                     sent: 0,
+                    settled,
                 };
                 self.send(to, message);
             }
@@ -2628,6 +2790,7 @@ impl Raft {
                 entries,
                 commit,
                 sent: 0,
+                settled,
             });
             inflight.push_back(end);
             next = end + 1;
@@ -2640,6 +2803,7 @@ impl Raft {
                 entries: Vec::new(),
                 commit,
                 sent: 0,
+                settled,
             });
         }
         if let Some(progress) = self.progress.get_mut(&to) {
@@ -2745,6 +2909,7 @@ impl Raft {
                                     local: 0,
                                     incarnation: 0,
                                     refused: self.refused(),
+                                    reseeded: self.marked(),
                                 },
                             );
                         }
@@ -2778,8 +2943,14 @@ impl Raft {
                 entries,
                 commit,
                 sent,
+                settled,
                 ..
-            } => self.on_append_entries(from, prev_index, prev_term, entries, commit, sent),
+            } => {
+                if settled {
+                    self.on_settled();
+                }
+                self.on_append_entries(from, prev_index, prev_term, entries, commit, sent);
+            }
             Message::AppendEntriesResponse {
                 success,
                 prev_index,
@@ -2789,6 +2960,7 @@ impl Raft {
                 local,
                 incarnation,
                 refused,
+                reseeded,
                 ..
             } => self.on_append_entries_response(
                 from,
@@ -2801,6 +2973,7 @@ impl Raft {
                     local,
                     incarnation,
                     refused,
+                    reseeded,
                     now,
                 },
             ),
@@ -2917,6 +3090,28 @@ impl Raft {
         }
     }
 
+    /// Takes the word that this store's loss is settled, from an AppendEntries of this
+    /// replica's own term: a stale one has been answered before this, and a newer one has
+    /// raised the term. The word goes with the quarantine mark in the step's persist, which
+    /// holds the term too, and the answers of this step carry the mark no more. Only a
+    /// replica that marks its answers takes it. It believes the word whether or not the
+    /// entries beside it fit its log, since the word speaks of a vote and not of the log.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn on_settled(&mut self) {
+        // Two leaders of one term cannot exist; a message saying so is ignored, word and
+        // all.
+        if self.role == Role::Leader || !self.marked() {
+            return;
+        }
+        self.settled = true;
+        self.settled_changed = true;
+        self.trace(TraceEvent::RaftReseedSettled {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+        });
+    }
+
     /// Figure 2's AppendEntries handler. The leader of our term resets the timer even
     /// when the consistency check fails (moirae rule 5). Entries already present with
     /// the same term are kept; the first conflict truncates from there (rule 3), the
@@ -2964,6 +3159,7 @@ impl Raft {
                         local: 0,
                         incarnation: 0,
                         refused: false,
+                        reseeded: self.marked(),
                     },
                 );
                 return;
@@ -3008,6 +3204,7 @@ impl Raft {
                     local: 0,
                     incarnation: 0,
                     refused: self.refused(),
+                    reseeded: self.marked(),
                 },
             );
             return;
@@ -3064,6 +3261,7 @@ impl Raft {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: self.marked(),
             },
         );
     }
@@ -3086,6 +3284,7 @@ impl Raft {
             local,
             incarnation,
             refused,
+            reseeded,
             now,
         } = ack;
         // An answer from a store other than the one recorded: what was known of
@@ -3094,6 +3293,12 @@ impl Raft {
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
+        // D-212: the store that answers was built by a re-seed, and nobody has told it that
+        // its loss is settled. The fence comes before anything else of the answer is taken,
+        // so nothing it says is counted before the fence is committed.
+        if reseeded {
+            self.fence(from);
+        }
         let Some(progress) = self.progress.get_mut(&from) else {
             return;
         };
@@ -3103,12 +3308,12 @@ impl Raft {
         // quarantined follower's (RAFT.md §3): a sign of life, never a promise and
         // never a read's confirmation, since it grants votes to nobody and a vote
         // majority need not cross it: such a follower commits and keeps the leader in
-        // office, and cannot confirm a read for it, so the latest answer is kept
-        // (D-129). A rejection *carrying the refused mark* is a
+        // office once its fence is committed (D-212), and cannot confirm a read for it, so
+        // the latest answer is kept (D-129). A rejection *carrying the refused mark* is a
         // refused server's, one that holds nothing of this log: a sign of life that
         // check quorum counts only beside re-seed progress in the same window. A
-        // quarantined follower that holds the log answers without the mark and
-        // counts as any follower does.
+        // quarantined follower that holds the log answers without that mark and
+        // counts as any follower does, behind its fence.
         //
         // The key was `incarnation == 0` — "answered from no store" — until
         // PROPOSED D-087. That is true of the one-group server's store-less re-seed
@@ -3203,14 +3408,35 @@ impl Raft {
         self.replicate(from, reset);
     }
 
+    /// Advances the commit index as far as a majority holds the entries
+    /// ([`Raft::commit_once`]). A commit that reaches the fence of a re-seeded follower
+    /// makes that follower countable, and what it holds past the fence may be on a majority
+    /// now, so it is counted once more, for as long as a commit passes a fence.
+    // D-212: a re-seeded follower counts behind a fence.
+    fn maybe_commit(&mut self) {
+        loop {
+            let before = self.commit;
+            self.commit_once();
+            let passed = |progress: &Progress| {
+                progress
+                    .fence
+                    .is_some_and(|fence| before < fence && fence <= self.commit)
+            };
+            if self.role != Role::Leader || !self.progress.values().any(passed) {
+                return;
+            }
+        }
+    }
+
     /// Advances the commit index to the highest entry of the current term on a
     /// majority (§5.4.2), of both voter sets while joint (thesis §4.3); the buggy
     /// variants count entries of any term, or one merged majority. A leader that
     /// is not a voter of the configuration in force contributes nothing to the
     /// count, since [`Configuration::has_majority`] only counts members of each
     /// set: a leader outside `C_new` does not count itself for the majorities
-    /// that commit it (thesis §4.3).
-    fn maybe_commit(&mut self) {
+    /// that commit it (thesis §4.3). A follower whose fence is not committed is not
+    /// counted ([`Raft::counts`]).
+    fn commit_once(&mut self) {
         let last = self.last_index();
         let mut index = last;
         while index > self.commit {
@@ -3223,7 +3449,7 @@ impl Raft {
                 let mut on: Vec<ServerId> = self
                     .progress
                     .iter()
-                    .filter(|(_, p)| p.matched >= index)
+                    .filter(|(_, p)| p.matched >= index && self.counts(p))
                     .map(|(&s, _)| s)
                     .collect();
                 on.push(self.id);
