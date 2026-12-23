@@ -5293,7 +5293,9 @@ fn why_bare(name: &str, run: impl Fn(u64) + Sync) {
     let found = sweep(1000, |seed| {
         let _ = measure::said();
         run(seed);
-        (seed, measure::said())
+        let mut said = measure::said();
+        said.retain(|line| !line.starts_with("SWEPT"));
+        (seed, said)
     });
     let load = |of: &std::sync::atomic::AtomicU64| of.load(Ordering::Relaxed);
     let count = |what: &str| {
@@ -5303,16 +5305,20 @@ fn why_bare(name: &str, run: impl Fn(u64) + Sync) {
         format!("{all} on {seeds} seeds")
     };
     println!(
-        "BAREST {name}: {} sweeps, {} streams opened, {} chunks refused as unusable; versions newer than the record's cleared {}; streams opened with no table {}; unusable {}",
+        "BAREST {name}: {} sweeps, {} streams opened, {} chunks refused as unusable; takes in progress or done that a sweep emptied {}; streams opened with no table {}; unusable {}",
         load(&measure::SWEEPS),
         load(&measure::OPENS),
         load(&measure::UNUSABLE),
-        count("NEWER"),
+        count("PAST-FULL"),
         count("BARE"),
         count("UNUSABLE")
     );
-    for (seed, said) in found.iter().filter(|(_, said)| !said.is_empty()).take(60) {
-        for line in said.iter().take(6) {
+    for (seed, said) in found.iter() {
+        for line in said
+            .iter()
+            .filter(|line| !line.starts_with("UNUSABLE"))
+            .take(12)
+        {
             println!("BAREST {name} seed {seed}: {line}");
         }
     }

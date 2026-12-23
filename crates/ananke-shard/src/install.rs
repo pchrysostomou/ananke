@@ -2382,18 +2382,34 @@ impl<E: Environment> Task<E> {
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         ananke_raft::snapshot::measure::SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let newest = keep.iter().map(|(_, take)| *take).max().unwrap_or(0);
+        let newest = keep.iter().max().copied().unwrap_or((0, 0));
         for name in self.plan.sweep(&names, range, &keep) {
-            let newer = crate::snapshot::parse_version(&name).is_some_and(|(_, _, take)| take > newest);
-            if newer {
-                let files = self.env.clock().now().as_nanos();
+            // `clear`, with what it finds said: the same calls in the same order.
+            let past = crate::snapshot::parse_version(&name)
+                .is_some_and(|(_, index, take)| index >= newest.0 && take > newest.1);
+            let dir = self.engine_dir.join(&name);
+            let fs = self.env.fs();
+            let Ok(files) = fs.read_dir(&dir).await else {
+                continue;
+            };
+            if past || !files.is_empty() {
                 ananke_raft::snapshot::measure::say(format!(
-                    "NEWER node {} at {:.6} clears {name}, kept {keep:?}",
+                    "{} node {} at {:.6} finds {files:?} in {name}, kept {keep:?}",
+                    if !past {
+                        "SWEPT"
+                    } else if files.is_empty() {
+                        "PAST-EMPTY"
+                    } else {
+                        "PAST-FULL"
+                    },
                     self.id.0,
-                    files as f64 / 1e9
+                    self.env.clock().now().as_nanos() as f64 / 1e9
                 ));
             }
-            self.clear(&self.engine_dir.join(&name)).await;
+            for file in files {
+                let _ = fs.remove_file(&dir.join(file)).await;
+            }
+            let _ = fs.sync_dir(&dir).await;
         }
     }
 
@@ -2534,8 +2550,12 @@ impl<E: Environment> Task<E> {
         at: (Index, Term),
     ) {
         if reason == StartOver::Unusable {
-            ananke_raft::snapshot::measure::UNUSABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            ananke_raft::snapshot::measure::say(format!("UNUSABLE node {} {range} at {at:?}", self.id.0));
+            ananke_raft::snapshot::measure::UNUSABLE
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ananke_raft::snapshot::measure::say(format!(
+                "UNUSABLE node {} {range} at {at:?}",
+                self.id.0
+            ));
         }
         self.refuse(range, from, SnapshotStatus::Restart, reason, term, at)
             .await;

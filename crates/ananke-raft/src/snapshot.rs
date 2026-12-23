@@ -758,7 +758,11 @@ impl Sender {
         }
         measure::OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !files.iter().any(|(name, _)| name.ends_with(b".sst")) {
-            measure::say(format!("BARE {} to {to:?} {files:?}", dir.display()));
+            measure::say(format!(
+                "BARE at {:.6} {} to {to:?} {files:?}",
+                ananke_env::Clock::now(env.clock()).as_nanos() as f64 / 1e9,
+                dir.display()
+            ));
         }
         if files.is_empty() {
             return Err(bad("the checkpoint directory is empty"));
@@ -1903,7 +1907,6 @@ mod tests {
         assert_eq!(refused, Err(io::ErrorKind::InvalidInput));
     }
 }
-
 
 /// A measurement, not for the tree.
 pub mod measure {
