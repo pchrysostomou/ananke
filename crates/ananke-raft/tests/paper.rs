@@ -748,6 +748,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -828,6 +829,7 @@ fn a_replayed_success_response_does_not_move_match_index_back() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -885,6 +887,8 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
                     local: 0,
                     incarnation: 7,
                     refused: false,
+                    // Issue 348: a re-seeded store says so in every answer.
+                    reseeded: true,
                 },
             },
         );
@@ -1232,8 +1236,32 @@ fn leader_beside_a_follower_answering_as(
     let mut cluster = Cluster::new(&members, &config(variants), &[]);
     cluster.elect(s(1));
     cluster.settle();
-    cluster.isolate(s(3), &members);
+    // Issue 348: whichever answer it is, server 2's store is a re-seed's. The leader hears
+    // of it while server 3 is there and commits its fence, and server 3 goes away after.
+    let term = cluster.term(s(1));
+    let now = cluster.local_clock(s(1));
+    cluster.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::AppendEntriesResponse {
+                term,
+                success: false,
+                prev_index: cluster.log(s(1)).last().map_or(0, |entry| entry.index),
+                match_index: 0,
+                hint: 1,
+                echo: 0,
+                local: 0,
+                incarnation,
+                refused,
+                reseeded: true,
+            },
+            now,
+        },
+    );
     cluster.down.push(s(2));
+    cluster.settle();
+    cluster.isolate(s(3), &members);
     for tick in 0..ticks {
         cluster.tick(s(1), 1);
         let term = cluster.term(s(1));
@@ -1256,6 +1284,7 @@ fn leader_beside_a_follower_answering_as(
                             local: 0,
                             incarnation,
                             refused,
+                            reseeded: true,
                         },
                         now,
                     },
@@ -1698,6 +1727,9 @@ fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) 
                 local: 0,
                 incarnation,
                 refused: false,
+                // Issue 348: who echoes 0 is quarantined, and a quarantined store says it
+                // is a re-seed's.
+                reseeded: echo == 0,
             },
         },
     )
@@ -1725,6 +1757,8 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
                 local: 0,
                 incarnation: 0,
                 refused: true,
+                // Issue 348: a refused server's store is gone.
+                reseeded: true,
             },
         },
     )
@@ -2086,6 +2120,7 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: echo == 0,
                 },
             },
         );

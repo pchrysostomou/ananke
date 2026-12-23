@@ -365,6 +365,29 @@ impl Applied {
     }
 }
 
+/// The first store of a replica, gone with a refusal. It is the store that voted. What it
+/// held when it was lost stays counted: the replica had acknowledged it before the loss,
+/// and the vote it cast after that went to a log that has it. What a later store of the
+/// same replica holds is another matter: the first one may have voted for a leader that
+/// the leader now committing has not heard of, and that leader's log lacks the entry
+/// (issue 348). It counts from the commit, without it, of an entry made after the loss: no
+/// candidate the lost store voted for holds that entry, so none of them can win any more.
+///
+/// The check asks for that reason and not for the way the leader sees to it, so it does
+/// not read [`TraceEvent::RaftFenced`].
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+struct Loss {
+    /// What the store held: its log, and the index its snapshot reached.
+    log: Log,
+    floor: Index,
+    /// Per leader, its term and the first entry it appended after the loss.
+    since: BTreeMap<u64, (Term, Index)>,
+    /// The lowest term a leader has committed such an entry in. The later stores count for
+    /// the leaders from that term on: for an older one the votes of the lost store in the
+    /// terms between are as dangerous as before.
+    cleared: Option<Term>,
+}
+
 /// One check's verdict: `None` while it holds, and its first violation once it
 /// fails. A fold returns at its first violation, so no later event can change a
 /// check's answer: once it has one, the check consumes no more events, and the
@@ -525,6 +548,9 @@ pub struct Checker {
     /// the configuration in force on each replica.
     checked: BTreeMap<(Group, u64), Index>,
     configs: BTreeMap<(Group, u64), Config>,
+    /// And the first stores that refusals took.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    lost: BTreeMap<(Group, u64), Loss>,
     /// Where each check stands.
     verdicts: Verdicts,
 }
@@ -574,6 +600,7 @@ impl Checker {
             applied: Applied::default(),
             checked: BTreeMap::new(),
             configs: BTreeMap::new(),
+            lost: BTreeMap::new(),
             verdicts: Verdicts::default(),
         }
     }
@@ -1032,9 +1059,70 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether `other`'s replica counts for an entry that `leader` commits in `term`: it
+    /// holds the entry, and its store is either the first it had or one that no vote of the
+    /// first can turn against this leader any more ([`Loss`]).
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    fn counts(
+        &self,
+        group: Group,
+        other: u64,
+        (leader, term): (u64, Term),
+        index: Index,
+        entry: (Term, u64),
+    ) -> bool {
+        let holds = self.logs.holds(group, other, index, entry);
+        match self.lost.get(&(group, other)) {
+            Some(loss) if other != leader => {
+                loss.floor >= index
+                    || loss.log.get(&index) == Some(&entry)
+                    || (holds && loss.cleared.is_some_and(|since| since <= term))
+            }
+            _ => holds,
+        }
+    }
+
     /// Commit on a majority, one event at a time: see [`commit_majority`].
     fn commit_majority(&mut self, event: &TraceEvent) -> Result<(), String> {
         match event {
+            // A node's refusal takes every replica on it. Only the first store of each
+            // could vote: a store a re-seed built never does (D-035), so losing one of
+            // those changes nothing here.
+            // Issue 348: a re-seeded store counts once an entry made after its loss is
+            // committed.
+            TraceEvent::RaftRefused { server, .. } => {
+                let held: BTreeSet<Group> = self
+                    .logs
+                    .logs
+                    .keys()
+                    .chain(self.logs.floor.keys())
+                    .filter(|(_, on)| on == server)
+                    .map(|&(group, _)| group)
+                    .collect();
+                for group in held {
+                    let logs = &self.logs;
+                    self.lost.entry((group, *server)).or_insert_with(|| Loss {
+                        log: logs.log(group, *server).cloned().unwrap_or_default(),
+                        floor: logs.floor_of(group, *server),
+                        since: BTreeMap::new(),
+                        cleared: None,
+                    });
+                }
+            }
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } if self.is_leader.get(&(*range, *server)) == Some(entry_term) => {
+                for (_, loss) in self.lost.range_mut((*range, 0)..=(*range, u64::MAX)) {
+                    let since = loss.since.entry(*server).or_insert((*entry_term, *index));
+                    if since.0 != *entry_term {
+                        *since = (*entry_term, *index);
+                    }
+                }
+            }
             TraceEvent::RaftConfig {
                 server,
                 range,
@@ -1078,18 +1166,44 @@ impl Checker {
                         .logs
                         .servers(*range)
                         .iter()
-                        .filter(|&&other| self.logs.holds(*range, other, i, entry))
+                        .filter(|&&other| self.counts(*range, other, (*server, *term), i, entry))
                         .copied()
                         .collect();
                     let majority_of =
                         |set: &[u64]| set.iter().filter(|s| on.contains(s)).count() * 2 > set.len();
                     if !(majority_of(&old) && new.as_deref().is_none_or(majority_of)) {
+                        // Who holds the entry and does not count, so the message says why.
+                        let rebuilt: Vec<u64> = self
+                            .logs
+                            .servers(*range)
+                            .into_iter()
+                            .filter(|&other| self.logs.holds(*range, other, i, entry))
+                            .filter(|other| !on.contains(other))
+                            .collect();
                         return Err(format!(
-                            "commit majority: leader {server} committed index {i} of group {range} (term {}) in term {term} with it durable on {on:?} of voters {old:?}{}",
+                            "commit majority: leader {server} committed index {i} of group {range} (term {}) in term {term} with it durable on {on:?} of voters {old:?}{}{}",
                             entry.0,
                             new.as_ref()
-                                .map_or(String::new(), |n| format!(" joint with {n:?}"))
+                                .map_or(String::new(), |n| format!(" joint with {n:?}")),
+                            if rebuilt.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", and on {rebuilt:?} only in a store built after its first was lost"
+                                )
+                            }
                         ));
+                    }
+                    // Counted without the replicas whose loss is older than the entry: their
+                    // first stores cannot have held it, and their later ones did not count.
+                    for (_, loss) in self.lost.range_mut((*range, 0)..=(*range, u64::MAX)) {
+                        let made_after = loss
+                            .since
+                            .get(server)
+                            .is_some_and(|&(in_term, first)| in_term == *term && first <= i);
+                        if made_after && loss.cleared.is_none_or(|since| since > *term) {
+                            loss.cleared = Some(*term);
+                        }
                     }
                 }
                 self.checked.insert((*range, *server), *index);
@@ -1226,6 +1340,11 @@ where
 /// its last index. A leader's own compacted prefix likewise stands in for entries
 /// below its first index, which arises when a restarted leader re-commits from its
 /// snapshot's floor.
+///
+/// A replica that lost its store counts for what the lost store held, whenever the leader
+/// commits it: its answer may have been on its way when the store went. For what it holds
+/// since, it counts only once a leader has committed, without it, an entry made after the
+/// loss: the lost store may have voted for a leader of a higher term (issue 348).
 ///
 /// # Errors
 ///

@@ -406,6 +406,172 @@ fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
     );
 }
 
+/// The start of issue 348's trace: every log ends at index 1, server 1 leads term 1 and
+/// appends its entry 2, and server 2, elected in term 2 with server 3's vote, commits its
+/// own with it. Then server 3's store is lost.
+fn a_voter_lost_after_its_vote() -> Vec<TraceEvent> {
+    vec![
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        append(1, B, 2, 1, 0xa2),
+        role(2, B, 2, "leader"),
+        leader(2, B, 2),
+        append(2, B, 2, 2, 0xb2),
+        append(3, B, 2, 2, 0xb2),
+        commit(2, B, 2, 2),
+        refused(3),
+    ]
+}
+
+/// The store server 1 gives server 3 back in term 1: its prefix, then server 1's entry 2.
+fn reseeded_by_server_1() -> Vec<TraceEvent> {
+    vec![
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 1,
+            last_term: 1,
+            taken: false,
+        },
+        append(3, B, 2, 1, 0xa2),
+    ]
+}
+
+/// The commit of a deposed leader through the voter it re-seeded: durable on two of three,
+/// and short of a majority all the same, because the store that voted is gone and the one
+/// that answers was built after.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn a_reseeded_follower_counts_for_nothing_made_before_an_entry_of_after_its_loss() {
+    let mut events = a_voter_lost_after_its_vote();
+    events.extend(reseeded_by_server_1());
+    invariants::commit_majority(&events, SERVERS).unwrap();
+    events.push(commit(1, B, 1, 2));
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+}
+
+/// The same follower counts once its leader has committed, without it, an entry made after
+/// the loss, and not before.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn a_reseeded_follower_counts_once_an_entry_made_after_its_loss_is_committed_without_it() {
+    let mut events = vec![
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        refused(3),
+        // Made after the loss, and on server 2.
+        append(1, B, 2, 1, 0xf2),
+        append(2, B, 2, 1, 0xf2),
+    ];
+    let reseed = [
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 1,
+            last_term: 1,
+            taken: false,
+        },
+        append(3, B, 2, 1, 0xf2),
+    ];
+    // Without server 2 in the count of index 2, it is not enough.
+    let mut short = events.clone();
+    short.retain(|event| {
+        !matches!(
+            event,
+            TraceEvent::RaftAppend {
+                server: 2,
+                index: 2,
+                ..
+            }
+        )
+    });
+    short.extend(reseed.iter().cloned());
+    short.push(commit(1, B, 1, 2));
+    assert!(invariants::commit_majority(&short, SERVERS).is_err());
+    // With it, server 3 counts for the entries after.
+    events.extend(reseed);
+    events.extend([
+        commit(1, B, 1, 2),
+        append(1, B, 3, 1, 0xa3),
+        append(3, B, 3, 1, 0xa3),
+        commit(1, B, 1, 3),
+    ]);
+    invariants::commit_majority(&events, SERVERS).unwrap();
+}
+
+/// What the lost store held stays counted: its answer was on its way when the store went,
+/// and the leader commits after the node has created the replica anew, empty. A check that
+/// counts what each log holds at the commit reports this sound run.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn what_a_lost_store_had_acknowledged_stays_counted() {
+    let events = [
+        (1, role(1, B, 1, "leader")),
+        (1, leader(1, B, 1)),
+        (1, append(1, B, 1, 1, 0xa1)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (1, commit(1, B, 1, 1)),
+        (1, append(1, B, 2, 1, 0xa2)),
+        (3, append(3, B, 2, 1, 0xa2)),
+        (3, refused(3)),
+        (3, created(B, &[1, 2, 3], 0, 0)),
+        (1, commit(1, B, 1, 2)),
+    ];
+    invariants::commit_majority(
+        events
+            .iter()
+            .map(|(node, event)| Traced::new(Some(*node), event)),
+        SERVERS,
+    )
+    .unwrap();
+}
+
+/// An entry of after the loss clears the replica for the leaders of its term and above, and
+/// not for an older one that is still in office: the lost store may have voted in between.
+/// Written by hand in a way no run is, for brevity: server 4 goes back to term 1. With
+/// servers that keep their terms it takes seven of them and three lost stores.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+#[test]
+fn a_later_leaders_entry_does_not_clear_a_follower_for_an_older_leader() {
+    let mut events = a_voter_lost_after_its_vote();
+    events.extend([
+        // Server 2 commits an entry of after the loss with server 4, of five.
+        append(2, B, 3, 2, 0xb3),
+        append(4, B, 1, 1, 0xa1),
+        append(4, B, 2, 2, 0xb2),
+        append(4, B, 3, 2, 0xb3),
+        append(5, B, 1, 1, 0xa1),
+        append(5, B, 2, 2, 0xb2),
+        append(5, B, 3, 2, 0xb3),
+    ]);
+    events.insert(0, created(B, &[1, 2, 3, 4, 5], 0, 0));
+    // Its commit of index 2 was on two of five: this trace starts the count at the third.
+    events.retain(|event| !matches!(event, TraceEvent::RaftCommit { server: 2, .. }));
+    events.push(commit(2, B, 2, 3));
+    invariants::commit_majority(&events, SERVERS).unwrap();
+    events.extend(reseeded_by_server_1());
+    events.extend([
+        truncate(4, B, 2),
+        append(4, B, 2, 1, 0xa2),
+        commit(1, B, 1, 2),
+    ]);
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1, 4] of voters [1, 2, 3, 4, 5], and on [3] only in a store built after its first was lost"
+    );
+}
+
 /// Seed 48's historical shape (#235). Servers 3, 4 and 5 are a majority of the
 /// plain five, but only 3 belongs to the shrink's other half, [1, 2, 3].
 /// Omitting the install's statement gives the opposite verdict in each direction.

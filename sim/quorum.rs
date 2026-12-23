@@ -272,6 +272,50 @@ fn run_until_record(
     None
 }
 
+/// How long the scenario gives a leader to commit the fence of the follower it heard was
+/// refused ([`TraceEvent::RaftFenced`]). It takes a round trip to the third server.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+const FENCE_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether `leader` has committed the fence of `victim` in the term it leads `range` in.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+fn fenced(records: &[TraceRecord], range: Option<u64>, leader: u64, victim: u64) -> bool {
+    let mut waits: Option<u64> = None;
+    let mut done = false;
+    for record in records {
+        match &record.event {
+            TraceEvent::RaftLeader {
+                server, range: of, ..
+            } if *server == leader && range.is_none_or(|r| r == *of) => {
+                waits = None;
+                done = false;
+            }
+            TraceEvent::RaftFenced {
+                server,
+                range: of,
+                follower,
+                index,
+                ..
+            } if *server == leader && *follower == victim && range.is_none_or(|r| r == *of) => {
+                waits = Some(*index);
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range: of,
+                index,
+                ..
+            } if *server == leader
+                && range.is_none_or(|r| r == *of)
+                && waits.is_some_and(|fence| *index >= fence) =>
+            {
+                done = true;
+            }
+            _ => {}
+        }
+    }
+    done
+}
+
 /// How long the node's ranges elect before the victim is refused.
 const NODE_WARMUP: Duration = Duration::from_millis(1200);
 
@@ -662,7 +706,15 @@ pub fn node_run(
                 |r| matches!(r.event, TraceEvent::RaftReseeded { server, .. } if server == victim),
             )
         {
-            break;
+            // Issue 348: and each leader has committed the refused node's fence, without
+            // which the cut would leave it nobody to commit with.
+            let records = sim.trace();
+            if leaders
+                .iter()
+                .all(|(&range, &leader)| fenced(&records, Some(range), leader, victim))
+            {
+                break;
+            }
         }
     }
     if leaders.values().all(|&leader| leader != victim) {
@@ -1544,6 +1596,14 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
             .chain(clients.iter().copied())
             .chain(std::iter::once(admin))
             .collect();
+        // Issue 348: the leader heard of the loss at the answer that made it open the
+        // stream, and the third server is needed until the fence it appended then is
+        // committed. The cut comes at once after it.
+        let mut waited = Duration::ZERO;
+        while waited < FENCE_WAIT && !fenced(&sim.trace(), None, leader, victim) {
+            sim.run_for(Duration::from_millis(1));
+            waited += Duration::from_millis(1);
+        }
         let cut = sim.now();
         sim.partition(&[node(other)], &rest);
         if half == Half::Blocked {
