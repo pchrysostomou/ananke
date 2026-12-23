@@ -31135,6 +31135,33 @@ checked-operation counts, and time the checker on the heaviest history scenario.
 The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
 §4 and the module documentation accordingly.
 
+**Built and checked, 2026-12-23.** `check` is one call of `check_with`, which is given
+the search, so a test can hand it a bad order.
+
+- *Same answers.* The new checker was compared with the old one on every history of
+  2,400 seeds in 20 scenarios (1,148,560 operations, 256 histories with a violation)
+  and on 600,000 small random histories. Each time both gave the same verdict, the same
+  violation and the same value changes. No search of the sweeps ran out of its budget.
+- *Time.* Eight histories were timed, among them the four slowest of the sweeps and the
+  two that once ran out of the budget (Raft seeds 3085 and 4065). In three rounds the
+  checker took 96 to 100 % of the time it took before. The witness check itself is 1 to
+  2 % of a call.
+- *Plants.* 29 defects were planted one at a time in the search, in the witness check
+  and in `check`; 27 fail a test of `sim/lin.rs`
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)). Six of
+  the 27 passed at first, and
+  `a_witness_is_held_to_every_returned_operations_interval` and
+  `a_pending_write_takes_effect_no_earlier_than_its_invocation` were added for them. The
+  other two rewrite `check` itself: one skips the witness check, one returns its panic as
+  a violation. No test can fail for those, since the search returns no bad order. Whoever
+  reviews a change to `check` has to look for them.
+- *Under the sweeps.* Four of the search's defects ran in four sweeps each, among them
+  #87's. With the witness check every one of the 16 runs fails, and the panic names the
+  key and the operation. With the old checker eleven of the 16 pass: a dropped operation
+  and #87's mask go unseen everywhere, and with the real-time rule gone the lease sweep
+  counts seven stale reads where there are three, because searches that ran out of
+  budget count as stale reads there (#92).
+
 ---
 
 _Next entry: D-202. Add one before implementing anything not covered above._
