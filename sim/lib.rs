@@ -24,15 +24,19 @@ use std::sync::Mutex;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
-use ananke_raft::invariants::Traced;
+use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::{self, Checker, Traced};
 use bytes::Bytes;
 
+pub mod cores;
 pub mod echo;
 pub mod engine;
+pub mod far_behind;
 pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
@@ -40,6 +44,7 @@ pub mod quorum;
 pub mod raft;
 pub mod ranges;
 pub mod reseed;
+pub mod reseed_cut_short;
 pub mod shard;
 pub mod split;
 pub mod wal;
@@ -59,6 +64,41 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// `checker` as it asks a run whose cores carry `variants`. A leader of
+/// [`Variant::ReseededCountsAtOnce`] is the leader before D-212: it counts a re-seeded
+/// follower at once, and commits through one on many seeds. Such a run shows the server as it
+/// was, for a pin that was found on it or for the pair of a new rule, so it is asked what was
+/// asked of it then ([`Checker::counting_servers`]). Every other run is asked which store
+/// holds an entry.
+// D-212
+#[must_use]
+pub fn judging(checker: Checker, variants: Variants) -> Checker {
+    if variants.contains(Variant::ReseededCountsAtOnce) {
+        checker.counting_servers()
+    } else {
+        checker
+    }
+}
+
+/// Checks 1 to 4 and the commit check over a whole run of a cluster of `servers`, whose cores
+/// carry `variants` ([`judging`]), and that no store is told twice that its loss is settled.
+///
+/// # Errors
+///
+/// The first violation, as [`Checker::verdict`] orders them, and the last of these after it.
+// D-212
+pub fn raft_checks(
+    records: &[TraceRecord],
+    servers: u64,
+    variants: Variants,
+) -> Result<(), String> {
+    let servers = usize::try_from(servers).expect("small");
+    let mut checker = judging(Checker::new(servers), variants);
+    checker.extend(traced(records));
+    checker.verdict()?;
+    invariants::settled_once(traced(records))
 }
 
 /// The default number of seeds a sweep runs.
