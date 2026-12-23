@@ -6909,6 +6909,40 @@ mod tests {
         )
     }
 
+    /// `server`'s configuration of `range`, a joint one if it has a new side.
+    fn configured(server: u64, range: u64, old: &[u64], new: Option<&[u64]>) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index: 8,
+                old: old.to_vec(),
+                new: new.unwrap_or(&[]).to_vec(),
+                joint: new.is_some(),
+                learners: vec![5],
+            },
+        )
+    }
+
+    fn in_role(server: u64, range: u64, term: u64, role: &'static str) -> TraceRecord {
+        record(
+            server,
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                received: None,
+            },
+        )
+    }
+
+    /// Check 15's own verdict on `records`.
+    fn factor_kept(records: &[TraceRecord]) -> Result<(), String> {
+        folded_for_moves(records).verdict_of(Fold::ReplicationFactor)
+    }
+
     /// Check 15 on its shapes (Q32). Range 2 starts with three voters and node 1 leads it.
     /// A joint entry that replaces a voter keeps three on both sides. A follower's own
     /// undersized entry and another range's two voters are not judged. The same entry is a
@@ -6916,38 +6950,21 @@ mod tests {
     // D-168
     #[test]
     fn only_a_leaders_configuration_in_force_must_keep_the_factor_on_both_sides() {
-        let config = |server, range, old: &[u64], new: Option<&[u64]>| {
-            record(
-                server,
-                TraceEvent::RaftConfig {
-                    server,
-                    range,
-                    index: 8,
-                    old: old.to_vec(),
-                    new: new.unwrap_or(&[]).to_vec(),
-                    joint: new.is_some(),
-                    learners: vec![5],
-                },
-            )
-        };
         let full = [1, 2, 3];
         let short = [1, 2];
         let mut good = vec![
             created(1, 2, b"a", b"b", 1, &full),
             readd_leader(1, 2, 3),
-            config(1, 2, &full, Some(&[1, 2, 4])),
-            config(2, 2, &full, Some(&short)),
-            config(1, 9, &short, None),
+            configured(1, 2, &full, Some(&[1, 2, 4])),
+            configured(2, 2, &full, Some(&short)),
+            configured(1, 9, &short, None),
         ];
-        assert_eq!(
-            folded_for_moves(&good).verdict_of(Fold::ReplicationFactor),
-            Ok(())
-        );
+        assert_eq!(factor_kept(&good), Ok(()));
         for change in [
-            config(1, 2, &full, Some(&short)),
-            config(1, 2, &full, Some(&[1, 2, 2])),
-            config(1, 2, &short, Some(&full)),
-            config(1, 2, &short, None),
+            configured(1, 2, &full, Some(&short)),
+            configured(1, 2, &full, Some(&[1, 2, 2])),
+            configured(1, 2, &short, Some(&full)),
+            configured(1, 2, &short, None),
             readd_leader(2, 2, 4),
         ] {
             let mut observed = folded_for_moves(&good);
@@ -6955,8 +6972,9 @@ mod tests {
             let error = observed.verdict_of(Fold::ReplicationFactor).unwrap_err();
             assert!(error.contains("of range 2"), "{error}");
             assert_eq!(observed.verdict(), Err(error.clone()));
-            // Latched: a later full configuration does not take it back.
-            observed.push(&config(1, 2, &full, None));
+            // Latched: neither a full configuration after it nor another short one changes it.
+            observed.push(&configured(1, 2, &full, None));
+            observed.push(&configured(1, 2, &[1], None));
             assert_eq!(observed.verdict_of(Fold::ReplicationFactor), Err(error));
         }
         // The leader crashes, and node 2 states two voters at its start and is elected:
@@ -6964,25 +6982,120 @@ mod tests {
         good.truncate(3);
         good.extend([
             crashed(1),
-            config(2, 2, &short, None),
+            configured(2, 2, &short, None),
             readd_leader(2, 2, 4),
         ]);
-        assert!(
-            folded_for_moves(&good)
-                .verdict_of(Fold::ReplicationFactor)
-                .is_err()
-        );
+        assert!(factor_kept(&good).is_err());
         // A range that never had three may grow to them.
         let growing = [
-            config(1, 7, &short, None),
+            configured(1, 7, &short, None),
             readd_leader(1, 7, 1),
-            config(1, 7, &short, Some(&full)),
-            config(1, 7, &full, None),
+            configured(1, 7, &short, Some(&full)),
+            configured(1, 7, &full, None),
         ];
-        assert_eq!(
-            folded_for_moves(&growing).verdict_of(Fold::ReplicationFactor),
-            Ok(())
-        );
+        assert_eq!(factor_kept(&growing), Ok(()));
+    }
+
+    /// Office and history are a range's own. Node 1 leads range 2 with three voters. It also
+    /// leads range 9 with two, and range 9 never had three. In range 5, which node 2 leads with
+    /// three, node 1 only holds two. None of that is a violation.
+    // D-168
+    #[test]
+    fn check_15_judges_each_range_by_its_own_leader_and_its_own_history() {
+        let records = [
+            configured(1, 2, &[1, 2, 3], None),
+            readd_leader(1, 2, 3),
+            configured(1, 9, &[1, 2], None),
+            readd_leader(1, 9, 3),
+            configured(2, 5, &[1, 2, 3], None),
+            readd_leader(2, 5, 3),
+            configured(1, 5, &[1, 2], None),
+        ];
+        assert_eq!(factor_kept(&records), Ok(()));
+    }
+
+    /// Node 1 leads range 2 with three voters, and then holds two. In office that is a
+    /// violation. Once it has stepped down, started again, lost its replica, crashed or had its
+    /// store refused, the two are only its own, and a violation if it is elected with them.
+    /// The same events of another node, or of node 1 in another range, end nothing here, and
+    /// neither does node 1's own term record as leader.
+    // D-168
+    #[test]
+    fn check_15_judges_a_replica_for_as_long_as_it_is_in_office() {
+        let office = [
+            created(1, 2, b"a", b"b", 1, &[1, 2, 3]),
+            readd_leader(1, 2, 3),
+        ];
+        let short = configured(1, 2, &[1, 2], None);
+        for end in [
+            in_role(1, 2, 4, "follower"),
+            recovered(1, 2, 7),
+            removed(1, 2),
+            crashed(1),
+            refused(1),
+        ] {
+            let mut records = [&office[..], &[end.clone(), short.clone()]].concat();
+            assert_eq!(factor_kept(&records), Ok(()), "{end:?}");
+            records.push(readd_leader(1, 2, 5));
+            assert!(factor_kept(&records).is_err(), "{end:?}");
+        }
+        for other in [
+            in_role(1, 2, 3, "leader"),
+            in_role(1, 9, 4, "follower"),
+            in_role(3, 2, 4, "follower"),
+            recovered(1, 9, 7),
+            recovered(3, 2, 7),
+            removed(1, 9),
+            removed(3, 2),
+            crashed(3),
+            refused(3),
+        ] {
+            let records = [&office[..], &[other.clone(), short.clone()]].concat();
+            assert!(factor_kept(&records).is_err(), "{other:?}");
+        }
+    }
+
+    /// A removal, a crash and a refused store also end what a replica held. Node 2 held three
+    /// voters of range 2, and its replica is created again after that with two. Elected, it is
+    /// judged by the two. What another node loses, or node 2 of another range, leaves node 2
+    /// with what it holds.
+    // D-168
+    #[test]
+    fn check_15_judges_a_replica_made_again_by_its_new_creation() {
+        let full = [1, 2, 3];
+        let led = [created(1, 2, b"a", b"b", 1, &full), readd_leader(1, 2, 3)];
+        for end in [removed(2, 2), crashed(2), refused(2)] {
+            let again = [
+                created(2, 2, b"a", b"b", 1, &full),
+                end.clone(),
+                created(2, 2, b"a", b"b", 1, &[1, 2]),
+                readd_leader(2, 2, 4),
+            ];
+            let error = factor_kept(&[&led[..], &again].concat()).expect_err("two voters");
+            assert!(error.contains("leader 2 of range 2"), "{end:?}: {error}");
+        }
+        for other in [removed(2, 9), removed(3, 2), crashed(3), refused(3)] {
+            let held = [
+                configured(2, 2, &[1, 2], None),
+                other.clone(),
+                readd_leader(2, 2, 4),
+            ];
+            let error = factor_kept(&[&led[..], &held].concat()).expect_err("two voters");
+            assert!(error.contains("leader 2 of range 2"), "{other:?}: {error}");
+        }
+    }
+
+    /// The first word on range 2 is a joint entry from three voters to two. The three were in
+    /// force before it, so it is a violation on the leader that appends it, and on a follower
+    /// that is elected with it.
+    // D-168
+    #[test]
+    fn check_15_reads_the_three_voters_off_a_joint_entrys_old_side() {
+        let shrinks = configured(1, 2, &[1, 2, 3], Some(&[1, 2]));
+        let elected = readd_leader(1, 2, 3);
+        for records in [[elected.clone(), shrinks.clone()], [shrinks, elected]] {
+            assert!(factor_kept(&records).is_err(), "{records:?}");
+        }
     }
 
     /// A checker that was not built for moves says `Ok` for check 15 having judged nothing,
@@ -6993,18 +7106,7 @@ mod tests {
         let shrunk = [
             created(1, 2, b"a", b"b", 1, &[1, 2, 3]),
             readd_leader(1, 2, 3),
-            record(
-                1,
-                TraceEvent::RaftConfig {
-                    server: 1,
-                    range: 2,
-                    index: 8,
-                    old: vec![1, 2],
-                    new: vec![],
-                    joint: false,
-                    learners: vec![],
-                },
-            ),
+            configured(1, 2, &[1, 2], None),
         ];
         let (plain, moves) = (folded(&shrunk), folded_for_moves(&shrunk));
         assert_eq!(plain.verdict_of(Fold::ReplicationFactor), Ok(()));
