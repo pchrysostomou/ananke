@@ -1,0 +1,992 @@
+// Review only, never merged: random worlds of real cores, each judged by the majority rule
+// and by running the cores on.
+
+#[derive(Clone)]
+struct RevRng(u64);
+
+impl RevRng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn pick(&mut self, from: &[u64]) -> u64 {
+        from[usize::try_from(self.below(from.len() as u64)).unwrap()]
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RevMail {
+    Core(Message),
+    Stream {
+        index: u64,
+        term: u64,
+        config: Configuration,
+        leader_term: u64,
+    },
+    Installed {
+        index: u64,
+        incarnation: u64,
+    },
+}
+
+const REV_SERVERS: u64 = 6;
+
+#[derive(Clone)]
+struct RevWorld {
+    rng: RevRng,
+    cores: BTreeMap<u64, Raft>,
+    off: BTreeMap<u64, Option<Raft>>,
+    net: Vec<(u64, u64, RevMail)>,
+    cut: BTreeSet<(u64, u64)>,
+    events: Vec<(u64, TraceEvent)>,
+    snaps: BTreeMap<(u64, u64), Configuration>,
+    own: BTreeSet<(u64, u64)>,
+    incarnations: BTreeMap<u64, u64>,
+    silent: BTreeSet<u64>,
+    reseeded: BTreeSet<u64>,
+    configured: BTreeSet<u64>,
+    placeholders: BTreeSet<u64>,
+    next_incarnation: u64,
+    threshold: u64,
+    now: u64,
+    proposed: u64,
+    quiet: bool,
+    collected: usize,
+    readded: usize,
+    installs: usize,
+}
+
+fn rev_ids(set: &[ServerId]) -> Vec<u64> {
+    set.iter().map(|id| id.0).collect()
+}
+
+impl RevWorld {
+    fn new(seed: u64) -> Self {
+        let mut rng = RevRng(seed.wrapping_mul(0x5851_F42D_4C95_7F2D) ^ 0x1405_7B7E_F767_814F);
+        let threshold = [4, 9, 30, 1 << 20][usize::try_from(rng.below(4)).unwrap()];
+        let mut world = Self {
+            rng,
+            cores: BTreeMap::new(),
+            off: BTreeMap::new(),
+            net: Vec::new(),
+            cut: BTreeSet::new(),
+            events: Vec::new(),
+            snaps: BTreeMap::new(),
+            own: BTreeSet::new(),
+            incarnations: BTreeMap::new(),
+            silent: BTreeSet::new(),
+            reseeded: BTreeSet::new(),
+            configured: BTreeSet::new(),
+            placeholders: BTreeSet::new(),
+            next_incarnation: 1,
+            threshold,
+            now: 1_000_000,
+            proposed: 0,
+            quiet: false,
+            collected: 0,
+            readded: 0,
+            installs: 0,
+        };
+        for server in 1..=3 {
+            world.configured.insert(server);
+            world.created(
+                server,
+                ananke_env::RangeCause::Bootstrap,
+                vec![1, 2, 3],
+                (0, 0),
+            );
+            let core = world.restored(server, 0, None, None, Vec::new(), false);
+            world.cores.insert(server, core);
+            world.restate(server);
+        }
+        world
+    }
+
+    fn trace(&mut self, server: u64, event: TraceEvent) {
+        if !self.quiet {
+            self.events.push((server, event));
+        }
+    }
+
+    fn created(
+        &mut self,
+        server: u64,
+        cause: ananke_env::RangeCause,
+        voters: Vec<u64>,
+        floor: (u64, u64),
+    ) {
+        self.next_incarnation += 1;
+        let incarnation = self.next_incarnation;
+        self.incarnations.insert(server, incarnation);
+        self.trace(
+            server,
+            TraceEvent::RangeCreated {
+                range: SINGLE_GROUP,
+                cause,
+                parent: None,
+                start: Bytes::new(),
+                end: Bytes::new(),
+                generation: 1,
+                voters,
+                floor_index: floor.0,
+                floor_term: floor.1,
+                incarnation,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restored(
+        &mut self,
+        server: u64,
+        term: u64,
+        vote: Option<ServerId>,
+        snap: Option<(u64, u64, Configuration)>,
+        log: Vec<Entry>,
+        quarantined: bool,
+    ) -> Raft {
+        let (index, snap_term, config) = match snap {
+            Some((index, term, config)) => (index, term, Some(config)),
+            None => (0, 0, None),
+        };
+        let initial: Vec<ServerId> = if server <= 3 {
+            [1, 2, 3].map(ServerId).to_vec()
+        } else {
+            Vec::new()
+        };
+        let raft = RaftConfig {
+            snapshot_threshold: self.threshold,
+            ..RaftConfig::default()
+        };
+        Raft::restore_compacted(
+            ServerId(server),
+            Configuration::of(&initial),
+            raft,
+            self.rng.next(),
+            term,
+            vote,
+            index,
+            snap_term,
+            config,
+            log,
+            quarantined,
+        )
+    }
+
+    /// What a start and an install both state last.
+    fn state(&mut self, server: u64) {
+        let core = &self.cores[&server];
+        let range = SINGLE_GROUP;
+        let membership = core.membership();
+        let config = TraceEvent::RaftConfig {
+            server,
+            range,
+            index: core.membership_index(),
+            old: rev_ids(&membership.voters),
+            new: rev_ids(membership.new_voters.as_deref().unwrap_or_default()),
+            joint: membership.new_voters.is_some(),
+            learners: Vec::new(),
+        };
+        let recovered = TraceEvent::RaftRecovered {
+            server,
+            range,
+            term: core.term(),
+            applied: core.applied(),
+            last_index: core.last_index(),
+            incarnation: self.incarnations[&server],
+            state: if core.quarantined() {
+                ananke_env::RecoveredAs::Quarantined
+            } else {
+                ananke_env::RecoveredAs::Neither
+            },
+        };
+        let term = term_of(server, range, core.term(), "follower");
+        for event in [config, recovered, term] {
+            self.trace(server, event);
+        }
+    }
+
+    fn restate(&mut self, server: u64) {
+        let core = self.cores[&server].clone();
+        let range = SINGLE_GROUP;
+        self.trace(
+            server,
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index: core.last_index() + 1,
+            },
+        );
+        let (last_index, last_term) = core.snapshot();
+        if last_index > 0 {
+            let taken = self.own.contains(&(server, last_index));
+            self.trace(
+                server,
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    last_term,
+                    taken,
+                },
+            );
+        }
+        if core.quarantined() {
+            self.trace(server, TraceEvent::RaftReseeded { server, range });
+        }
+        for entry in core.log() {
+            self.trace(
+                server,
+                TraceEvent::RaftAppend {
+                    server,
+                    range,
+                    index: entry.index,
+                    entry_term: entry.term,
+                    hash: entry.payload.hash(),
+                },
+            );
+        }
+        self.state(server);
+    }
+
+    fn stamped(&self, server: u64, message: Message) -> Message {
+        match message {
+            Message::AppendEntries {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                ..
+            } => Message::AppendEntries {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent: self.now,
+            },
+            Message::AppendEntriesResponse {
+                term,
+                success,
+                prev_index,
+                match_index,
+                hint,
+                echo,
+                refused,
+                ..
+            } => Message::AppendEntriesResponse {
+                term,
+                success,
+                prev_index,
+                match_index,
+                hint,
+                echo,
+                local: self.now,
+                incarnation: self.incarnations[&server],
+                refused,
+            },
+            other => other,
+        }
+    }
+
+    fn step(&mut self, server: u64, input: Input) {
+        let mut inputs = VecDeque::from([input]);
+        while let Some(input) = inputs.pop_front() {
+            let Some(core) = self.cores.get_mut(&server) else {
+                return;
+            };
+            for output in core.step(input) {
+                match output {
+                    Output::Trace(event) => self.trace(server, event),
+                    Output::Send { to, message } => {
+                        let message = self.stamped(server, message);
+                        self.net.push((server, to.0, RevMail::Core(message)));
+                    }
+                    Output::Apply { through } => {
+                        let core = &self.cores[&server];
+                        let placed: Vec<(u64, Vec<u64>)> = (core.applied() + 1..=through)
+                            .filter_map(|index| match core.entry(index).map(|e| &e.payload) {
+                                Some(Payload::Config(config)) if config.new_voters.is_none() => {
+                                    Some((index, rev_ids(&config.voters)))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        for (index, voters) in placed {
+                            self.trace(
+                                server,
+                                TraceEvent::RangeDescriptor {
+                                    range: SINGLE_GROUP,
+                                    index,
+                                    applied: index,
+                                    start: Bytes::new(),
+                                    end: Bytes::new(),
+                                    generation: index + 1,
+                                    voters,
+                                    state: RangeState::Live,
+                                },
+                            );
+                        }
+                        inputs.push_back(Input::Applied(through));
+                    }
+                    Output::Snapshot(
+                        ananke_raft::core::SnapshotAction::Take
+                        | ananke_raft::core::SnapshotAction::Record,
+                    ) => {
+                        let core = &self.cores[&server];
+                        let index = core.applied();
+                        match core.term_at(index) {
+                            Some(term) if index > 0 => {
+                                let config = core.applied_membership();
+                                self.snaps.insert((server, index), config);
+                                self.own.insert((server, index));
+                                self.trace(
+                                    server,
+                                    TraceEvent::RaftSnapshot {
+                                        server,
+                                        range: SINGLE_GROUP,
+                                        last_index: index,
+                                        last_term: term,
+                                        taken: true,
+                                    },
+                                );
+                                inputs.push_back(Input::SnapshotTaken { index, term });
+                            }
+                            _ => inputs.push_back(Input::SnapshotFailed {
+                                to: ServerId(server),
+                                retake: true,
+                            }),
+                        }
+                    }
+                    Output::Snapshot(ananke_raft::core::SnapshotAction::Install {
+                        to,
+                        index,
+                        term,
+                    }) => match self.snaps.get(&(server, index)).cloned() {
+                        Some(config) => {
+                            let leader_term = self.cores[&server].term();
+                            self.net.push((
+                                server,
+                                to.0,
+                                RevMail::Stream {
+                                    index,
+                                    term,
+                                    config,
+                                    leader_term,
+                                },
+                            ));
+                        }
+                        None => inputs.push_back(Input::SnapshotFailed { to, retake: true }),
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn lost(&mut self, from: u64, to: u64, mail: &RevMail) {
+        let (server, to) = match mail {
+            RevMail::Core(_) => return,
+            RevMail::Stream { .. } => (from, to),
+            RevMail::Installed { .. } => (to, from),
+        };
+        self.step(
+            server,
+            Input::SnapshotFailed {
+                to: ServerId(to),
+                retake: false,
+            },
+        );
+    }
+
+    fn deliver(&mut self, at: usize) {
+        let (from, to, mail) = self.net.swap_remove(at);
+        self.now += 100_000;
+        if self.cut.contains(&(from, to))
+            || self.silent.contains(&to)
+            || self.off.contains_key(&to)
+        {
+            self.lost(from, to, &mail);
+            return;
+        }
+        match mail {
+            RevMail::Core(message) => {
+                if self.cores.contains_key(&to) {
+                    let now = self.now;
+                    let from = ServerId(from);
+                    self.step(to, Input::Message { from, message, now });
+                } else if let Message::AppendEntries {
+                    term, prev_index, ..
+                } = message
+                {
+                    if self.placeholders.insert(to) {
+                        let range = SINGLE_GROUP;
+                        self.trace(to, TraceEvent::RangeReplicaCreated { range });
+                    }
+                    let answer = Message::AppendEntriesResponse {
+                        term,
+                        success: false,
+                        prev_index,
+                        match_index: 0,
+                        hint: 1,
+                        echo: 0,
+                        local: 0,
+                        incarnation: 0,
+                        refused: true,
+                    };
+                    self.net.push((to, from, RevMail::Core(answer)));
+                }
+            }
+            RevMail::Stream {
+                index,
+                term,
+                config,
+                leader_term,
+            } => self.install(from, to, (index, term), config, leader_term),
+            RevMail::Installed { index, incarnation } => self.step(
+                to,
+                Input::SnapshotInstalled {
+                    to: ServerId(from),
+                    index,
+                    incarnation,
+                },
+            ),
+        }
+    }
+
+    fn install(
+        &mut self,
+        from: u64,
+        to: u64,
+        (index, term): (u64, u64),
+        config: Configuration,
+        leader_term: u64,
+    ) {
+        let seen = self.cores.get(&to).cloned();
+        if seen.as_ref().is_some_and(|core| core.term() > leader_term) {
+            let to = ServerId(to);
+            self.step(from, Input::SnapshotFailed { to, retake: false });
+            return;
+        }
+        if seen.as_ref().is_some_and(|core| core.commit() >= index) {
+            let incarnation = self.incarnations[&to];
+            self.net
+                .push((to, from, RevMail::Installed { index, incarnation }));
+            return;
+        }
+        self.installs += 1;
+        let quarantined = seen
+            .as_ref()
+            .map_or(self.reseeded.contains(&to), Raft::quarantined);
+        let tail: Vec<Entry> = seen
+            .as_ref()
+            .filter(|core| core.term_at(index) == Some(term))
+            .map_or_else(Vec::new, |core| {
+                let past = core.log().iter().filter(|entry| entry.index > index);
+                past.cloned().collect()
+            });
+        let (own_term, vote) = seen
+            .as_ref()
+            .map_or((0, None), |core| (core.term(), core.vote()));
+        let now_term = own_term.max(leader_term);
+        let vote = vote.filter(|_| now_term == own_term);
+        if seen.is_none() {
+            let voters = rev_ids(&config.voters);
+            let cause = ananke_env::RangeCause::Snapshot;
+            self.created(to, cause, voters, (index, term));
+            self.placeholders.remove(&to);
+            if self.collected > 0 {
+                self.readded += 1;
+            }
+        }
+        self.snaps.insert((to, index), config.clone());
+        self.own.remove(&(to, index));
+        let core = self.restored(
+            to,
+            now_term,
+            vote,
+            Some((index, term, config)),
+            tail,
+            quarantined,
+        );
+        self.cores.insert(to, core);
+        let range = SINGLE_GROUP;
+        self.trace(
+            to,
+            TraceEvent::RaftSnapshot {
+                server: to,
+                range,
+                last_index: index,
+                last_term: term,
+                taken: false,
+            },
+        );
+        if quarantined {
+            self.trace(to, TraceEvent::RaftReseeded { server: to, range });
+        }
+        self.state(to);
+        let incarnation = self.incarnations[&to];
+        self.net
+            .push((to, from, RevMail::Installed { index, incarnation }));
+    }
+
+    fn crash(&mut self, server: u64) {
+        if self.silent.contains(&server) || self.off.contains_key(&server) {
+            return;
+        }
+        let core = self.cores.remove(&server);
+        self.off.insert(server, core);
+        self.placeholders.remove(&server);
+        let node = NodeId::new(u32::try_from(server).unwrap());
+        self.trace(server, TraceEvent::NodeCrashed { node });
+    }
+
+    fn restart(&mut self, server: u64) {
+        let Some(old) = self.off.remove(&server) else {
+            return;
+        };
+        let mut ranges = Vec::new();
+        if let Some(old) = old {
+            let (index, term) = old.snapshot();
+            let snap = (index > 0).then(|| {
+                let config = self.snaps[&(server, index)].clone();
+                (index, term, config)
+            });
+            let log = old.log().to_vec();
+            let core = self.restored(server, old.term(), old.vote(), snap, log, old.quarantined());
+            self.cores.insert(server, core);
+            self.restate(server);
+            ranges.push(SINGLE_GROUP);
+        }
+        self.trace(server, TraceEvent::RangesRestated { ranges, run: 1 });
+    }
+
+    fn lose(&mut self, server: u64, silent: bool) {
+        if self.silent.contains(&server) {
+            return;
+        }
+        self.crash(server);
+        self.off.remove(&server);
+        let range = SINGLE_GROUP;
+        self.trace(server, refused(server));
+        if self.configured.contains(&server) {
+            self.trace(server, replica_refused(server, range));
+        }
+        self.reseeded.insert(server);
+        if silent {
+            self.silent.insert(server);
+        } else if self.configured.contains(&server) {
+            self.next_incarnation += 1;
+            self.incarnations.insert(server, self.next_incarnation);
+            let core = self.restored(server, 0, None, None, Vec::new(), true);
+            self.cores.insert(server, core);
+            self.restate(server);
+        }
+    }
+
+    /// The leader of the highest term anywhere, where its latest configuration is committed
+    /// and plain and no change of it is under way.
+    fn settled_leader(&self) -> Option<&Raft> {
+        let everyone = self.cores.values().chain(self.off.values().flatten());
+        let top = everyone.map(Raft::term).max()?;
+        self.cores.values().find(|core| {
+            core.role() == Role::Leader
+                && core.term() == top
+                && core.membership().new_voters.is_none()
+                && core.commit() >= core.membership_index()
+                && core.term_at(core.commit()) == Some(top)
+                && !core.changing()
+        })
+    }
+
+    fn collect(&mut self) {
+        let Some(leader) = self.settled_leader() else {
+            return;
+        };
+        let (id, config) = (leader.id(), leader.membership().clone());
+        let out: Vec<u64> = self
+            .cores
+            .keys()
+            .copied()
+            .filter(|&server| !config.is_voter(ServerId(server)) && ServerId(server) != id)
+            .collect();
+        if out.is_empty() {
+            return;
+        }
+        let server = self.rng.pick(&out);
+        self.cores.remove(&server);
+        self.configured.remove(&server);
+        self.collected += 1;
+        let incarnation = self.incarnations[&server];
+        self.trace(
+            server,
+            TraceEvent::RangeRemoved {
+                range: SINGLE_GROUP,
+                generation: 1,
+                incarnation,
+                cause: ananke_env::RangeRemovedCause::Collected,
+            },
+        );
+    }
+
+    fn change(&mut self) {
+        let leaders: Vec<u64> = self
+            .cores
+            .iter()
+            .filter(|(_, core)| core.role() == Role::Leader)
+            .map(|(&server, _)| server)
+            .collect();
+        if leaders.is_empty() {
+            return;
+        }
+        let leader = self.rng.pick(&leaders);
+        let membership = self.cores[&leader].membership().clone();
+        let mut voters: BTreeSet<u64> = rev_ids(&membership.voters).into_iter().collect();
+        let live: Vec<u64> = (1..=REV_SERVERS)
+            .filter(|server| !self.silent.contains(server))
+            .collect();
+        match self.rng.below(10) {
+            0..6 => {
+                let all: Vec<u64> = voters.iter().copied().collect();
+                let out = self.rng.pick(&all);
+                let to = self.rng.pick(&live);
+                if voters.insert(to) {
+                    voters.remove(&out);
+                }
+            }
+            6..9 => {
+                voters.clear();
+                while voters.len() < 3.min(live.len()) {
+                    voters.insert(self.rng.pick(&live));
+                }
+            }
+            _ => {
+                voters.clear();
+                for _ in 0..=self.rng.below(5) {
+                    voters.insert(self.rng.pick(&live));
+                }
+            }
+        }
+        let voters = voters.into_iter().map(ServerId).collect();
+        self.step(leader, Input::Change(voters));
+    }
+
+    fn propose(&mut self) {
+        self.proposed += 1;
+        let command = Bytes::from(self.proposed.to_be_bytes().to_vec());
+        let leaders: Vec<u64> = self
+            .cores
+            .iter()
+            .filter(|(_, core)| core.role() == Role::Leader)
+            .map(|(&server, _)| server)
+            .collect();
+        for leader in leaders {
+            self.step(leader, Input::Propose(command.clone()));
+        }
+    }
+
+    fn cut_some(&mut self) {
+        match self.rng.below(3) {
+            0 => self.cut.clear(),
+            1 => {
+                let side = self.rng.below(1 << REV_SERVERS);
+                for from in 1..=REV_SERVERS {
+                    for to in 1..=REV_SERVERS {
+                        if (side >> (from - 1)) & 1 != (side >> (to - 1)) & 1 {
+                            self.cut.insert((from, to));
+                        }
+                    }
+                }
+            }
+            _ => {
+                let from = 1 + self.rng.below(REV_SERVERS);
+                let to = 1 + self.rng.below(REV_SERVERS);
+                self.cut.insert((from, to));
+            }
+        }
+    }
+
+    /// One tick of every core and every message carried, new ones included.
+    fn round(&mut self) {
+        self.now += 10_000_000;
+        let mut order: Vec<u64> = self.cores.keys().copied().collect();
+        while !order.is_empty() {
+            let at = usize::try_from(self.rng.below(order.len() as u64)).unwrap();
+            let server = order.swap_remove(at);
+            self.step(server, Input::Tick);
+        }
+        for _ in 0..4_000 {
+            if self.net.is_empty() {
+                break;
+            }
+            let at = usize::try_from(self.rng.below(self.net.len() as u64)).unwrap();
+            self.deliver(at);
+        }
+    }
+
+    fn wander(&mut self, steps: u64, losses: u64) {
+        for _ in 0..steps {
+            let up: Vec<u64> = self.cores.keys().copied().collect();
+            match self.rng.below(1_000) {
+                0..600 if !self.net.is_empty() => {
+                    let at = usize::try_from(self.rng.below(self.net.len() as u64)).unwrap();
+                    self.deliver(at);
+                }
+                600..900 if !up.is_empty() => {
+                    let server = self.rng.pick(&up);
+                    self.now += 2_000_000;
+                    self.step(server, Input::Tick);
+                }
+                900..930 => self.propose(),
+                930..950 => self.change(),
+                950..956 => {
+                    let server = 1 + self.rng.below(REV_SERVERS);
+                    self.crash(server);
+                }
+                956..972 => {
+                    let off: Vec<u64> = self.off.keys().copied().collect();
+                    if !off.is_empty() {
+                        let server = self.rng.pick(&off);
+                        self.restart(server);
+                    }
+                }
+                972..980 => self.cut_some(),
+                980..990 => self.collect(),
+                990..1_000 if self.rng.below(100) < losses => {
+                    let server = 1 + self.rng.below(REV_SERVERS);
+                    let silent = self.rng.below(2) == 0;
+                    self.lose(server, silent);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn all_up(&mut self) {
+        self.cut.clear();
+        let off: Vec<u64> = self.off.keys().copied().collect();
+        for server in off {
+            self.restart(server);
+        }
+    }
+
+    /// Whether the servers left commit an entry proposed from here on.
+    fn serves(&self, with_quarantined: bool, with_mail: bool) -> bool {
+        let mut world = self.clone();
+        world.quiet = true;
+        world.events.clear();
+        if !with_mail {
+            world.net.clear();
+        }
+        if !with_quarantined {
+            let out: Vec<u64> = world
+                .cores
+                .iter()
+                .filter(|(_, core)| core.quarantined())
+                .map(|(&server, _)| server)
+                .collect();
+            for server in out {
+                world.cores.remove(&server);
+                world.silent.insert(server);
+            }
+            // A node on a re-seeded engine that holds nothing is given nothing either: what
+            // an install made there would be quarantined.
+            let empty: Vec<u64> = world
+                .reseeded
+                .iter()
+                .copied()
+                .filter(|server| !world.cores.contains_key(server))
+                .collect();
+            world.silent.extend(empty);
+        }
+        let Some(top) = world.cores.values().map(Raft::last_index).max() else {
+            return false;
+        };
+        for _ in 0..40 * RaftConfig::default().election_ticks.1 {
+            world.round();
+            world.propose();
+            if world.cores.values().any(|core| {
+                core.commit() > top && core.term_at(core.commit()) == Some(core.term())
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// What the rule says of a world, and what its cores do.
+#[derive(Clone, Debug)]
+struct RevSeen {
+    live: bool,
+    old_live: bool,
+    able: bool,
+    all: bool,
+    all_mail: bool,
+    leads: bool,
+    lost: usize,
+    disagree: bool,
+    joint: bool,
+    impaired: BTreeSet<u64>,
+}
+
+fn rev_records(events: &[(u64, TraceEvent)]) -> Vec<TraceRecord> {
+    let of = |(i, (node, event)): (usize, &(u64, TraceEvent))| {
+        let at = Instant::from_nanos(1_000 * (i as u64 + 1));
+        record(at, at, Some(*node), event.clone())
+    };
+    events.iter().enumerate().map(of).collect()
+}
+
+fn rev_judge(seed: u64, when: &str, world: &RevWorld) -> RevSeen {
+    let mut run = report(rev_records(&world.events), Vec::new());
+    run.schedule.drifts = vec![0; usize::try_from(REV_SERVERS).unwrap()];
+    let electorate = run.electorates().remove(&SINGLE_GROUP).expect("the range");
+    // The fold of each log's end against the cores themselves.
+    let ends = run.log_ends(&BTreeSet::from([SINGLE_GROUP]));
+    for (&server, core) in &world.cores {
+        let end = ends
+            .get(&(SINGLE_GROUP, server))
+            .copied()
+            .unwrap_or_default();
+        assert_eq!(
+            end,
+            (core.last_term(), core.last_index()),
+            "world {seed}, {when}: server {server}'s log end"
+        );
+    }
+    // And whether each may campaign, as the timer check has it, at the last record.
+    let last = run.records.len() - 1;
+    for (&server, core) in &world.cores {
+        let probed = run
+            .replay_timers(
+                TimerResets::ALL,
+                RecordTime::Decided,
+                |_| ControlFlow::Continue(()),
+                Some((last, SINGLE_GROUP, server)),
+            )
+            .probed
+            .expect("the last record is replayed");
+        assert_eq!(
+            probed.may_campaign,
+            core.membership().is_voter(core.id()),
+            "world {seed}, {when}: whether server {server} may campaign"
+        );
+        assert!(probed.up, "world {seed}, {when}: server {server} is up");
+    }
+    // No voter it names as impaired is one that could vote.
+    for voter in &electorate.impaired {
+        assert!(
+            world.cores.get(voter).is_none_or(Raft::quarantined),
+            "world {seed}, {when}: server {voter} is impaired"
+        );
+    }
+    let configs: BTreeSet<String> = world
+        .cores
+        .values()
+        .filter(|core| !core.quarantined())
+        .map(|core| format!("{:?}", core.membership()))
+        .collect();
+    RevSeen {
+        live: electorate.live,
+        old_live: run.rev_old().0.contains(&SINGLE_GROUP),
+        able: world.serves(false, false),
+        all: world.serves(true, false),
+        all_mail: world.serves(true, true),
+        leads: world.cores.values().any(|core| core.role() == Role::Leader),
+        lost: world.silent.len()
+            + world
+                .cores
+                .values()
+                .filter(|core| core.quarantined())
+                .count(),
+        disagree: configs.len() > 1,
+        joint: world
+            .cores
+            .values()
+            .any(|core| core.membership().new_voters.is_some()),
+        impaired: electorate.impaired,
+    }
+}
+
+fn rev_env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn rev_random_worlds_agree_with_the_rule() {
+    let worlds = rev_env("REV_WORLDS", 400);
+    let first = rev_env("REV_FIRST", 0);
+    let seen = crate::parallel::sweep(worlds, |seed| {
+        let seed = first + seed;
+        let mut world = RevWorld::new(seed);
+        let steps = 200 + world.rng.below(3_000);
+        let losses = [0, 10, 40, 100][usize::try_from(world.rng.below(4)).unwrap()];
+        world.wander(steps, losses);
+        world.all_up();
+        let at_once = rev_judge(seed, "at once", &world);
+        for _ in 0..12 * RaftConfig::default().election_ticks.1 {
+            world.round();
+        }
+        let settled = rev_judge(seed, "settled", &world);
+        (
+            seed,
+            at_once,
+            settled,
+            (world.installs, world.collected, world.readded),
+        )
+    });
+    let mut wrong = Vec::new();
+    for (name, of) in [("at once", 0), ("settled", 1)] {
+        let of = |entry: &(u64, RevSeen, RevSeen, (usize, usize, usize))| {
+            (entry.0, if of == 0 { entry.1.clone() } else { entry.2.clone() })
+        };
+        let all: Vec<(u64, RevSeen)> = seen.iter().map(of).collect();
+        let count = |f: &dyn Fn(&RevSeen) -> bool| all.iter().filter(|(_, s)| f(s)).count();
+        println!(
+            "rev {name}: {} worlds, live {}, cores serve {} (with quarantined {}, and the mail {}), \
+             with a loss {}, disagreeing {}, joint {}, led {}; \
+             rule live and cores do not serve {}, rule not live and cores serve {}; \
+             the old rule: {} and {}",
+            all.len(),
+            count(&|s| s.live),
+            count(&|s| s.able),
+            count(&|s| s.all),
+            count(&|s| s.all_mail),
+            count(&|s| s.lost > 0),
+            count(&|s| s.disagree),
+            count(&|s| s.joint),
+            count(&|s| s.leads),
+            count(&|s| s.live && !s.able),
+            count(&|s| !s.live && s.able),
+            count(&|s| s.old_live && !s.able),
+            count(&|s| !s.old_live && s.able),
+        );
+        for (seed, s) in &all {
+            if s.live != s.able {
+                wrong.push(format!("{name}: world {seed}: {s:?}"));
+            }
+        }
+    }
+    println!(
+        "rev reach: installs {}, collected {}, created after a removal {}",
+        seen.iter().map(|s| s.3.0).sum::<usize>(),
+        seen.iter().map(|s| s.3.1).sum::<usize>(),
+        seen.iter().map(|s| s.3.2).sum::<usize>(),
+    );
+    for line in wrong.iter().take(40) {
+        println!("{line}");
+    }
+    let settled = wrong.iter().filter(|w| w.starts_with("settled")).count();
+    assert_eq!(settled, 0, "of {} in all", wrong.len());
+}
