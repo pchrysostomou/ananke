@@ -101,6 +101,19 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. The sweeps print how many ranges it
+excused at the dead end of #349. Check 8 no longer asks a node for a right half
+it removed, and asks again for one that a move put back. It asks each start as it
+stood, of every split, also of one that is traced later. No run on main reaches
+any of this yet. The sharded sweep will have non-voters once it draws moves, and
+removals with #312. Check 21 still fails a start that states a replica whose
+creation a crash cut, and has to be settled first.
+
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
 On every seed of shape (a) the hold's write is then answered with one voter's
