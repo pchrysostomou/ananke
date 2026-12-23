@@ -40,9 +40,10 @@ fn correct<T: Send>(
 ) -> Vec<T> {
     swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
-        // Check 14 is what these runs are for, so a run that fails it says so before the rest.
-        report.removal_proof()?;
-        report.check()?;
+        // Check 14 is what these runs are for, so a run that fails it among others says so.
+        report
+            .check()
+            .map_err(|why| report.removal_proof().err().unwrap_or(why))?;
         holds(report)
     })
 }
@@ -608,6 +609,51 @@ fn a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed(
         caught.collected.is_empty(),
         "node 4 deleted its replica on an answer that names it, seeds {:?}",
         caught.collected
+    );
+}
+
+/// The leader keeps its office and never hears that node 4 holds the checkpoint it sent. The
+/// move's driver gives the move up, and nothing ends the change: the leader refuses node 4
+/// `InChange` though the move is over, and node 4 keeps its replica. Once the leader hears node
+/// 4 the change ends as if nobody had given the move up, with node 4 a voter.
+#[test]
+fn a_change_that_outlives_its_move_keeps_the_replica_of_node_4() {
+    let refused = correct(Shape::Abandoned(Abandoned::SameLeader), |report| {
+        collected_nothing(report, 0)?;
+        let given_up = report.at(Mark::GivenUp);
+        let rulings = report.rulings(0);
+        if !rulings.iter().any(|ruling| ruling.at > given_up)
+            || rulings.iter().any(|ruling| {
+                ruling.server != report.leader || ruling.ruled != Err(CollectionRefusal::InChange)
+            })
+        {
+            return Err(format!(
+                "node {} was to refuse node 4 InChange, after record {given_up} too, and the \
+                 rulings are {rulings:?}",
+                report.leader
+            ));
+        }
+        match report.moves[..] {
+            [Moved::Ended(RebalancePhase::Abandoned)] => Ok(rulings.len()),
+            _ => Err(format!("the move ended {:?}", report.moves)),
+        }
+    });
+    println!(
+        "collection-same-leader: {} seeds, refused InChange {} times, on each seed after the \
+         move was given up too, collected nothing",
+        refused.len(),
+        refused.iter().sum::<usize>()
+    );
+}
+
+/// The same under `CollectionAnswersNamedAsker`: the leader answers the node its change is still
+/// adding, and check 14 catches it on every seed. No answer reaches node 4.
+#[test]
+fn a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed() {
+    caught(
+        Shape::Abandoned(Abandoned::SameLeader),
+        Mark::GivenUp,
+        &[CHANGE],
     );
 }
 
