@@ -97,7 +97,7 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`Checker::for_membership`]).
+    /// change, check 13 among them ([`raft_checker`]).
     ///
     /// # Errors
     ///
@@ -105,9 +105,7 @@ impl HeldMove {
     pub fn check(&self) -> Result<(), String> {
         invariants::all_for_moves(&self.records)
             .and_then(|()| {
-                let ticks = RaftConfig::default().election_ticks.0;
-                let nodes = usize::try_from(NODES).expect("small");
-                let mut raft = Checker::for_membership(nodes, ticks);
+                let mut raft = raft_checker();
                 raft.extend(traced(&self.records));
                 raft.verdict()
             })
@@ -253,6 +251,14 @@ impl HeldMove {
     fn lost(&self, what: &str) -> String {
         format!("seed {}: {what}", self.seed)
     }
+}
+
+/// The Raft checks [`HeldMove::check`] asks, with nothing folded yet: those of a group whose
+/// voters change, check 13 among them.
+#[must_use]
+pub fn raft_checker() -> Checker {
+    let nodes = usize::try_from(NODES).expect("small");
+    Checker::for_membership(nodes, RaftConfig::default().election_ticks.0)
 }
 
 /// Nodes 1 to 4 with `variants`, node 4 registered, and nothing led from node 3, so that

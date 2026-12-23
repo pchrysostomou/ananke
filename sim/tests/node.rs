@@ -62,8 +62,8 @@
 //!
 //! The last part is `sim/move.rs`: a replica of a compacted range moved from node 3 to
 //! node 4 on the same node, with the fault of SHARD.md §10's shape at the moment the
-//! shape names, and the variant that breaks the move's rule beside the correct driver on
-//! every seed (D-168).
+//! shape names, and the variants that break a move's rules beside the correct run on every
+//! seed (D-168, D-169).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -9635,6 +9635,7 @@ fn a_node_changes_two_of_its_ranges_at_once() {
 }
 
 use ananke_sim::r#move::{self, HeldMove};
+use ananke_sim::ranges::FIRST_RANGE;
 
 /// The voter sets of X that its leader accepted a change to, in the order it did.
 fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
@@ -9642,7 +9643,7 @@ fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
         .iter()
         .filter_map(|record| match &record.event {
             TraceEvent::RaftChangeAccepted {
-                range: ananke_sim::ranges::FIRST_RANGE,
+                range: FIRST_RANGE,
                 voters,
                 ..
             } => Some(voters.clone()),
@@ -9674,96 +9675,186 @@ fn compare_moves_folds(
     ))
 }
 
-/// What one seed of the move's test leaves to print.
-struct HeldArms {
-    /// From the stayer's crash to the answer of the correct move's write.
-    latency: Duration,
-    /// X's snapshot frames dropped and appends delivered toward node 4 in the hold, under
-    /// `RemoveBeforeCaughtUp`.
-    removal_first: (usize, usize),
+/// Compares the Raft checks over one arm of a move, check 13 among them, as
+/// [`compare_range_folds_with`] does the range layer's (D-106): a checker fed the records in
+/// pieces against one folded over the whole prefix, their whole verdict and check 13's own.
+/// Over the whole run each of the two must be the one in `expected`.
+// D-169
+fn compare_moves_raft_checks(
+    system: &str,
+    run: &HeldMove,
+    expected: [Result<(), String>; 2],
+) -> Result<(), String> {
+    let (seed, records) = (run.seed, &run.records);
+    let said =
+        |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
+    let mut incremental = r#move::raft_checker();
+    let mut fed = 0;
+    for step in 1..=FOLD_PREFIXES {
+        let stop = records.len() * step / FOLD_PREFIXES;
+        while fed < stop {
+            let next = (fed + FOLD_CHUNK).min(stop);
+            incremental.extend(ananke_sim::traced(&records[fed..next]));
+            fed = next;
+        }
+        let mut whole = r#move::raft_checker();
+        whole.extend(ananke_sim::traced(&records[..stop]));
+        let (in_chunks, over_the_prefix) = (said(&incremental), said(&whole));
+        if in_chunks != over_the_prefix {
+            return Err(format!(
+                "seed {seed}: under {system}, over the first {stop} of {} records, the Raft \
+                 checks fed in chunks said {in_chunks:?} and folded over the whole prefix said \
+                 {over_the_prefix:?}",
+                records.len()
+            ));
+        }
+    }
+    let found = said(&incremental);
+    if found == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {seed}: under {system} the Raft checks and check 13 said {found:?}, not {expected:?}"
+    ))
 }
 
-/// The correct move of shape (a): one change, the hold's write answered while the stayer
-/// was down, and every check to the run's end. How long the write took.
-fn the_correct_move_holds(run: &HeldMove) -> Result<Duration, String> {
-    let seed = run.seed;
+/// That the operator's driver asked X's leader for these voter sets, in this order.
+fn asked_for(system: &str, run: &HeldMove, expected: &[&[u64]]) -> Result<(), String> {
     let changes = accepted_changes(&run.records);
-    if changes != [vec![1, 2, 4]] {
-        return Err(format!(
-            "seed {seed}: the correct move asked for {changes:?}"
-        ));
+    if changes == expected {
+        return Ok(());
     }
+    Err(format!("seed {}: {system} asked for {changes:?}", run.seed))
+}
+
+/// What the run's one verdict said of a variant's arm, which must be `check`'s words and
+/// begin with `caught`.
+fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result<String, String> {
+    let seed = run.seed;
+    let Err(why) = run.check() else {
+        return Err(format!("seed {seed}: {system} passed every check"));
+    };
+    match why.strip_prefix(&format!("seed {seed}: ")) {
+        Some(words) if words.starts_with(caught) => Ok(words.to_owned()),
+        _ => Err(format!("{why} (check {check} did not come first)")),
+    }
+}
+
+/// The correct move of shape (a) on one seed: one change, every check to the run's end, and
+/// the hold's write answered while the stayer was down. How long the write took. With
+/// `compare` the folds are compared too, and none is in violation.
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Duration, String> {
+    let system = "the correct move";
+    let run = r#move::crash_stayer(seed, RangeVariants::correct());
+    asked_for(system, &run, &[&[1, 2, 4]])?;
     run.check()?;
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Ok(()), Ok(())])?;
+    }
     run.hold_write()?
-        .ok_or_else(|| format!("seed {seed}: the correct move left the hold's write unanswered"))
+        .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))
 }
 
-/// The removal-first move of shape (a): two changes, check 15 at the first one's
+/// The removal-first move of shape (a) on one seed: two changes, check 15 at the first one's
 /// configuration, and the hold's write unanswered, since both voters left must hold it and
-/// one is down. Check 15's words.
-fn the_removal_first_move_is_caught(run: &HeldMove) -> Result<String, String> {
-    let seed = run.seed;
-    let changes = accepted_changes(&run.records);
-    if changes != [vec![1, 2], vec![1, 2, 4]] {
-        return Err(format!(
-            "seed {seed}: RemoveBeforeCaughtUp asked for {changes:?}"
-        ));
-    }
+/// one is down. X's traffic toward node 4 in the hold ([`HeldMove::incoming_traffic`]).
+fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, usize), String> {
+    let system = "RemoveBeforeCaughtUp";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::RemoveBeforeCaughtUp]),
+    );
+    asked_for(system, &run, &[&[1, 2], &[1, 2, 4]])?;
     if let Some(after) = run.hold_write()? {
         return Err(format!(
             "seed {seed}: two voters with one down committed the hold's write after {after:?}"
         ));
     }
-    let words = match run.check() {
-        Ok(()) => {
-            return Err(format!(
-                "seed {seed}: RemoveBeforeCaughtUp passed every check"
-            ));
-        }
-        Err(why) => why,
-    };
     let caught = format!(
-        "seed {seed}: replication factor: leader {} of range {} holds 3 voters, new Some(2), at ",
-        run.leader,
-        ananke_sim::ranges::FIRST_RANGE
+        "replication factor: leader {} of range {FIRST_RANGE} holds 3 voters, new Some(2), at ",
+        run.leader
     );
-    if !words.starts_with(&caught) {
-        return Err(format!("{words} (check 15 did not come first)"));
+    let words = caught_first(system, &run, 15, &caught)?;
+    if compare {
+        compare_moves_folds(system, &run, Some((Fold::ReplicationFactor, &words)))?;
     }
-    Ok(words[format!("seed {seed}: ").len()..].to_owned())
+    run.incoming_traffic()
+}
+
+/// Check 13's words, up to the term, for the joint entry by which X's leader took node 4 on.
+// D-169
+fn took_node_4_on(run: &HeldMove) -> String {
+    format!(
+        "incoming voters: leader {} added 4 to group {FIRST_RANGE} in term ",
+        run.leader
+    )
+}
+
+/// The early-joint move of shape (a) on one seed: one change, and check 13 at its joint
+/// entry, which takes node 4 on with no round behind it. X's leader feeds node 4 as it does
+/// any voter that lags. In the hold its appends arrive and the snapshot node 4 needs is
+/// dropped as too large, so node 4 holds nothing and the hold's write is unanswered.
+// D-169
+fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String> {
+    let system = "JointBeforeCaughtUp";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
+    );
+    asked_for(system, &run, &[&[1, 2, 4]])?;
+    let words = caught_first(system, &run, 13, &took_node_4_on(&run))?;
+    if !words.ends_with(" without a completed catch-up round") {
+        return Err(format!("seed {seed}: node 4 had a round: {words}"));
+    }
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Err(words.clone()), Err(words)])?;
+    }
+    let (dropped, delivered) = run.incoming_traffic()?;
+    if dropped == 0 || delivered == 0 {
+        return Err(format!(
+            "seed {seed}: under {system} the hold dropped {dropped} frames of X's snapshot to \
+             node 4 and delivered {delivered} appends"
+        ));
+    }
+    match run.hold_write()? {
+        None => Ok(()),
+        Some(after) => Err(format!(
+            "seed {seed}: under {system} the hold's write was answered after {after:?}"
+        )),
+    }
+}
+
+/// What one seed of the move's test leaves to print.
+struct HeldArms {
+    latency: Duration,
+    removal_first: (usize, usize),
 }
 
 /// Shape (a) of `sim/move.rs` (SHARD.md §10), on every seed. The correct driver moves the
 /// replica in one change. With a stayer down from the moment node 3 is out, X commits a
 /// write through its leader and node 4 before the hold ends. `RemoveBeforeCaughtUp` removes
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
-/// stayer. Both arms compare every fold of the range layer at eight prefixes, on the seeds
-/// the tier compares.
+/// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
+/// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
+/// snapshot from node 4. On the seeds the tier compares, every arm compares every fold of
+/// the range layer at eight prefixes, and the correct one and the early joint one the Raft
+/// checks too.
 // D-168
+// D-169: the arm of `JointBeforeCaughtUp`.
 #[test]
 fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
     let seeds = seeds();
     let compared = range_folds_compared();
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
-        let correct = r#move::crash_stayer(seed, RangeVariants::correct());
-        let latency = the_correct_move_holds(&correct)?;
-        if seed < compared {
-            compare_moves_folds("the correct move", &correct, None)?;
-        }
-        drop(correct);
-
-        let removal_first = r#move::crash_stayer(
-            seed,
-            RangeVariants::of(&[RangeVariant::RemoveBeforeCaughtUp]),
-        );
-        let words = the_removal_first_move_is_caught(&removal_first)?;
-        if seed < compared {
-            let tripped = Some((Fold::ReplicationFactor, &words[..]));
-            compare_moves_folds("RemoveBeforeCaughtUp", &removal_first, tripped)?;
-        }
+        let compare = seed < compared;
+        let latency = the_correct_move_holds(seed, compare)?;
+        let removal_first = the_removal_first_move_is_caught(seed, compare)?;
+        the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
             latency,
-            removal_first: removal_first.incoming_traffic()?,
+            removal_first,
         })
     });
     let failed: Vec<Result<(), String>> = outcomes
@@ -9788,6 +9879,10 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
          a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \
          on {}",
         both_ways(arms.iter().map(|arm| arm.removal_first))
+    );
+    println!(
+        "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
+         X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
     );
 }
 

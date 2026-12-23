@@ -3814,7 +3814,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         servers,
         ranges,
         bootstrap,
-        raft,
+        mut raft,
         engine,
         inbox_bytes,
         snapshot_cap,
@@ -3823,6 +3823,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
     } = config;
+    // D-169: every core of this server is built from this configuration, at a start, at an
+    // install and at a split.
+    raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A
