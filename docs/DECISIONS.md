@@ -33412,8 +33412,8 @@ entry does not rest on it.
 
    At most 20 cases of a run go at once, half of the 40 jobs that the account can run. The
    other half is for CI and the nightly, which a merge waits for. Together they can want more
-   than that half, since CI starts all its test groups at once (D-205). And the cap is each
-   run's own, so two large runs can take every slot. A large run starts when no merge waits.
+   than that half (D-205, D-206). And the cap is each run's own, so two large runs can take
+   every slot. A large run starts when no merge waits.
 2. **A case** gives a name, the arguments of `cargo test`, the outcome it expects, a patch
    and a seed count. `scripts/plant.sh` runs it and gives the fields. A case without a
    patch that expects its tests to pass is a control, or a directed run of a test.
@@ -33552,6 +33552,207 @@ so the trials ran it under the nightly's name, on branches that never merge.
 - *The 40 jobs.* The ruling's comment counts 39 at 08:09Z on 2026-12-23. By the start and
   end times that GitHub gives for that day's jobs, 40 ran at 08:50:42Z: 20 of #343's cases,
   16 of a nightly and four of main's CI. No second until 09:37Z had more.
+
+---
+
+## D-206 — The nightly's tests are divided by their measured time at 10 000 seeds, into 24 shards that all run at once (on the owner's word of 2026-12-23, items 6 and 7 decided under the owner's delegation; amends D-064, D-154, D-156 and D-205)
+
+**Question.** A pull request merges after its head has run the premerge's 1000 seeds and the
+nightly's 10 000 (D-154). That run has 17 jobs, and the longest one decides how long the merge
+waits. Can it be shorter, and keep every test, seed and check?
+
+**Where the time goes.** Three runs of the nightly on 2026-12-23, in minutes and seconds:
+
+| Run | Build | Seeds | Longest job | Shortest numbered job | All 17 together |
+|---|---|---|---|---|---|
+| [51276596791](https://github.com/pchrysostomou/ananke/actions/runs/51276596791), `5bf60d3` | release | 10 000 | 61:36 | 12:58 | 510:45 |
+| [51289025461](https://github.com/pchrysostomou/ananke/actions/runs/51289025461), `91d1776` | `sweep` | 10 000 | 52:11 | 18:14 | 568:22 |
+| [51302530716](https://github.com/pchrysostomou/ananke/actions/runs/51302530716), `a17fe75` | release | 1000, then 10 000 | 61:30 | 19:54 | 626:39 |
+
+- **The weights were for another tier.** D-156 divided the tests by their CPU time at 1000 seeds.
+  At 10 000 a sweep takes ten times as much, and a pin or a capped sweep takes the same. Such
+  tests are 19 % of those weights and 2.5 % of the nightly's work.
+- **The weights came from four machines that were not compared.** GitHub's machines differ. One of
+  the four took 0.70 and another 1.24 times what the mean machine takes.
+- So the sixteen shards hold between 17 and 48 minutes of tests on the mean machine.
+
+**The owner's words,** in chat on 2026-12-23,
+[relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
+"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That is:
+ask it about everything we discussed, and if it agrees, let us go ahead and do it. The owner had
+repeated one condition: "xoris na xasoume piotita kai elexous", without losing quality and
+checks.
+
+- **The owner was shown** that the nightly would run in more, smaller parts. Claude's answer in
+  that comment puts a better division first.
+- **Claude added** the change to one test, item 6 below, and the daily run without optimization,
+  item 7. Both are decided under the owner's delegation of 2026-12-10
+  ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+  "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+**Decided 2026-12-23** by Claude, and assigned to Claude. It names `scripts/nightly-shards.txt`,
+`scripts/check-nightly-shards.sh`, `.github/workflows/nightly.yml`, the header of
+`scripts/nightly.sh`, `sim/tests/node.rs` for item 6, the new `.github/workflows/nightly-dev.yml`
+for item 7, and one comment of `.github/workflows/ci.yml`, since AGENTS.md §5 lets no agent change
+the workflows except as an entry names. README.md and CONTRIBUTING.md no longer give a number of
+groups.
+
+1. **The weight is the test's CPU time at 10 000 seeds:** user plus system, alone, in the `sweep`
+   profile, on the mean of GitHub's machines. CPU time adds up, because the tests of one binary
+   share four threads.
+2. **There are 24 shards,** and `rest` beside them. D-156's rule places the rows: the heaviest
+   remaining test goes into the lightest shard. The CI shards in column five stay as D-201 put
+   them.
+3. **All 25 jobs run at once.** `max-parallel: 16` goes. The account runs 40 jobs at a time. One
+   merge needs 33 of them: these 25 and the eight that CI holds at most (D-205).
+4. **The number of shards stands in one line of the table,** `# shards: 24`. The check holds the
+   rows, the headers and the workflow's matrix to that line. Before, a shard could not be added
+   without changing the check. Now a shard that the rows, the headers and the matrix all lost
+   still fails it.
+5. **The table says how to weigh and place a new test.** Run it at 1000 seeds beside one fixed
+   test on the same machine. The ratio of the two, times the fixed test's row, is the weight. The
+   row goes into the lightest shard, and the rows that are there stay.
+6. **One test no longer reads traces while it holds a lock.**
+   `every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms` is the longest test of all.
+   It is alone in its shard, so it decides the longest job, and no number of shards changes that.
+   Its workers shared one record of what the sweep covered. Each held that record's lock while
+   `Coverage::add` read a whole trace, and the others waited. Now each reads its trace into a
+   record of its own, and holds the lock only to add the counts. `Coverage::merge` names every
+   field, so a field that someone adds and forgets there does not compile. The test that compares
+   one worker with four now goes through `merge` too. It holds the merged record against one that
+   reads the same runs one after another.
+7. **Once a day the gate's tests also run without optimization.**
+   `.github/workflows/nightly-dev.yml` runs them on main at 20 seeds, in the dev profile. Since
+   D-205 no other job runs a sweep in that build. D-205 named this as the way back, and the review
+   of its pull request, #351, asked for it. No pull request waits for it. A red one is a red nightly
+   (AGENTS.md §7).
+
+**What this amends.**
+
+- D-156: the sixteen shards, the limit of sixteen jobs at a time, and the weights at 1000 seeds.
+  Its rule for placing the tests and the table's five columns stay.
+- D-064: the unit of the weights.
+- D-154, design item 2: the jobs are now shards 1 to 24 and `rest`.
+- D-205, item 2: one CI run and one nightly now hold 33 jobs together, not 24. The nightly's
+  limit of sixteen, which D-205 kept, is gone. And its "No sweep runs unoptimized any more" holds
+  for pull requests, and no longer for main (item 7).
+- The notes above the table's rows are gone. They were 908 of its 1176 lines, and they explained
+  weights and shards that no longer exist. D-085, D-086, D-088, D-117, D-127, D-138, D-140, D-147
+  and D-148 speak of them. `git show e6c0737:scripts/nightly-shards.txt` still shows them. From
+  now on, how a row was weighed belongs in the entry that adds the row.
+
+**Three corrections to D-205,** which the review of #351 found. An entry on main is not edited, so
+they stand here.
+
+- D-205 gives the tree of its comparison as that of `384a278`, a commit that is not on GitHub. The
+  trial commits there are `244f700` and `7d6213e`. That tree also held #92's change, which was not
+  on main. So the reviewer compared the two builds again on the code that merged. All 412 tests of
+  `ananke-sim` at 20 seeds print the same text and the same 5,437 numbers in both
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51325472245)).
+- D-205 cites run 51318814694 for a sweep that hangs. That run shows the cause: a probe in the
+  socket's destructor finds the simulator's lock held, and ends the process. The hang itself was in
+  [run 51303654288](https://github.com/pchrysostomou/ananke/actions/runs/51303654288), in `sweep`
+  only. #352 has both.
+- D-205's change of `ci.yml` took away the marker `PROPOSED(D-156)` from a choice of D-156 that
+  still stands: the groups run even if a short check fails. The marker is back.
+
+**Measured 2026-12-23,** on GitHub.
+
+- **The weights.** In [run 51309531377](https://github.com/pchrysostomou/ananke/actions/runs/51309531377)
+  each of the 252 tests ran alone in its own process, in `sweep`: twice at 1000 seeds, on two
+  machines, and once at 200. All 826 measurements are green. Every job also ran the same three
+  tests, which compares the machines. A test's code says how many seeds it runs at each tier. The
+  mean machine is that of 37 nights, 592 jobs.
+- **They predict the nights.** On the three nights above, the time of a binary that takes over 40 s
+  is off by 4.5 to 5.4 % (rms), and by 19 % at the worst, once its job's machine is taken out. By
+  the old weights it is off by about 50 %.
+- **The lock.** Alone at 1000 seeds, before and after in turn on the same machine, the test of
+  item 6 took 182.8 and 180.5 s before, and 167.1 and 168.5 after. On a second machine it took 192.2
+  and 195.0, and then 174.0 and 175.1
+  ([run 51323972404](https://github.com/pchrysostomou/ananke/actions/runs/51323972404)). That is 8
+  and 10 % less. It used to keep 3.4 to 3.5 of its four cores busy, and now over 3.9. We had
+  expected 14 %. But when all four are busy each is a little slower, and the CPU time rose by 7 and
+  2 %. At 10 000 seeds on the mean machine the test should take 33 minutes instead of 36.
+- **It prints what it printed.** The 25 lines are the same before and after, at 100 and at 1000
+  seeds. They are the same with one, two, four and seven workers, which finish the seeds in other
+  orders.
+- **The number of shards.** A job takes 28 s on any machine, and besides, times the slowness of its
+  machine, 43 s, 2 s for each binary and the time of its tests. With the 592 machines that the
+  nights had, this gives the longest job of a run of both tiers. For the nightly alone with the old
+  table, in release, it gives 54 minutes, and the 35 release nights took 53. The table shows the
+  mean, and the time that one run in ten exceeds, with item 6 in:
+
+  | Shards | mean, min | one in ten over | share of the possible gain |
+  |---|---|---|---|
+  | 16, the old division | 63.3 | 73.8 | |
+  | 16 | 51.4 | 53.7 | 51 % |
+  | 20 | 43.8 | 48.8 | 83 % |
+  | 22 | 41.7 | 48.6 | 92 % |
+  | **24** | **40.3** | 48.6 | 98 % |
+  | 26 | 40.0 | 48.6 | 99 % |
+  | 30 | 39.9 | 48.6 | 100 % |
+
+  Without item 6, 24 shards give 42.8. The tests that open branches will add take about 11 % more
+  time. With them 24 shards give 42.1 and 26 give 40.7. Two more shards are then a change of one
+  line in the table and one in the workflow, and a new division.
+- **The same tests run, and print the same.** Two runs on the new table are held against
+  51302530716, on the old one. The first is the premerge
+  ([run 51330415274](https://github.com/pchrysostomou/ananke/actions/runs/51330415274)), and
+  the second both tiers
+  ([run 51331924746](https://github.com/pchrysostomou/ananke/actions/runs/51331924746)).
+  In each tier the same 958 tests ran, each once and each green. The premerge printed the same 491
+  lines in all three runs, and the nightly the same 526 in both. The new runs also have the two
+  tests of D-205's item 6, with four lines. 242 of the 252 simulation tests ran in another job than
+  before. cargo's own lines, libtest's times and thread numbers are set aside.
+- **The first rows by the new recipe.** D-195's ten tests came with weights in the old unit. Each ran
+  alone at 1000 seeds beside the fixed test, on three machines
+  ([run 51342192809](https://github.com/pchrysostomou/ananke/actions/runs/51342192809)). A test's
+  three weights are within 6 % of their mean, though the machines differ by up to 1.5 times. The ten
+  are 199 to 1,084 s, 5,379 together. Each went into the lightest shard. The table then has 262 rows
+  in shards of 5,140 to 7,819 s, and the longest is still item 6's test.
+- **The new nightly.** Run 51331924746 is green, and its 25 jobs all ran at once. The table
+  compares it with the old run of both tiers, in minutes and seconds:
+
+  | | 51302530716, 17 jobs | 51331924746, 25 jobs |
+  |---|---|---|
+  | longest job | 61:30 | 45:55 |
+  | shortest numbered job | 19:54 | 20:12 |
+  | first start to last end | 62:09 | 45:57 |
+  | all jobs together | 626:39 | 689:07 |
+  | its machines, against the mean one | 5 % slower | 10 % slower |
+
+  No night of the 37 had machines as slow as the new run's. On machines like these the model gives
+  43 minutes for the longest job, and 67 with the old division. On the mean machine all numbered
+  jobs should take 627 minutes together instead of 617, because eight more of them set up. In the
+  shards of more than one binary, a binary's time is off by 3.8 % (rms), and by 11 % at the worst,
+  measured as above.
+- **Plants.** Each of these made `scripts/check-nightly-shards.sh` fail, with bash 3.2 and 5.3
+  ([run 51323972404](https://github.com/pchrysostomou/ananke/actions/runs/51323972404)): a shard or
+  `rest` missing from the matrix, a shard there twice, one too many; a row lost, and a row doubled
+  in its own shard and in another, each with its header summed again; a shard with no row; a shard
+  that the rows, the headers and the matrix all lost; a header that lies, one missing, one too
+  many; the number of shards missing, there twice, one too low and one too high; a row past the
+  last shard, one under a test's old name, and one with no CI shard.
+
+**What is not lost.** Every test runs whole in one job, at the seeds it ran at, with the same
+assertions. The check finds all 252 simulation tests, none missing and none twice. The limits of
+60, 150 and 210 minutes stay. D-154 left the 210 to the first runs of both tiers. On the heads of
+#347 and #351, with the old table, the longest job took 61 and 59 minutes, and the longest premerge
+step 362 and 386 seconds. On the slowest machine that the nights had, the longest job should now
+take 54 minutes in the nightly and 60 with both tiers. In the new run it took 46.
+
+**What is not done.** No sweep is split over jobs by seeds, since some assertions hold only over a
+sweep's whole set of seeds. The eight longest tests after item 6's take 13 to 24 minutes alone on
+the mean machine, so none of them decides the longest job.
+
+**Not measured:**
+
+- No test ran alone at 10 000 seeds. The weights are worked out from 200 and 1000 seeds, and the
+  nights check them binary by binary.
+- What a nightly takes when the account is short of machines. Two nightlies at once need 50, and
+  then some of their jobs wait.
+- Whether 25 jobs at once get slower machines than 16. The premerge run's were 5 % slower than the
+  mean one, and the last run's 10 %. Two runs do not tell that from chance.
 
 ---
 
