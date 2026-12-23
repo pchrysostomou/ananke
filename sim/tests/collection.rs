@@ -736,7 +736,8 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
 /// a node about to create the range, which a descriptor or a store left behind would give, and
 /// which would keep the client asking there. Requests go to `n` before, during and after its
 /// collection, and each is answered once. Then the sweeps' client, which still holds `n` for
-/// X's leader, writes and reads X with one refusal from it.
+/// X's leader, writes X: `n` refuses the write, it goes on to another server under its number,
+/// and it returns if that takes no longer than a write waits. The read after it returns.
 #[test]
 fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
     let counts = correct(Shape::Unheld, |report| {
@@ -795,8 +796,40 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
                 report.probes_sent
             ));
         }
-        if report.client.completed != 2 || report.client.abandoned != 0 {
-            return Err(format!("the client's counts are {:?}", report.client));
+        let sends: Vec<u64> = report
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::ClientSend {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    to,
+                    ..
+                } => Some(to),
+                _ => None,
+            })
+            .collect();
+        if sends.first() != Some(&n) || sends.len() < 2 || sends[1..].contains(&n) {
+            return Err(format!(
+                "the write that was to meet node {n}'s refusal and go on went to {sends:?}"
+            ));
+        }
+        let returned = report.records.iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::ClientReturn {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    ..
+                }
+            )
+        });
+        let counted = (report.client.completed, report.client.abandoned);
+        if counted != (1 + u64::from(returned), u64::from(!returned)) {
+            return Err(format!(
+                "the write returned: {returned}, and the client's counts are {:?}",
+                report.client
+            ));
         }
         if unheld < refused + 1 {
             return Err(format!(
@@ -804,15 +837,24 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
                  probes alone had {refused} such answers"
             ));
         }
-        Ok((redirected, refused, unheld - refused))
+        Ok((redirected, refused, returned))
     });
+    let returned = counts.iter().filter(|count| count.2).count();
     println!(
         "collection-unheld: {} seeds; of the probes a seed {} reached the replica and {} were \
-         refused after it was gone; the client was refused {} times a seed and completed",
+         refused after it was gone; the client's write went on from the refusal on every seed \
+         and returned on {returned}",
         counts.len(),
         span_of(counts.iter().map(|count| count.0 as u128)),
-        span_of(counts.iter().map(|count| count.1 as u128)),
-        span_of(counts.iter().map(|count| count.2 as u128))
+        span_of(counts.iter().map(|count| count.1 as u128))
+    );
+    // The write has its deadline for the refusal, for the servers it goes on to and for the
+    // commit, and returned within it on @W@ % of seeds 0 to 999.
+    // D-061
+    assert!(
+        returned * 2 >= counts.len(),
+        "the refused write returned on {returned} of {} seeds, under a half",
+        counts.len()
     );
 }
 

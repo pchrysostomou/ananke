@@ -131,8 +131,9 @@ const CLIENT_KEY: &str = "k0";
 const OPERATOR: u64 = 90;
 /// The client id of the requests [`Shape::Unheld`] sends `n` while its collection runs.
 pub const PROBER: u64 = 91;
-/// The sweeps' client in [`Shape::Unheld`], and the id its first process sends under.
+/// The sweeps' client in [`Shape::Unheld`].
 const CLIENT: u64 = 1;
+/// The id that client's first process sends under.
 pub const CLIENT_PROCESS: u64 = CLIENT << 32;
 
 /// What the driver runs before it looks at the trace again. It is under the network's least
@@ -1294,8 +1295,9 @@ impl Bench {
         })
     }
 
-    /// Asks X's leader for `count` puts at once, each of `bytes` or a few, until it proposed them
-    /// all: the last one's index.
+    /// Asks X's leader for `count` puts at once, each of `bytes` or a few, and waits until it
+    /// proposed them all: the last one's index. A leader that has just lost its office proposes
+    /// none of them, and whoever leads by then is asked.
     fn puts(&mut self, count: usize, bytes: usize) -> Result<u64, String> {
         let what = format!("X's leader proposes {count} puts");
         let deadline = self.sim.now() + STEP;
@@ -1314,26 +1316,27 @@ impl Bench {
                 })
                 .collect();
             let (first, _) = self.ask(X, leader, commands);
-            let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
-            let mut last = 0;
-            let proposed = self.until(from, ASK_AGAIN, &what, |record| match record.event {
+            let numbers = first..first + count as u64;
+            let proposed = |record: &TraceRecord| match record.event {
                 TraceEvent::RaftProposed {
                     range: X,
                     client: OPERATOR,
                     seq,
                     index,
                     ..
-                } if asked.remove(&seq) => {
-                    last = last.max(index);
-                    asked.is_empty().then_some(())
-                }
+                } if numbers.contains(&seq) => Some(index),
                 _ => None,
-            });
-            match proposed {
-                Ok(_) => return Ok(last),
-                Err(_) if self.sim.now() < deadline => {}
-                Err(why) => return Err(why),
+            };
+            if self.until(from, ASK_AGAIN, &what, proposed).is_err() && self.sim.now() < deadline {
+                continue;
             }
+            let (mut missing, mut last) = (count, 0);
+            self.until(from, STEP, &what, |record| {
+                last = last.max(proposed(record)?);
+                missing -= 1;
+                (missing == 0).then_some(())
+            })?;
+            return Ok(last);
         }
     }
 
