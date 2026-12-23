@@ -32206,4 +32206,380 @@ dev. There they would keep no pull request waiting.
 
 ---
 
+## D-174 — The election timer check asks only a replica that may campaign under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
+
+SHARD.md §8 has the timer check skip, per range and server, a replica "that is not a
+voter of its configuration in force (D-033)", a placeholder, and a replica after its
+`RangeRemoved`. Only the placeholder's skip was written (D-109). A core that is no voter
+of its own configuration starts its timer again where a voter would campaign (D-033), so
+a learner or a former voter that hears no leader for longer than the bound would fail a
+correct run. And a term traced after a replica's removal started its clock again, with no
+replica there to campaign.
+
+**No run on main reaches either case yet.** The raft, ranges, node and sharded sweeps ask
+this check, and none of them changes a range's voters. The membership scenario and the
+directed move tests change them, and do not ask it. Nothing on main traces a
+`RangeRemoved`. The sharded sweep will reach the first case when it draws moves, and the
+second when a node also removes the replica a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. A replica owes an election while its own latest `RaftConfig` has it as a voter, on
+   either side while that is joint. The record's `joint` says whether it is, and not a
+   second set that is not empty: a one-group server's install repeats its one set there.
+2. A replica that becomes a voter again is measured from that record. A configuration
+   that leaves it a voter moves no deadline.
+3. Until a replica states a configuration, the voters its `RangeCreated` names decide. An
+   install states one right after its creation (#326). A split's right half states none
+   before its first change or its node's next start, so until then its creation is the
+   only record there is.
+4. A `RangeRemoved` ends the replica's timer. No term, configuration or restart starts it
+   again, until the node traces a `RangeCreated` of the range or a `RangesRestated` that
+   names it. A crash can fall after an install's durable switch and before the
+   `RangeCreated` that follows it. The next start then states the replica, and no record
+   of its creation is in the trace. Check 21 fails that start today: "removal durability:
+   node 3 recovered or restated range 7 after removal without a new creation". It did so
+   before this change, which leaves check 21 as it is. The two have to be brought together
+   before a sweep draws moves and collection.
+5. `timer_removal` explains a gap that reading by decision time takes away (D-047). It
+   now takes the records above for records of the replica's status.
+6. `Report::timer_skips` names the replicas the check passed over as non-voters and as
+   removed. The sharded sweep prints how many, and on how many seeds, beside D-134's
+   released holds. The node sweep prints them in its coverage. Neither count is asserted,
+   since how often a correct system does something is no property of it.
+
+### Why
+
+- **It is the core's own rule.** The replica's timer reads the configuration in force on
+  that replica, from its append on. A truncation that takes a configuration entry back
+  states the one it falls back to, so a voter restored that way owes an election again.
+- **A new voter gets a whole bound.** Its timer ran while it was no voter, so it can fire
+  at once. But it may also have just started again, and the bound has to hold for both.
+- **The counts are there for the day moves are drawn.** A skip is silent. If the sweep
+  then prints none, or prints most of its replicas, something is wrong with this check.
+
+### Not chosen
+
+- **The voters of the range's descriptor.** It changes where `C_new` applies, so through
+  the joint phase it leaves out every new voter, and it says nothing of a server whose own
+  log is behind.
+- **Ending a removal at a `RangeCreated` alone.** A replica whose creation a crash cut
+  would then never be asked again in that run.
+- **Asking the check of non-voters under a longer bound.** They never campaign, whatever
+  the bound.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. Each was run with the old behaviour planted back, or with a
+part of the new one taken out, and failed:
+
+- `only_a_voter_in_either_half_of_its_configuration_owes_an_election`. With the non-voter's
+  skip taken out, as main was, it fails at "a non-voter": server 1 is asked for an election
+  of range 2 since 0 ms. With the new side of a joint configuration not read, it fails at "a
+  voter on the new side", where the gap since 700 ms is missing. With the old clock kept
+  when the replica becomes a voter again, it fails at the same step, with a gap since 0 ms.
+  With the voters that a creation names not read, it fails at "a learner, then a voter",
+  with a gap since 0 ms for one since 700 ms.
+- `a_retired_replica_has_no_timer_until_a_new_replica_is_created`. With a removed replica
+  asked, as main was, it fails at "removed", with a gap since 150 ms. With a
+  `RangesRestated` that ends no removal, it fails at "its creation cut by a crash, and named
+  by the start after it", where the gap since 800 ms is missing.
+- `a_timer_catch_removed_by_the_loss_of_its_election_decided_before_the_flag`. With no
+  `RaftConfig` read by `timer_removal`, it fails at "a configuration without it". With no
+  creation or removal read, it fails at "its removal". With no `RangesRestated` read, it
+  fails at its last case. Each time the answer is "no record of its status is placed
+  differently against that record".
+- `the_timer_checks_skips_are_counted_by_replica`. With the skip taken out it counts no
+  non-voter, for one. With every non-voter counted, whatever else excuses it, it counts
+  three. The count replays the check only where some record says that a replica may owe no
+  election. Three cases have one such record alone: a removal, a creation that names other
+  voters, and a configuration of other voters. With any one of the three kinds not looked
+  for, its case fails and counts nobody.
+
+Replay them with `cargo test -p ananke-sim --lib -- only_a_voter_in_either_half
+a_retired_replica_has_no_timer a_timer_catch_removed_by the_timer_checks_skips`.
+
+No verdict on main can change. Where no record says a replica may not campaign, both new
+sets stay empty and the replay is the old one step for step. At twenty seeds the correct
+raft, node and sharded sweeps passed, and the last two printed no skip of either kind:
+
+```text
+node:  timer_skipped_non_voters: 0, timer_skipped_removed: 0
+shard: the timer check, asked on 10 uniform seeds, skipped 0 replicas as non-voters of
+       their own configuration in force, on 0 seeds, and 0 as removed, on 0 seeds (D-174)
+```
+
+Replay the last with `ANANKE_SEEDS=20 cargo test --profile sweep -p ananke-sim --test shard
+-- --exact every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the
+raft sweep, which pins a gap this check finds, passes unchanged.
+
+---
+
+## D-186 — The majority rule asks what an election asks: each server is read under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
+
+SHARD.md §8 asks the checks about time only of a range "whose replicas that are neither
+refused nor quarantined form a majority at the end of the run".
+`Report::ranges_with_a_majority_up` counted every refused or quarantined server of the
+range, and compared the count with half of three. That is right while a range keeps its
+three servers. After a move, a server the range has left still counted. Its refusal and
+one voter's together excused a range that had two of its three voters up, and the checks
+passed because nobody asked them.
+
+**No run on main reaches this yet.** The raft, ranges, node and sharded sweeps ask this
+rule, and every range of theirs has the voters 1, 2 and 3 from its creation to the end of
+the run. The sharded sweep will reach it when it draws moves.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. **The record read is `RaftConfig`,** the latest one each server traced of its own
+   replica. A server traces it when it appends a configuration entry, when a truncation
+   takes one back, at a start and at an install. A split's right half traces none until
+   its first change or its node's next start, so there the voters its `RangeCreated`
+   names stand in. A server that has stated neither is read under the range's latest
+   descriptor.
+2. **A server is able** unless it is refused, quarantined, removed (D-187), or a voter that
+   holds nothing of the range on a re-seeded engine (D-113). A voter that holds nothing
+   yet on any other engine counts as able, as before: the split's apply or an install will
+   make its replica there.
+3. **A range is live** where some able server has, on each side of its own configuration,
+   a majority of voters that are able and whose logs are no more up to date than its own.
+   That server also has to be a voter of that configuration, or to lead in a term that
+   one of those voters has not passed.
+4. **`impaired_voters`** names the voters of that server's configuration that are not
+   able. Where no server qualifies it reads the able server with the most up-to-date log,
+   and where none is able the latest descriptor.
+5. **`dead_ends`** names the ranges that are not live though the able server with the most
+   up-to-date log has a majority of able voters on each side of its own configuration
+   (#349, below). The sharded sweep prints how many there are and on how many seeds, beside
+   D-174's skips, and the node sweep prints them in its coverage. The count is not asserted:
+   whether the core may end so is open.
+
+### Servers that disagree
+
+A configuration is in force on a server from its append. So through a change one server can
+hold the joint entry and another not, and the trace has no single configuration for the
+range. The rule therefore asks what an election asks, of each server by its own.
+
+- **In the state its trace ends in, it never calls a range live that could elect nobody.**
+  A voter it finds wins. Its timer fires, and each voter it counted grants, because a vote
+  looks at the term, the log and the quarantine and never at who is a member. The same
+  voters then acknowledge what it appends. The other server it can find is the leader of a
+  change that leaves it out: it has appended the last configuration of the change and not
+  committed it. It sends that entry to a voter that is in no later term. With the entry,
+  that voter wins.
+- **It never excuses a range that a majority could serve.** Nobody else can win. A replica
+  that is down or removed does not answer. A quarantined one refuses. One whose log is more
+  up to date refuses. A server that is no voter of its own configuration never asks
+  (D-033). A sitting leader without such a majority commits only by what a quarantined
+  replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
+  changes, and no configuration does either, so the range stays as it is.
+
+Both hold for the state the trace ends in, and a change can still be under way there. The
+review of this change judged 80,000 random worlds of real cores at once, let them settle,
+and judged them again
+([run 51320900977](https://github.com/pchrysostomou/ananke/actions/runs/51320900977)).
+Settled, the rule and the cores agreed on all of them. At once, the rule called 12 live that
+were dead for good within three rounds, and excused one that was served in the end. In each
+of the 12 the leader had a change in hand. In one, a joint entry that could never commit was
+still on its way to two voters. In two, the leader that the change leaves out lost its
+office by check quorum before it had handed the last configuration on. So the workload that
+draws moves should let its changes finish before a run ends.
+
+In one state the rule follows the core where the core gives up more than the thesis does
+(#349). A leader appends the last configuration of a change that leaves it out, and leaves
+office before enough voters have the entry. The thesis (§4.2.2) lets it campaign again, and
+here it may not (D-033). Its log is ahead, so it refuses its vote to the others, and they
+need it on the old side. Nobody can be elected, though a majority is able on each side. The
+rule excuses that range, since nobody can serve it.
+
+**This state needs neither a crash nor a loss.** A crash of the leader and one lost voter
+make it, and so does a change alone. A range moves from {1, 3, 4} to {1, 5, 6}. Servers 3
+and 4 have the last configuration, and nobody else does. Server 3 led, and hears from nobody
+for an election timeout. Every voter is up, and nobody can be elected again. Of 40,000
+random worlds of real cores that had settled, 51 were in this state, 28 of them with no
+voter lost
+([run 51328280045](https://github.com/pchrysostomou/ananke/actions/runs/51328280045)).
+Main's rule would ask 27 of those 28 for writes that cannot complete, and so report them.
+This rule asks none, and no other check would show them. That is why `dead_ends` counts
+them. On the same worlds it named all 51, and 5 more where an able server that is behind has
+a configuration with no able majority on one side. Nobody could be elected in any of the 56
+([run 51349313578](https://github.com/pchrysostomou/ananke/actions/runs/51349313578)).
+Whether D-033 should change is not decided here.
+
+Two cases of one move from {1, 2, 3} to {1, 2, 4} show both sides. Servers 2 and 4 are lost
+in each.
+
+- Server 1 has the joint entry and server 3 does not. Server 1 needs 2 or 4 for the new
+  side. Server 3 needs one more of the old three, and only server 1 is left, whose log is
+  ahead and who refuses. Nobody can be elected, and the range is excused.
+- Only the two lost servers had the joint entry. Server 3 is elected by server 1 under the
+  old three, or the other way round, and the range is asked.
+
+Where every able server has the same configuration, the rule is a majority of able voters
+on each side, and no log is read. That is every range on main, where it gives the old
+answer.
+
+### Not chosen
+
+- **The voters of the range's latest descriptor.** It changes where `C_new` applies, so it
+  names the old side alone through the joint phase. With 2 and 4 lost and the joint entry
+  on every server it counts one voter of three as lost and calls a dead range live. A
+  uniform run would then ask it for writes it can never complete.
+- **The range's last `RaftConfig` in the trace, whoever traced it.** A server that lags, or
+  that the range has left, states an older configuration at its next start, after everyone
+  else.
+- **The configuration at the highest index any server ever held.** If only lost servers had
+  that entry, no election asks for its voters.
+- **A majority on both sides as soon as any server holds the joint entry.** A server that
+  has the final entry is elected by the new side alone.
+- **Each server's own configuration with no log compared.** A server whose log is behind
+  would count as electable by voters that refuse it.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. `a_range_is_live_exactly_where_a_core_can_still_be_elected`
+holds the rule to the core. It takes four servers of a range that moves from {1, 2, 3} to
+{1, 2, 4}, gives each one of four logs, and loses every set of them in turn: 4,096
+states. In each it starts an election on the real `Raft` cores. The rule and the cores
+agree on all of them, 1,856 live.
+`a_leader_its_new_configuration_leaves_out_still_hands_it_on` does the same for the
+sitting leader, and `a_change_can_leave_every_voter_up_and_nobody_to_elect` runs the move
+from {1, 3, 4} to {1, 5, 6} above into its dead end. Each test was run with an old or a
+rejected reading planted, and failed:
+
+- `a_moved_ranges_majority_uses_its_latest_voters`. Main's rule fails at "a former voter's
+  refusal excuses nothing": servers 1 and 3 impaired and the range not live, for server 3
+  alone and live. The range's last `RaftConfig`, whoever traced it, gives the same at "the
+  last configuration traced is not the range's".
+- `a_joint_configurations_range_needs_a_majority_on_each_side`. The descriptor's voters fail
+  at "one voter of three on the new side": server 2 impaired and the range live, for servers
+  2 and 4 and not live. Main's rule fails at "two voters of three on each side", which it
+  calls not live.
+- `a_range_whose_servers_disagree_on_its_voters_is_read_as_an_election_reads_it`. The
+  descriptor's voters, the range's last `RaftConfig`, and no log compared each fail at the
+  first case, where they call a range live that can elect nobody. Main's rule fails at the
+  second, which it excuses. With a creation that states no configuration it fails at "server
+  3 asks the voters its creation named".
+- `a_range_is_live_exactly_where_a_core_can_still_be_elected`. Main's rule, the descriptor's
+  voters, and no log compared each fail at one state: server 1 is re-seeded, server 3 has
+  the final entry, and servers 2 and 4 have the no-op alone. They call it live, and no core
+  is elected.
+- `a_leader_its_new_configuration_leaves_out_still_hands_it_on`. With such a leader not
+  counted, it fails at "the rule, where server 1 leads", which it excuses. With the terms of
+  its voters not read, it fails at "both voters are in a later term", and with a crash that
+  does not end its office at "server 1 has crashed". It calls both live.
+- `a_change_can_leave_every_voter_up_and_nobody_to_elect`. Main's rule fails at "nobody
+  leads": it calls the range live. A count that names no dead end fails there too. With
+  every excused range counted it fails at "the new side has lost its majority".
+- `two_voters_of_four_are_no_majority`. With half of a side read as a majority, it calls a
+  range of four voters live that has lost two.
+- `a_replicas_log_ends_where_its_records_leave_it`. With a truncation that moves no log's
+  end it fails at step 3, with the end at index 3 for index 1.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_moved_ranges_majority
+a_joint_configurations_range a_range_whose_servers_disagree a_range_is_live_exactly
+a_leader_its_new_configuration a_change_can_leave_every two_voters_of_four
+a_replicas_log_ends_where`.
+
+On the correct system at twenty seeds, the old rule and the new one were run side by side
+over the reports of all four sweeps. They named the same live ranges and the same impaired
+voters on every seed:
+
+```text
+raft:    20 ranges,  13 impaired voters,  2 ranges not live
+ranges: 120 ranges,   0 impaired voters,  0 ranges not live
+node:   153 ranges,   0 impaired voters,  0 ranges not live
+shard:  159 ranges, 119 impaired voters, 16 ranges not live
+```
+
+The test that ran them held a copy of main's rule, and is not kept (the same run). The node
+and sharded sweeps found no dead end, since they move no range:
+
+```text
+node:  dead_ends: 0
+shard: the majority rule excused 0 ranges with a majority of voters able on each side, on 0
+       seeds (D-186, #349)
+```
+
+The pinned seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded
+sweep, and 137 and 189 of the node sweep.
+
+A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
+waits for the moves workload, and its seed has to be found on the tree that draws them.
+
+---
+
+## D-187 — The majority rule reads a placement by range and node, so a replica that a move placed is down when its node loses its store (SHARD.md §8; decided under the owner's delegation)
+
+A node that refuses its store knows only the ranges its configuration gave it, and names
+those (D-077). The rule reads the others from the node's own `RangeCreated`s (D-113). It
+told the two apart by the range alone: a range that a bootstrap made anywhere was
+configuration's everywhere. A move can put such a range on a node whose configuration never
+had it. When that node then lost its store, the rule waited for a `RaftReplicaRefused` that
+never comes, and counted the replica as up. A range with one voter left of three could be
+called live, and a correct run would fail the checks about time.
+
+**No run on main reaches this yet.** No sweep there moves a range, so every node that has a
+bootstrap's range got it from the bootstrap. The sharded sweep will reach it when it draws
+moves. Nothing on main traces a removal either. That comes when a node removes the replica
+a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. Configuration placed a replica where that node traced a `RangeCreated` of the range
+   with the cause `bootstrap`, and on no other node. Every other replica goes down with
+   its node's `RaftRefused`.
+2. A `RangeRemoved` ends that placement, and with it everything the rule had read of the
+   replica: its refusal, its quarantine, its configuration and its term. If a later move
+   puts the range back on the node, that replica is the move's.
+3. While the node holds nothing of the range, the replica is not able (D-186), whatever
+   configuration still names it. All it could answer from is a placeholder, which grants
+   nothing (D-109).
+4. A `RangeCreated` ends the removal, and so does a `RaftRecovered`. A crash can cut the
+   creation that follows an install's durable switch, and the next start then states the
+   replica with no creation in the trace. Check 21 fails such a start today, as rule 4 of
+   D-174 says.
+
+### Not chosen
+
+- **Having the node name every range it lost.** It refuses the store before it opens it,
+  so it does not know them (D-077, #178).
+- **Taking every replica of a refused node for down.** A node that names too few of its
+  configuration's ranges is the fault `RefuseOneRangeOnly`, and the rule must not cover for
+  it (D-113).
+- **Leaving a removed replica to the configurations that still name it.** They can name it
+  for as long as one server is behind, and it would count as a vote that nobody can cast.
+
+### Checked
+
+Unit tests in `sim/raft.rs`, each run with the old reading planted, where it failed:
+
+- `a_replica_a_move_placed_is_down_when_its_node_loses_its_store`. With what configuration
+  placed read by range, as main was, it finds server 2 impaired and the range live, for
+  servers 2 and 4 and not live.
+- `collection_ends_a_replicas_bootstrap_placement_on_that_node`. The same plant, and a
+  removal that leaves the bootstrap's placement, each fail at "the replica the move put back
+  is down with its node's store": nobody is impaired, for server 1.
+- `a_replica_its_node_removed_helps_elect_nobody`. With a removed replica counted as able it
+  finds server 1 impaired and the range live, for servers 1 and 3 and not live. With a
+  removal that only a creation ends, its last step finds servers 1 and 3 and not live, for
+  server 1 and live.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_replica_a_move_placed
+collection_ends_a_replicas_bootstrap a_replica_its_node_removed`.
+
+D-186's comparison of the old rule and the new one covers this change too. As there, a
+pinned seed waits for the moves workload.
+
+---
+
 _Next entry: D-209. Add one before implementing anything not covered above._
