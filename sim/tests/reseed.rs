@@ -43,10 +43,10 @@
 
 use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
-use ananke_shard::invariants::Fold;
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::reseed::{self, Report};
-use ananke_sim::{seeds, sweep, verdict};
+use ananke_sim::{seeds, sweep, tally, verdict};
 
 /// The correct system.
 fn correct(seed: u64) -> Report {
@@ -86,7 +86,7 @@ fn with(seed: u64, variant: NodeVariant) -> Report {
 /// that hold or fail on every seed at twenty. Like this shape's, that cap is the owner's
 /// to rule on (D-115).
 // D-115: the second shape's cap, on its own figures.
-const TIER_CAP: u64 = 200;
+const TIER_CAP: u64 = 1000;
 
 /// The seeds this binary's sweeps run: the tier's, capped.
 fn shape_seeds() -> u64 {
@@ -123,8 +123,11 @@ fn tier_under(what: &str, run: u64, entry: &str) {
 fn the_reseed_shape_holds_on_every_seed() {
     let run = shape_seeds();
     tier("the correct system", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = correct(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         let held: usize = report.read().waited_for_a_slot.values().sum();
         (report.check(), held)
     });
@@ -141,6 +144,7 @@ fn the_reseed_shape_holds_on_every_seed() {
     let exercised = held.iter().filter(|h| **h > 0).count();
     #[allow(clippy::cast_precision_loss)]
     let rate = exercised as f64 * 100.0 / run as f64;
+    println!("reseed shape: {}", judged.into_inner().unwrap());
     println!(
         "reseed shape: the cap of {} held a stream back on {exercised} of {run} seeds          ({rate:.1} %); held-back chunks median {}, most {}",
         reseed::RECEIVE_CAP,

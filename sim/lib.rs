@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
 use ananke_raft::invariants::Traced;
+use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
 pub mod echo;
@@ -60,6 +61,25 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// The node's variants that keep it as it was before the decisions that moved the sweeps'
+/// schedules, for the pins whose seeds were found before them ([`node_as_found`]). With all of
+/// them on, a run is the one its seed was found on, record for record. A decision that moves
+/// schedules, and whose old behaviour is a variant of the node, adds that variant here. This is
+/// the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it. A client's request for
+/// a range that the node holds no replica of has its own place, the test files' `as_found`
+/// (D-195).
+// D-217
+pub const NODE_AS_FOUND: &[NodeVariant] = &[NodeVariant::SweepReadsTheRecordFirst];
+
+/// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
+// D-217
+#[must_use]
+pub fn node_as_found(node: NodeVariants) -> NodeVariants {
+    NODE_AS_FOUND
+        .iter()
+        .fold(node, |set, variant| set.with(*variant))
 }
 
 /// The default number of seeds a sweep runs.

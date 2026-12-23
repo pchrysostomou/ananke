@@ -11,9 +11,10 @@
 //! compacted past them.
 
 use ananke_raft::core::Variants;
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::install::{self, Report};
-use ananke_sim::{seeds, sweep, verdict};
+use ananke_sim::{seeds, sweep, tally, verdict};
 
 /// The correct node.
 fn correct(seed: u64) -> Report {
@@ -97,7 +98,7 @@ fn a_stream_flows_and_an_install_completes_on_every_range_and_every_follower() {
 /// run recorded in D-083, re-taken after the fixes that review produced — green both
 /// with this scenario's writer stopped and with it left running, which is what says a
 /// product fix and not a scenario tweak is what moved it.
-const SEEDS: u64 = 32;
+const SEEDS: u64 = 1000;
 
 /// Every one of [`SEEDS`] reaches the path and completes every install; and the claim
 /// behind it was measured at 250 (D-083).
@@ -107,7 +108,14 @@ const SEEDS: u64 = 32;
 /// the seed rather than letting the rest of the check pass against a silence.
 #[test]
 fn the_correct_node_installs_on_every_seed() {
-    let results = sweep(SEEDS, |seed| correct(seed).check());
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
+    let results = sweep(SEEDS, |seed| {
+        let report = correct(seed);
+        *tally(&judged) += invariants::judged(&report.records);
+        report.check()
+    });
+    println!("install: {}", judged.into_inner().unwrap());
     verdict(&results).expect("the correct node passes every seed");
 }
 
@@ -238,7 +246,7 @@ fn a_receiver_silent_while_it_installs_has_its_streams_given_up() {
 }
 
 /// The most seeds the joiner's re-seed runs at any tier (D-109 §7).
-const JOINER_TIER_CAP: u64 = 200;
+const JOINER_TIER_CAP: u64 = 1000;
 
 /// A node that joined and then lost its store (#174's review, B1; D-109 §2;
 /// #178): every user range it was a voter of comes back to it through its placeholder's
@@ -262,10 +270,17 @@ fn a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing() {
          (JOINER_TIER_CAP={JOINER_TIER_CAP}, PROPOSED D-109)",
         ananke_sim::seeds()
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = install::run_joiner_reseed(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         (judge(seed, &report), report.answered_after_refusal())
     });
+    println!(
+        "install: the joiner's re-seed: {}",
+        judged.into_inner().unwrap()
+    );
     let asked: Vec<usize> = outcomes.iter().map(|(_, asked)| *asked).collect();
     println!(
         "install: a re-seeded joiner over {seeds} seeds answered vote or pre-vote requests \
