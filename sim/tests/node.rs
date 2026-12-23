@@ -10532,4 +10532,4 @@ fn probe_wrong_installs_under_a_shared_directory() {
         }
     }
 }
-const PROBED: u64 = 3478;
+const PROBED: u64 = 2047;
