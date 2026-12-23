@@ -181,7 +181,7 @@ fn write_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_seed_count;
+    use super::{deep_seeds, parse_seed_count, released_seeds, seeds};
     use std::ffi::OsStr;
 
     #[test]
@@ -226,5 +226,42 @@ mod tests {
     fn a_non_unicode_seed_count_cannot_disable_the_deep_sweep() {
         use std::os::unix::ffi::OsStrExt;
         parse_seed_count("ANANKE_DEEP_SEEDS", OsStr::from_bytes(b"\xff"));
+    }
+
+    /// The tests above call the parser. This one calls each getter, in a process of its own
+    /// because the environment is the whole process's. The child always fails. It must fail
+    /// with the parser's message, and not because the getter returned some other count.
+    #[test]
+    fn every_getter_refuses_a_malformed_count() {
+        const CASE: &str = "ANANKE_TEST_SEED_SETTING";
+        const SETTINGS: [&str; 3] = ["ANANKE_SEEDS", "ANANKE_RELEASED_SEEDS", "ANANKE_DEEP_SEEDS"];
+        if let Ok(setting) = std::env::var(CASE) {
+            let count = match setting.as_str() {
+                "ANANKE_SEEDS" => seeds(),
+                "ANANKE_RELEASED_SEEDS" => released_seeds(),
+                "ANANKE_DEEP_SEEDS" => deep_seeds(),
+                _ => panic!("no getter reads {setting}"),
+            };
+            panic!("a malformed {setting} selected {count} seeds");
+        }
+        for setting in SETTINGS {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "tests::every_getter_refuses_a_malformed_count",
+                "--nocapture",
+            ]);
+            for other in SETTINGS {
+                child.env_remove(other);
+            }
+            let output = child
+                .env(CASE, setting)
+                .env(setting, "20x")
+                .output()
+                .unwrap();
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(!output.status.success(), "{err}");
+            assert!(err.contains(&format!("invalid {setting}=\"20x\"")), "{err}");
+        }
     }
 }
