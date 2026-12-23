@@ -140,6 +140,8 @@ fn no_replica_is_made_from_before_its_nodes_removal() {
     at("above", &[back(6)], None);
     at("at", &[back(5)], None);
     at("one below", &[back(4)], Some(below(4, "snapshot")));
+    let twice = [back(4), back(3)];
+    at("the first of two", &twice, Some(below(4, "snapshot")));
     let by = |cause| {
         let mut birth = back(2);
         let TraceEvent::RangeCreated { cause: by, .. } = &mut birth.event else {
@@ -236,7 +238,9 @@ fn a_removal_keeps_the_generation_of_an_answer_that_a_round_confirmed() {
     removing("about another range", &of_range_7, Some(none));
     // Two leaders answered one read. A majority confirmed one of the two, and they say the same.
     let two = [lease(READ, 5), round(READ, 5)];
-    removing("one of the two by its lease", &two, None);
+    removing("the first of two by its lease", &two, None);
+    let two = [round(READ, 5), lease(READ, 5)];
+    removing("the second of two by its lease", &two, None);
     let two = [round(READ, 6), lease(READ, 5)];
     removing("the confirmed one says more", &two, Some(by_lease));
 
@@ -306,9 +310,14 @@ fn a_replica_is_there_at_the_next_start_or_was_left() {
     let at_6 = lost.replace("generation 4", "generation 6");
     check_23("stated since", &moved_on, Some(&at_6));
 
-    let mut refusal = held();
-    refusal.extend([crashed(4), refused(4), restated(4, &[])]);
-    check_23("the engine lost", &refusal, None);
+    for (of, breaks) in [(4, None), (3, Some(lost))] {
+        let refusal = [crashed(of), refused(of), crashed(4), restated(4, &[])];
+        check_23(
+            &format!("node {of}'s engine lost"),
+            &[&held()[..], &refusal].concat(),
+            breaks,
+        );
+    }
     // A start that a crash cut closes nothing. The next one is asked.
     let mut cut = held();
     cut.extend([crashed(4), stated(4, 6, 9, b"a", b"z", 4), crashed(4)]);
@@ -348,11 +357,18 @@ fn a_removal_keeps_the_term_and_the_vote_of_its_replica() {
     let lower = "node 4 keeps term 1 with no vote of its replica of range 6, which had stated \
                  term 2 with no vote";
     keeps("a lower one", &[], (1, None), lower);
+    // A crash can cut the record of a vote, and the store has it all the same.
+    keeps("a vote that no record has", &[], (2, Some(3)), "");
     let voted = [granted(2, 3, false)];
     keeps("its vote", &voted, (2, Some(3)), "");
     let without = "node 4 keeps term 2 with no vote of its replica of range 6, which had stated \
                    term 2 with a vote for server 3";
     keeps("not its vote", &voted, (2, None), without);
+    // It states its term again when it starts, and not whom it voted for.
+    let started = [granted(2, 3, false), recovered(4, 6, 9)];
+    keeps("not its vote, a start on", &started, (2, None), without);
+    let elsewhere = [granted(2, 3, false), crashed(3), refused(3)];
+    keeps("not its vote, 3 lost", &elsewhere, (2, None), without);
     let another = "node 4 keeps term 2 with a vote for server 1 of its replica of range 6, which \
                    had stated term 2 with a vote for server 3";
     keeps("another vote", &voted, (2, Some(1)), another);
@@ -393,6 +409,7 @@ fn a_replica_goes_on_in_its_nodes_kept_term_with_its_vote() {
     after("the kept term", None, &[follower(5)], "");
     after("a later one", None, &[follower(6)], "");
     after("a lower one", None, &[follower(4)], lower);
+    after("a lower one later", None, &[follower(5), follower(4)], "");
     // As its store recovered, which is what an install states first: term 2.
     let recovers = lower.replace("term 4", "term 2");
     after(
@@ -442,20 +459,24 @@ fn a_replica_goes_on_in_its_nodes_kept_term_with_its_vote() {
     after("a second vote after a restart", Some(3), &restarted, second);
     let refuses = [follower(5), declined(5, 1)];
     after("a vote that it refused", Some(3), &refuses, "");
-    // It leaves again in that term, and says that it keeps no vote. The first removal's binds.
-    let again = [
-        follower(5),
-        answered(4, 6, READ + 1, 5, false),
-        collected(Some(RemovalKept {
-            seq: READ + 1,
-            term: 5,
-            ..KEPT
-        })),
-        installed_as_created(4, 6, 21, b"a", b"z", 5),
-        follower(5),
-        granted(5, 1, false),
-    ];
-    after("a second vote after both", Some(3), &again, second);
+    // It leaves again in that term. A vote that either removal keeps binds.
+    for (first, then) in [(Some(3), None), (None, Some(3))] {
+        let again = [
+            follower(5),
+            answered(4, 6, READ + 1, 5, false),
+            collected(Some(RemovalKept {
+                seq: READ + 1,
+                term: 5,
+                vote: then,
+                ..KEPT
+            })),
+            installed_as_created(4, 6, 21, b"a", b"z", 5),
+            follower(5),
+            granted(5, 1, false),
+        ];
+        let what = format!("a second vote, {first:?} kept and then {then:?}");
+        after(&what, first, &again, second);
+    }
 }
 
 /// Clause 5 compares across a removal only. Node 4's new replica stood in term 9 when its engine
