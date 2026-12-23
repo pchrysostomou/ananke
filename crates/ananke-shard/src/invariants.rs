@@ -106,6 +106,7 @@ pub use readd::{DelayedAnswer, ReaddWindow};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::RangeInclusive;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
@@ -611,11 +612,13 @@ impl Restatement {
 /// that holds R, or at its refusal; a crash does not end it. From the creation or the
 /// restatement that ends it the node owes R as a voter that applied `s` does, kept across
 /// its restarts, so a voter given R, however R reached it, and then left without it is the
-/// right half's clause's at its next restatement. No wait opens for an R the node removed
-/// and has not held since: R moved off the node, and only another move brings it back. A
-/// refusal of the node's store in between does not change that. An R that moved off before
-/// the node ever held it left no removal in the node's trace, so its wait opens and does not
-/// end. The sweeps' printed lines count it with the others and say so.
+/// right half's clause's at its next restatement. A split of P that becomes known later
+/// opens waits for its own right half alone, so an R that came is not waited for again. No
+/// wait opens for an R the node removed and has not held since: R moved off it, and only
+/// another move brings it back. A refusal of the node's store in between does not change
+/// that. An R that moved off before the node ever held it left no removal in the node's
+/// trace, so its wait opens and does not end. The sweeps' printed lines count it with the
+/// others and say so.
 // PROPOSED(D-141)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledVoter {
@@ -874,7 +877,9 @@ impl OneOwnerPerKey {
             .collect();
         self.answered(answers);
         // PROPOSED(D-141): a node whose P an install put at or past the split is an
-        // installed voter from that install.
+        // installed voter from that install. Only this split is asked. Every other one was
+        // asked when it became known, or when the install was read. A node that is down states
+        // no span, so asked again it would seem to lack the right halves it has.
         let nodes: Vec<u64> = self
             .accounts
             .keys()
@@ -882,7 +887,7 @@ impl OneOwnerPerKey {
             .map(|(node, _)| *node)
             .collect();
         for node in nodes {
-            self.open_installed_voters(node, parent);
+            self.open_installed_voters(node, parent, index..=index);
         }
     }
 
@@ -938,19 +943,20 @@ impl OneOwnerPerKey {
         self.closed.push(closed);
     }
 
-    /// Opens a wait for the right half of every known split of `range` that an install put
-    /// `node`'s replica past, where the node is a voter of the parent's configuration there,
-    /// unless it holds that right half or removed it, or a wait is already open for it
-    /// (PROPOSED D-141).
+    /// Opens a wait for the right half of each known split of `range`, at an index among
+    /// `splits`, that an install put `node`'s replica past, where the node is a voter of the
+    /// parent's configuration there, unless it holds that right half or removed it, or a wait
+    /// is already open for it (PROPOSED D-141).
     // PROPOSED(D-141)
-    fn open_installed_voters(&mut self, node: u64, range: u64) {
+    fn open_installed_voters(&mut self, node: u64, range: u64, splits: RangeInclusive<u64>) {
         let server = self.server_of(node);
         let held = self.spans.get(&node);
         let Some(account) = self.accounts.get(&(node, range)) else {
             return;
         };
+        let splits = (range, *splits.start())..=(range, *splits.end());
         let mut opened = Vec::new();
-        for ((_, index), (right, voters)) in self.splits.range((range, 0)..=(range, u64::MAX)) {
+        for ((_, index), (right, voters)) in self.splits.range(splits) {
             if let Some(Passed::Installed(at, since)) = account.passed(*index)
                 && voters.contains(&server)
                 && !held.is_some_and(|held| held.contains_key(right))
@@ -1205,7 +1211,7 @@ impl OneOwnerPerKey {
                 let since = self.switching.remove(&(node, *range)).unwrap_or(record.at);
                 let account = self.accounts.entry((node, *range)).or_default();
                 account.reach(*last_index, Some(since));
-                self.open_installed_voters(node, *range);
+                self.open_installed_voters(node, *range, 0..=u64::MAX);
             }
             TraceEvent::RaftApply {
                 range,
@@ -1297,7 +1303,7 @@ impl OneOwnerPerKey {
                     .collect();
                 self.restated_installs.retain(|(of, ..)| *of != node);
                 for range in installs {
-                    self.open_installed_voters(node, range);
+                    self.open_installed_voters(node, range, 0..=u64::MAX);
                 }
                 self.switched_unread.retain(|(of, _), _| *of != node);
                 // PROPOSED(D-141), round 3: a wait whose right half this restatement holds
@@ -6019,6 +6025,53 @@ mod tests {
         assert_eq!(owners.right_half_verdict(), Ok(()));
         assert_eq!(owners.excused(), []);
         assert_eq!(owners.installed_voters(), []);
+    }
+
+    /// A split that becomes known opens waits for its own right half alone. Node 3, installed
+    /// past range 2's split at 9, is given the right half 6 and crashes. Node 1 splits range 2
+    /// again, at 20, while node 3 is down or part way through its start, where no span says
+    /// that it has 6. Its wait for 6 ended at the creation and does not open again. It waits
+    /// for the new right half, 8, where the install put it past that split too.
+    // PROPOSED(D-141)
+    #[test]
+    fn a_later_split_opens_no_second_wait_for_a_right_half_its_node_has() {
+        let created = (Instant::from_nanos(200_000_000), WaitEnded::Created);
+        for (at, end, generation, waits) in [
+            (12, b"m", 2, vec![(6, Some(created))]),
+            (24, b"g", 3, vec![(6, Some(created)), (8, None)]),
+        ] {
+            for part_way in [false, true] {
+                let parent = || stated(3, 2, at, b"a", end, generation);
+                let mut records = a_split_node_3_lags();
+                records.extend([
+                    at_ms(100, switched(3, vec![raft_span(2), keys(b"a", end)])),
+                    at_ms(101, snapshot_installed(3, 2, at)),
+                    at_ms(101, parent()),
+                    at_ms(200, installed_as_created(3, 6, 12, b"m", b"z", 2)),
+                    at_ms(300, crashed(3)),
+                ]);
+                let mut start = vec![
+                    recovered(3, 2, at),
+                    parent(),
+                    recovered(3, 6, 12),
+                    stated(3, 6, 12, b"m", b"z", 2),
+                    restated(3, &[2, 6]),
+                ];
+                if part_way {
+                    records.extend(start.drain(..2));
+                }
+                records.extend(split_records(1, 2, 20, 3, b"g", b"a", b"m", 2, 8));
+                records.extend(start.into_iter().map(|record| at_ms(400, record)));
+                let owners = folded_owners(&records);
+                assert_eq!(owners.right_half_verdict(), Ok(()));
+                let seen: Vec<_> = owners
+                    .installed_voters()
+                    .iter()
+                    .map(|wait| (wait.right, wait.ended))
+                    .collect();
+                assert_eq!(seen, waits, "installed at {at}, part way: {part_way}");
+            }
+        }
     }
 
     /// No wait opens for a right half its node removed. Node 3, installed past the split, is
