@@ -3,7 +3,7 @@
 //! A node is configured with three sets of known bugs, one per layer.
 //! [`ananke_raft::Variant`] is the Raft core's: a protocol bug beside the correct
 //! protocol, caught by the sweeps. [`RangeVariant`](crate::range_variant::RangeVariant)
-//! is the range layer's: SHARD.md §10's twenty-four as the stages build them, and the
+//! is the range layer's: SHARD.md §10's twenty-eight as the stages build them, and the
 //! test instruments its checks need beside them (Q37, D-105). These are the
 //! *node's* (SHARD.md §4): each is a plausible way to get Q41's round, the node's wire,
 //! its `snapshot` or `apply` task, Q15's whole-node refusal or the node's start wrong,
@@ -481,8 +481,11 @@ pub enum NodeVariant {
     /// keys; where the apply carried the store past the snapshot's index, the switch takes
     /// it back there. A split in flight when the switch reads the table does the same from
     /// the other side. Check 8's install clause sees the switch's spans (seed 13283 of the
-    /// sharded sweep, #225; PROPOSED D-133).
+    /// sharded sweep, #225; PROPOSED D-133). It takes out the hold of the range that splits
+    /// and no other: the hold of the right half is D-214's and goes with
+    /// [`RangeVariant::SplitIgnoresHeldRightHalf`](crate::range_variant::RangeVariant::SplitIgnoresHeldRightHalf).
     // PROPOSED(D-133)
+    // D-214
     SplitAppliesInsideTheSwitch,
     /// The tree before D-126: what a job the replaced core queued before a live
     /// install's hold applies after the switch is forgotten twice over. The restatements,
