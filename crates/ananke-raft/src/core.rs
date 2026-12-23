@@ -1041,7 +1041,7 @@ pub struct Raft {
     /// term. Its lease is over then, for the rest of the term: the marked vote request that
     /// TimeoutNow brings about can be on its way for as long as the network holds it, and it
     /// passes a promise that a follower makes later as it passes one made before (RAFT.md
-    /// §1).
+    /// §1). A leader that is the only voter needs no promise, and keeps its lease.
     // D-215: a lease ends when its leader hands over.
     handed_over: bool,
     /// Whether the leader asked for the election that starts now: its vote requests say so,
@@ -1422,19 +1422,20 @@ impl Raft {
     /// the promise that makes a majority of the set expire latest, this server
     /// counted where it is a member; while joint, the earlier of the two sets'
     /// ends, since a lease read rests on the same majorities as a commit (thesis
-    /// §4.3). Zero for no lease, and a leader that has sent TimeoutNow has none for the
-    /// rest of its term: the followers vote for the server that it asked, promise or not.
+    /// §4.3). Zero for no lease.
+    ///
+    /// Once this leader has sent TimeoutNow, no promise counts for the rest of its term: the
+    /// followers vote for the server that it asked, whatever they promised. A set in which it
+    /// is the only voter needs no promise. Nobody wins there without its vote, and it leaves
+    /// its office before it gives that.
     // D-215: a lease ends when its leader hands over.
     #[must_use]
     pub fn lease_end(&self) -> u64 {
-        if self.handed_over
+        let handed_over = self.handed_over
             && !self
                 .config
                 .variants
-                .contains(Variant::LeaseOutlivesHandOver)
-        {
-            return 0;
-        }
+                .contains(Variant::LeaseOutlivesHandOver);
         let trusts_all = self.config.variants.contains(Variant::LeaseTrustsTheClock);
         let of_set = |set: &[ServerId]| -> u64 {
             let mut needed = set.len() / 2 + 1;
@@ -1443,6 +1444,9 @@ impl Raft {
             }
             if needed == 0 {
                 return u64::MAX;
+            }
+            if handed_over {
+                return 0;
             }
             let mut promises: Vec<u64> = self
                 .progress
@@ -1463,7 +1467,7 @@ impl Raft {
     }
 
     /// Whether the lease holds at `now`: a leader that has committed an entry of
-    /// its term and has not handed over in it, within the promise of a majority.
+    /// its term, before its lease ends ([`Raft::lease_end`]).
     #[must_use]
     pub fn lease_holds(&self, now: u64) -> bool {
         self.role == Role::Leader && self.commit >= self.first_of_term && now < self.lease_end()
@@ -1655,9 +1659,9 @@ impl Raft {
         }
     }
 
-    /// Asks `to` to take over, and gives the lease up for the rest of the term. A read the
-    /// lease confirmed before this is still served: it arrived before anyone could be asked
-    /// for a vote.
+    /// Asks `to` to take over. From now on no promise counts for a lease in this term
+    /// ([`Raft::lease_end`]). A read the lease confirmed before this is still served: it
+    /// arrived before anyone could be asked for a vote.
     // D-215: a lease ends when its leader hands over.
     fn send_timeout_now(&mut self, to: ServerId) {
         self.transferee = None;
