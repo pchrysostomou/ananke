@@ -12,8 +12,9 @@
 //! configuration to the latest surviving entry; a change that stopped half way
 //! leaves a server that can lead, also where the last configuration leaves that
 //! server out, and it is silent once it knows that it is out (D-213); until then a
-//! removed server can win one term, also with what was written after its removal; a
-//! leader that an answer deposes waits the election timeout that it had drawn
+//! removed server can win one term, also with what was written after its removal; each
+//! late copy of a vote request keeps the name of a leader that is gone for one timeout
+//! more; a leader that an answer deposes waits the election timeout that it had drawn
 //! (D-219); and the buggy variant that counts one merged majority is shown breaking
 //! its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
 //! rule).
@@ -2589,6 +2590,74 @@ fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
         assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
     }
     assert_eq!(reseeded.leader(), Some(s(1)));
+}
+
+/// For how long a server names a leader that it no longer hears: until its timer runs out, and
+/// for one timeout more each time that it grants a vote request of that leader's own term. The
+/// network can bring a copy of such a request late. The candidate has the vote already, gets it
+/// again, and that starts the timer. So two maximum timeouts are the bound only where no message
+/// is doubled. Each copy comes at the worst moment here, just before the timer runs out. Server
+/// 3 is a voter, and server 4 may not stand.
+// D-213
+#[test]
+fn a_late_copy_of_a_vote_request_keeps_the_name_of_a_leader_no_longer_heard() {
+    let request = Input::Message {
+        from: s(2),
+        message: Message::RequestVote {
+            term: 2,
+            last_index: 0,
+            last_term: 0,
+            transfer: false,
+        },
+        now: 0,
+    };
+    for id in [3, 4] {
+        let named = |arrivals: u64, seed: u64| {
+            let mut core = Raft::restore(
+                s(id),
+                Configuration::of(&ids(&[1, 2, 3])),
+                config(Variant::Correct),
+                seed,
+                1,
+                None,
+                vec![],
+            );
+            core.step(Input::Message {
+                from: s(1),
+                message: Message::AppendEntries {
+                    term: 2,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries: vec![],
+                    commit: 0,
+                    sent: 0,
+                },
+                now: 0,
+            });
+            let (mut left, mut ticks) = (arrivals, 0);
+            while core.leader() == Some(s(1)) {
+                let mut next = core.clone();
+                next.step(Input::Tick);
+                if left > 0 && next.leader().is_none() {
+                    core.step(request.clone());
+                    left -= 1;
+                }
+                core.step(Input::Tick);
+                ticks += 1;
+            }
+            ticks
+        };
+        let longest: Vec<u64> = (0..=4)
+            .map(|arrivals| (0..2_000).map(|seed| named(arrivals, seed)).max())
+            .map(|most| most.expect("two thousand seeds"))
+            .collect();
+        println!("server {id} names it for {longest:?} ticks at the most, by the arrivals");
+        for (timeouts, ticks) in (1..).zip(&longest) {
+            assert!(*ticks <= timeouts * TIMEOUT, "{timeouts}: {longest:?}");
+        }
+        assert!(longest.is_sorted_by(|a, b| a < b), "{longest:?}");
+        assert!(longest[2] > 2 * TIMEOUT, "one copy: {longest:?}");
+    }
 }
 
 /// {1, 2, 3} became {1, 2, 4}, and a client wrote before the last configuration was committed.
