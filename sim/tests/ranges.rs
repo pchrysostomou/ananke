@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
+use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
@@ -581,7 +582,7 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
         // system ranges' draws are two more, read beside them (D-096).
         let user_at: BTreeSet<_> = first
             .iter()
-            .filter(|(range, _)| **range >= ranges::FIRST_RANGE)
+            .filter(|(range, _)| !RangeId(**range).is_system())
             .map(|(_, at)| *at)
             .collect();
         all_four += usize::from(user_at.len() == ranges::RANGES as usize);
@@ -1022,23 +1023,26 @@ fn a_core_that_asks_for_a_snapshot_action_fails_the_run() {
 fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     let seeds = seeds();
     let results: Vec<(VariantOutcome, bool, u64, u64)> = sweep(seeds, |seed| {
-        let leaking = ranges::run(
-            seed,
-            Variants::default(),
-            NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
-        );
-        let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
-        let outcome = VariantOutcome::reported(leaking.check());
-        let named = outcome
-            .violation()
-            .is_some_and(|violation| violation.contains("registered reads"));
         let worst = |report: &ranges::Report| {
             report
                 .checked
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (outcome, named, worst(&leaking), worst(&correct))
+        let leaking = ranges::run(
+            seed,
+            Variants::default(),
+            NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
+        );
+        // Checked before the correct node runs, since a panic in the check leaves the last
+        // run's trace (D-198).
+        let outcome = VariantOutcome::reported(leaking.check());
+        let named = outcome
+            .violation()
+            .is_some_and(|violation| violation.contains("registered reads"));
+        let leaking_worst = worst(&leaking);
+        let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
+        (outcome, named, leaking_worst, worst(&correct))
     });
     let caught = results
         .iter()

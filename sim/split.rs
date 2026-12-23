@@ -59,9 +59,18 @@
 //! W's entry still in its log, to `L` past its compaction, to P's next leader and to node 4,
 //! which holds no P. On the correct node every copy that reaches a replica of P is refused
 //! at receipt, before the leader's record of W is read, and node 4, holding no core of P,
-//! drops its copy unanswered; the record shows only with the receipt check off
-//! (`TrustStaleDescriptor`). The hole Q10 names, a copy after R merges back into P, is
-//! Stage E's.
+//! answers its copy at receipt as a node with no replica does, `RangeMismatch` carrying
+//! nothing (D-195; before it, the node dropped the copy unanswered); the record shows
+//! only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
+//! after R merges back into P, is Stage E's.
+//!
+//! **D-195's directed clients** ([`run_unheld_client`]) put the sweeps' client on the same
+//! four nodes with a cache that sends its first try to node 4, which holds no replica of
+//! the range: T1, its hint for P names node 4; T2, after P's split, its stale P entry
+//! sends it to P's leader, whose refusal names R, and its hint for R names node 4. Both
+//! run on the file's lossless network and on the sweeps' (1 to 10 ms, 5 % dropped and 5 %
+//! duplicated); T1 also runs with every message duplicated. T5, T6 and T7 ([`ClientCase`])
+//! are the writer alone and a second delivery of one of its sends, on the lossless network.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
@@ -94,7 +103,7 @@ use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
-use crate::raft::{TICK, admin_addr, client_addr, election_max, server_addr};
+use crate::raft::{ClientStats, TICK, admin_addr, client_addr, election_max, server_addr};
 use crate::ranges::{DIR, ID_BLOCK, INBOX_BYTES, REFILL_AT, SNAPSHOT_CAP};
 
 /// The nodes: three bootstrap nodes and one that joins (SHARD.md §2, §10).
@@ -1421,7 +1430,9 @@ pub enum CopyTo {
     /// record of it.
     NextLeader,
     /// (iv) Node 4, which holds no replica of P. It holds no core of P either, so the node
-    /// drops the copy before the receipt check, unanswered (PROPOSED D-147 §6).
+    /// hands the copy to its host, which answers it at receipt as a node with no replica
+    /// does: `RangeMismatch` carrying nothing, traced `RangeUnheldAnswered` (D-195). Before
+    /// D-195 the node dropped it unanswered (PROPOSED D-147 §6).
     NoReplica,
 }
 
@@ -1466,6 +1477,9 @@ pub struct CopyAnswered {
     pub at_receipt: usize,
     /// The target's refusals of it at apply.
     pub at_apply: usize,
+    /// The target's answers of it as a node with no replica of P (`RangeUnheldAnswered`;
+    /// D-195).
+    pub unheld: usize,
     /// The messages sent to the copier, in trace order.
     pub replies: Vec<CopyReply>,
 }
@@ -1547,6 +1561,15 @@ impl CopyReply {
             && self.answers() == Some((PARENT, LATE_COPY_CLIENT, ORIGINAL_SEQ))
             && matches!(self.reply(), Some(Reply::RangeMismatch { .. }))
             && self.delivered
+    }
+
+    /// Whether it is a `RangeMismatch` that carries a descriptor of P, as a replica's
+    /// refusal does and a node's with no replica never does (D-195).
+    #[must_use]
+    pub fn carries_the_parent(&self) -> bool {
+        matches!(self.reply(), Some(Reply::RangeMismatch { descriptors })
+            if descriptors.iter().any(|bytes| RangeDescriptor::decode(bytes.clone())
+                .is_ok_and(|descriptor| descriptor.range.get() == PARENT)))
     }
 }
 
@@ -1672,7 +1695,6 @@ impl LateCopy {
     /// The key with no linearization, with the seed.
     pub fn linearizable(&self) -> Result<(), String> {
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
-            .map(|_| ())
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
@@ -2007,6 +2029,12 @@ impl LateCopy {
                 Some(MismatchAt::Receipt) => answered.at_receipt += 1,
                 Some(MismatchAt::Apply) => answered.at_apply += 1,
                 _ => {}
+            }
+            // D-195: a node with no replica of P answers the copy as such.
+            if matches!(&record.event, TraceEvent::RangeUnheldAnswered { range, client, seq, .. }
+                if (*range, *client, *seq) == (PARENT, LATE_COPY_CLIENT, ORIGINAL_SEQ))
+            {
+                answered.unheld += 1;
             }
         }
         answered
@@ -2571,6 +2599,18 @@ fn deliver(
 // PROPOSED(D-147)
 #[must_use]
 pub fn run_late_copy(seed: u64, range_variants: RangeVariants) -> LateCopy {
+    run_late_copy_with(seed, range_variants, NodeVariants::correct())
+}
+
+/// [`run_late_copy`] on nodes that carry `node`'s variants too: `UnheldLocalDropped`'s pair
+/// (D-195).
+// D-195
+#[must_use]
+pub fn run_late_copy_with(
+    seed: u64,
+    range_variants: RangeVariants,
+    node: NodeVariants,
+) -> LateCopy {
     let mut sim = Sim::with_panic_decoder(config(seed), &ananke_raft::message::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
@@ -2579,7 +2619,7 @@ pub fn run_late_copy(seed: u64, range_variants: RangeVariants) -> LateCopy {
             &sim,
             nodes[id as usize - 1],
             id,
-            (range_variants, NodeVariants::correct()),
+            (range_variants, node),
             Shape::Vote,
         );
     }
@@ -2792,7 +2832,7 @@ pub fn run_late_copy(seed: u64, range_variants: RangeVariants) -> LateCopy {
     let next_copy = deliver(&mut sim, client, (3, CopyTo::NextLeader, next), &bytes);
     report.copies.push(next_copy);
 
-    // (iv) To node 4, which holds no P.
+    // (iv) To node 4, which holds no P, and answers it as a node with no replica (D-195).
     let none = deliver(&mut sim, client, (4, CopyTo::NoReplica, NODES), &bytes);
     report.copies.push(none);
 
@@ -2825,4 +2865,1040 @@ fn spawn(
         let config = server_config_with(id, range_variants, node, shape);
         let _ = ananke_shard::server::run(inner, config).await;
     });
+}
+
+/// The network a directed client run's simulator has (D-195; the ruling's §6): the file's
+/// own, the node sweeps', or one that duplicates every message.
+// D-195
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientNet {
+    /// The file's: 1 to 4 ms, nothing dropped or duplicated.
+    Lossless,
+    /// The node sweeps': 1 to 10 ms, 5 % of messages dropped and 5 % duplicated.
+    Lossy,
+    /// 1 to 10 ms, nothing dropped and every message duplicated: every refusal comes
+    /// twice, and a client that read the second as its next target's answer would bar
+    /// that target.
+    Duplicating,
+}
+
+impl ClientNet {
+    /// The network's name in a report.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ClientNet::Lossless => "lossless",
+            ClientNet::Lossy => "1-10 ms, 5% dropped and 5% duplicated",
+            ClientNet::Duplicating => "1-10 ms, every message duplicated",
+        }
+    }
+
+    fn configure(self, config: &mut SimConfig) {
+        let (p_drop, p_duplicate) = match self {
+            ClientNet::Lossless => return,
+            ClientNet::Lossy => (0.05, 0.05),
+            ClientNet::Duplicating => (0.0, 1.0),
+        };
+        config.net.delay_min = Duration::from_millis(1);
+        config.net.delay_max = Duration::from_millis(10);
+        config.net.p_drop = p_drop;
+        config.net.p_duplicate = p_duplicate;
+    }
+}
+
+/// Which of D-195's directed client cases a run builds (the ruling's §6).
+// D-195
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientCase {
+    /// T1: the clients' hint for P names node 4, which holds no replica of P, and the key
+    /// is P's.
+    HintOnNoReplica,
+    /// T2: P is split first. The clients' cache holds P's descriptor from before the split,
+    /// with its hint on P's leader, and their hint for R names node 4; the key is R's.
+    /// P's leader refuses as a replica, naming R at the next generation, and node 4
+    /// refuses R carrying nothing.
+    AfterSplit,
+    /// K6's case: P is split first, as in T2, and the clients' cache holds nothing, with
+    /// its hints for the root and the meta range naming node 4; the key is R's. Each
+    /// client's first route looks the key up, and node 4 refuses both lookups' first
+    /// asks, carrying nothing.
+    LookupPastNoReplica,
+    /// K4's exhaustion: the clients' cache holds, beside the bootstrap descriptors, one of
+    /// [`GONE_RANGE`], which no server holds, over P's key at a generation above P's,
+    /// so every server refuses it with no replica, carrying P at its first generation
+    /// or nothing, and no refusal replaces the entry (K5). The writer puts the key and
+    /// then gets it; the reader gets it once.
+    EveryServerRefuses,
+    /// T5, [`run_unheld_copy`]: the writer alone, whose first send goes to node 4 while
+    /// a copy of it, which no network could deliver, reaches P's leader.
+    CopyToLeader,
+    /// T6, [`run_unheld_late_duplicate`]: the writer alone, whose first send reaches a
+    /// replica of P that answers `NotLeader` and later, leading P, gets the network's
+    /// late copy of it.
+    LateDuplicate,
+    /// T7, [`run_unheld_copy_at_follower`]: T6 with the two answers in the other order. The
+    /// writer alone, whose first send goes to `first`: node 4, and from there to
+    /// [`FOLLOWER`], or [`FOLLOWER`] itself.
+    LateDuplicateAtFollower {
+        /// The server the write is first sent to.
+        first: u64,
+    },
+}
+
+/// The range K4's exhaustion case names in the clients' cache: one no server holds, as a
+/// client's entry can be once every replica of a range has gone from the servers it may
+/// try.
+// D-195
+pub const GONE_RANGE: u64 = 1 << 20;
+
+/// The directed run's writer, which puts the key once.
+pub const UNHELD_WRITER: u64 = 1;
+/// The directed run's reader, which gets the key once.
+pub const UNHELD_READER: u64 = 2;
+
+/// How long a directed client run goes on after its clients start: past both operations'
+/// deadlines, with room for their entries to apply everywhere.
+const UNHELD_RUN: Duration = Duration::from_secs(1);
+
+/// How long T2 waits after its split's first apply for every replica of P to apply it
+/// and for R to elect.
+const AFTER_SPLIT: Duration = Duration::from_secs(1);
+
+/// What one run of [`run_unheld_client`] built and traced.
+// D-195
+pub struct UnheldClient {
+    /// The seed.
+    pub seed: u64,
+    /// The case.
+    pub case: ClientCase,
+    /// The network.
+    pub net: ClientNet,
+    /// The trace.
+    pub records: Vec<TraceRecord>,
+    /// What the moirae export needs besides the records.
+    pub run: RunHeader,
+    /// The range node 4 is asked for: P in T1, T5, T6 and T7, R in T2 and K6's case, and a
+    /// range no server holds in K4's ([`ClientCase`]).
+    pub range: u64,
+    /// P's leader when the writer started, where the run reads it: T5, T6 and T7.
+    pub leader: Option<u64>,
+    /// Whether the network's late copy of a send of the writer's left the writer's address:
+    /// in every run of T6 that was built, and in T7 where the writer sent to [`FOLLOWER`].
+    pub copied: bool,
+    /// The writer's counts, then the reader's.
+    pub stats: [ClientStats; 2],
+    /// Why the run stopped before its clients started, or, in T5, T6 and T7, before its
+    /// schedule was built, if it did.
+    pub unbuilt: Option<String>,
+}
+
+/// One directed client's operation, as its records show it.
+// D-195
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnheldOperation {
+    /// Every send of it, in order, as (server, range, generation, sequence number).
+    pub sends: Vec<(u64, u64, u64, u64)>,
+    /// Node 4's answers to it, each traced `RangeUnheldAnswered`.
+    pub refused_by_node_4: usize,
+    /// How long after its invocation it returned, if it did.
+    pub returned_after: Option<Duration>,
+    /// The entries proposed for it that some replica applied `applied`.
+    pub took_effect: usize,
+    /// The server that proposed each of those entries, in the order of the entries.
+    pub proposers: Vec<u64>,
+}
+
+impl UnheldOperation {
+    /// Its sends after its first send to node 4 under `range`, in order, as (server,
+    /// range): K4 bars a server for the range it refused, so a send to node 4 under
+    /// another range, as T2's get may make under P before it reaches R, is no return.
+    #[must_use]
+    pub fn after_node_4(&self, range: u64) -> Vec<(u64, u64)> {
+        self.sends
+            .iter()
+            .position(|(to, of, _, _)| *to == NODES && *of == range)
+            .map(|at| {
+                self.sends[at + 1..]
+                    .iter()
+                    .map(|(to, of, _, _)| (*to, *of))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl UnheldClient {
+    /// Whether the run got as far as its clients.
+    ///
+    /// # Errors
+    ///
+    /// Why it did not, with the seed.
+    pub fn built(&self) -> Result<(), String> {
+        match &self.unbuilt {
+            Some(why) => Err(format!("seed {}: {why}", self.seed)),
+            None => Ok(()),
+        }
+    }
+
+    /// Client `n`'s one operation.
+    #[must_use]
+    pub fn operation(&self, n: u64) -> UnheldOperation {
+        let process = n << 32;
+        let mut operation = UnheldOperation::default();
+        let mut invoked_at = None;
+        let mut seqs: Vec<u64> = Vec::new();
+        let mut proposed: Vec<(u64, u64, u64, u64)> = Vec::new();
+        let mut applied: Vec<(u64, u64, u64)> = Vec::new();
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::ClientInvoke { client, seq: 0, .. } if *client == process => {
+                    invoked_at = Some(record.at);
+                }
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    range,
+                    generation,
+                    to,
+                    invoked: 0,
+                } if *client == process => {
+                    operation.sends.push((*to, *range, *generation, *seq));
+                    seqs.push(*seq);
+                }
+                TraceEvent::ClientReturn { client, seq: 0, .. } if *client == process => {
+                    operation.returned_after = invoked_at.map(|at| record.at.duration_since(at));
+                }
+                TraceEvent::RangeUnheldAnswered { client, .. }
+                    if *client == process
+                        && record.node.map(|node| u64::from(node.get())) == Some(NODES) =>
+                {
+                    operation.refused_by_node_4 += 1;
+                }
+                TraceEvent::RaftProposed {
+                    server,
+                    range,
+                    client,
+                    seq,
+                    index,
+                    term,
+                } if *client == process && seqs.contains(seq) => {
+                    proposed.push((*range, *index, *term, *server));
+                }
+                TraceEvent::RaftApply {
+                    range,
+                    index,
+                    entry_term,
+                    effect: ApplyEffect::Applied,
+                    ..
+                } => applied.push((*range, *index, *entry_term)),
+                _ => {}
+            }
+        }
+        proposed.sort_unstable();
+        proposed.dedup_by_key(|(range, index, term, _)| (*range, *index, *term));
+        operation.proposers = proposed
+            .iter()
+            .filter(|(range, index, term, _)| applied.contains(&(*range, *index, *term)))
+            .map(|(_, _, _, server)| *server)
+            .collect();
+        operation.took_effect = operation.proposers.len();
+        operation
+    }
+
+    /// The trace as moirae JSONL, written when it is asked for (D-052).
+    ///
+    /// # Panics
+    ///
+    /// If the trace does not export to moirae v2.
+    #[must_use]
+    pub fn jsonl(&self) -> String {
+        self.run
+            .to_moirae(&self.records, &Export::new(&message::studio))
+            .expect("the directed client trace exports to moirae v2")
+    }
+
+    /// The run's verdict: checks 1 to 4, the range layer's folds (checks 7 to 20, check
+    /// 17 among them), and no node stopped.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        checked(self.seed, &self.records)
+    }
+
+    /// D-195's K3 read off the trace (`raft::writes_keep_their_seq`): from the first
+    /// refusal from a node with no replica a write's client counted, every later send of
+    /// the write keeps its number and its range, and there is none once such a refusal
+    /// finds a send of the number that no such node refused.
+    ///
+    /// # Errors
+    ///
+    /// The send that breaks it, with the seed.
+    // D-195
+    pub fn writes_keep_their_seq(&self) -> Result<(), String> {
+        crate::raft::writes_keep_their_seq(&self.records)
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+    }
+
+    /// D-195's K4 read off the trace (`raft::sends_back_to_a_refuser`): how many operations
+    /// went back to a server that had refused them the range with no replica, once each.
+    ///
+    /// # Errors
+    ///
+    /// The operation that went back twice, with the seed.
+    // D-195
+    pub fn sends_back_to_a_refuser(&self) -> Result<usize, String> {
+        crate::raft::sends_back_to_a_refuser(&self.records)
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+    }
+
+    /// The history's verdict, per key.
+    ///
+    /// # Errors
+    ///
+    /// The key with no linearization, with the seed.
+    pub fn linearizable(&self) -> Result<(), String> {
+        crate::lin::check(&crate::lin::History::from_trace(&self.records))
+            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+    }
+}
+
+/// A directed client run's simulator before anything ran.
+// D-195
+struct DirectedNodes {
+    sim: Sim,
+    /// Nodes 1 to 4, in order.
+    nodes: Vec<NodeId>,
+    /// The two clients' nodes.
+    clients: Vec<NodeId>,
+    /// The report the run fills in.
+    report: UnheldClient,
+}
+
+/// The file's four nodes under `(range_variants, node)` with `net`'s network, a node for
+/// each of two clients, and an empty report about P: what every directed client run starts
+/// from.
+// D-195
+fn directed_nodes(
+    seed: u64,
+    (range_variants, node): (RangeVariants, NodeVariants),
+    case: ClientCase,
+    net: ClientNet,
+) -> DirectedNodes {
+    let mut config = config(seed);
+    net.configure(&mut config);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
+    let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
+    let clients: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
+    for id in 1..=NODES {
+        spawn(
+            &sim,
+            nodes[id as usize - 1],
+            id,
+            (range_variants, node),
+            Shape::Vote,
+        );
+    }
+    let report = UnheldClient {
+        seed,
+        case,
+        net,
+        records: Vec::new(),
+        run: sim.run_header(),
+        range: PARENT,
+        leader: None,
+        copied: false,
+        stats: Default::default(),
+        unbuilt: None,
+    };
+    DirectedNodes {
+        sim,
+        nodes,
+        clients,
+        report,
+    }
+}
+
+/// The report of a directed client run that stopped, for `why`, before what it is for was
+/// built.
+// D-195
+fn unbuilt(mut report: UnheldClient, sim: &Sim, why: String) -> UnheldClient {
+    report.unbuilt = Some(why);
+    report.records = sim.trace();
+    report
+}
+
+/// **D-195's directed client run** (SHARD.md §3; the ruling's §6, T1 to T3, and the
+/// amended ruling's cases for K4's exhaustion and K6), for `seed` under
+/// `(range_variants, node)`, on the file's four nodes, node 4 holding no replica of
+/// anything, with `net`'s network.
+///
+/// 1. The cluster settles, and `L` is P's leader. For [`ClientCase::AfterSplit`] and
+///    [`ClientCase::LookupPastNoReplica`], P is split at [`SPLIT_KEY`] through `L`, and
+///    the run waits for every replica of P to create R, for R to elect, and, for the
+///    second, for every replica of the meta range to apply R's descriptor.
+/// 2. Two of the sweeps' clients, `raft::client_with` on scripted operations, start
+///    from the bootstrap descriptors, or from the cache [`ClientCase`] names:
+///    [`UNHELD_WRITER`] puts the key, and in K4's case then gets it, and
+///    [`UNHELD_READER`] gets it. Their hint for the key's range names node 4, or for
+///    K6's case their hints for the system ranges, so each one's first try of that range
+///    reaches a node with no replica of it; in K4's case no server holds the range.
+/// 3. The run goes on `UNHELD_RUN`, past every deadline.
+// D-195
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn run_unheld_client(
+    seed: u64,
+    (range_variants, node): (RangeVariants, NodeVariants),
+    case: ClientCase,
+    net: ClientNet,
+) -> UnheldClient {
+    match case {
+        ClientCase::CopyToLeader => return run_unheld_copy(seed, (range_variants, node)),
+        ClientCase::LateDuplicate => {
+            return run_unheld_late_duplicate(seed, (range_variants, node));
+        }
+        ClientCase::LateDuplicateAtFollower { first } => {
+            return run_unheld_copy_at_follower(seed, (range_variants, node), first);
+        }
+        _ => {}
+    }
+    let DirectedNodes {
+        mut sim,
+        clients,
+        mut report,
+        ..
+    } = directed_nodes(seed, (range_variants, node), case, net);
+    sim.run_for(SETTLE);
+    let Some((leader, _)) = leader_and_term(&sim.trace(), PARENT) else {
+        return unbuilt(report, &sim, format!("P had no leader after {SETTLE:?}"));
+    };
+    let mut cache = Cache::seeded(&crate::raft::node_descriptors());
+    let key = match case {
+        ClientCase::HintOnNoReplica => {
+            cache.set_hint(RangeId(PARENT), ServerId(NODES));
+            LEFT_KEY
+        }
+        ClientCase::AfterSplit | ClientCase::LookupPastNoReplica => {
+            let from = sim.trace_len();
+            {
+                let env = sim.env(clients[0]);
+                let inner = env.clone();
+                env.spawn(
+                    "split",
+                    split_range(inner, leader, (PARENT, FIRST_GENERATION), SPLIT_KEY, 1),
+                );
+            }
+            let split = watch(&mut sim, from, SPLIT_BUDGET, SLICE, |record| {
+                split_named(std::slice::from_ref(record), PARENT, SPLIT_KEY)
+            });
+            let Some((_, right)) = split else {
+                return unbuilt(
+                    report,
+                    &sim,
+                    format!("P was not split within {SPLIT_BUDGET:?}"),
+                );
+            };
+            sim.run_for(AFTER_SPLIT);
+            let records = sim.trace();
+            let created = (1..=BOOTSTRAP)
+                .filter(|id| {
+                    records.iter().any(|record| {
+                        matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right)
+                            && record.node.map(|node| u64::from(node.get())) == Some(*id)
+                    })
+                })
+                .count();
+            if created < BOOTSTRAP as usize || leader_and_term(&records, right).is_none() {
+                return unbuilt(
+                    report,
+                    &sim,
+                    format!(
+                        "R, range {right}, was created on {created} of P's replicas, or has no \
+                         leader, {AFTER_SPLIT:?} after the split"
+                    ),
+                );
+            }
+            report.range = right;
+            if case == ClientCase::AfterSplit {
+                cache.set_hint(RangeId(PARENT), ServerId(leader));
+                cache.set_hint(RangeId(right), ServerId(NODES));
+            } else {
+                // K6's case: every meta replica has R's descriptor, so a lookup that
+                // reaches one finds R; the clients know nothing but two wrong hints.
+                let described = (1..=BOOTSTRAP)
+                    .filter(|id| {
+                        records.iter().any(|record| {
+                            matches!(&record.event, TraceEvent::MetaApplied { descriptors, .. }
+                                if descriptors.iter().any(|d| d.range == right))
+                                && record.node.map(|node| u64::from(node.get())) == Some(*id)
+                        })
+                    })
+                    .count();
+                if described < BOOTSTRAP as usize {
+                    return unbuilt(
+                        report,
+                        &sim,
+                        format!(
+                            "R's descriptor was applied on {described} of the meta range's \
+                             replicas {AFTER_SPLIT:?} after the split"
+                        ),
+                    );
+                }
+                cache = Cache::new();
+                cache.set_hint(ananke_shard::system::ROOT_RANGE, ServerId(NODES));
+                cache.set_hint(ananke_shard::system::META_RANGE, ServerId(NODES));
+            }
+            RIGHT_KEY
+        }
+        ClientCase::EveryServerRefuses => {
+            cache.learn(&RangeDescriptor {
+                range: RangeId(GONE_RANGE),
+                start: user_key(LEFT_KEY.as_bytes()),
+                end: user_key(RIGHT_KEY.as_bytes()),
+                generation: FIRST_GENERATION + 1,
+                voters: (1..=BOOTSTRAP).map(ServerId).collect(),
+                state: ananke_env::RangeState::Live,
+            });
+            report.range = GONE_RANGE;
+            LEFT_KEY
+        }
+        ClientCase::CopyToLeader
+        | ClientCase::LateDuplicate
+        | ClientCase::LateDuplicateAtFollower { .. } => {
+            unreachable!("T5, T6 and T7 are their own runs")
+        }
+    };
+    let stats: [crate::raft::SharedStats; 2] = Default::default();
+    for (at, n) in [UNHELD_WRITER, UNHELD_READER].into_iter().enumerate() {
+        let key = Bytes::from_static(key.as_bytes());
+        let get = ClientOp::Get { key: key.clone() };
+        let script = if n == UNHELD_READER {
+            vec![get]
+        } else {
+            let put = ClientOp::Put {
+                key,
+                value: Bytes::from_static(b"v1"),
+            };
+            if case == ClientCase::EveryServerRefuses {
+                vec![put, get]
+            } else {
+                vec![put]
+            }
+        };
+        let env = sim.env(clients[at]);
+        let inner = env.clone();
+        env.spawn(
+            "client",
+            crate::raft::client_with(
+                crate::raft::Cluster::Node,
+                inner,
+                (n, NODES),
+                stats[at].clone(),
+                range_variants,
+                crate::raft::ClientKeys {
+                    count: 1,
+                    name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
+                    fallback: crate::ranges::range_of_key,
+                },
+                cache.clone(),
+                Some(script.into_iter().map(crate::raft::Scripted::op).collect()),
+            ),
+        );
+    }
+    sim.run_for(UNHELD_RUN);
+    report.stats = [lock(&stats[0]).clone(), lock(&stats[1]).clone()];
+    report.records = sim.trace();
+    report
+}
+
+/// The writer of T5, T6 and T7 on one put of P's key, whose first send goes to `first`
+/// with no hint for P: `raft::client_with` on the bootstrap descriptors.
+fn spawn_unheld_writer(
+    sim: &Sim,
+    at: NodeId,
+    range_variants: RangeVariants,
+    first: u64,
+    stats: &crate::raft::SharedStats,
+) {
+    let env = sim.env(at);
+    let inner = env.clone();
+    env.spawn(
+        "client",
+        crate::raft::client_with(
+            crate::raft::Cluster::Node,
+            inner,
+            (UNHELD_WRITER, NODES),
+            stats.clone(),
+            range_variants,
+            crate::raft::ClientKeys {
+                count: 1,
+                name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
+                fallback: crate::ranges::range_of_key,
+            },
+            Cache::seeded(&crate::raft::node_descriptors()),
+            Some(vec![crate::raft::Scripted {
+                op: ClientOp::Put {
+                    key: Bytes::from_static(LEFT_KEY.as_bytes()),
+                    value: Bytes::from_static(b"v1"),
+                },
+                first: Some(first),
+            }]),
+        ),
+    );
+}
+
+/// The writer's process in T5, T6 and T7: its first incarnation.
+const UNHELD_WRITER_PROCESS: u64 = UNHELD_WRITER << 32;
+
+/// The bytes of the writer's first send to `to` at or after record `from`, as the network
+/// traced them leaving the writer's socket.
+fn writer_bytes(records: &[TraceRecord], from: usize, to: u64) -> Option<Bytes> {
+    records[from..]
+        .iter()
+        .find_map(|record| match &record.event {
+            TraceEvent::MessageSent {
+                from: by,
+                to: at,
+                payload,
+                ..
+            } if *by == client_addr(UNHELD_WRITER) && *at == server_addr(to) => {
+                Some(payload.clone())
+            }
+            _ => None,
+        })
+}
+
+/// **T5: a copy of the write's first send reaches P's leader while node 4 refuses the
+/// send itself** (SHARD.md §3; D-195, K3; the amended ruling's T5), for `seed` under
+/// `range_variants`, on the file's four nodes and lossless network.
+///
+/// 1. The cluster settles, and `L` is P's leader.
+/// 2. The writer, the sweeps' client on one put of P's key with no hint for P, sends
+///    first to node 4, which holds no replica of P.
+/// 3. As the writer traces that send, a copier sends the same bytes, W under the writer's
+///    first number, to `L` from an address of its own. `L` proposes it, and its answer
+///    goes to the copier.
+/// 4. The run goes on `UNHELD_RUN`, past the write's deadline.
+///
+/// **No network delivers this copy.** The writer never sent to `L`, and the network never
+/// brings a datagram to a server it was not sent to (D-195, "What the network can do"). The
+/// run checks that a number kept past node 4's refusal is dropped as a copy at one leader.
+/// T6 and T7 are the schedules the network can produce.
+///
+/// The correct client keeps the write's number past node 4's refusal, every send of it
+/// so far refused with no replica, and its next send reaches `L` directly or through a
+/// `NotLeader`: one entry, proposed by whichever copy came first, and the other a copy of
+/// an entry in the log. `ClientRetriesRefuser`, the client as built, resends under a
+/// fresh number to the server after node 4, node 1, so where node 1 leads P the write
+/// is proposed twice. A run that does not get as far as the copy is not built.
+// D-195
+#[must_use]
+pub fn run_unheld_copy(
+    seed: u64,
+    (range_variants, node): (RangeVariants, NodeVariants),
+) -> UnheldClient {
+    let DirectedNodes {
+        mut sim,
+        clients,
+        mut report,
+        ..
+    } = directed_nodes(
+        seed,
+        (range_variants, node),
+        ClientCase::CopyToLeader,
+        ClientNet::Lossless,
+    );
+    sim.run_for(SETTLE);
+    let Some((leader, _)) = leader_and_term(&sim.trace(), PARENT) else {
+        return unbuilt(report, &sim, format!("P had no leader after {SETTLE:?}"));
+    };
+    report.leader = Some(leader);
+    let stats = crate::raft::SharedStats::default();
+    let from = sim.trace_len();
+    spawn_unheld_writer(&sim, clients[0], range_variants, NODES, &stats);
+    let first = watch(
+        &mut sim,
+        from,
+        SLICE,
+        CLIENT_SLICE,
+        |record| match &record.event {
+            TraceEvent::MessageSent { from: by, to, .. } if *by == client_addr(UNHELD_WRITER) => {
+                Some(*to)
+            }
+            _ => None,
+        },
+    );
+    if first != Some(server_addr(NODES)) {
+        return unbuilt(
+            report,
+            &sim,
+            format!("the writer's first send went to {first:?}, not node 4"),
+        );
+    }
+    let Some(bytes) = writer_bytes(&sim.trace(), from, NODES) else {
+        return unbuilt(report, &sim, "no bytes of the writer's send".into());
+    };
+    {
+        let env = sim.env(clients[1]);
+        let inner = env.clone();
+        env.spawn("copier", copier(inner, 1, leader, bytes));
+    }
+    sim.run_for(UNHELD_RUN);
+    report.stats[0] = lock(&stats).clone();
+    report.records = sim.trace();
+    report
+}
+
+/// Sends `bytes` to server `target` from client `n`'s own address, which the client no
+/// longer holds, and takes whatever answers it within [`COPY_WAIT`]: the network's late
+/// copy of a datagram the client sent, from the address it left. It traces nothing, as
+/// the network traces only the copy's own send and delivery.
+async fn late_duplicate<E: Environment>(env: E, n: u64, target: u64, bytes: Bytes) {
+    let Ok(sock) = env.net().bind(client_addr(n)).await else {
+        return;
+    };
+    if sock.send(server_addr(target), bytes).await.is_err() {
+        return;
+    }
+    let deadline = env.clock().now() + COPY_WAIT;
+    loop {
+        let recv = pin!(sock.recv());
+        let timer = pin!(env.clock().sleep_until(deadline));
+        match race(&env, recv, timer).await {
+            Either::Left(Ok(_)) => {}
+            Either::Left(Err(_)) | Either::Right(()) => return,
+        }
+    }
+}
+
+/// The replica of P whose `NotLeader` with no leader sends T6's writer on to node 4: the
+/// rotation after it, `3 % 4 + 1`, is node 4.
+pub const LAGGING: u64 = 3;
+
+/// The replica of P whose `NotLeader` T7's writer meets after node 4's refusal, and which
+/// leads P once the writer has stopped: node 1, the first of the cached voters, where the
+/// correct client goes after node 4 (K4).
+// D-195
+pub const FOLLOWER: u64 = 1;
+
+/// How long T7 runs on after it moved P's lead off [`FOLLOWER`], many heartbeats, so that
+/// [`FOLLOWER`] knows the leader its `NotLeader` names.
+const FOLLOWS: Duration = Duration::from_millis(200);
+
+/// Transfers P's lead from `leader` to `to`, asked from `at`'s admin address `admin`, and
+/// says whether `to` traced that it leads P at a term above `above` within
+/// [`TRANSFER_BUDGET`].
+// D-195
+fn move_lead(sim: &mut Sim, at: NodeId, (leader, to): (u64, u64), admin: u64, above: u64) -> bool {
+    let from = sim.trace_len();
+    {
+        let env = sim.env(at);
+        let inner = env.clone();
+        env.spawn("transfer", transfer_range(inner, leader, PARENT, to, admin));
+    }
+    watch(sim, from, TRANSFER_BUDGET, SLICE, |record| {
+        matches!(&record.event, TraceEvent::RaftLeader { server, range: PARENT, term, .. }
+            if *server == to && *term > above)
+        .then_some(())
+    })
+    .is_some()
+}
+
+/// Delivers `bytes`, a send of the writer's, to server `to` again, from the writer's own
+/// address, which the writer no longer holds, and runs on [`UNHELD_RUN`]. Says whether the
+/// copy left that address.
+// D-195
+fn deliver_late_copy(sim: &mut Sim, at: NodeId, to: u64, bytes: Bytes) -> bool {
+    let from = sim.trace_len();
+    {
+        let env = sim.env(at);
+        let inner = env.clone();
+        env.spawn(
+            "late-duplicate",
+            late_duplicate(inner, UNHELD_WRITER, to, bytes),
+        );
+    }
+    sim.run_for(UNHELD_RUN);
+    writer_bytes(&sim.trace(), from, to).is_some()
+}
+
+/// How long T6 waits for [`LAGGING`], cut off from P's leader, to stand as a
+/// pre-candidate: past the longest election timeout, twice.
+const LAG_BUDGET: Duration = Duration::from_secs(1);
+
+/// How long T6 runs from the writer's start before the heal, and T7 before it moves P's
+/// lead, at the least ([`run_writer_out`]): three times the write's deadline, and more.
+const WRITER_DONE: Duration = Duration::from_millis(200);
+
+/// Runs `sim` from the writer's start until the writer has stopped and let its address go:
+/// `WRITER_DONE`, and on while its one operation is not over, for at most [`LAG_BUDGET`]
+/// more. Only `ClientRetriesRefuser` goes on so long: the client as built looks the key up
+/// after a refusal with no deadline, and sends the write again after that. A run that healed
+/// and moved P's lead with that send still to come had node 1 take it as the lead left, and
+/// win the lead back with the longer log.
+// D-195
+fn run_writer_out(sim: &mut Sim, stats: &crate::raft::SharedStats) {
+    let over = || {
+        let stats = lock(stats);
+        stats.completed + stats.abandoned > 0
+    };
+    sim.run_for(WRITER_DONE);
+    if over() {
+        return;
+    }
+    let limit = sim.now() + LAG_BUDGET;
+    while !over() && sim.now() < limit {
+        sim.run_for(CLIENT_SLICE);
+    }
+    // The writer pauses after its operation, and stops after that.
+    sim.run_for(crate::raft::OP_GAP);
+}
+
+/// **T6: a replica the write's own first send reached, and which answered `NotLeader`,
+/// proposes the network's late copy of that send once it leads P** (SHARD.md §3; D-195,
+/// K3; the amended ruling's T6), for `seed` under `(range_variants, node)`, on the file's
+/// four nodes and lossless network.
+///
+/// 1. The cluster settles, and `L` is P's leader; where that is [`LAGGING`], P's lead is
+///    transferred to node 1 first.
+/// 2. `L`'s messages to [`LAGGING`] are blocked, one way, until it stands as a
+///    pre-candidate of P, knowing no leader.
+/// 3. The writer, the sweeps' client on one put of P's key with no hint for P, sends W
+///    first to [`LAGGING`], which answers `NotLeader` with no leader. The writer rotates
+///    to node 4, which holds no replica of P and refuses it.
+/// 4. Once the writer has stopped, `WRITER_DONE` after its start or later, the link heals,
+///    and once [`LAGGING`] follows `L` again, P's lead is transferred from `L` to it.
+/// 5. Once [`LAGGING`] leads P, the network's late copy of W's send to it arrives: the
+///    bytes the writer's socket sent there, from the writer's own address, which the
+///    writer no longer holds. [`LAGGING`] has proposed nothing for the write, so it
+///    proposes the copy.
+/// 6. The run goes on `UNHELD_RUN`.
+///
+/// The correct client, one of whose sends of W's number had been answered by a replica,
+/// sends nothing more after node 4's refusal and waits out its deadline: W takes effect
+/// once, by the copy. `ClientKeepsSeqPastPending`, K3 as first ruled, keeps the number
+/// past the refusal and sends it to `L`, which proposes it, and the copy is a second
+/// proposal by another leader. So it is under `ClientRetriesRefuser`, the client as built,
+/// which resends under a fresh number, where its lookup leaves time for the resend.
+/// `UnheldLocalDropped`, the node as built, leaves node 4 silent, and the writer waits out
+/// its deadline, as it did before D-195. A run whose step does not happen within its
+/// budget, or whose writer's first two sends are not [`LAGGING`]'s and node 4's, is not
+/// built.
+// D-195
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn run_unheld_late_duplicate(
+    seed: u64,
+    (range_variants, node): (RangeVariants, NodeVariants),
+) -> UnheldClient {
+    let DirectedNodes {
+        mut sim,
+        nodes,
+        clients,
+        mut report,
+    } = directed_nodes(
+        seed,
+        (range_variants, node),
+        ClientCase::LateDuplicate,
+        ClientNet::Lossless,
+    );
+    sim.run_for(SETTLE);
+    let Some((mut leader, term)) = leader_and_term(&sim.trace(), PARENT) else {
+        return unbuilt(report, &sim, format!("P had no leader after {SETTLE:?}"));
+    };
+    if leader == LAGGING {
+        if !move_lead(&mut sim, clients[1], (LAGGING, 1), 1, term) {
+            return unbuilt(
+                report,
+                &sim,
+                format!("P's lead did not move from node {LAGGING} to node 1"),
+            );
+        }
+        leader = 1;
+    }
+    report.leader = Some(leader);
+    let term = leader_and_term(&sim.trace(), PARENT).map_or(term, |(_, term)| term);
+    let from = sim.trace_len();
+    sim.block(nodes[leader as usize - 1], nodes[LAGGING as usize - 1]);
+    let lagging = watch(&mut sim, from, LAG_BUDGET, CLIENT_SLICE, |record| {
+        matches!(
+            &record.event,
+            TraceEvent::RaftTerm {
+                server: LAGGING,
+                range: PARENT,
+                role: "pre-candidate",
+                ..
+            }
+        )
+        .then_some(())
+    });
+    if lagging.is_none() {
+        return unbuilt(
+            report,
+            &sim,
+            format!("node {LAGGING} did not stand as P's pre-candidate within {LAG_BUDGET:?}"),
+        );
+    }
+    let stats = crate::raft::SharedStats::default();
+    let from = sim.trace_len();
+    spawn_unheld_writer(&sim, clients[0], range_variants, LAGGING, &stats);
+    run_writer_out(&mut sim, &stats);
+    let records = sim.trace();
+    let sends: Vec<u64> = records[from..]
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::ClientSend { client, to, .. } if *client == UNHELD_WRITER_PROCESS => {
+                Some(*to)
+            }
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    if sends != [LAGGING, NODES] {
+        report.stats[0] = lock(&stats).clone();
+        return unbuilt(
+            report,
+            &sim,
+            format!("the writer's first two sends went to {sends:?}, not [{LAGGING}, {NODES}]"),
+        );
+    }
+    let Some(bytes) = writer_bytes(&records, from, LAGGING) else {
+        return unbuilt(report, &sim, "no bytes of the writer's send".into());
+    };
+    sim.heal();
+    // The transfer's `TimeoutNow` counts only at a server that knows the leader sending
+    // it, so the transfer waits for `L`'s first message since the heal to reach LAGGING.
+    let from = sim.trace_len();
+    let following = watch(&mut sim, from, LAG_BUDGET, CLIENT_SLICE, |record| {
+        matches!(
+            &record.event,
+            TraceEvent::RaftTerm {
+                server: LAGGING,
+                range: PARENT,
+                role: "follower",
+                ..
+            }
+        )
+        .then_some(())
+    });
+    if following.is_none() {
+        report.stats[0] = lock(&stats).clone();
+        return unbuilt(
+            report,
+            &sim,
+            format!("node {LAGGING} did not follow P's leader within {LAG_BUDGET:?} of the heal"),
+        );
+    }
+    if !move_lead(&mut sim, clients[1], (leader, LAGGING), 2, term) {
+        report.stats[0] = lock(&stats).clone();
+        return unbuilt(
+            report,
+            &sim,
+            format!("P's lead did not move from node {leader} to node {LAGGING}"),
+        );
+    }
+    report.copied = deliver_late_copy(&mut sim, clients[0], LAGGING, bytes);
+    report.stats[0] = lock(&stats).clone();
+    if !report.copied {
+        return unbuilt(
+            report,
+            &sim,
+            "the late copy did not leave the writer's address".into(),
+        );
+    }
+    report.records = sim.trace();
+    report
+}
+
+/// **T7: a follower that answered a send of the write `NotLeader` leads P after the leader
+/// has applied the write, and proposes the network's late copy of that send** (SHARD.md §3,
+/// §9; D-195, the ruling on K3's scope; #21), for `seed` under `(range_variants, node)`,
+/// the writer's first send going to `first`, on the file's four nodes and lossless network.
+/// It is T6 with the two answers in the other order.
+///
+/// 1. The cluster settles, and `L` is P's leader; where that is [`FOLLOWER`], P's lead is
+///    transferred to node 2 first, and the run goes on `FOLLOWS`.
+/// 2. The writer, the sweeps' client on one put of P's key with no hint for P, sends W
+///    first to `first`: node 4, which holds no replica of P and refuses it, or
+///    [`FOLLOWER`].
+/// 3. Once the writer has stopped, `WRITER_DONE` after its start or later, P's lead is
+///    transferred from `L` to [`FOLLOWER`].
+/// 4. Once [`FOLLOWER`] leads P, the network's late copy of W's first send to it arrives,
+///    where the writer sent W there: the bytes the writer's socket sent, from the writer's
+///    own address, which the writer no longer holds. The run goes on `UNHELD_RUN`.
+///
+/// The correct client, sent first to node 4, goes on past its refusal, every send of W's
+/// number so far refused with no replica, to [`FOLLOWER`], and by its `NotLeader` to `L`,
+/// which applies W; [`FOLLOWER`] has no record of `L`'s proposal and proposes the copy. The
+/// client before D-195, sent first to [`FOLLOWER`], does the same; sent first to node 4,
+/// silent as built, it gives up there, and there is no copy to deliver. **It is a residual
+/// and not what is wanted**: only a record of the client's writes that travels with the
+/// range closes it (#21). A run whose step does not happen within its budget is not built.
+// D-195
+#[must_use]
+pub fn run_unheld_copy_at_follower(
+    seed: u64,
+    (range_variants, node): (RangeVariants, NodeVariants),
+    first: u64,
+) -> UnheldClient {
+    let DirectedNodes {
+        mut sim,
+        clients,
+        mut report,
+        ..
+    } = directed_nodes(
+        seed,
+        (range_variants, node),
+        ClientCase::LateDuplicateAtFollower { first },
+        ClientNet::Lossless,
+    );
+    sim.run_for(SETTLE);
+    let Some((mut leader, mut term)) = leader_and_term(&sim.trace(), PARENT) else {
+        return unbuilt(report, &sim, format!("P had no leader after {SETTLE:?}"));
+    };
+    if leader == FOLLOWER {
+        if !move_lead(&mut sim, clients[1], (FOLLOWER, 2), 1, term) {
+            return unbuilt(
+                report,
+                &sim,
+                format!("P's lead did not move from node {FOLLOWER} to node 2"),
+            );
+        }
+        sim.run_for(FOLLOWS);
+        let Some(now) = leader_and_term(&sim.trace(), PARENT) else {
+            return unbuilt(report, &sim, "P's leader left no trace".into());
+        };
+        (leader, term) = now;
+    }
+    report.leader = Some(leader);
+    let stats = crate::raft::SharedStats::default();
+    let from = sim.trace_len();
+    spawn_unheld_writer(&sim, clients[0], range_variants, first, &stats);
+    run_writer_out(&mut sim, &stats);
+    report.stats[0] = lock(&stats).clone();
+    let sent = writer_bytes(&sim.trace(), from, FOLLOWER);
+    if !move_lead(&mut sim, clients[1], (leader, FOLLOWER), 2, term) {
+        return unbuilt(
+            report,
+            &sim,
+            format!("P's lead did not move from node {leader} to node {FOLLOWER}"),
+        );
+    }
+    match sent {
+        Some(bytes) => {
+            report.copied = deliver_late_copy(&mut sim, clients[0], FOLLOWER, bytes);
+            if !report.copied {
+                return unbuilt(
+                    report,
+                    &sim,
+                    "the late copy did not leave the writer's address".into(),
+                );
+            }
+        }
+        None => sim.run_for(UNHELD_RUN),
+    }
+    report.records = sim.trace();
+    report
 }

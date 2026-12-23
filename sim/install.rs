@@ -862,7 +862,7 @@ pub struct JoinerReseed {
     pub seed: u64,
     /// The run's trace.
     pub records: Vec<TraceRecord>,
-    /// The user ranges the joiner was a voter of, in its leaders' last configuration,
+    /// The user ranges whose last recorded configuration named the joiner as a voter
     /// when its store was lost.
     pub voter_of: BTreeSet<u64>,
     /// The bootstrap node crashed after the re-seed: the one leading the most user ranges.

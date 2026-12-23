@@ -95,7 +95,8 @@ thread_local! {
 
 /// Runs a closure and retains its latest simulator recording only if it panics.
 /// Nested invocations have independent recordings. A panic handled by the closure
-/// is invisible to its caller.
+/// is invisible to its caller, unless an outer simulator is still alive. If a later
+/// panic stops that one too, the recording is still the inner simulator's.
 ///
 /// # Errors
 ///
@@ -147,8 +148,16 @@ pub(super) fn finishing(source: &Arc<Shared>, state: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::{Sim, SimConfig};
+    use crate::moirae::bytes_decoder;
+    use crate::sim::{Sim, SimConfig, SimEnv};
+    use crate::{Environment, TraceEvent};
     use std::panic::AssertUnwindSafe;
+
+    /// What a panic in `run` leaves: the simulation's seed, and whether it was still running.
+    fn left_by(run: impl FnOnce()) -> Option<(u64, bool)> {
+        let failure = catch_sim_panic(AssertUnwindSafe(run)).unwrap_err();
+        failure.trace.map(|trace| (trace.seed(), trace.partial()))
+    }
 
     #[test]
     fn only_a_sim_started_in_this_invocation_is_evidence() {
@@ -176,18 +185,83 @@ mod tests {
         assert_eq!(recording.seed(), 53);
         let before = recording.jsonl().unwrap();
         let sim = saved.as_mut().unwrap();
-        assert_eq!(
-            before,
-            sim.to_moirae(&Export::new(&crate::moirae::bytes_decoder))
-                .unwrap()
-        );
-        sim.add_node();
+        assert_eq!(before, sim.to_moirae(&Export::new(&bytes_decoder)).unwrap());
+        // The new owner changes the header and adds a record.
+        let node = sim.add_node();
+        sim.restart(node);
         // Header, prefix and seed all belong to the instant where the panic escaped.
         assert_eq!(recording.jsonl().unwrap(), before);
-        assert_ne!(
-            sim.to_moirae(&Export::new(&crate::moirae::bytes_decoder))
-                .unwrap(),
-            before
-        );
+        assert_ne!(sim.to_moirae(&Export::new(&bytes_decoder)).unwrap(), before);
+    }
+
+    /// Traces an event when it is dropped, as something that a task owns may.
+    struct TracesOnDrop(SimEnv);
+
+    impl Drop for TracesOnDrop {
+        fn drop(&mut self) {
+            let node = self.0.node();
+            self.0.trace(TraceEvent::NodeRestarted { node });
+        }
+    }
+
+    #[test]
+    fn what_the_teardown_traces_is_not_in_the_recording() {
+        let mut at_the_panic = String::new();
+        let failure = catch_sim_panic(AssertUnwindSafe(|| {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node = sim.add_node();
+            let owned = TracesOnDrop(sim.env(node));
+            sim.env(node).spawn("task", async move {
+                let _owned = owned;
+                std::future::pending::<()>().await;
+            });
+            sim.run_steps(1);
+            at_the_panic = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+            panic!("while the task waits");
+        }))
+        .unwrap_err();
+        let recording = failure.trace.unwrap();
+        assert_eq!(recording.jsonl().unwrap(), at_the_panic);
+        // The destructor did trace its event, after the end of the recording.
+        assert_eq!(recording.source.lock().trace.len(), recording.end + 1);
+    }
+
+    /// An input of a sweep may run a sweep of its own on the same thread.
+    #[test]
+    fn an_invocation_keeps_its_recording_around_a_nested_one() {
+        let left = left_by(|| {
+            let _outer = Sim::new(SimConfig::new(1));
+            let nested = left_by(|| {
+                let _inner = Sim::new(SimConfig::new(2));
+                panic!("in the nested invocation");
+            });
+            assert_eq!(nested, Some((2, true)));
+            panic!("in the outer invocation");
+        });
+        assert_eq!(left, Some((1, true)));
+    }
+
+    #[test]
+    fn a_new_simulation_replaces_one_whose_panic_was_handled() {
+        let left = left_by(|| {
+            let handled = catch_unwind(|| {
+                let _first = Sim::new(SimConfig::new(1));
+                panic!("handled by the closure");
+            });
+            assert!(handled.is_err());
+            let _second = Sim::new(SimConfig::new(2));
+            panic!("while the second one runs");
+        });
+        assert_eq!(left, Some((2, true)));
+    }
+
+    #[test]
+    fn of_two_live_simulators_the_inner_one_is_kept() {
+        let left = left_by(|| {
+            let _outer = Sim::new(SimConfig::new(1));
+            let _inner = Sim::new(SimConfig::new(2));
+            panic!("while both are alive");
+        });
+        assert_eq!(left, Some((2, true)));
     }
 }

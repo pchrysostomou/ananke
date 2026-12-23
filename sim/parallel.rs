@@ -17,7 +17,8 @@
 //!
 //! A closure that panics never gets that far, so [`sweep`] reports it (D-198). It lets
 //! the other inputs finish, names every input that panicked, with the panic's text, and
-//! writes the traces of the first five. What it prints does not depend on the workers.
+//! writes the traces of the first five. What it prints does not depend on the workers,
+//! except the order in which nested sweeps print.
 //!
 //! A closure that has a line to print gives it to [`say`] and does not print it itself
 //! (D-204). The workers finish in no fixed order, and libtest gives what a worker prints
@@ -191,6 +192,9 @@ impl Failures {
 
 /// Runs `run` for every input in `0..count` and returns results in input order. When the
 /// last input has finished, it hands on what the inputs gave to [`say`], in input order.
+///
+/// The trace that a panic leaves is the last simulation's. A closure that runs several
+/// simulations must therefore check each one's report before it starts the next (D-198).
 ///
 /// # Panics
 ///
@@ -686,8 +690,49 @@ mod tests {
                 assert!(shared.is_poisoned(), "the poison must stay on the lock");
                 return;
             }
+            if case == "two" {
+                // With several workers the higher input panics long before the lower one.
+                let payload = catch_unwind(|| {
+                    sweep(8, |input| match input {
+                        1 => {
+                            for seed in 0..20 {
+                                let _ = crate::echo::run(seed, crate::echo::Variant::Correct);
+                            }
+                            panic!("the lower input");
+                        }
+                        7 => panic!("the higher input"),
+                        _ => {}
+                    })
+                })
+                .expect_err("the sweep must re-raise the lower input's panic");
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"the lower input"));
+                return;
+            }
+            if case == "decoder" {
+                use ananke_env::sim::{Sim, SimConfig};
+                use ananke_env::{Network, Socket};
+                let payload = catch_unwind(|| {
+                    sweep(1, |_| {
+                        let mut sim = Sim::with_panic_decoder(SimConfig::new(9), &|_| {
+                            panic!("the decoder failed")
+                        });
+                        let node = sim.add_node();
+                        let env = sim.env(node);
+                        sim.env(node).spawn("task", async move {
+                            let at = std::net::SocketAddr::from(([10, 0, 0, 1], 1));
+                            let socket = env.net().bind(at).await.unwrap();
+                            socket.send(at, "a message".into()).await.unwrap();
+                        });
+                        sim.run_steps(1);
+                        panic!("after the message");
+                    })
+                })
+                .expect_err("the sweep must re-raise the input's panic");
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"after the message"));
+                return;
+            }
             diagnostic_fixture(&case);
-            if case == "unwritable" {
+            if case == "unwritable" || case == "full" {
                 return;
             }
             let files = trace_files(Path::new(""));
@@ -725,8 +770,18 @@ mod tests {
             return;
         }
 
-        let run_in = |dir: &Path, case, workers| {
-            let output = Command::new(std::env::current_exe().unwrap())
+        let run_in = |dir: &Path, case: &str, workers| {
+            let exe = std::env::current_exe().unwrap();
+            let mut command = if case == "full" {
+                // No file may grow past one block, so a trace is cut, as on a full disk.
+                let mut shell = Command::new("sh");
+                shell.args(["-c", r#"trap "" XFSZ; ulimit -f 1; exec "$0" "$@""#]);
+                shell.arg(exe);
+                shell
+            } else {
+                Command::new(exe)
+            };
+            let output = command
                 .args([
                     "--exact",
                     "parallel::tests::panicking_inputs_are_ordered_and_leave_the_original_traces",
@@ -774,8 +829,22 @@ mod tests {
         assert!(tallied[0].ends_with(
             r#" input 40: no simulator started: panicked with "input 40 failed under the tally""#
         ));
+        let two = run("two", "1");
+        assert_eq!(two, run("two", "4"));
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!(two[0].contains(" input 1: seed 19 completed: "), "{two:?}");
+        assert!(
+            two[1].contains(" input 7: no simulator started: "),
+            "{two:?}"
+        );
         let nested = run("nested", "4");
         assert_eq!(nested.len(), 9);
+        // The outer sweep and the nested one are two call sites, and each line names its own.
+        let sites: std::collections::BTreeSet<_> = nested
+            .iter()
+            .map(|line| line.split(" input ").next().unwrap())
+            .collect();
+        assert_eq!(sites.len(), 2, "{sites:?}");
         assert!(
             nested
                 .iter()
@@ -814,6 +883,46 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("seed 42 partial: trace unavailable:"))
         );
+        // A trace that does not fit leaves no file. Half of one would pass for a whole trace.
+        let dir = tempfile::tempdir().unwrap();
+        let full = run_in(dir.path(), "full", "2");
+        assert!(
+            full[2..5]
+                .iter()
+                .all(|line| line.contains(" completed: trace unavailable: ")),
+            "{full:?}"
+        );
+        let left = trace_files(dir.path());
+        assert!(
+            left.iter().all(|(path, _)| path.contains("-input-2-")),
+            "{left:?}"
+        );
+        // An export that panics costs the trace, but not the line or the original panic.
+        let decoder = run("decoder", "1");
+        assert_eq!(decoder.len(), 1, "{decoder:?}");
+        assert!(
+            decoder[0].ends_with(
+                r#" input 0: seed 9 partial: trace unavailable: export or I/O panicked: panicked with "after the message""#
+            ),
+            "{decoder:?}"
+        );
+    }
+
+    /// Two tests may call one sweep helper at the same time. libtest runs each on a thread with
+    /// the test's name, so their traces have different paths, and the same ones on every run.
+    #[test]
+    fn a_trace_is_named_after_the_test_that_ran_the_sweep() {
+        let location = Location::caller();
+        let name_on = |thread: &'static str| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .thread_name(move |_| thread.to_owned())
+                .build()
+                .unwrap()
+                .install(|| CallSite::new(location).trace_name(0, 1, "partial"))
+        };
+        assert_eq!(name_on("one test"), name_on("one test"));
+        assert_ne!(name_on("one test"), name_on("another test"));
     }
 
     /// CI does not pass `--nocapture`. libtest then prints a test's output only if the test
