@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	ranges	an_install_keeps_the_keys_whose_deletes_wait_on_its_node	1000	100
+1	2	N	ranges	an_install_loses_the_keys_whose_deletes_run_inside_it	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	ranges	an_install_keeps_the_keys_whose_deletes_wait_on_its_node	1000	100
+2	2	N	ranges	an_install_loses_the_keys_whose_deletes_run_inside_it	1000	100
