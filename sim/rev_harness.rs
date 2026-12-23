@@ -925,7 +925,7 @@ fn rev_env(name: &str, default: u64) -> u64 {
 
 #[test]
 fn rev_random_worlds_agree_with_the_rule() {
-    let worlds = rev_env("REV_WORLDS", 400);
+    let worlds = rev_env("REV_WORLDS", 40 * crate::seeds());
     let first = rev_env("REV_FIRST", 0);
     let seen = crate::parallel::sweep(worlds, |seed| {
         let seed = first + seed;
@@ -943,12 +943,12 @@ fn rev_random_worlds_agree_with_the_rule() {
             seed,
             at_once,
             settled,
-            (world.installs, world.collected, world.readded),
+            (world.installs, world.collected, world.readded, rev_taken_back(&world.events)),
         )
     });
     let mut wrong = Vec::new();
     for (name, of) in [("at once", 0), ("settled", 1)] {
-        let of = |entry: &(u64, RevSeen, RevSeen, (usize, usize, usize))| {
+        let of = |entry: &(u64, RevSeen, RevSeen, (usize, usize, usize, usize))| {
             (entry.0, if of == 0 { entry.1.clone() } else { entry.2.clone() })
         };
         let all: Vec<(u64, RevSeen)> = seen.iter().map(of).collect();
@@ -979,14 +979,195 @@ fn rev_random_worlds_agree_with_the_rule() {
         }
     }
     println!(
-        "rev reach: installs {}, collected {}, created after a removal {}",
+        "rev reach: installs {}, collected {}, created after a removal {}, configurations taken back by a truncation {}",
         seen.iter().map(|s| s.3.0).sum::<usize>(),
         seen.iter().map(|s| s.3.1).sum::<usize>(),
         seen.iter().map(|s| s.3.2).sum::<usize>(),
+        seen.iter().map(|s| s.3.3).sum::<usize>(),
     );
     for line in wrong.iter().take(40) {
         println!("{line}");
     }
     let settled = wrong.iter().filter(|w| w.starts_with("settled")).count();
     assert_eq!(settled, 0, "of {} in all", wrong.len());
+}
+
+/// How many `RaftConfig`s follow a truncation that took entries, on a replica that did not
+/// restart, and state an older index than the one before.
+fn rev_taken_back(events: &[(u64, TraceEvent)]) -> usize {
+    let mut last: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut back = 0;
+    for (server, event) in events {
+        match event {
+            TraceEvent::RaftConfig { index, .. } => {
+                if last.insert(*server, *index).is_some_and(|before| *index < before) {
+                    back += 1;
+                }
+            }
+            TraceEvent::NodeCrashed { .. }
+            | TraceEvent::RangeRemoved { .. }
+            | TraceEvent::RaftRefused { .. } => {
+                last.remove(server);
+            }
+            _ => {}
+        }
+    }
+    back
+}
+
+/// One line per core: who is up, its role, term, log end, commit and configuration.
+fn rev_state(world: &RevWorld) -> String {
+    let mut out = Vec::new();
+    for (server, core) in &world.cores {
+        let membership = core.membership();
+        out.push(format!(
+            "{server}:{:?}{} term {} end ({},{}) commit {} voters {:?}{}",
+            core.role(),
+            if core.quarantined() { " QUARANTINED" } else { "" },
+            core.term(),
+            core.last_term(),
+            core.last_index(),
+            core.commit(),
+            rev_ids(&membership.voters),
+            membership
+                .new_voters
+                .as_ref()
+                .map_or(String::new(), |new| format!("+{:?}", rev_ids(new))),
+        ));
+    }
+    format!("gone {:?}; {}", world.silent, out.join("; "))
+}
+
+/// Losses in the middle of a change: a quiet range, a change in its leader's hands, some of
+/// its messages carried, and then one or two servers gone.
+#[test]
+fn rev_random_changes_agree_with_the_rule() {
+    let worlds = rev_env("REV_WORLDS", 40 * crate::seeds());
+    let first = rev_env("REV_FIRST", 0);
+    let timeout = RaftConfig::default().election_ticks.1;
+    let seen = crate::parallel::sweep(worlds, |seed| {
+        let seed = first + seed;
+        let mut world = RevWorld::new(seed ^ 0x00AB_CDEF_0000_0000);
+        for _ in 0..4 * timeout {
+            world.round();
+        }
+        for _ in 0..world.rng.below(3) {
+            world.change();
+            world.propose();
+            for _ in 0..8 * timeout {
+                world.round();
+            }
+        }
+        world.change();
+        for _ in 0..world.rng.below(500) {
+            let up: Vec<u64> = world.cores.keys().copied().collect();
+            if world.net.is_empty() || world.rng.below(100) < 12 {
+                let server = world.rng.pick(&up);
+                world.now += 2_000_000;
+                world.step(server, Input::Tick);
+            } else {
+                let at = usize::try_from(world.rng.below(world.net.len() as u64)).unwrap();
+                world.deliver(at);
+            }
+        }
+        for _ in 0..=world.rng.below(2) {
+            let server = 1 + world.rng.below(REV_SERVERS);
+            let silent = world.rng.below(2) == 0;
+            if world.rng.below(4) == 0 {
+                world.crash(server);
+            } else {
+                world.lose(server, silent);
+            }
+        }
+        world.all_up();
+        let state = rev_state(&world);
+        let at_once = rev_judge(seed, "at once", &world);
+        for _ in 0..12 * timeout {
+            world.round();
+        }
+        let settled = rev_judge(seed, "settled", &world);
+        (seed, at_once, settled, state, rev_state(&world))
+    });
+    for (name, settled) in [("at once", false), ("settled", true)] {
+        let of = |s: &(u64, RevSeen, RevSeen, String, String)| {
+            if settled { s.2.clone() } else { s.1.clone() }
+        };
+        let count = |f: &dyn Fn(&RevSeen) -> bool| seen.iter().filter(|s| f(&of(s))).count();
+        println!(
+            "rev change, {name}: {} worlds, live {}, cores serve {} (and the mail {}), disagreeing \
+             {}, joint {}; rule live and cores do not serve {}, rule not live and cores serve {}; \
+             the old rule: {} and {}",
+            seen.len(),
+            count(&|s| s.live),
+            count(&|s| s.able),
+            count(&|s| s.all_mail),
+            count(&|s| s.disagree),
+            count(&|s| s.joint),
+            count(&|s| s.live && !s.able),
+            count(&|s| !s.live && s.able),
+            count(&|s| s.old_live && !s.able),
+            count(&|s| !s.old_live && s.able),
+        );
+        let mut shown = 0;
+        for s in &seen {
+            let judged = of(s);
+            if judged.live != judged.able && shown < 6 {
+                shown += 1;
+                println!(
+                    "rev change, {name}, world {}: the rule says {}, the cores {}: {}",
+                    s.0,
+                    judged.live,
+                    judged.able,
+                    if settled { &s.4 } else { &s.3 }
+                );
+            }
+        }
+    }
+    let wrong = seen.iter().filter(|s| s.2.live != s.2.able).count();
+    assert_eq!(wrong, 0, "settled worlds the rule and the cores disagree on");
+}
+
+/// Every free-running world whose rule and cores disagree at once, step by step after it.
+#[test]
+fn rev_where_they_disagree() {
+    let worlds = rev_env("REV_WORLDS", 40 * crate::seeds());
+    let first = rev_env("REV_FIRST", 0);
+    let seen = crate::parallel::sweep(worlds, |seed| {
+        let seed = first + seed;
+        let mut world = RevWorld::new(seed);
+        let steps = 200 + world.rng.below(3_000);
+        let losses = [0, 10, 40, 100][usize::try_from(world.rng.below(4)).unwrap()];
+        world.wander(steps, losses);
+        world.all_up();
+        let judged = rev_judge(seed, "at once", &world);
+        if judged.live == judged.able {
+            return Vec::new();
+        }
+        let mut lines = vec![format!(
+            "rev differ, world {seed}: rule live {}, cores serve {}, with the mail {}: {}",
+            judged.live,
+            judged.able,
+            judged.all_mail,
+            rev_state(&world)
+        )];
+        // On from there, the quarantined servers and the mail left in, round by round.
+        for round in 1..=12 * RaftConfig::default().election_ticks.1 {
+            world.round();
+            if round <= 3 || round % 60 == 0 {
+                let now = rev_judge(seed, "on", &world);
+                lines.push(format!(
+                    "rev differ, world {seed}, round {round}: rule live {}, cores serve {}: {}",
+                    now.live,
+                    now.able,
+                    rev_state(&world)
+                ));
+            }
+        }
+        lines
+    });
+    let all: Vec<&String> = seen.iter().flatten().collect();
+    println!("rev differ: {} worlds of {worlds}", seen.iter().filter(|s| !s.is_empty()).count());
+    for line in all.iter().take(60) {
+        println!("{line}");
+    }
 }
