@@ -35356,6 +35356,36 @@ to 3 alone. The probe widened it to five.
 A node that collected its replica answers as one that never held the range.
 So D-195's proposer that has lost the range exists in ordinary running now.
 
+### What #366 found
+
+[#366](https://github.com/pchrysostomou/ananke/issues/366) holds what the last review of D-218 left on check 8's
+clause on right halves: a test and seven sentences. D-218 stands as it is written, so the answers are here. R is
+the right half of a split of P at `s`.
+
+- **A refused store hides no loss before it.** The starts that had closed are asked all the same. Two cases of
+  `a_split_known_late_is_asked_of_each_restatement_as_it_stood` hold it: R lost at a start and the store refused
+  after it, and R gone with its store, which is no loss. D-211 changed the clause since: a start names the ranges
+  that its node has left, and the node owes none of those. Neither case names one, so both ask what they should.
+- **The older fold passed an early loss in three rarer shapes too.** A start that a crash cut had stated P past
+  the split, and the next one did not. The store was refused before the split was traced. And the node had R, and
+  no P past the split.
+- **A voter that is given R while it has no replica of P owes R now.** Neither SHARD.md nor D-141 asked that. On
+  1,000 sharded seeds with `RestartDropsRightHalves` 499 lose a right half. The older fold passes seeds 509, 747
+  and 792 of them, each of this kind
+  ([51411677686](https://github.com/pchrysostomou/ananke/actions/runs/51411677686)).
+- **A wait is measured from the first install that put P at or past the split.** D-141 took the one of the highest
+  index. Where a start had stated P there before any install, no wait opens and no start is excused.
+- **An install puts R back, and a crash cuts it before R's `RangeCreated`.** A start without R passes then, since
+  the trace does not say whether the install landed. D-211's marks do not help. The mark outlives the return, so
+  the start names R as left either way. This stays open.
+- **D-141's choice 4** left the edit of SHARD.md's check 8 open. D-218 made it. The bound on the wait stays open.
+- **The node owes R, and not the check**, as the heading of D-218 has it. And "every trace of up to five steps"
+  leaves out two things that can befall a node: a refused store, and an install of R that a crash cuts. On this
+  branch the test asks 35,459 traces, and in 3,543 of them a start had lost R. D-218's numbers are from before
+  D-211 and D-214 added steps.
+
+SHARD.md's part is among the edits below, and the list at the top of `invariants.rs` names all the entries.
+
 ### SHARD.md and RAFT.md
 
 SHARD.md is the owner's text. It is edited under the same delegation, quoted verbatim: "re to afino pano s
