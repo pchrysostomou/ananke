@@ -580,8 +580,9 @@ pub enum NodeVariant {
     ///
     /// No sweep catches it: 7 of 306,264 installs in 27,000 runs had an entry inside their
     /// switch, and none did harm. `server/switch_tests.rs` does, for each kind of job at every
-    /// point of a switch, and `install.rs`'s test of a placeholder admitted before `Switched`
-    /// for the table. With this variant on, a run is the run of the node before D-220.
+    /// point of a switch, `sim/ranges/queued.rs` does for deletes on whole nodes, and
+    /// `install.rs`'s test of a placeholder admitted before `Switched` for the table. With this
+    /// variant on, a run is the run of the node before D-220.
     // D-220
     JobsRunInsideTheSwitch,
 }

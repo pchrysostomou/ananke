@@ -132,6 +132,17 @@ impl Run {
         &mut self,
         from: usize,
         what: &str,
+        seen: impl FnMut(&TraceRecord) -> bool,
+    ) -> Result<usize, String> {
+        self.until_by(SLICE, from, what, seen)
+    }
+
+    /// [`until`](Self::until), which looks at the trace every `slice`.
+    pub(super) fn until_by(
+        &mut self,
+        slice: Duration,
+        from: usize,
+        what: &str,
         mut seen: impl FnMut(&TraceRecord) -> bool,
     ) -> Result<usize, String> {
         let deadline = self.sim().now() + BUDGET;
@@ -145,7 +156,7 @@ impl Run {
             if self.sim().now() >= deadline {
                 return self.not_built(format!("{what}, in {BUDGET:?}"));
             }
-            self.sim().run_for(SLICE);
+            self.sim().run_for(slice);
         }
     }
 
