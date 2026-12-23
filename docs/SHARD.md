@@ -223,8 +223,10 @@ longer ambiguous on a node that holds many ranges.
 **Where a server checks, and against what.** Always against its own descriptor, never
 the client's, in three places:
 
-1. *At receipt.* A node with no replica of `range` answers `RangeMismatch` with every
-   descriptor it holds whose span contains the key. A replica whose descriptor does not
+1. *At receipt.* A node with no replica of `range` answers a keyed command
+   `RangeMismatch` with every descriptor it holds whose span contains the key, often
+   none; while it is creating `range`, its descriptor or store in place and its core not
+   yet, it answers `NotLeader` with no leader (D-195). A replica whose descriptor does not
    contain the key, or is subsumed, answers `RangeMismatch` with its own descriptor and
    every other it holds that contains the key — at a split, the right half it created in
    the same apply. Nothing is proposed.
@@ -248,11 +250,14 @@ check is what makes a split take effect for proposals already in flight — a wr
 parent's leader appended after the split entry, before it had applied the split — and is
 safety for writes. The read check is safety for reads.
 
-**What `RangeMismatch` guarantees.** A write answered `RangeMismatch` did not take
-effect: refused at receipt, it was never proposed; refused at apply, its entry applied
-as nothing on every replica. The client sends it again to the range the descriptors
-name, under a fresh sequence number that the history pairs with the original's (§9), and
-the leader keeps its record of the original (Q10). A write that gets no
+**What `RangeMismatch` guarantees.** A write a replica answered `RangeMismatch` did not
+take effect: refused at receipt, it was never proposed; refused at apply, its entry
+applied as nothing on every replica. The client sends it again to the range the
+descriptors name, under a fresh sequence number that the history pairs with the
+original's (§9), and the leader keeps its record of the original (Q10). A refusal from a
+node with no replica of the range is definite only for that delivery: the client sends
+the write again under the same sequence number, to the same range only, and if the key
+has moved to another range it abandons the write as pending (D-195). A write that gets no
 answer is abandoned as pending, as today (D-026; client.rs:12-19), because a retry
 across that ambiguity is a second write until client sessions exist, issue #21 (Q11).
 The history treats `RangeMismatch` as it treats `NotLeader`: followed inside the client,
@@ -286,10 +291,12 @@ range. It merges by the generation rule of §1: a descriptor learned replaces th
 entries it overlaps that carry a lower generation, and where an entry of a higher
 generation overlaps it, the entry stays and the learned descriptor is dropped for that
 part. Descriptors are learned from meta lookups and from `RangeMismatch`. A
-`RangeMismatch` that carries nothing evicts the entry and looks the key up again;
-`NotLeader` updates the hint; a get with no answer tries another replica, a write with
-no answer is abandoned, as the sweep's client loop does today for one group
-(sim/raft.rs:3015-3042), which has no cache, no lookup and no `RangeMismatch` to follow
+`RangeMismatch` that carries nothing keeps the entry and evicts nothing: the client
+tries another of the range's servers, and looks the range up at its next route once
+every one has refused it (D-195); `NotLeader` updates the hint; a get with no answer
+tries another replica, a write with no answer is abandoned, as the sweep's client loop
+does today for one group (sim/raft.rs:3015-3042), which has no cache, no lookup and no
+`RangeMismatch` to follow
 (§11, raft item 16). The cache is advisory: with the three checks above, a stale cache
 costs a round trip and never a wrong answer. That is the
 rule §10's `TrustStaleDescriptor` breaks.
@@ -300,8 +307,10 @@ routing converges without meta. After a merge a client sends a right-half key to
 subsumed range; a node that still holds it frozen answers with its own descriptor and
 the merged range's if it holds that; a node that holds neither answers with nothing and
 the client reads meta, which names the merged range once its leader has sent the update
-(§6). After a move the client's replicas may have left; `NotLeader` hints and replica
-rotation reach the new ones, and `RangeMismatch` with the new voters corrects the cache.
+(§6). After a move the client's replicas may have left; a node that no longer holds the
+range answers with what it holds, and the client moves to another replica (D-195);
+`NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
+the cache.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
@@ -1529,9 +1538,11 @@ sharding changes is how the history is closed, and nothing about how it is searc
 `Put`, `Get`, `Delete` and `Cas` (trace.rs:742-770), paired by `(client, seq)`
 (sim/lin.rs:70-92). A `RangeMismatch` is followed inside the client, like `NotLeader`
 (sim/raft.rs:3022-3034), and is never a return; an operation sent to three ranges
-returns once. A write resent after a definite `RangeMismatch` goes under a fresh `seq`
-(Q10, §3), and the history pairs it with the original: each `ClientSend` names the
-`seq` of its operation's `ClientInvoke` as `invoked`, so the proposals made under every
+returns once. A write resent after a replica's `RangeMismatch` goes under a fresh `seq`
+(Q10, §3), and one resent after a refusal from a node with no replica of the range keeps
+its `seq`, on that range only (D-195); the history pairs a resend with the original
+either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` as
+`invoked`, so the proposals made under every
 `seq` of one operation close that one operation, which returns once. The trace closes
 pending operations as today, by their entries' fate, with two changes. Today
 `RaftProposed` records `(index, term)` and `RaftApply` records the first apply of
@@ -3064,10 +3075,17 @@ range 0 (§2).
 **Q10. Requests, `RangeMismatch`, retries.** _Load-bearing._ Every request carries
 (range, generation); the span is checked at arrival (advisory), at a read's serving and
 at apply (both safety); range ids are a fixed 8 bytes; `RangeMismatch` carries the
-node's descriptors for the key; a write answered `RangeMismatch` is resent under a fresh
-sequence number that the history pairs with the original, and the leader keeps (does
-not forget) its record of the original. The hole the review found — a refused write
-forgotten by the leader, resent, applied in R, then R merged back so a delayed copy of
+node's descriptors for the key; a write a replica answered `RangeMismatch` is resent
+under a fresh sequence number that the history pairs with the original, and the leader
+keeps (does not forget) its record of the original; one a node with no replica of the
+range answered is resent under the same number, to the same range only, or abandoned as
+pending if the key has moved (D-195). "Definite" is for the one delivery refused: a
+duplicate of a write that reaches the leader that proposed it after that leader applied
+a split is refused with the new descriptors, since the receipt check runs before the
+leader's record is read, and that refusal races the write's own outcome, so a resend
+under a fresh number can apply the write twice. That residual is recorded, not closed
+(D-195). The hole the review found — a refused write forgotten by the leader, resent,
+applied in R, then R merged back so a delayed copy of
 the original applies again — is the same class as seed 42's duplicate-proposal bug
 (D-026, DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt
 check alone lets a split miss proposals in flight, and the apply check makes
