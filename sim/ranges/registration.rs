@@ -1,42 +1,9 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
+use super::fixture::{Cluster, add, config, start};
 use super::*;
 
-struct Cluster {
-    sim: Sim,
-    nodes: Vec<(NodeId, ServerConfig)>,
-    operator: NodeId,
-    seq: u64,
-}
-
-fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
-    let env = sim.env(node);
-    env.clone().spawn("node", async move {
-        ananke_shard::server::run(env, config).await.unwrap();
-    });
-}
-
 impl Cluster {
-    fn new(configs: impl IntoIterator<Item = ServerConfig>) -> Self {
-        let mut sim = Sim::new(SimConfig::new(159));
-        let nodes = configs
-            .into_iter()
-            .map(|config| {
-                let at = sim.add_node();
-                start(&sim, at, config.clone());
-                (at, config)
-            })
-            .collect();
-        let operator = sim.add_node();
-        sim.run_for(Duration::from_secs(2));
-        Self {
-            sim,
-            nodes,
-            operator,
-            seq: 0,
-        }
-    }
-
     fn restart(&mut self) {
         for (node, _) in &self.nodes {
             self.sim.crash(*node);
@@ -48,60 +15,9 @@ impl Cluster {
         self.sim.run_for(Duration::from_secs(2));
     }
 
-    fn call(&mut self, range: u64, command: Command) -> Reply {
-        let leader = raft::leader_of_range(&self.sim, range);
-        self.call_at(range, command, server_addr(leader))
-    }
-
-    fn call_at(&mut self, range: u64, command: Command, target: std::net::SocketAddr) -> Reply {
-        self.seq += 1;
-        let seq = self.seq;
-        let env = self.sim.env(self.operator);
-        let answer = Arc::new(Mutex::new(None));
-        let received = answer.clone();
-        let request = RangedRequest {
-            range: RangeId(range),
-            generation: FIRST_GENERATION,
-            request: Request {
-                client: 80,
-                seq,
-                command,
-            },
-        };
-        env.clone().spawn("operator", async move {
-            let socket = env.net().bind(raft::admin_addr(seq)).await.unwrap();
-            socket.send(target, request.encode()).await.unwrap();
-            let (_, bytes) = socket.recv().await.unwrap();
-            let reply = RangedResponse::decode(bytes).unwrap();
-            assert_eq!(reply.range, request.range);
-            assert_eq!((reply.response.client, reply.response.seq), (80, seq));
-            *received.lock().unwrap() = Some(reply.response.reply);
-        });
-        self.sim.run_for(Duration::from_millis(300));
-        answer.lock().unwrap().take().unwrap_or_else(|| {
-            panic!("no reply from {target} to operator request {seq} for range {range}")
-        })
-    }
-
     fn installed(&self, node: u64) -> bool {
         self.sim.trace().iter().any(|r| matches!(r.event,
             TraceEvent::RaftSnapshot { server, range: FIRST_RANGE, taken: false, .. } if server == node))
-    }
-}
-
-fn config(node: u64) -> ServerConfig {
-    server_config(
-        node,
-        Variants::correct(),
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    )
-}
-
-fn add(node: u64, address: impl ToString) -> Command {
-    Command::AddNode {
-        node,
-        address: Bytes::from(address.to_string()),
     }
 }
 
