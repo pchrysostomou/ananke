@@ -35439,12 +35439,11 @@ Three of the shapes run in the multi-threaded driver too, and give the sequentia
 - `a_split_beside_its_right_half_is_counted_and_breaks_no_clause` and
   `a_voter_that_applies_a_split_beside_a_part_of_its_right_half_waits_for_it`: check 8.
 
-**Each line taken out** ([51414954187](https://github.com/pchrysostomou/ananke/actions/runs/51414954187), and
-for the lines of the split's question
-[51426175531](https://github.com/pchrysostomou/ananke/actions/runs/51426175531), each with a control that
-passes). In the table a word is the unit test above that has it in its name: "held" is the first, for "holds
-as it is", and "end" is "both end". "Lock" stands for the two tests that count the table's lock (D-114).
-Runs 1 to 5 are the correct node's, by the rows of the table before. Runs 3 and 5 are one test.
+**Each line taken out** ([51430684785](https://github.com/pchrysostomou/ananke/actions/runs/51430684785), thirty
+plants and a control that passes). In the table a word is the unit test above that has it in its name:
+"held" is the first, for "holds as it is", and "end" is "both end". "Lock" stands for the two tests that
+count the table's lock (D-114). Runs 1 to 5 are the correct node's, by the rows of the table before. Runs 3
+and 5 are one test.
 
 | Taken out or changed | Tests that failed |
 |---|---|
@@ -35479,11 +35478,9 @@ Runs 1 to 5 are the correct node's, by the rows of the table before. Runs 3 and 
 **The control of the audit.** With the variant on in every node the traces of the 4,100 runs are the base's,
 record for record ([51426224203](https://github.com/pchrysostomou/ananke/actions/runs/51426224203)).
 The whole suite at 1,000 seeds prints what the base's prints
-([51413619459](https://github.com/pchrysostomou/ananke/actions/runs/51413619459), and its last job
-[51416986330](https://github.com/pchrysostomou/ananke/actions/runs/51416986330), against
+([51428659409](https://github.com/pchrysostomou/ananke/actions/runs/51428659409) against
 [51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469)), but for the lines that
-this entry adds. That suite ran before the split asked by the generation. The variant does not reach that
-line. A pin whose seed was found before this entry turns the variant on through `ranges_as_found`
+this entry adds. A pin whose seed was found before this entry turns the variant on through `ranges_as_found`
 (`sim/lib.rs`), the one place for the variants of the range layer.
 
 **The correct node.** Every test passes at 1,000 seeds
