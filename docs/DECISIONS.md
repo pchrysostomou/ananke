@@ -36243,12 +36243,12 @@ refused once ([51449669312](https://github.com/pchrysostomou/ananke/actions/runs
 the node makes a new file and removes the old one, where the base opened its one file again.
 
 **No pin failed.** The whole suite is green at 1,000 seeds
-([51424547544](https://github.com/pchrysostomou/ananke/actions/runs/51424547544)) and the one-group server at
-1,000 of its own ([51427906021](https://github.com/pchrysostomou/ananke/actions/runs/51427906021)). After
-D-214's last change the gate ran at twenty seeds
-([51432497480](https://github.com/pchrysostomou/ananke/actions/runs/51432497480)) and `collection`, `split`,
-`returning`, the splits beside a right half and the unit tests at 1,000
-([51432549473](https://github.com/pchrysostomou/ananke/actions/runs/51432549473)). Both are green.
+([51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)), and the gate at twenty
+([51454232514](https://github.com/pchrysostomou/ananke/actions/runs/51454232514)). The one-group server
+is green at 1,000 of its own ([51427906021](https://github.com/pchrysostomou/ananke/actions/runs/51427906021)).
+The review ran the suite at 1,000 seeds too, before its findings were answered
+([51438436315](https://github.com/pchrysostomou/ananke/actions/runs/51438436315)). Every line that a
+test printed then it prints now, and only the lines of the new tests are more.
 
 The pins of `sim/tests/node.rs` and `sim/tests/shard.rs` run with the three variants on, so that suite cannot
 show what the rule does to them. They ran once with the rule on
