@@ -30,7 +30,7 @@
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Eight are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario

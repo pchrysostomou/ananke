@@ -807,6 +807,21 @@ D-129). A placeholder on a node whose P
 still covers its span has its install refused by the overlap rule until P moves on, so
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
+**Where the rejection goes (D-180).** A placeholder's rejection goes to the leader the
+way every message does: to the address configuration names, or the one range 0
+registered for the leader's node (§2, Q8; D-159). But a node can be reachable by a
+leader it holds no route to. It may have restarted or lost its store while range 0 had
+no leader to answer its lookup, or it may be cut off from every replica of range 0. Its
+placeholder would then be silent, which asks for nothing, and the leader would count it
+able to confirm reads it never can (D-129). So where the node has no route to the
+leader, the rejection goes to the transport sender of the frame that carried the
+AppendEntries: the address `recv` gave that frame (D-015) or, once Phase 6 authenticates
+peers, that peer. It leaves from the round that takes the append, in a frame of such
+rejections to that sender alone, and is never kept or sent again. Nothing is learned
+from it. No other Raft message goes that way except D-127's `Waiting`, because an
+acknowledgement or a chunk answer would let the leader count as able a replica it cannot
+hear from. A snapshot stream the node cannot answer takes no receive slot.
+
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are two exceptions. The first is a
 replica of P removed before it applied `s`: its node's R is then initialised only by a
@@ -2683,7 +2698,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 
 - The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
-  node through its record.
+  node through its record, and a placeholder's rejection reaches a leader its node holds
+  no record of through the frame it answers (§5, D-180).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
