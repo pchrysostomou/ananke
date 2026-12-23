@@ -105,7 +105,7 @@ pub const PURPOSE_SNAPSHOT: u64 = 3;
 /// changes it. Its content is the range layer's (`ananke_shard::descriptor`); this
 /// crate names a group, never a range, and only keeps the key beside the group's
 /// other state so the whole of a replica is one key interval.
-// D-096: the descriptor beside the replica's Raft state.
+// PROPOSED(D-096): the descriptor beside the replica's Raft state.
 pub const PURPOSE_DESCRIPTOR: u64 = 4;
 const NO_VOTE: u64 = u64::MAX;
 
@@ -215,7 +215,7 @@ impl KeyPrefix {
         self.key(PURPOSE_SNAPSHOT, b"snapshot")
     }
 
-    /// The key the range's descriptor lives under (SHARD.md §1; D-096).
+    /// The key the range's descriptor lives under (SHARD.md §1; PROPOSED D-096).
     #[must_use]
     pub fn descriptor_key(&self) -> Bytes {
         self.key(PURPOSE_DESCRIPTOR, b"descriptor")
@@ -785,15 +785,6 @@ pub struct RaftStore<E: Environment> {
     /// only an install's repair writes it, and that builds a new store.
     // D-042: store incarnations.
     incarnation: u64,
-    /// Whether the store holds the re-seed quarantine flag (D-035), as it opened or as
-    /// [`mark_reseeded`](Self::mark_reseeded) set it. An install's repair writes the
-    /// flag too, and a live install onto an existing replica builds no new store, so
-    /// this field is not reread. It cannot go stale because what that repair writes is
-    /// the core's own flag (`core.quarantined()`), and the core and this store agree. A
-    /// split's apply reads it here and not from the engine, so that a seed with no
-    /// quarantine has the schedule it had before the rule that reads it (D-130).
-    // D-130: a right half made on a quarantined parent takes the quarantine.
-    quarantined: bool,
 }
 
 impl<E: Environment> RaftStore<E> {
@@ -945,7 +936,6 @@ impl<E: Environment> RaftStore<E> {
                 last_index: AtomicU64::new(last_index),
                 applied: AtomicU64::new(applied),
                 incarnation,
-                quarantined,
             },
             Recovered {
                 log,
@@ -1069,7 +1059,7 @@ impl<E: Environment> RaftStore<E> {
     /// is not a voter of the parent, whose switch replaces this key's one-key span, so
     /// that a read at a version below it finds the applied index absent, which reads
     /// as zero. Nothing reads a non-voter's applied index at such a version: the path
-    /// is reached by no scenario until Stage D's move after a split (D-107).
+    /// is reached by no scenario until Stage D's move after a split (PROPOSED D-107).
     ///
     /// Zero where the key is absent at that version, which is to say where nothing
     /// had applied when it was taken. A served read cannot see it: the core holds a
@@ -1211,16 +1201,7 @@ impl<E: Environment> RaftStore<E> {
         // that life is the re-seeded replica's: every message this store stamps must
         // carry the number now on the disk, not the 1 a fresh store opened at.
         self.incarnation = incarnation;
-        self.quarantined = true;
         Ok(())
-    }
-
-    /// Whether this replica is quarantined on this store (D-035): the flag as it opened
-    /// or as [`mark_reseeded`](Self::mark_reseeded) wrote it, with no read of the engine.
-    // D-130
-    #[must_use]
-    pub fn quarantined(&self) -> bool {
-        self.quarantined
     }
 
     /// Reads the snapshot record back, if the store holds one.
@@ -1345,7 +1326,7 @@ impl<E: Environment> RaftStore<E> {
     /// ([`ananke_storage::InstallRefused::InProgress`]) while another install runs on
     /// the engine, with nothing written, which the caller retries; refused for spans
     /// that overlap when `removed` holds a written key.
-    // D-107: a split's non-voter writes its batch and the right span's
+    // PROPOSED(D-107): a split's non-voter writes its batch and the right span's
     // removal in one switch (SHARD.md §5; issue #139).
     pub async fn apply_removing(
         &self,
@@ -1445,7 +1426,7 @@ pub(crate) fn encode_entry(entry: &Entry) -> Bytes {
 /// is written for them. What the batch is synced with, and what else it carries, is
 /// the caller's; `open` reads a configuration at index 0 as the store's own with
 /// nothing in the log (D-029).
-// D-096: a bootstrap node writes every range's initial state in one batch.
+// PROPOSED(D-096): a bootstrap node writes every range's initial state in one batch.
 pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mut WriteBatch) {
     batch.put(prefix.config_key(), encode_config(0, config));
     batch.put(
@@ -1458,25 +1439,17 @@ pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mu
 /// Q20, Q26): a hard state of current term 1 and no vote, an applied index of
 /// `index`, the split's, a snapshot record of last index `index`, last term 1 and
 /// `config`, the parent's plain configuration at the split, naming no checkpoint, the
-/// configuration key at `index`, and `incarnation`, drawn fresh for the replica.
-/// Every replica of the parent writes the same state from the same entry, so the new
-/// group starts from one floor on each of them. `quarantined` is the parent's replica's
-/// on this store: where it is set the right half takes the quarantine flag in the same
-/// batch, since the split may be a replay of one the node applied before its loss, and
-/// the vote the right half's lost replica cast went with that loss (D-035, D-130).
-// D-100
-// D-130: a right half made on a quarantined parent takes the quarantine.
+/// configuration key at `index`, and `incarnation`, drawn fresh for the replica, with
+/// no quarantine. Every replica of the parent writes the same state from the same
+/// entry, so the new group starts from one floor on each of them.
+// PROPOSED(D-100)
 pub fn split_state_into(
     prefix: &KeyPrefix,
     config: &Configuration,
     index: Index,
     incarnation: u64,
-    quarantined: bool,
     batch: &mut WriteBatch,
 ) {
-    if quarantined {
-        batch.put(prefix.quarantine_key(), Bytes::from_static(&[1]));
-    }
     batch.put(prefix.hard_key(), encode_hard(1, None));
     batch.put(prefix.applied_key(), encode_applied(index));
     batch.put(

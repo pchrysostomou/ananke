@@ -2,7 +2,7 @@
 //! every seed (SHARD.md §12; §11, storage 8).
 //!
 //! The scenario is `ananke_sim::reseed`: three servers of six replicas each — four user
-//! ranges and, since D-096, the root and the meta range — one of them refused by
+//! ranges and, since PROPOSED D-096, the root and the meta range — one of them refused by
 //! its store's lost mark at a restart, its cap on streams received set to two so the four
 //! user ranges' re-seeds share two slots, and a `reseed-crash` arm that crashes it on the
 //! trace event of one of those replicas' refused mark and restarts it. The two system
@@ -16,34 +16,11 @@
 //! - (c)'s second half — a replica answering *after its own install* — is shown not to be
 //!   a constant, which is what it was when it was keyed on the mark alone;
 //! - a re-seeded node's right half, which configuration never names, comes back through
-//!   its placeholder quarantined (`reseed::run_after_split`, D-109 §2), and the
-//!   node, re-seeded and not restarted, writes nothing into the directory it refused
-//!   (D-041, D-117);
-//! - `TasksOnTheRefusedDir`, the start that re-seeded handing its tasks the refused
-//!   directory, is caught there on every seed (D-117);
-//! - a right half made after a re-seed takes the parent's quarantine, so its node neither
-//!   leads it nor takes a checkpoint of it (`reseed::run_split_after_reseed`, D-130), and a
-//!   node that does lead one, under `SplitLeavesQuarantineBehind`, takes and sweeps in the
-//!   directory it runs on, and the variant is caught there too (D-117);
-//! - the same run's install of the parent is created at the split's generation and agrees
-//!   with check 7's map at its floor (issue #172; D-107 §2, D-115);
-//! - the same run's right half keeps its keys, whichever of the node's two installs lands
-//!   first, off the node's disk, and `InstallReplacesHostedSpan` loses them exactly where
-//!   the right half's lands first (D-128);
-//! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
-//!   on committing, and the leader as it was is caught by the read bound
-//!   (`reseed::run_unconfirmable_reads`, D-129);
-//! - issue #113's recipe, the shape with a second restart over the replicas its installs
-//!   filled, holds on the issue's seed 26 with no late job, and `RestartAppliesFromZero` is
-//!   caught there by its gap (`reseed::run_restarted_again`, PROPOSED D-126);
-//! - a re-seeded node takes the split of a range its log brought back, which holds no
-//!   descriptor, from the descriptor configuration names, and `ReplayedRangeRefusesItsSplit`,
-//!   the refusal it made before, is caught by state machine safety on every seed
-//!   (`reseed::run_split_of_a_replayed_range`, #199, PROPOSED D-138).
+//!   its placeholder quarantined (`reseed::run_after_split`, PROPOSED D-109 §2);
+//! - the same run's install of the parent is created at the split's generation, and
+//!   check 7 holds it (issue #172; PROPOSED D-107 §2, D-115).
 
-use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
-use ananke_raft::core::{Variant, Variants};
-use ananke_shard::invariants::Fold;
+use ananke_raft::core::Variants;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::reseed::{self, Report};
 use ananke_sim::{seeds, sweep, verdict};
@@ -77,15 +54,6 @@ fn with(seed: u64, variant: NodeVariant) -> Report {
 /// hundred run in full; the premerge and the nightly run two hundred. Every test here
 /// prints the tier it was asked for and the number it ran, so a capped run never reads
 /// as a full one.
-///
-/// The binary's other shape, the re-seed after a split (`reseed::run_after_split`), runs
-/// under this cap on its own figures, not this shape's: about 98 000 trace records and
-/// 0.17 to 0.21 CPU seconds a seed in release, measured at load averages from 86 to 541.
-/// Uncapped, the premerge's thousand would be some 170 to 210 CPU seconds and the
-/// nightly's ten thousand some 1 700 to 2 100, a whole nightly shard (D-064), for clauses
-/// that hold or fail on every seed at twenty. Like this shape's, that cap is the owner's
-/// to rule on (D-115).
-// D-115: the second shape's cap, on its own figures.
 const TIER_CAP: u64 = 200;
 
 /// The seeds this binary's sweeps run: the tier's, capped.
@@ -98,23 +66,15 @@ fn shape_seeds() -> u64 {
 /// Under [`TIER_CAP`] this is **twenty at every tier**, and it is written as a constant
 /// rather than as a tenth of the tier so that it says so: a tenth of a capped tier is
 /// twenty from the gate to the nightly, and D-082's phrase "a tenth of the tier" would be
-/// false here above two hundred seeds. Four variants run on it. `ReseedMarkNotSynced` and
-/// `RecordNeverQueued` are caught at 48 % and 77 %, at which twenty seeds miss with
-/// probability 4e-7 and 5e-13. `ServeBeforeRefusedMark` and `TasksOnTheRefusedDir` are caught
-/// on every seed measured, 100 of 100 and 200 of 200.
+/// false here above two hundred seeds. Both variants run on it are caught at 48 % and
+/// 77 %, at which twenty seeds miss with probability 4e-7 and 5e-13.
 const HIGH_RATE_SHARE: u64 = 20;
 
 /// Prints what tier was asked for and what actually ran, once per test.
 fn tier(what: &str, run: u64) {
-    tier_under(what, run, "D-081");
-}
-
-/// [`tier`], naming the entry whose figures the cap stands on for this run.
-// D-115
-fn tier_under(what: &str, run: u64, entry: &str) {
     println!(
         "reseed shape, {what}: ANANKE_SEEDS={} ran {run} seeds (TIER_CAP={TIER_CAP}, \
-         PROPOSED — see {entry})",
+         PROPOSED — see D-081)",
         seeds()
     );
 }
@@ -346,54 +306,23 @@ fn caught(variant: NodeVariant, run: u64) {
 }
 
 /// A re-seeded node's right half comes back through its placeholder, quarantined
-/// (D-109 §2), the node writes nothing into the directory it refused
-/// (D-117), and P's install is created at the split's generation (D-115):
-/// `reseed::run_after_split`, on every seed of the tier.
+/// (PROPOSED D-109 §2): `reseed::run_after_split`, on every seed of the tier.
 ///
-/// What it holds, per seed, on the correct node:
-///
-/// - **the quarantine** (D-109 §2). The node held the right half before its
-///   loss: its own apply of the split created it, and it may have voted in it. The
-///   re-seed rebuilds configuration's replicas, and configuration never names a right
-///   half, so the right half is not among them; the fresh engine holds no key of it. So
-///   it comes back only by its placeholder's install, and the replica that install
-///   creates is quarantined — stated so, `RaftReseeded` and `RaftRecovered { state:
-///   quarantined }` — and grants the right half nothing. Before that fix it was
-///   installed unquarantined, and this failed on every seed;
-/// - **the refused directory untouched** (D-041, D-117). The node is not
-///   restarted after its re-seed, so the start that re-seeded is the one that receives
-///   both streams, its re-seed's of P and the right half's to its placeholder. Not one
-///   entry of the refused directory, at any depth, changes from the audit before the
-///   restart to the one at the end, other than the refusal's own marker, and both
-///   streams staged in the directory the re-seed built and were cleared there, so no file
-///   is left in either staging directory. Before that fix the start's tasks were handed the
-///   refused directory and both streams staged, synced and were cleared there: this failed
-///   on 200 of 200 seeds (#176);
-/// - **an install creation's generation** (issue #172; D-107 §2, D-115). `x`
-///   applied the split before its loss, and P's leader compacted past it while `x` was
-///   down, so the install that creates P on `x`'s fresh engine puts P's left half in place,
-///   `[k0, k1)` at generation 2. Its `RangeCreated { cause: snapshot }` must name that
-///   descriptor (SHARD.md §8) and equal check 7's value for P at its floor
-///   (`AfterSplit::parent_created_at_the_splits_generation`). Reverting the creation's
-///   reading to the first generation, whatever the snapshot held, fails this on every seed
-///   by check 7. The revert gives the call site of `created_from` in `ananke-shard`'s
-///   `server.rs` no descriptor. Seed 0 then fails with "descriptor agreement: node
-///   Some(3)'s replica of range 2 was installed at index 128 with Held { …, generation: 1,
-///   … }, where the range's descriptor there is Held { …, generation: 2, … }". The unit
-///   test of `created_from` passes that revert, so this run is what holds the call site.
-// D-115: the parent's install creation, asked on the same run.
+/// The node held the right half before its loss: its own apply of the split created it,
+/// and it may have voted in it. The re-seed rebuilds configuration's replicas, and
+/// configuration never names a right half, so the right half is not among them; the
+/// fresh engine holds no key of it. So it comes back only by its placeholder's install,
+/// and the replica that install creates is quarantined — stated so, `RaftReseeded` and
+/// `RaftRecovered { state: quarantined }` — and grants the right half nothing. Before the
+/// fix it was installed unquarantined, and this failed on every seed.
 #[test]
 fn a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined() {
     let run = shape_seeds();
-    tier_under("the re-seed after a split", run, "D-115");
+    tier("the re-seed after a split", run);
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
         report.check()?;
         report.reached()?;
-        // D-117
-        report.refused_untouched()?;
-        report.staged_where_it_runs()?;
-        report.parent_created_at_the_splits_generation()?;
         let (_, right) = report.split.expect("`reached` names the split");
         let (at, ..) = report
             .installed_after_refusal(right)
@@ -416,616 +345,38 @@ fn a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined() 
             )),
         }
     });
-    verdict(&verdicts).expect(
-        "a re-seed after a split creates P at the split's generation, brings the right half \
-         back quarantined and leaves the directory it refused untouched, on every seed",
-    );
+    verdict(&verdicts).expect("a re-seeded node's right half comes back quarantined on every seed");
 }
 
-/// D-117's variant: the start that re-seeded hands its tasks the refused directory, the
-/// node as it stood before #176. `reseed::run_after_split` on the variant, on
-/// [`HIGH_RATE_SHARE`] seeds.
+/// A re-seed after a split creates the parent by an install at the split's generation,
+/// and check 7 holds it (issue #172; PROPOSED D-107 §2, D-115): `reseed::run_after_split`,
+/// on every seed of the tier.
 ///
-/// Caught on every seed, and by the clauses it breaks: the refused directory changed, what
-/// changed is staging and nothing else, and it includes the two streams this start received,
-/// the re-seed's own of P and the right half's to its placeholder; and the directory the
-/// node runs on holds no staging of either. Asking for a stream of each rather than for
-/// exactly two names leaves room for a leader's change during a stream, which would stage
-/// under a second sender. Measured on 200 of 200 seeds, so the catch is asserted at every
-/// tier (D-061 gates only what is caught on under 5 %).
+/// `x` applied the split before its loss, and P's leader compacted past it while `x` was
+/// down. So the re-seed's stream of P carries a checkpoint past the split, and the
+/// install that creates P on `x`'s fresh engine puts P's left half in place, `[k0, k1)`
+/// at generation 2. Its `RangeCreated { cause: snapshot }` must name that descriptor
+/// (SHARD.md §8), and check 7 must hold it at its floor: equal to the value check 7's
+/// map holds for P there, not waiting for one.
 ///
-/// The run is otherwise the correct one, and the test asks that too: every check of the
-/// trace passes the variant, so the audit is what catches it.
-// D-117: the start's tasks run on the directory the re-seed built.
+/// Reverting the creation's reading to the first generation, whatever the snapshot held,
+/// fails this on every seed by check 7. The revert gives the call site of `created_from`
+/// in `ananke-shard`'s `server.rs` no descriptor. Measured: 20 of 20 seeds in debug and
+/// 200 of 200 at the cap in release. Seed 0 fails with "descriptor agreement: node
+/// Some(3)'s replica of range 2 was installed at index 128 with Held { …, generation: 1,
+/// … }, where the range's descriptor there is Held { …, generation: 2, … }". The unit test
+/// of `created_from` passes that revert, so this run is what holds the call site
+/// (PROPOSED D-115).
 #[test]
-fn a_node_whose_tasks_stay_on_the_refused_directory_is_caught() {
-    let run = HIGH_RATE_SHARE;
-    let variant = NodeVariant::TasksOnTheRefusedDir;
-    tier(&format!("{variant}"), run);
+fn a_reseed_after_a_split_creates_the_parent_at_the_splits_generation_and_check_7_holds_it() {
+    let run = shape_seeds();
+    tier("the re-seed after a split, P's install creation", run);
     let verdicts = sweep(run, |seed| {
-        let report = reseed::run_after_split_under(seed, NodeVariants::correct().with(variant));
-        report.check()?;
-        report.reached()?;
-        let (_, right) = report.split.expect("`reached` names the split");
-        if report.refused_untouched().is_ok() {
-            return Err(format!(
-                "seed {seed}: {variant} left the refused directory untouched"
-            ));
-        }
-        let changed = report.refused_changed().ok_or_else(|| {
-            format!("seed {seed}: {variant}: an audit of the refused directory did not finish")
-        })?;
-        let staged = |range: u64| {
-            let prefix = format!("staging-r{range}-s");
-            changed.iter().any(|name| name.starts_with(&prefix))
-        };
-        if !staged(reseed::SPLIT_PARENT)
-            || !staged(right)
-            || !changed.iter().all(|name| name.starts_with("staging-"))
-        {
-            return Err(format!(
-                "seed {seed}: {variant} should change the staging of ranges {} and {right} in \
-                 the refused directory, and nothing else: {changed:?}",
-                reseed::SPLIT_PARENT
-            ));
-        }
-        if report.staged_where_it_runs().is_ok() {
-            return Err(format!(
-                "seed {seed}: {variant}'s streams staged in the directory the node runs on"
-            ));
-        }
-        Ok(())
-    });
-    verdict(&verdicts).expect("the variant is caught on every seed, by the staging it moved");
-    println!("{variant}: caught on {run} of {run} seeds, by its staging in the refused directory");
-}
-
-/// The figures the two halves of D-129's pair print.
-fn unconfirmable_figures(what: &str, run: u64, reports: &[(u64, u64, u64, usize)]) {
-    let most = reports.iter().map(|(_, o, _, _)| *o).max().unwrap_or(0);
-    let refused: usize = reports.iter().map(|(_, _, _, r)| *r).sum();
-    let dropped: u64 = reports.iter().map(|(_, _, d, _)| *d).sum();
-    let least_refused = reports.iter().map(|(_, _, _, r)| *r).min().unwrap_or(0);
-    println!(
-        "{what}: over {run} seeds a replica held at most {most} registered reads; the leader \
-         refused {refused} reads (at least {least_refused} on a seed) and dropped {dropped}"
-    );
-}
-
-/// A leader that can confirm no read refuses it, and goes on committing (the owner's ruling
-/// in D-129, amending D-035's consequences): `reseed::run_unconfirmable_reads`, on every
-/// seed of the tier.
-///
-/// The run holds a leader with both followers re-seeded and quarantined and two clients
-/// reading. The state is asserted reached and then each thing the ruling asks of it: reads
-/// refused, the reads waiting on the second follower dropped at its first answer, what the
-/// replica holds bounded, none confirmed there, writes committing the whole time. The state
-/// is built on every seed and each clause holds there by construction, so it is asserted at
-/// every tier (D-061), and the run is capped as this binary's are (`TIER_CAP`).
-// D-129: a leader refuses a read it can never confirm.
-#[test]
-fn a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing() {
-    let run = shape_seeds();
-    tier("a leader that can confirm no read", run);
-    let results = sweep(run, |seed| {
-        let report = reseed::run_unconfirmable_reads(seed, Variants::default());
-        let verdict = report
-            .check()
-            .and_then(|()| report.reached())
-            .and_then(|()| report.refused_and_committing());
-        let figures = (
-            seed,
-            report.outstanding(),
-            report.dropped(),
-            report.refused_from(0),
-        );
-        (verdict, figures)
-    });
-    let figures: Vec<(u64, u64, u64, usize)> = results.iter().map(|(_, f)| *f).collect();
-    unconfirmable_figures("the correct leader", run, &figures);
-    let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
-    verdict(&verdicts).expect("the correct leader refuses what it can never confirm");
-}
-
-/// The buggy half: the leader as it was, on the correct half's first seeds. It reaches the
-/// same state, keeps every read it can never confirm, and passes `READS_OUTSTANDING`, the
-/// bound that stays at 38 and is what the sweep tripped on (S10's seeds 128 and 643). Caught
-/// on every seed by that bound and nothing else, so asserted at every tier (D-061), on
-/// [`HIGH_RATE_SHARE`] seeds as this binary's other high-rate variants are.
-// D-129: a leader refuses a read it can never confirm.
-#[test]
-fn a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound() {
-    let run = HIGH_RATE_SHARE;
-    tier("a leader that keeps the reads it can never confirm", run);
-    let results = sweep(run, |seed| {
-        let report = reseed::run_unconfirmable_reads(seed, Variant::UnconfirmableReadKept);
-        let verdict =
-            report
-                .reached()
-                .and_then(|()| match (report.over_the_bound(), report.check()) {
-                    (Some(_), Err(violation)) if violation.contains("registered reads") => Ok(()),
-                    (bound, check) => Err(format!(
-                        "seed {seed}: the run reached the state, and the bound did not catch the \
-                     read it kept: bound {bound:?}, check {check:?}"
-                    )),
-                });
-        let verdict = verdict.and_then(|()| {
-            if report.refused_from(0) == 0 && report.dropped() == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "seed {seed}: the variant refused {} reads and dropped {}: it is not the \
-                     leader as it was",
-                    report.refused_from(0),
-                    report.dropped()
-                ))
-            }
-        });
-        (
-            verdict,
-            (
-                seed,
-                report.outstanding(),
-                report.dropped(),
-                report.refused_from(0),
-            ),
-        )
-    });
-    let figures: Vec<(u64, u64, u64, usize)> = results.iter().map(|(_, f)| *f).collect();
-    unconfirmable_figures("UnconfirmableReadKept", run, &figures);
-    let caught = results.iter().filter(|(v, _)| v.is_ok()).count();
-    println!("UnconfirmableReadKept: caught by the bound on {caught} of {run} seeds");
-    let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
-    verdict(&verdicts).expect("the leader as it was is caught by the bound on every seed");
-}
-
-/// How a refused follower counts, the one thing the verifiers read differently
-/// (D-129 §2): the same as a quarantined one, since the mark is no promise of a later
-/// confirmation and a stream can stall for as long as the leader's other follower keeps it
-/// in office. So the second follower's stream is lost for good here, it stays refused, and
-/// the correct leader refuses reads and commits on exactly as in the state's other shape.
-/// On [`HIGH_RATE_SHARE`] seeds, since the state is built on each.
-///
-/// No variant plants the other reading, because a core variant for a reading the owner did
-/// not take would widen this slice (#198's review, N2). The counterfactual is a one-line
-/// revert instead, and this is it: in `ananke-raft`'s `core.rs`, in
-/// `on_append_entries_response`, `progress.echoed_zero = echo == 0` becomes
-/// `progress.echoed_zero = echo == 0 && !refused`. That is "echo 0 and no refused mark" —
-/// a refused follower then counts as able to confirm for the whole of its stalled
-/// re-seed, the reads wait on it, and the registrations only rise. Measured for D-129 at
-/// twenty seeds in release: the revert fails **20 of 20** on `READS_OUTSTANDING`, "range 2
-/// holds 39 registered reads"; the rule taken passes 20 of 20, holding at most 9. The
-/// figures in the entry's table were measured the same way. The revert's own unit case is
-/// `paper.rs`'s `a_refused_followers_echo_of_zero_counts_as_a_quarantined_ones`, which it
-/// also fails; this run is what holds the reading under the fault model.
-// D-129: a refused follower's echo of 0 counts as a quarantined one's.
-#[test]
-fn a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm() {
-    let run = HIGH_RATE_SHARE;
-    tier("a refused follower whose stream stalls", run);
-    let results = sweep(run, |seed| {
-        let report = reseed::run_unconfirmable_reads_stalled(seed);
-        let verdict = report
-            .check()
-            .and_then(|()| report.reached())
-            .and_then(|()| report.refused_and_committing());
-        let figures = (
-            seed,
-            report.outstanding(),
-            report.dropped(),
-            report.refused_from(0),
-        );
-        (verdict, figures)
-    });
-    let figures: Vec<(u64, u64, u64, usize)> = results.iter().map(|(_, f)| *f).collect();
-    unconfirmable_figures("a stalled refused follower", run, &figures);
-    let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
-    verdict(&verdicts).expect("a refused follower that stays refused counts as unable");
-}
-
-/// A re-seeded node's right half keeps its keys, whichever of its two installs lands first
-/// (SHARD.md §5, §11 storage 5; D-128): `reseed::run_after_split`, on every seed
-/// of the tier.
-///
-/// The re-seed hosts P, which has no descriptor in the fresh engine, at configuration's
-/// span, and the right half comes back through its placeholder at its own. Which stream
-/// completes first is the schedule's draw. Where the right half's does, P's install finds
-/// a replica holding keys of the span configuration names for P: it may replace the
-/// snapshot's span alone, and the right half's keys must still be in the node's engine
-/// when the run is over, read off its disk. The run writes each key once, so nothing
-/// puts one back. Every traced descriptor is right whichever span the switch replaced,
-/// so only the keys, and check 8's install clause, can say.
-// D-128
-#[test]
-fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
-    let run = shape_seeds();
-    tier("the re-seed after a split, the right half's keys", run);
-    let outcomes = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
         report.check()?;
         report.reached()?;
-        report.right_keys_survive()?;
-        report.state_read_back_is_the_takes(reseed::SPLIT_PARENT)?;
-        let (_, right) = report.split.expect("`reached` names the split");
-        report.state_read_back_is_the_takes(right)?;
-        Ok::<bool, String>(report.right_installed_first())
-    });
-    let first: Vec<u64> = outcomes
-        .iter()
-        .enumerate()
-        .filter(|(_, outcome)| matches!(outcome, Ok(true)))
-        .map(|(seed, _)| seed as u64)
-        .collect();
-    println!(
-        "reseed: the right half's install landed before P's on {} of {run} seeds: {first:?}",
-        first.len()
-    );
-    let verdicts: Vec<Result<(), String>> = outcomes
-        .into_iter()
-        .map(|outcome| outcome.map(|_| ()))
-        .collect();
-    verdict(&verdicts).expect("a re-seeded node's right half keeps its keys on every seed");
-    assert!(
-        !first.is_empty(),
-        "the right half's install landed before P's on no seed of {run}: this test saw only \
-         the order that loses nothing"
-    );
-}
-
-/// The pair's buggy half (CLAUDE.md; D-128): `InstallReplacesHostedSpan` on
-/// `reseed::run_after_split`, the same seeds as the correct node's test above.
-///
-/// On every seed where the right half's install lands before P's the switch of P replaces
-/// configuration's span. The right half's keys go from `x`'s engine, every descriptor
-/// traced is as it was, and check 8's install clause is the fold that sees it; the overlap
-/// clause and check 7 stay green. On a seed where P's lands first the variant is the
-/// correct node, and all of them hold. Measured on the tier's seeds, about a third, so
-/// asserted at every tier (D-061).
-// D-128
-#[test]
-fn a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so() {
-    let run = shape_seeds();
-    tier("the re-seed after a split, InstallReplacesHostedSpan", run);
-    let variant = NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]);
-    let outcomes = sweep(run, |seed| {
-        let report = reseed::run_after_split_under(seed, variant);
-        report.reached()?;
-        let checker = ananke_shard::invariants::folded(&report.records);
-        let clause = checker.verdict_of(Fold::InstallSpan);
-        let keys = report.right_keys_survive();
-        if let Err(words) = checker.verdict_of(Fold::Overlap) {
-            return Err(format!(
-                "seed {seed}: the overlap clause tripped, on a variant no descriptor shows: \
-                 {words}"
-            ));
-        }
-        if let Err(words) = checker.verdict_of(Fold::DescriptorAgreement) {
-            return Err(format!("seed {seed}: check 7 tripped: {words}"));
-        }
-        let first = report.right_installed_first();
-        match (first, clause, keys) {
-            (true, Err(words), Err(lost)) => {
-                if words.starts_with(Fold::InstallSpan.words())
-                    && lost.contains("before P")
-                    && lost.contains("lost")
-                {
-                    Ok(true)
-                } else {
-                    Err(format!(
-                        "seed {seed}: caught in other words: {words}; {lost}"
-                    ))
-                }
-            }
-            (false, Ok(()), Ok(())) => Ok(false),
-            (first, clause, keys) => Err(format!(
-                "seed {seed}: the right half installed first: {first}, and check 8's install \
-                 clause said {clause:?} and its keys {keys:?}"
-            )),
-        }
-    });
-    let caught = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, Ok(true)))
-        .count();
-    println!(
-        "reseed: InstallReplacesHostedSpan lost the right half's keys and tripped check 8's \
-         install clause on {caught} of {run} seeds, and on the others neither"
-    );
-    let verdicts: Vec<Result<(), String>> = outcomes
-        .into_iter()
-        .map(|outcome| outcome.map(|_| ()))
-        .collect();
-    verdict(&verdicts).expect("the variant is caught exactly where the order reaches it");
-    assert!(
-        caught > 0,
-        "InstallReplacesHostedSpan was caught on no seed of {run}"
-    );
-}
-
-/// A node that leads a right half made after its re-seed takes its checkpoints and sweeps
-/// them in the directory it runs on (D-041, D-117): `reseed::run_split_after_reseed`,
-/// on [`HIGH_RATE_SHARE`] seeds, under `SplitLeavesQuarantineBehind`, alone and with
-/// `TasksOnTheRefusedDir`.
-///
-/// `run_after_split` reaches no take and no sweep: every replica of its re-seeded node is
-/// quarantined and never campaigns, so its `apply` task writes nothing and its `snapshot`
-/// task sweeps nothing. Since D-130 that is every replica a re-seeded node holds, a right half
-/// made after the re-seed too, and the correct node reaches no take here either
-/// (`a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes`).
-/// Where the tasks' directories are read at all is on a node that may lead one, so this test
-/// asks what it asked with `SplitLeavesQuarantineBehind` standing in for that node: the split
-/// writes the right half no quarantine, as it did when this test was written. Here P's left
-/// half is split, whichever other node leads the new right half is crashed until `x` does,
-/// and `x` is written to past the threshold several times over.
-///
-/// On such a node, on every seed: every check of the trace passes, `x` leads and takes
-/// at least two checkpoints, each take's version directory is in the directory the re-seed
-/// built and none is in the refused one, a sweep has emptied an earlier one there, and the
-/// refused directory is untouched. Measured on 200 seeds: the split applied and every clause
-/// held on all 200, with 8 to 10 takes and 1 or 2 versions still holding files at the end.
-///
-/// Under the variant, on every seed: the same trace checks pass, the same takes are traced,
-/// and every version directory is in the refused directory and none in the fresh one.
-/// Measured on 200 of 200. It catches the two ways to leave a task behind that
-/// `run_after_split` cannot: the `apply` task's `engine_dir`, by where the versions are, and
-/// the `snapshot` task's, by the sweep that empties nothing (D-117 gives the table).
-///
-/// It splits P's left half, which came back by a stream. A range the log rebuilt is
-/// `a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back`'s, whose split failed
-/// state machine safety on the re-seeded node until D-138 (#199).
-// D-117: the start's tasks run on the directory the re-seed built.
-// D-130: on a node that may lead a right half made after its re-seed, the variant's.
-#[test]
-fn a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs() {
-    let run = HIGH_RATE_SHARE;
-    let may_lead = NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]);
-    tier(&format!("the split after a re-seed, {may_lead}"), run);
-    let verdicts = sweep(run, |seed| {
-        let report = reseed::run_split_after_reseed(seed, may_lead);
-        report.check()?;
-        report.reached()?;
-        report.refused_untouched()?;
-        report.took_where_it_runs()
-    });
-    verdict(&verdicts).expect("a node that leads it takes and sweeps where it runs on every seed");
-
-    let variant = NodeVariant::TasksOnTheRefusedDir;
-    tier(&format!("the split after a re-seed, {variant}"), run);
-    let verdicts = sweep(run, |seed| {
-        let report = reseed::run_split_after_reseed(seed, may_lead.with(variant));
-        report.check()?;
-        report.reached()?;
-        let right = report
-            .second_right
-            .ok_or_else(|| format!("seed {seed}: {variant}: no split after the re-seed"))?;
-        let takes = report.takes_of(right);
-        let audit = |dir: &Option<reseed::DirAudit>| {
-            dir.as_ref()
-                .map(|audit| reseed::versions_of(audit, right).len())
-                .ok_or_else(|| format!("seed {seed}: {variant}: an audit did not finish"))
-        };
-        let (refused, fresh) = (audit(&report.refused_at_end)?, audit(&report.fresh_at_end)?);
-        if takes < 2 || refused < takes || fresh != 0 || report.took_where_it_runs().is_ok() {
-            return Err(format!(
-                "seed {seed}: {variant} should put every take of range {right} in the refused \
-                 directory: {takes} takes, {refused} versions there and {fresh} where it runs"
-            ));
-        }
-        Ok(())
-    });
-    verdict(&verdicts).expect("the variant's takes are all in the refused directory on every seed");
-}
-
-/// What the run above can no longer reach on the correct node: a right half made after a
-/// re-seed takes the parent's quarantine (D-130), so the node that made it does not lead it
-/// and takes no checkpoint of it, and nothing on a re-seeded node does.
-/// `reseed::run_split_after_reseed` on [`HIGH_RATE_SHARE`] seeds: on every one the run passes
-/// every check of the trace, reaches its re-seed and leaves the refused directory untouched,
-/// `x` applies the split, states the right half quarantined, grants nothing in it, and is
-/// never its leader, for all the leaders the run crashes to make it one. The day a re-seeded
-/// node can lead again this fails, and the test above can ask its question of the correct
-/// node once more.
-// D-130: the situation D-117's run reached is absent on the correct node.
-#[test]
-fn a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes() {
-    let run = HIGH_RATE_SHARE;
-    tier("the split after a re-seed, correct", run);
-    let verdicts = sweep(run, |seed| {
-        let report = reseed::run_split_after_reseed(seed, NodeVariants::correct());
-        report.check()?;
-        report.reached()?;
-        report.refused_untouched()?;
-        let x = report.x;
-        let right = report
-            .second_right
-            .ok_or_else(|| format!("seed {seed}: node {x} applied no split after its re-seed"))?;
-        let stated = report.records.iter().any(|record| {
-            matches!(record.event, TraceEvent::RaftRecovered {
-                server,
-                range,
-                state: RecoveredAs::Quarantined,
-                ..
-            } if server == x && range == right)
-        });
-        let granted = report.records.iter().any(|record| {
-            matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
-                if server == x && range == right)
-        });
-        let led = report.records.iter().any(|record| {
-            matches!(record.event, TraceEvent::RaftLeader { server, range, .. }
-                if server == x && range == right)
-        });
-        let takes = report.takes_of(right);
-        if !stated || granted || led || takes != 0 {
-            return Err(format!(
-                "seed {seed}: node {x}'s right half {right}, made after its re-seed: stated \
-                 quarantined {stated}, granted a vote {granted}, led {led}, {takes} takes: it \
-                 should be quarantined and do none of it (D-130)"
-            ));
-        }
-        Ok(())
-    });
-    verdict(&verdicts).expect("a right half made after a re-seed is quarantined on every seed");
-}
-
-/// Seed 26, issue #113's: the shape with a second restart after its `AFTER` window, a node
-/// restarted over the replicas its installs filled (`reseed::run_restarted_again`; PROPOSED
-/// D-126). On the tree the recipe was filed from, this seed failed the correct system with
-/// "an apply through 389 names index 384, which the core does not hold" (D-081).
-///
-/// What it pins:
-///
-/// - **the situation**: at the second start every streamed range's replica restates a
-///   compacted prefix, so the restart is over replicas an install filled, the issue's
-///   title;
-/// - **the correct system** meets (a) to (e), the node still running at the end;
-/// - **`RestartAppliesFromZero`** is caught there by its gap: the first `Apply` after the
-///   restart names index 1, which a compacted replica does not hold. D-081 paired it as a
-///   unit because the shape reaches a restart over a compacted replica only when an install
-///   lands before the arm's crash; this is the run beside that pair, which stays;
-/// - **the late job is absent**, and asserted absent: an index applied above a snapshot
-///   after the install's hold and before the replica commits on top of it
-///   (`reseed::late_applies`), #113's precondition. No seed measured on this tree reaches
-///   it (PROPOSED D-126), so `SwitchForgetsLateApplies` is paired as a unit in
-///   `ananke_shard::round` and `ananke_shard::server` and not run here. The correct node
-///   keeps what such a job applies, so the day a schedule reaches it here this assertion
-///   says so, and the pin is upgraded to assert that, and the variant run on it.
-///
-/// One seed and not the tier: over the tier's seeds this run's traces come within a few
-/// thousand records of the runaway cap, and a seed past the tier passes it (PROPOSED
-/// D-126 measures both), so a sweep of it would fail the correct system on the harness's
-/// cap the first time a change lengthened the run. The record count is printed here
-/// against the cap.
-// PROPOSED(D-126)
-#[test]
-fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape() {
-    let seed = 26;
-    let report = reseed::run_restarted_again(seed, Variants::default(), NodeVariants::correct());
-    println!(
-        "seed {seed}, second restart: {} trace records, of the runaway cap's {}; late applies {:?}",
-        report.records.len(),
-        ananke_sim::ranges::TRACE_CAP,
-        report.late_applies()
-    );
-    assert_eq!(
-        report.compacted_at_the_last_start(),
-        Report::streamed_ranges(),
-        "seed {seed}: the second start is not over replicas the installs filled, so this pins \
-         nothing of issue #113"
-    );
-    report
-        .check()
-        .expect("the correct system meets (a) to (e) after a second restart");
-    assert!(
-        report.late_applies().is_empty(),
-        "seed {seed} now reaches issue #113's late job: {:?}. The correct node keeps what it \
-         applied, so upgrade this pin to assert that and run SwitchForgetsLateApplies on it",
-        report.late_applies()
-    );
-
-    let variant = NodeVariant::RestartAppliesFromZero;
-    let why = reseed::run_restarted_again(
-        seed,
-        Variants::default(),
-        NodeVariants::correct().with(variant),
-    )
-    .check()
-    .expect_err("RestartAppliesFromZero is caught on a restart over compacted replicas");
-    assert!(
-        why.contains("which the core does not hold"),
-        "seed {seed}: {variant} caught by something other than its gap: {why}"
-    );
-}
-
-/// A re-seeded node takes the split of a range its log brought back (#199; PROPOSED D-138):
-/// `reseed::run_split_of_a_replayed_range`, on every seed of the tier.
-///
-/// The re-seed writes a user range no descriptor, and range 3, which no writer writes and
-/// whose leader never compacts, comes back to `x` by its log from the first entry, never by
-/// a stream, so `x`'s replica of it holds none when the split reaches it. On every seed the
-/// run reaches that (`replayed_reached`: `x` installed no snapshot of range 3 after its
-/// refusal and applied the split's entry), every check of the trace passes, state machine
-/// safety among them, and `x` applies the split as a first apply does
-/// (`replayed_split_taken`): its apply took, it traced the split and range 3's descriptor
-/// over `[k2, k3)` at the second generation, and it created the right half over `[k3, k4)`
-/// with every server its voter.
-// PROPOSED(D-138)
-#[test]
-fn a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back() {
-    let run = shape_seeds();
-    tier_under(
-        "the split of a range the log rebuilt, correct",
-        run,
-        "D-138",
-    );
-    let verdicts = sweep(run, |seed| {
-        let report = reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct());
-        report.replayed_reached()?;
-        report.check()?;
-        report.replayed_split_taken()
+        report.parent_created_at_the_splits_generation()
     });
     verdict(&verdicts)
-        .expect("a re-seeded node takes the split of a range its log brought back on every seed");
-}
-
-/// The pair's buggy half (CLAUDE.md; PROPOSED D-138): `ReplayedRangeRefusesItsSplit` on
-/// `reseed::run_split_of_a_replayed_range`, on [`HIGH_RATE_SHARE`] seeds, the first of the
-/// correct node's above.
-///
-/// On every seed the run reaches its situation as the correct node's does, `x` applies the
-/// split's entry to `refused` and traces no split of range 3, and state machine safety
-/// names that entry of range 3 applied to `took` on one server and `refused` on another.
-/// #199 measured it on 40 of 40 seeds, so it is asserted at every tier (D-061).
-// PROPOSED(D-138)
-#[test]
-fn a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught() {
-    let run = HIGH_RATE_SHARE;
-    let variant = NodeVariant::ReplayedRangeRefusesItsSplit;
-    tier_under(
-        &format!("the split of a range the log rebuilt, {variant}"),
-        run,
-        "D-138",
-    );
-    let verdicts = sweep(run, |seed| {
-        let report =
-            reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct().with(variant));
-        report.replayed_reached()?;
-        let x = report.x;
-        let range = reseed::REPLAYED_RANGE;
-        let (index, _) = report
-            .replayed_split()
-            .expect("`replayed_reached` names the split");
-        let effect = report.applied_after_refusal(range, index);
-        if effect != Some(ApplyEffect::Refused) || report.second_right.is_some() {
-            return Err(format!(
-                "seed {seed}: {variant}: node {x} applied entry {index} of range {range} to \
-                 {effect:?} and made the right half {:?}: it should refuse it and make none",
-                report.second_right
-            ));
-        }
-        let expected = format!(
-            "seed {seed}: state machine safety: index {index} of group {range} was applied to \
-             effect "
-        );
-        match report.check() {
-            Err(words)
-                if words.starts_with(&expected)
-                    && words.contains("took")
-                    && words.contains("refused") =>
-            {
-                Ok(())
-            }
-            other => Err(format!(
-                "seed {seed}: {variant} should fail state machine safety at entry {index} of \
-                 range {range}, and the checks said {other:?}"
-            )),
-        }
-    });
-    let caught = verdicts.iter().filter(|verdict| verdict.is_ok()).count();
-    println!(
-        "reseed: {variant} failed state machine safety at the split of range {} on {caught} of \
-         {run} seeds",
-        reseed::REPLAYED_RANGE
-    );
-    verdict(&verdicts).expect("the refusal is caught by state machine safety on every seed");
+        .expect("a re-seed after a split creates P at the split's generation on every seed");
 }

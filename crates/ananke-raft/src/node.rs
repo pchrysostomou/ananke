@@ -1215,20 +1215,6 @@ async fn incarnation<E: Environment>(
                     // is a change already in flight (D-029).
                     let voters = voters.iter().copied().map(ServerId).collect();
                     (Input::Change(voters), None, None, Some((from, request)))
-                } else if matches!(
-                    request.command,
-                    Command::DescribeRange | Command::ProbeReplica | Command::MoveReplica { .. }
-                ) {
-                    // The single-group server hosts no range descriptor.
-                    let response = Response {
-                        client: request.client,
-                        seq: request.seq,
-                        reply: Reply::RangeMismatch {
-                            descriptors: Vec::new(),
-                        },
-                    };
-                    let _ = node.sock.send(from, response.encode()).await;
-                    continue;
                 } else if matches!(request.command, Command::Get { .. }) {
                     // A read: served by the lease or after a heartbeat round, never
                     // through the log.
@@ -2177,7 +2163,7 @@ async fn snapshot_task<E: Environment>(
                         // replicates. Unlike the node's sender it does not wait out a
                         // minimum election timeout first: a one-group server has no
                         // other replica a receiver's span could overlap.
-                        // D-110: the overlap rule's refusal is not a restart.
+                        // PROPOSED(D-110): the overlap rule's refusal is not a restart.
                         inbox.push(Event::StreamFailed {
                             to: from,
                             retake: false,
