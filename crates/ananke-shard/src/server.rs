@@ -2828,7 +2828,12 @@ impl<E: Environment> ServerApplier<E> {
             Some(config),
             recovered.log,
             recovered.quarantined,
-        );
+        )
+        // It has never run before, so it has promised no leader anything, although it starts
+        // in term 1. Without this no replica of the right half would vote for one minimum
+        // election timeout, and its first leader would wait for that (Q21).
+        // D-215
+        .promised_nothing();
         core.step(Input::Applied(index));
         self.local.push(Local::RangeAdded {
             range: right_id,
@@ -4574,6 +4579,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             id,
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
+            cores: variants,
         },
         cores,
         Outbox::new(),
@@ -5940,6 +5946,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants: host.node,
+                        cores: Variants::correct(),
                     };
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
                     local.push(Local::Snapshot(SnapAnswer::Ready {
@@ -6192,6 +6199,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants,
+                        cores: Variants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -6310,6 +6318,7 @@ mod tests {
                     id: host.id,
                     tick: Duration::from_secs(2),
                     variants: host.node,
+                    cores: Variants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -6912,8 +6921,10 @@ mod tests {
         assert!(core.changing());
 
         // `core` elected in the term after its own, by its `Campaign` and server 2's pre-vote
-        // and vote, delivered by hand.
-        let elect = |mut core: Raft| -> Raft {
+        // and vote, delivered by hand. The wait of a server that starts in a term above 0 is
+        // over by then (D-215).
+        let elect = |core: Raft| -> Raft {
+            let mut core = core.promised_nothing();
             let term = core.term() + 1;
             core.step(Input::Campaign);
             for message in [
