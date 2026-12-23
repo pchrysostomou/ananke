@@ -1051,7 +1051,7 @@ pub fn run(seed: u64, variant: Variant) -> Report {
 /// Runs the scenario for `seed` with an explicit [`Schedule`].
 #[must_use]
 pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
-    let mut sim = Sim::new(config(seed, &schedule));
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &bytes_decoder);
     let node = sim.add_node();
     let mut harness = moirae_sched::stream(seed, "harness");
     let model = SharedModel::default();
