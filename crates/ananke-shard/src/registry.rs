@@ -20,8 +20,9 @@ use crate::{meta, system};
 /// one range 0 registered, once this node has looked it up (SHARD.md §2, Q8; D-159).
 /// `None` is a node with no route to `to`, and that miss asks for the lookup.
 ///
-/// The `raft` task and the `snapshot` task both ask here, so neither can disagree with the
-/// other about whether there is one.
+/// The three senders that need a route ask here, so none can disagree with another about
+/// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
+/// back to its sender only where there is none (§5; D-180), and the `snapshot` task.
 // D-180
 pub(crate) fn route(
     configured: &BTreeMap<ServerId, SocketAddr>,
@@ -50,7 +51,8 @@ pub(crate) struct PeerLookup {
 
 /// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
 /// answers to its lookups. There is one, and it is not `Clone`, so nothing else on the
-/// node can teach it an address.
+/// node can teach it an address. The sender of an append teaches it none, although a
+/// placeholder's rejection may go back to that sender's address (SHARD.md §5; D-180).
 // D-180
 pub(crate) struct RootAnswers {
     cache: Arc<Mutex<Addresses>>,

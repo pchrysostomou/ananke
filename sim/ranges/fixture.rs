@@ -30,6 +30,7 @@ pub(crate) struct Cluster {
 }
 
 /// Starts `node` on `config`. A node that stops on an error fails the run at once.
+#[cfg(test)]
 pub(crate) fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
     let env = sim.env(node);
     env.clone().spawn("node", async move {
@@ -40,6 +41,7 @@ pub(crate) fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
 impl Cluster {
     /// The cluster on a network and a disk with no faults, which the registration tests
     /// run at one seed.
+    #[cfg(test)]
     pub(crate) fn new(configs: impl IntoIterator<Item = ServerConfig>) -> Self {
         Self::with_sim(SimConfig::new(159), configs, start)
     }
@@ -71,12 +73,14 @@ impl Cluster {
     }
 
     /// The answer of `range`'s leader to one request, 300 ms after it is sent.
+    #[cfg(test)]
     pub(crate) fn call(&mut self, range: u64, command: Command) -> Reply {
         let leader = raft::leader_of_range(&self.sim, range);
         self.call_at(range, command, raft::server_addr(leader))
     }
 
     /// [`call`](Self::call), of the server at `target`.
+    #[cfg(test)]
     pub(crate) fn call_at(&mut self, range: u64, command: Command, target: SocketAddr) -> Reply {
         let (seq, answer) = self.send_at(range, command, target);
         self.sim.run_for(Duration::from_millis(300));

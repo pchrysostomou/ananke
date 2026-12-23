@@ -1505,7 +1505,8 @@ impl<E: Environment> Host for ServerHost<E> {
     /// is what asks for the snapshot: it moves the leader's next index for the node to
     /// 1, which feeds it the snapshot once the log is compacted, and otherwise draws the
     /// rejection at previous index 0 that designates it snapshot-fed (D-037). Silence
-    /// would ask nothing (§5).
+    /// would ask nothing (§5), so where this node has no route to the leader the node
+    /// sends the rejection back to the append's own sender (D-180).
     ///
     /// It grants nothing: a vote or pre-vote request, a `TimeoutNow` and every response
     /// go unanswered, as a refused server drops them. It cannot vote twice, because it
@@ -2121,11 +2122,23 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
-    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
+    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
         Box::pin(async move {
-            if let Some(addr) = self.route(to) {
-                let _ = self.sock.send(addr, frame).await;
-            }
+            let Some(addr) = self.route(to) else {
+                return false;
+            };
+            let _ = self.sock.send(addr, frame).await;
+            true
+        })
+    }
+
+    fn unrouted(&self, to: ServerId) -> bool {
+        self.route(to).is_none()
+    }
+
+    fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()> {
+        Box::pin(async move {
+            let _ = self.sock.send(sender, frame).await;
         })
     }
 
@@ -4011,7 +4024,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    let admission = inbox.admit(Received::stamped(tagged, received));
+                    // D-180: with the address `recv` gave the frame (D-015), which a
+                    // placeholder's rejection goes back to where the node has no route.
+                    let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
                             server,
@@ -6037,6 +6052,197 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Where a placeholder's rejection goes, through the node and its socket (SHARD.md §5;
+    /// D-180). A node that has the leader's address, configured or registered, sends it
+    /// there, configuration first, and nothing goes back to the append's sender. A node
+    /// with neither sends it back to that sender and learns nothing from it: the leader's
+    /// address is as unknown afterwards as before, and range 0 has been asked for it. Once
+    /// range 0 answers, the next append off the same sender is answered at the registered
+    /// address.
+    ///
+    /// The pair: `PlaceholderRefusalDropped` asks range 0 as the correct node does and
+    /// sends nothing until range 0 answers.
+    // D-180
+    #[test]
+    fn a_rejection_sent_back_teaches_the_node_no_address() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const LEADER: ServerId = ServerId(4);
+        const UNHELD: RangeId = RangeId(9);
+        const RETRY: Duration = Duration::from_secs(1);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum At {
+            /// The transport sender of every append here, which the node is told nowhere.
+            Sender,
+            Registered,
+            Configured,
+        }
+        impl At {
+            fn address(self) -> SocketAddr {
+                let port = match self {
+                    At::Sender => 7404,
+                    At::Registered => 7504,
+                    At::Configured => 7604,
+                };
+                SocketAddr::from(([10, 0, 0, 1], port))
+            }
+        }
+        /// The leader's address as the node held it between the two appends, and how often it
+        /// had asked range 0 for it.
+        type Held = (Option<SocketAddr>, usize);
+        /// Where the answer to each of two appends went, the second taken once range 0 has
+        /// answered; what the node held for the leader between them, and what it asked for.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            answered: Vec<(At, Index)>,
+            learned: Option<SocketAddr>,
+            lookups: usize,
+            returned: usize,
+        }
+
+        let run = |variants: NodeVariants, registered: bool, configured: bool| -> Seen {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node_id = sim.add_node();
+            let env = sim.env(node_id);
+            let answered: Arc<Mutex<Vec<(At, Index)>>> = Arc::default();
+            let between: Arc<Mutex<Option<Held>>> = Arc::default();
+            env.clone().spawn("test", {
+                let (env, answered, between) = (env.clone(), answered.clone(), between.clone());
+                async move {
+                    for at in [At::Sender, At::Registered, At::Configured] {
+                        let socket = env.net().bind(at.address()).await.expect("a bind");
+                        let answered = answered.clone();
+                        env.clone().spawn("listen", async move {
+                            while let Ok((_, frame)) = socket.recv().await {
+                                let frame = decode(&frame).expect("a batch frame");
+                                let [tagged] = frame.messages.as_slice() else {
+                                    panic!("one rejection a frame: {frame:?}")
+                                };
+                                let Message::AppendEntriesResponse {
+                                    term: 3,
+                                    success: false,
+                                    prev_index,
+                                    match_index: 0,
+                                    hint: 1,
+                                    echo: 0,
+                                    local: _,
+                                    incarnation: 0,
+                                    refused: true,
+                                } = tagged.frame.message
+                                else {
+                                    panic!("a placeholder's rejection: {tagged:?}")
+                                };
+                                assert_eq!(
+                                    (tagged.range, tagged.frame.from),
+                                    (UNHELD, ServerId(1))
+                                );
+                                lock(&answered).push((at, prev_index));
+                            }
+                        });
+                    }
+                    let mut host = install_host(&env, 0, variants).await;
+                    let jobs = Queue::new();
+                    let (lookup, root) = PeerLookup::new(jobs.clone(), RETRY);
+                    host.peer_lookup = Some(lookup.clone());
+                    if registered {
+                        root.learn(LEADER, At::Registered.address());
+                    }
+                    if configured {
+                        host.addrs.insert(LEADER, At::Configured.address());
+                    }
+                    let task = TaskConfig {
+                        id: host.id,
+                        tick: Duration::from_secs(2),
+                        variants,
+                    };
+                    let cores = Cores::new(variants);
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    let inbox = Inbox::new(1024);
+                    env.clone().spawn("raft", {
+                        let inbox = inbox.clone();
+                        async move {
+                            let _ = node.raft(&inbox, &Queue::new()).await;
+                        }
+                    });
+                    let append = |prev_index| Received {
+                        range: UNHELD,
+                        from: LEADER,
+                        sender: At::Sender.address(),
+                        message: Message::AppendEntries {
+                            term: 3,
+                            prev_index,
+                            prev_term: 2,
+                            entries: Vec::new(),
+                            commit: prev_index,
+                            sent: 0,
+                        },
+                        bytes: 64,
+                        received: env.decision(),
+                    };
+                    assert!(inbox.admit(append(11)).is_admitted());
+                    env.clock().sleep(RETRY / 2).await;
+                    // Asked inside the interval, so this asks range 0 for nothing itself.
+                    let learned = lookup.address(LEADER, env.clock().now());
+                    let lookups = jobs
+                        .count(|job| matches!(job, MetaJob::LookupNode(node) if *node == LEADER));
+                    *lock(&between) = Some((learned, lookups));
+                    root.learn(LEADER, At::Registered.address());
+                    assert!(inbox.admit(append(12)).is_admitted());
+                }
+            });
+            sim.run_for(RETRY * 2);
+            let (learned, lookups) = lock(&between).take().expect("the test ran");
+            let returned = sim
+                .trace()
+                .iter()
+                .filter(|record| {
+                    matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. })
+                })
+                .count();
+            Seen {
+                answered: lock(&answered).clone(),
+                learned,
+                lookups,
+                returned,
+            }
+        };
+
+        let correct = NodeVariants::correct();
+        assert_eq!(
+            run(correct, false, false),
+            Seen {
+                answered: vec![(At::Sender, 11), (At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 1,
+            },
+            "no route, and then the registered one"
+        );
+        for (configured, at) in [(false, At::Registered), (true, At::Configured)] {
+            assert_eq!(
+                run(correct, true, configured),
+                Seen {
+                    answered: vec![(at, 11), (at, 12)],
+                    learned: Some(At::Registered.address()),
+                    lookups: 0,
+                    returned: 0,
+                },
+                "a route from the start: {at:?}"
+            );
+        }
+        let buggy = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+        assert_eq!(
+            run(buggy, false, false),
+            Seen {
+                answered: vec![(At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 0,
+            },
+            "silent until range 0 answers"
+        );
     }
 
     fn client_addr() -> SocketAddr {

@@ -26,6 +26,8 @@
 //! loses and an `Applied` is superseded by the next one, so the sweep passes it at a
 //! thousand seeds. [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
 //! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
+//! [`NodeVariant::PlaceholderRefusalDropped`] has one as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch it on every seed (D-180).
 //! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
@@ -528,6 +530,16 @@ pub enum NodeVariant {
     /// unanswered, and its directed clients, whose first try node 4 leaves unanswered.
     // D-195
     UnheldLocalDropped,
+    /// The node as it stood before D-180: a placeholder's rejection to a leader this node
+    /// holds no route to is dropped, as every message without a route is, and never goes
+    /// back to the sender of the append it answers. The placeholder is then silent. Its
+    /// leader starts no snapshot stream for it, and counts it able to confirm reads that
+    /// it never can (D-129), so it registers them until its node passes
+    /// `READS_OUTSTANDING`. Caught by a deterministic check in this crate
+    /// (`a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`) and, on
+    /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
+    // D-180
+    PlaceholderRefusalDropped,
 }
 
 impl NodeVariant {
@@ -590,6 +602,7 @@ impl NodeVariant {
         NodeVariant::ReplayedRangeRefusesItsSplit,
         NodeVariant::SilentWhileInstalling,
         NodeVariant::UnheldLocalDropped,
+        NodeVariant::PlaceholderRefusalDropped,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
@@ -825,9 +838,11 @@ impl NodeVariant {
             // is made. Bit 55: D-127 took bit 52 on a tree without D-133, D-126 or D-138, and
             // was renumbered at the Stage C integration.
             NodeVariant::SilentWhileInstalling => 1 << 55,
-            // D-195: a request for a range with no core dropped, not answered. Seven bits
-            // are left.
+            // D-195: a request for a range with no core dropped, not answered.
             NodeVariant::UnheldLocalDropped => 1 << 56,
+            // D-180: a placeholder's rejection dropped where it has no route. Six bits are
+            // left.
+            NodeVariant::PlaceholderRefusalDropped => 1 << 57,
         }
     }
 
@@ -892,6 +907,7 @@ impl NodeVariant {
             NodeVariant::ReplayedRangeRefusesItsSplit => "ReplayedRangeRefusesItsSplit",
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
+            NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
         }
     }
 }
@@ -995,7 +1011,8 @@ mod tests {
         // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
         // one is a replica with no descriptor refusing a split its log brings, and D-127's
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
-        // request for a range with no core dropped instead of answered.
+        // request for a range with no core dropped instead of answered. D-180's one is a
+        // placeholder's rejection dropped where the node has no route to its leader.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1007,7 +1024,8 @@ mod tests {
         // PROPOSED(D-138)
         // PROPOSED(D-127)
         // D-195
-        assert_eq!(NodeVariant::BUGS.len(), 57);
+        // D-180
+        assert_eq!(NodeVariant::BUGS.len(), 58);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
