@@ -72,7 +72,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
+    write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -5115,15 +5116,6 @@ fn quorum_node_sweep(
         VariantOutcome::reported(report.check())
     });
     (outcomes, figures.into_inner().unwrap())
-}
-
-/// The violations among a sweep's outcomes, in seed order.
-fn violations(outcomes: &[VariantOutcome]) -> Vec<String> {
-    outcomes
-        .iter()
-        .filter_map(VariantOutcome::violation)
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The sharded check-quorum scenario's positive control (PROPOSED D-085): **one
