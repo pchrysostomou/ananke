@@ -198,6 +198,12 @@ pub enum Variant {
     /// leader's lease still runs (#361).
     // D-215: the mark of a hand-over holds for one election.
     HandOverMarkKept,
+    /// A server that starts votes for anyone at once: the core as built before D-215. What it
+    /// promised its leader was in the memory of the process that ended, and the leader's lease
+    /// still counts on it. So another leader can be elected with its vote, and commit, while
+    /// the first one's lease runs (#362).
+    // D-215: a server that starts keeps the longest promise it can have made.
+    PromiseForgottenAtStart,
 }
 
 impl Variant {
@@ -228,6 +234,7 @@ impl Variant {
         Variant::ReseededMetaReplicaVotes,
         Variant::LeaseOutlivesHandOver,
         Variant::HandOverMarkKept,
+        Variant::PromiseForgottenAtStart,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -260,6 +267,7 @@ impl Variant {
             // Bits 20 and 21 are D-212's.
             Variant::LeaseOutlivesHandOver => 1 << 22,
             Variant::HandOverMarkKept => 1 << 23,
+            Variant::PromiseForgottenAtStart => 1 << 24,
         }
     }
 }
@@ -543,7 +551,8 @@ pub enum Input {
     /// hears from a leader or its own timer fires (SHARD.md §5, Q21): the right
     /// half's replica on the node whose parent led at the split's apply. A pre-vote
     /// changes no term, so a repeat disturbs nothing; a quarantined server, a
-    /// non-voter and a server that knows a leader do nothing with it.
+    /// non-voter, a server that knows a leader and one that can have promised a leader
+    /// something before it started (D-215) do nothing with it.
     // D-100
     Campaign,
     /// The snapshot task completed a [`SnapshotAction::Take`]: a checkpoint at
@@ -902,8 +911,16 @@ pub struct Raft {
     initial_membership: Configuration,
     /// The index of the configuration entry in force; 0 for the initial one.
     membership_index: Index,
-    /// Ticks seen since this core started: what catch-up rounds are measured in.
+    /// Ticks seen since this core started: what catch-up rounds are measured in, and the
+    /// promise below.
     ticks: u64,
+    /// The tick at which this server's promise from before its start ends; 0 for none. What a
+    /// server promised its leader is in the memory of its process, and the leader's lease
+    /// counts on it when that process is gone. So a server that starts keeps the longest
+    /// promise that it can have made, which is one minimum election timeout from its start
+    /// (RAFT.md §1).
+    // D-215: a server that starts keeps the longest promise it can have made.
+    promised_until: u64,
     /// The change under way on a leader while its servers catch up as learners.
     change: Option<Change>,
     term: Term,
@@ -1012,7 +1029,8 @@ impl Raft {
     /// A server with the persistent state its store held. `membership` is the
     /// configuration a fresh store starts with: a log holding configuration
     /// entries puts its latest one in force instead, committed or not (RAFT.md
-    /// §1).
+    /// §1). In a term above 0 it can have promised a leader not to vote before it
+    /// started, and keeps that promise ([`Raft::promised_nothing`]).
     #[must_use]
     pub fn restore(
         id: ServerId,
@@ -1036,6 +1054,14 @@ impl Raft {
     /// swallowed the entry itself the snapshot's record is where it survives. With
     /// `quarantined` the server runs on a re-seeded store and grants no vote, no
     /// pre-vote and no lease promise for good (RAFT.md §3).
+    ///
+    /// The server does not know what it promised its leader before it started. Unless its
+    /// term is 0, which no leader has been heard in, it ignores vote requests and refuses
+    /// pre-votes for one minimum election timeout, as if it had just heard one. A request
+    /// marked as a hand-over passes, as it passes any promise. A core that takes the place of
+    /// another one in the same process, as after an install, is a start too: what the old
+    /// core promised is as far away.
+    // D-215: a server that starts keeps the longest promise it can have made.
     #[must_use]
     #[expect(clippy::too_many_arguments, reason = "a restart states everything")]
     pub fn restore_compacted(
@@ -1069,6 +1095,11 @@ impl Raft {
             (None, Some(config)) if snap_index > 0 => (snap_index, Some(config.clone())),
             (None, _) => (0, None),
         };
+        // A term of 0 is that of a server that no leader has reached, and a quarantined one
+        // promises nothing and never votes.
+        let promised =
+            term > 0 && !quarantined && !config.variants.contains(Variant::PromiseForgottenAtStart);
+        let promised_until = if promised { config.election_ticks.0 } else { 0 };
         let mut raft = Self {
             id,
             config,
@@ -1076,6 +1107,7 @@ impl Raft {
             initial_membership: membership,
             membership_index,
             ticks: 0,
+            promised_until,
             change: None,
             term,
             vote,
@@ -1116,6 +1148,16 @@ impl Raft {
         };
         raft.election_timeout = raft.draw_timeout();
         raft
+    }
+
+    /// The same server, of which its caller knows that it has promised nobody anything,
+    /// whatever its term says: it has never run before. The right half of a split starts so,
+    /// in term 1, and elects its first leader without a wait (SHARD.md §5).
+    // D-215: a server that starts keeps the longest promise it can have made.
+    #[must_use]
+    pub fn promised_nothing(mut self) -> Self {
+        self.promised_until = 0;
+        self
     }
 
     /// The server.
@@ -1753,9 +1795,15 @@ impl Raft {
     }
 
     /// [`Input::Campaign`]: the pre-vote now, and the hurry set until a leader is
-    /// heard or the timer fires (SHARD.md §5, Q21; D-100).
+    /// heard or the timer fires (SHARD.md §5, Q21; D-100). A server that keeps a promise
+    /// from before its start does not stand either, since it would vote for itself. The
+    /// election timer needs no such condition: it never fires sooner than the promise ends.
     fn on_campaign(&mut self) {
-        if self.role != Role::Follower || self.leader.is_some() || !self.may_campaign() {
+        if self.role != Role::Follower
+            || self.leader.is_some()
+            || self.ticks < self.promised_until
+            || !self.may_campaign()
+        {
             return;
         }
         self.hurry = true;
@@ -2731,10 +2779,11 @@ impl Raft {
     }
 
     /// Whether this server has heard from a leader within its minimum election
-    /// timeout, or is one: the test behind pre-votes, the promise behind leases,
-    /// and the vote rule below (RAFT.md §1).
+    /// timeout, can have heard from one before it started, or is one: the test behind
+    /// pre-votes, the promise behind leases, and the vote rule below (RAFT.md §1).
     fn heard_from_leader(&self) -> bool {
         self.role == Role::Leader
+            || self.ticks < self.promised_until
             || (self.leader.is_some() && self.election_elapsed < self.config.election_ticks.0)
     }
 
@@ -2746,7 +2795,9 @@ impl Raft {
         // A vote request while this server has heard from its leader is ignored,
         // term and all (RAFT.md §1, thesis §6.4.1): it promised its leader as much,
         // which is what a lease read rests on, and with pre-vote a candidate that
-        // reached a real election already has a majority that has not heard.
+        // reached a real election already has a majority that has not heard. So it is
+        // for one minimum election timeout from a start, before which it can have
+        // promised a leader it no longer knows (D-215).
         if matches!(
             message,
             Message::RequestVote {

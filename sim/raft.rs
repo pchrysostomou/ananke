@@ -15529,7 +15529,8 @@ mod tests {
     }
 
     /// The core of `server` as a start finds it: in `term`, with `log`, in a group whose
-    /// bootstrap made it of servers 1 to 3.
+    /// bootstrap made it of servers 1 to 3. The promise that a start keeps has run out
+    /// (D-215), since these tests ask who can be elected and not when.
     // D-186
     fn core_on(server: u64, term: u64, log: Vec<Entry>, quarantined: bool) -> Raft {
         Raft::restore_compacted(
@@ -15545,6 +15546,7 @@ mod tests {
             log,
             quarantined,
         )
+        .promised_nothing()
     }
 
     /// The records that leave a replica of `range` where `core` is: its log, its

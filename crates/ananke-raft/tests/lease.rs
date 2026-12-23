@@ -116,6 +116,13 @@ impl Group {
         self.core(id).role() == Role::Leader
     }
 
+    /// Whether `id` has asked for a pre-vote, and the question is still under way.
+    fn asks(&self, id: u64) -> bool {
+        self.wire
+            .iter()
+            .any(|(from, _, message)| *from == id && matches!(message, Message::PreVote { .. }))
+    }
+
     fn step(&mut self, id: u64, input: Input) {
         let clock = self.clock;
         let mut inputs = VecDeque::from([input]);
@@ -470,19 +477,13 @@ fn the_requests_of_a_later_election(variants: impl Into<Variants>) -> Group {
         "it has heard no leader for so long"
     );
     group.lose_all();
-    let asks = |group: &Group| {
-        group
-            .wire
-            .iter()
-            .any(|(from, _, message)| *from == 5 && matches!(message, Message::PreVote { .. }))
-    };
     for _ in 0..PATIENCE {
-        if asks(&group) {
+        if group.asks(5) {
             break;
         }
         group.pass(&[1, 2, 4], &[5], 1);
     }
-    assert!(asks(&group), "server 5's timer fires");
+    assert!(group.asks(5), "its timer fires");
     deliver_to(&mut group, 2);
     group.settle_among(&[2, 3, 5]);
     if group.leads(5) {
@@ -520,4 +521,158 @@ fn the_mark_of_a_hand_over_holds_for_one_election() {
     };
     assert!(read.lease && read.index < group.committed, "{read:?}");
     assert!(group.verdict().is_err());
+}
+
+/// Server 2 stops hearing server 1, and its timer fires. Its question is under way to server 3
+/// when server 3's process ends and starts again on its store, within 30 ms of its last answer
+/// to server 1. Server 1 hears nothing from then on, and a client asks it for a read.
+fn a_vote_asked_of_a_server_that_restarted(variants: impl Into<Variants>) -> Group {
+    let mut group = led_by_one(&[1, 2, 3], variants);
+    group.lose_all();
+    for _ in 0..PATIENCE {
+        if group.asks(2) {
+            break;
+        }
+        group.pass(&[1, 3], &[2], 1);
+    }
+    assert!(group.asks(2), "it has heard no leader for so long");
+    group.clock += 3 * TICK;
+    group.start(3);
+    group.settle_among(&[2, 3]);
+    if group.leads(2) {
+        group.write(2, &[2, 3]);
+    }
+    group.read(1, 7);
+    group
+}
+
+/// A follower's promise outlives its process (#362): the leader's lease counts on it, and the
+/// leader does not hear of the restart. A server that starts cannot know what it promised, so
+/// it keeps the longest promise that it can have made, and votes when that has run out.
+// D-215
+#[test]
+fn a_follower_that_restarts_keeps_its_promise() {
+    let mut group = a_vote_asked_of_a_server_that_restarted(Variant::Correct);
+    assert!(!group.leads(2), "server 3 refuses it");
+    let read = Served {
+        by: 1,
+        read: 7,
+        index: 2,
+        lease: true,
+    };
+    assert_eq!((group.committed, &group.served[..]), (2, &[read][..]));
+    let elected = (0..PATIENCE).find_map(|_| {
+        group.pass(&[2, 3], &[], 1);
+        [2, 3].into_iter().find(|&id| group.leads(id))
+    });
+    group.write(elected.expect("the promise runs out"), &[2, 3]);
+    assert!(!group.core(1).lease_holds(group.clock));
+    assert_eq!(group.verdict(), Ok(()), "the lease ran out before");
+
+    let group = a_vote_asked_of_a_server_that_restarted(Variant::PromiseForgottenAtStart);
+    assert_eq!((group.committed, &group.served[..]), (4, &[read][..]));
+    let why = group.verdict().expect_err("the read is stale");
+    assert!(why.contains("holds at commit 2, and 3 is"), "{why}");
+}
+
+/// What `core` answers server 2, which asks it for a vote or a pre-vote in term 4: whether it
+/// grants it, or nothing.
+fn answer(core: &Raft, question: Message) -> Option<bool> {
+    let mut core = core.clone();
+    let from = ServerId(2);
+    let outputs = core.step(Input::Message {
+        from,
+        message: question,
+        now: 0,
+    });
+    outputs.iter().find_map(|output| match output {
+        Output::Send {
+            message:
+                Message::RequestVoteResponse { granted, .. } | Message::PreVoteResponse { granted, .. },
+            ..
+        } => Some(*granted),
+        _ => None,
+    })
+}
+
+/// Whether `core` asks for pre-votes when the range layer hurries it.
+fn stands(core: &Raft) -> bool {
+    let outputs = core.clone().step(Input::Campaign);
+    outputs.iter().any(|output| {
+        matches!(
+            output,
+            Output::Send {
+                message: Message::PreVote { .. },
+                ..
+            }
+        )
+    })
+}
+
+/// The wait of a server that starts, tick by tick: who waits, for how long, and what passes.
+// D-215
+#[test]
+fn a_server_that_starts_ignores_vote_requests_for_one_election_timeout() {
+    let started = |term, variants: Variant, quarantined| {
+        let config = RaftConfig {
+            election_ticks: (PROMISE, 2 * PROMISE),
+            variants: variants.into(),
+            ..RaftConfig::default()
+        };
+        let voters = Configuration::of(&ids(&[1, 2, 3]));
+        Raft::restore_compacted(
+            ServerId(1),
+            voters,
+            config,
+            7,
+            term,
+            None,
+            0,
+            0,
+            None,
+            Vec::new(),
+            quarantined,
+        )
+    };
+    let pre_vote = Message::PreVote {
+        term: 4,
+        last_index: 0,
+        last_term: 0,
+    };
+    let vote = |transfer| Message::RequestVote {
+        term: 4,
+        last_index: 0,
+        last_term: 0,
+        transfer,
+    };
+
+    let mut core = started(3, Variant::Correct, false);
+    for tick in 0..PROMISE {
+        assert_eq!(answer(&core, pre_vote.clone()), Some(false), "tick {tick}");
+        assert_eq!(answer(&core, vote(false)), None, "tick {tick}: ignored");
+        assert_eq!(answer(&core, vote(true)), Some(true), "tick {tick}: asked");
+        assert!(!stands(&core), "tick {tick}: it would vote for itself");
+        core.step(Input::Tick);
+    }
+    let votes_at_once = |core: &Raft| {
+        answer(core, pre_vote.clone()) == Some(true)
+            && answer(core, vote(false)) == Some(true)
+            && stands(core)
+    };
+    assert!(votes_at_once(&core), "its promise has run out");
+
+    // In term 0 no leader has reached it, and its caller can know that it never ran.
+    assert!(votes_at_once(&started(0, Variant::Correct, false)));
+    let core = started(3, Variant::Correct, false);
+    assert!(votes_at_once(&core.promised_nothing()));
+    assert!(votes_at_once(&started(
+        3,
+        Variant::PromiseForgottenAtStart,
+        false
+    )));
+
+    // A re-seeded server has promised nothing either. It answers, and never with a vote.
+    let core = started(3, Variant::Correct, true);
+    assert_eq!(answer(&core, pre_vote.clone()), Some(false));
+    assert_eq!(answer(&core, vote(false)), Some(false));
 }
