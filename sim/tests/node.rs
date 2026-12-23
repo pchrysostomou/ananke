@@ -499,10 +499,11 @@ struct Coverage {
     /// tripped, with the violation, which the sweep's verdict fails.
     right_half_not_restated: Vec<(u64, String)>,
     /// The restatements past a split the clause excused, by a voter that had not applied
-    /// it and whose P an install had put there since its last refusal (`Excused`), and the
-    /// seeds on which one was; then those of them that held no right half at the
-    /// restatement — the shape D-107 found the clause tripping on, where reading R passes
-    /// what §8's reading fails — and their seeds (PROPOSED D-141, review F2).
+    /// it and whose P an install had put there since its last refusal, or that had applied it
+    /// beside a part of the right half (D-214) (`Excused`), and the seeds on which one was;
+    /// then those of them that held no right half at the restatement — the shape D-107 found
+    /// the clause tripping on, where reading R passes what §8's reading fails — and their
+    /// seeds (PROPOSED D-141, review F2).
     right_half_excused: usize,
     right_half_excused_seeds: Vec<u64>,
     right_half_excused_unheld: usize,
