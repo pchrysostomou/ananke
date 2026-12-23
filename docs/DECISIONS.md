@@ -32010,6 +32010,12 @@ sweep runs starts this way. The WAL and engine scenarios were the last to use `S
 which shows a message as its length only. Their exporters do the same, so naming the
 decoder changed no trace.
 
+A malformed seed count now stops the run (#234, item 3). Each of the three getters in
+`sim/lib.rs` panics on a value that is not an unsigned 64-bit number. Before, a typing
+mistake selected another count and the run passed. This replaces D-094's sentence that
+`released_seeds()` is "`ANANKE_RELEASED_SEEDS` when set and a number, else `seeds()`". It is
+now `ANANKE_RELEASED_SEEDS` when set, else `seeds()`.
+
 Building and reviewing it raised three more points. Claude, as the ruling's author,
 decided them on 2026-12-23.
 
@@ -32045,12 +32051,26 @@ sweep touches it and no simulation reads it, so a seed's trace still does not de
 what ran before it.
 
 **What it does not do.** The line does not say where in the code the panic happened,
-because the payload does not carry that. The hook's own copy does, under `--nocapture`. If
-an input starts another simulation after its scenario, the trace is the later one's. One
-sweep does this today to read random draws (`right_half_draws` in `sim/tests/node.rs`),
-and nothing after the last of them can fail. A destructor that panics during unwinding
-still aborts the process, and then nothing is named. Two runs of one test in one checkout
-at the same time can replace each other's traces.
+because the payload does not carry that. The hook's own copy does, under `--nocapture`.
+
+The trace is that of the last simulation the input started. Seven sweeps start more than
+one simulation in an input. So an input must check each report before it starts the next
+simulation, as the documentation of `sweep` says. Two of the seven checked an earlier
+report after a later simulation had started:
+`a_node_that_leaves_a_refused_reads_registration_behind_is_caught` in
+`sim/tests/ranges.rs`, and
+`the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset`
+in `sim/tests/node.rs`. If such a check had panicked, the line would have given the right
+seed and another run's trace. Both now check first. Whatever else a sweep reads of an
+earlier report after that only counts or compares records, or looks for random draws among
+them, and cannot fail. No test holds a new sweep to this rule.
+
+Nested sweeps print in the order in which they end, and that depends on the workers. If a
+closure handles the panic of one simulator while an outer one is alive, and a later panic
+stops the outer one too, the trace is still the inner one's. No sweep does that today. A
+destructor that panics during unwinding still aborts the process, and then nothing is
+named. Two runs of one test in one checkout at the same time can replace each other's
+traces.
 
 **The normal path.** The Raft sweep `the_correct_server_passes_every_seed` ran at 1,000
 seeds in release, with eight workers on a laptop: three runs with the change and three on
@@ -32077,14 +32097,50 @@ table it is 6 % higher on average, and two runs of one side differ by more than 
 10,000-seed nightly passed on GitHub's runners with the same retention (run 50657714962,
 on `0fa10ad`).
 
-**Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` holds the order,
-the payload, the text, the bound of five, the traces, the shared tally and the paths.
+**Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` runs sweeps in
+processes of their own, with one worker and with several. It holds the order, the payload,
+the text, the bound of five, the traces, the shared tally, the paths, and what a line says
+when its trace cannot be exported or written.
 `the_panic_text_is_in_the_failing_tests_captured_output` runs a sweep as CI does, with the
-output captured and the pool started by another test. Ten mistakes were planted one at a
-time, and at least one of the two tests failed each time: `tally` unwraps the poison; the
-text is missing, not escaped, or read from a `String` only; a worker prints the line; more
-than five traces are written; the highest input's panic is resumed; every run takes new
-file names; a repeated name takes no suffix; an old file is not cut.
+output captured and the pool started by another test.
+`a_trace_is_named_after_the_test_that_ran_the_sweep` holds the test's name in the path. The
+tests in `recording.rs` hold which simulation is kept and where its records end.
+`every_getter_refuses_a_malformed_count` holds the seed counts.
+
+`sim/tests/parallel.rs` already ran seed 42 of the scenarios twice, alone and in a sweep,
+and now does so for the one-group quorum too. The run in a sweep now ends in a panic after
+its report, and the trace that this leaves is compared with the scenario's own export. They
+must be the same, with two exceptions. The split scenarios take their header before their
+last address is bound, so their own export shows the messages from it as unmapped. Only the
+header and those lines may differ there, and the panic's trace must show more of such a
+message than its length. The install and re-seed scenarios have no export, so there the
+test holds only that the messages are decoded. This makes the test binary 5 to 9 % slower
+in debug, which is 5 to 9 s. Each of four measurements ran the old and the new binary one
+after the other on the same runner.
+
+Fifty-three mistakes were planted one at a time, and at least one of these tests failed each
+time:
+
+- *The payload.* The highest input's is resumed, or the first one to arrive, or a new one.
+- *The inputs.* The sweep stops at the first panic.
+- *The lines.* They come in the order of arrival, from a worker, or on stdout. The text is
+  missing, not escaped, or read from a `String` only. The label is always `partial`, or
+  always `completed`. The call site is that of `sweep` itself.
+- *The traces.* Four are written, or six. An input without a simulator leaves its place to
+  another. A panic in the export escapes. Half a file stays when a write fails.
+- *The paths.* The input, the seed, the label, the outer sweep or the test is not in the
+  name. Every run takes new names. A repeated name takes no suffix. An old file is not cut.
+- *The recording.* A nested sweep loses the outer input's. A simulator from outside the
+  input counts, or one that the input gave away does not. Events after the panic are
+  included. The trace is taken after the simulator is torn down. A simulation is kept when
+  a later one starts. Of two live simulators the outer one is kept.
+- *The decoder.* A scenario starts with `Sim::new`. This was planted in each of the fifteen
+  places where one of these tests runs a scenario whose messages are decoded.
+- *The tally.* `tally` unwraps the poison, or clears it.
+- *The counts.* Each of the three getters takes a malformed count for none.
+
+A panic was also planted in the check of an earlier run, in both sweeps that now check
+first. The trace was that run's own. In the old order it was the last run's.
 
 ---
 
