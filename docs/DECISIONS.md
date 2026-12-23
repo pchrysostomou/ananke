@@ -31943,266 +31943,375 @@ On 2026-12-23 this took 101 folders, 71 of them Astra's, and the disk's free spa
 
 ---
 
-## D-197 — Optimized simulation sweeps check arithmetic overflow and debug assertions, in a profile named `sweep` (#234 item 2, decided under the owner's delegation)
+## D-174 — The election timer check asks only a replica that may campaign under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
 
-**Proposed 2026-12-20. The owner decides.**
+SHARD.md §8 has the timer check skip, per range and server, a replica "that is not a
+voter of its configuration in force (D-033)", a placeholder, and a replica after its
+`RangeRemoved`. Only the placeholder's skip was written (D-109). A core that is no voter
+of its own configuration starts its timer again where a voter would campaign (D-033), so
+a learner or a former voter that hears no leader for longer than the bound would fail a
+correct run. And a term traced after a replica's removal started its clock again, with no
+replica there to campaign.
 
-The 20-seed gate and 100-seed CI tests build with debug assertions and checked
-integer arithmetic. At `b65e193`, the premerge and nightly scripts select Cargo's
-release profile. The workspace has 12 `debug_assert!` or `debug_assert_eq!` sites.
-Two are in `State::record_decided`. If a decision is in the future, the optimized
-build records its time clamped to the present. If a term's message was received
-after the decision, the optimized build records the event. The debug build stops
-on either input. A defect first reached at 1,000 or 10,000 seeds can therefore
-leave an apparently valid trace. [Issue #234](https://github.com/pchrysostomou/ananke/issues/234)
+**No run on main reaches either case yet.** The raft, ranges, node and sharded sweeps ask
+this check, and none of them changes a range's voters. The membership scenario and the
+directed move tests change them, and do not ask it. Nothing on main traces a
+`RangeRemoved`. The sharded sweep will reach the first case when it draws moves, and the
+second when a node also removes the replica a move took off it (#312).
 
-**Recommendation.** Define a workspace Cargo profile named `sweep` that inherits
-`release` and enables both `debug-assertions` and `overflow-checks`. Select it for
-the optimized premerge and nightly, including D-154's hosted premerge if adopted.
-The shipping build would continue to use `release`. A separate Cargo fixture tested
-both flags with the same code. A deliberately false debug assertion and a one-byte
-overflow both completed under `release` and both panicked under `sweep`. Valid
-addition produced 42 in both. [Cargo profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#custom-profiles)
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
 
-The other option in #234 is to promote selected assertions to `assert!`. That
-would protect those particular sites in shipping builds too. It would leave
-other debug assertions and ordinary integer overflow unchecked in optimized sweeps.
+### The rule
 
-**Question for the owner.** Should Astra implement the proposed sweep profile once
-D-154's comparison is complete, or should individual assertions be promoted?
-The runtime cost on Ananke's sweeps is unmeasured. If the owner selects the
-profile, compare the same tests and seeds on the same tree under both profiles,
-record elapsed time, and report any newly exposed failure on its seed.
+1. A replica owes an election while its own latest `RaftConfig` has it as a voter, on
+   either side while that is joint. The record's `joint` says whether it is, and not a
+   second set that is not empty: a one-group server's install repeats its one set there.
+2. A replica that becomes a voter again is measured from that record. A configuration
+   that leaves it a voter moves no deadline.
+3. Until a replica states a configuration, the voters its `RangeCreated` names decide. An
+   install states one right after its creation (#326). A split's right half states none
+   before its first change or its node's next start, so until then its creation is the
+   only record there is.
+4. A `RangeRemoved` ends the replica's timer. No term, configuration or restart starts it
+   again, until the node traces a `RangeCreated` of the range or a `RangesRestated` that
+   names it. A crash can fall after an install's durable switch and before the
+   `RangeCreated` that follows it. The next start then states the replica, and no record
+   of its creation is in the trace. Check 21 fails that start today: "removal durability:
+   node 3 recovered or restated range 7 after removal without a new creation". It did so
+   before this change, which leaves check 21 as it is. The two have to be brought together
+   before a sweep draws moves and collection.
+5. `timer_removal` explains a gap that reading by decision time takes away (D-047). It
+   now takes the records above for records of the replica's status.
+6. `Report::timer_skips` names the replicas the check passed over as non-voters and as
+   removed. The sharded sweep prints how many, and on how many seeds, beside D-134's
+   released holds. The node sweep prints them in its coverage. Neither count is asserted,
+   since how often a correct system does something is no property of it.
 
-**2026-12-20, ruling on the proposal.** Claude chose the sweep-only profile under
-the owner's delegation of 2026-12-10 and assigned the work to Astra, with Claude
-reviewing it. The owner's words in the public delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”. [Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
-· [Ruling and measurement conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890480635)
+### Why
 
-The assigned change covers the workspace `Cargo.toml`, `scripts/premerge.sh`,
-`scripts/nightly.sh` and `.github/workflows/nightly.yml`. Define `sweep` as
-specified above. Use `--profile sweep` for the optimized tests in both tiers and
-use that profile's cache and output paths. The 20- and 100-seed tests keep their
-current profile. The shipping release profile keeps its settings.
+- **It is the core's own rule.** The replica's timer reads the configuration in force on
+  that replica, from its append on. A truncation that takes a configuration entry back
+  states the one it falls back to, so a voter restored that way owes an election again.
+- **A new voter gets a whole bound.** Its timer ran while it was no voter, so it can fire
+  at once. But it may also have just started again, and the bound has to hold for both.
+- **The counts are there for the day moves are drawn.** A skip is silent. If the sweep
+  then prints none, or prints most of its replicas, something is wrong with this check.
 
-The implementation merges after D-154. D-154 compares a hosted and a reference
-premerge with the same profile. For D-197, compare the release and sweep results
-on the same tree, at the same seeds and with the same tests. Record each nightly
-job's wall time against its 150-minute limit and the premerge step's wall time
-against its 60-minute cap. Compare verdicts and printed records and explain any
-difference. If a limit is exceeded, report it on the board before changing a
-limit or a shard weight. File each newly exposed failure with its seed. Its fix
-must reach main before D-197's implementation merges.
+### Not chosen
 
-**Built 2026-12-23.** `Cargo.toml` defines `sweep` as above. `scripts/premerge.sh` and the
-optimized mode of `scripts/nightly.sh` pass `--profile sweep`, so both tiers of
-`nightly.yml` use it. The workflow's cache key is now `nightly-sweep`, since the build lies
-in `target/sweep`. README.md, CLAUDE.md, CONTRIBUTING.md and `sim/lib.rs` name the
-profile. README's commands that run a tier or replay a seed use it, because a seed that
-fails on an overflow or a debug assertion may pass under `--release`.
+- **The voters of the range's descriptor.** It changes where `C_new` applies, so through
+  the joint phase it leaves out every new voter, and it says nothing of a server whose own
+  log is behind.
+- **Ending a removal at a `RangeCreated` alone.** A replica whose creation a crash cut
+  would then never be asked again in that run.
+- **Asking the check of non-voters under a longer bound.** They never campaign, whatever
+  the bound.
 
-**Measured 2026-12-23,** on GitHub.
+### Checked
 
-- **Premerge tier, one tree under the two profiles.** Release is `66b52d6`
-  ([run 51285121160](https://github.com/pchrysostomou/ananke/actions/runs/51285121160)).
-  `sweep` is `91d1776`
-  ([run 51287336370](https://github.com/pchrysostomou/ananke/actions/runs/51287336370)),
-  which adds only this entry's change to it.
-  - Both are green, 17 of 17 jobs. The 2,401 lines the tests print are the same in both,
-    compared by job and stream as a multiset. libtest's counts and times and cargo's build
-    lines are set aside.
-  - The 17 premerge steps took 4,631 s together under `sweep` and 4,643 s under release.
-    The longest took 421 s of the step's 3,600 s.
-  - The time of a single job says little about the profile. Under `sweep` a job took 0.62
-    to 1.85 times as long as under release, and two release runs of one commit, `6c06b0b`
-    (runs 51283107065 and 51283123646), differ by 0.60 to 1.77.
-- **Nightly tier.** `91d1776` is green at 10,000 seeds, 17 of 17 jobs
-  ([run 51289025461](https://github.com/pchrysostomou/ananke/actions/runs/51289025461)):
-  no assertion and no overflow stopped a seed. The longest job took 52 min 11 s of its 150
-  minutes. The jobs took 568 minutes together. Under release, on `5bf60d3`
-  ([run 51276596791](https://github.com/pchrysostomou/ananke/actions/runs/51276596791)),
-  they took 511 and the longest 62.
-- **The measured commit** is not in main's history. The change reached main on a later
-  base, with the same `Cargo.toml`, scripts and workflow.
-- **Not compared:** the 10,000-seed records under both profiles. No code reads
-  `cfg(debug_assertions)`, so the profiles can differ only where an assertion or an
-  overflow panics, and a panic fails its job.
+Unit tests in `sim/raft.rs`. Each was run with the old behaviour planted back, or with a
+part of the new one taken out, and failed:
+
+- `only_a_voter_in_either_half_of_its_configuration_owes_an_election`. With the non-voter's
+  skip taken out, as main was, it fails at "a non-voter": server 1 is asked for an election
+  of range 2 since 0 ms. With the new side of a joint configuration not read, it fails at "a
+  voter on the new side", where the gap since 700 ms is missing. With the old clock kept
+  when the replica becomes a voter again, it fails at the same step, with a gap since 0 ms.
+  With the voters that a creation names not read, it fails at "a learner, then a voter",
+  with a gap since 0 ms for one since 700 ms.
+- `a_retired_replica_has_no_timer_until_a_new_replica_is_created`. With a removed replica
+  asked, as main was, it fails at "removed", with a gap since 150 ms. With a
+  `RangesRestated` that ends no removal, it fails at "its creation cut by a crash, and named
+  by the start after it", where the gap since 800 ms is missing.
+- `a_timer_catch_removed_by_the_loss_of_its_election_decided_before_the_flag`. With no
+  `RaftConfig` read by `timer_removal`, it fails at "a configuration without it". With no
+  creation or removal read, it fails at "its removal". With no `RangesRestated` read, it
+  fails at its last case. Each time the answer is "no record of its status is placed
+  differently against that record".
+- `the_timer_checks_skips_are_counted_by_replica`. With the skip taken out it counts no
+  non-voter, for one. With every non-voter counted, whatever else excuses it, it counts
+  three. The count replays the check only where some record says that a replica may owe no
+  election. Three cases have one such record alone: a removal, a creation that names other
+  voters, and a configuration of other voters. With any one of the three kinds not looked
+  for, its case fails and counts nobody.
+
+Replay them with `cargo test -p ananke-sim --lib -- only_a_voter_in_either_half
+a_retired_replica_has_no_timer a_timer_catch_removed_by the_timer_checks_skips`.
+
+No verdict on main can change. Where no record says a replica may not campaign, both new
+sets stay empty and the replay is the old one step for step. At twenty seeds the correct
+raft, node and sharded sweeps passed, and the last two printed no skip of either kind:
+
+```text
+node:  timer_skipped_non_voters: 0, timer_skipped_removed: 0
+shard: the timer check, asked on 10 uniform seeds, skipped 0 replicas as non-voters of
+       their own configuration in force, on 0 seeds, and 0 as removed, on 0 seeds (D-174)
+```
+
+Replay the last with `ANANKE_SEEDS=20 cargo test -p ananke-sim --test shard -- --exact
+every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the raft sweep,
+which pins a gap this check finds, passes unchanged.
 
 ---
 
-## D-205 — CI's simulation groups and the gate build in the `sweep` profile, and all of CI's test groups run at once (the second on the owner's word of 2026-12-23, the first decided under the owner's delegation; amends D-152 item 4 (c) and (d), D-156 and D-197)
+## D-186 — The majority rule asks what an election asks: each server is read under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
 
-**Question.** Nothing merges before CI is green on its exact head, and CI takes 34 to 45
-minutes. Can it take less and keep every test, seed and check?
+SHARD.md §8 asks the checks about time only of a range "whose replicas that are neither
+refused nor quarantined form a majority at the end of the run".
+`Report::ranges_with_a_majority_up` counted every refused or quarantined server of the
+range, and compared the count with half of three. That is right while a range keeps its
+three servers. After a move, a server the range has left still counted. Its refusal and
+one voter's together excused a range that had two of its three voters up, and the checks
+passed because nobody asked them.
 
-**Where the time goes.** Three CI runs of 2026-12-23 took 34 min 25 s, 33 min 46 s and
-45 min 22 s ([51276594725](https://github.com/pchrysostomou/ananke/actions/runs/51276594725),
-[51283107141](https://github.com/pchrysostomou/ananke/actions/runs/51283107141),
-[51287950059](https://github.com/pchrysostomou/ananke/actions/runs/51287950059)).
+**No run on main reaches this yet.** The raft, ranges, node and sharded sweeps ask this
+rule, and every range of theirs has the voters 1, 2 and 3 from its creation to the end of
+the run. The sharded sweep will reach it when it draws moves.
 
-- The 20-seed gate is one job. It took 32, 19 and 45 minutes.
-- The seven 100-seed groups ran three at a time, so the last of them started 27 to 31 minutes
-  into the run. All seven at once would have saved 2, 13 and 0 minutes of these runs. The gate
-  would still have been there.
-- Nearly all of a job is sweeps, built in the dev profile, which does not optimize. In
-  [run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017) the
-  tests took 18 of the gate's 19 minutes.
-- GitHub's machines differ. Nearly the same tests take up to 2.4 times as long on one as on
-  another.
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
 
-**The owner's words,** in chat on 2026-12-23,
-[relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
-"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That is:
-ask it about everything we discussed, and if it agrees, let us go ahead and do it. The owner
-had repeated one condition: "xoris na xasoume piotita kai elexous", without losing quality and
-checks.
+### The rule
 
-- **The owner was shown** that all of CI's simulation groups would run at once.
-- **Claude added** the faster build of CI's tests, and that comment says so in its item 1. It is
-  decided under the owner's delegation of 2026-12-10
-  ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
-  "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+1. **The record read is `RaftConfig`,** the latest one each server traced of its own
+   replica. A server traces it when it appends a configuration entry, when a truncation
+   takes one back, at a start and at an install. A split's right half traces none until
+   its first change or its node's next start, so there the voters its `RangeCreated`
+   names stand in. A server that has stated neither is read under the range's latest
+   descriptor.
+2. **A server is able** unless it is refused, quarantined, removed (D-187), or a voter that
+   holds nothing of the range on a re-seeded engine (D-113). A voter that holds nothing
+   yet on any other engine counts as able, as before: the split's apply or an install will
+   make its replica there.
+3. **A range is live** where some able server has, on each side of its own configuration,
+   a majority of voters that are able and whose logs are no more up to date than its own.
+   That server also has to be a voter of that configuration, or to lead in a term that
+   one of those voters has not passed.
+4. **`impaired_voters`** names the voters of that server's configuration that are not
+   able. Where no server qualifies it reads the able server with the most up-to-date log,
+   and where none is able the latest descriptor.
+5. **`dead_ends`** names the ranges that are not live though the able server with the most
+   up-to-date log has a majority of able voters on each side of its own configuration
+   (#349, below). The sharded sweep prints how many there are and on how many seeds, beside
+   D-174's skips, and the node sweep prints them in its coverage. The count is not asserted:
+   whether the core may end so is open.
 
-**Decided 2026-12-23** by Claude, and assigned to Claude. It names `.github/workflows/ci.yml`,
-`scripts/gate.sh`, `scripts/nightly.sh` and `scripts/check-nightly-shards.sh`, since AGENTS.md §5
-lets no agent change CI except as an entry names.
+### Servers that disagree
 
-1. **The gate and the six simulation groups build in `sweep`:** release with debug assertions
-   and overflow checks on (D-197). Their test commands gain `--profile sweep`. Nothing else in
-   them changes.
-2. **All seven groups run at once.** `max-parallel: 3` goes. D-156 set it to keep room for the
-   nightly, when the account was thought to run 20 jobs at a time. On 2026-12-23 at 08:09Z it
-   ran 39. The groups still wait for formatting, lint and docs, so one CI run holds at most
-   eight jobs at a time, and 24 together with a run of the nightly workflow.
-3. **The workspace group stays in the dev profile.** It takes a minute and a half there. So each
-   head still builds every test target unoptimized, and runs the tests outside `sim/tests` and
-   the doctests that way. The gate runs those tests in `sweep`, so they now run under both
-   builds.
-4. **The shard check takes its caller's profile.** `scripts/check-nightly-shards.sh` hands its
-   arguments to the `cargo test` that lists the tests. The gate passes `--profile sweep`, and
-   the workspace group passes nothing. Each has just built those binaries, so the check
-   builds nothing.
-5. **The caches follow the profile.** The six simulation groups share one, which group 2, the
-   shortest, saves. The workspace group keeps the one it had. The gate's gets a new name. The
-   cache action does not put the profile in the name, and it never replaces a cache that
-   exists. Under the old name the gate would find the dev build and compile the `sweep`
-   build's dependencies again on every run.
-6. **Two tests hold the profile itself.** Every tier's sweeps now get both checks from two lines
-   of `Cargo.toml`. Without those lines every sweep would run unchecked and still be green.
-   `sim/profile.rs` has one test for each check, which fails when the check is off. The gate,
-   the premerge and the nightly run them in `sweep`. They also fail under
-   `cargo test --release`, which has neither check. No script runs that.
+A configuration is in force on a server from its append. So through a change one server can
+hold the joint entry and another not, and the trace has no single configuration for the
+range. The rule therefore asks what an election asks, of each server by its own.
 
-README.md, CLAUDE.md, CONTRIBUTING.md, `sim/lib.rs` and the scripts' headers say which build each
-tier uses.
+- **In the state its trace ends in, it never calls a range live that could elect nobody.**
+  A voter it finds wins. Its timer fires, and each voter it counted grants, because a vote
+  looks at the term, the log and the quarantine and never at who is a member. The same
+  voters then acknowledge what it appends. The other server it can find is the leader of a
+  change that leaves it out: it has appended the last configuration of the change and not
+  committed it. It sends that entry to a voter that is in no later term. With the entry,
+  that voter wins.
+- **It never excuses a range that a majority could serve.** Nobody else can win. A replica
+  that is down or removed does not answer. A quarantined one refuses. One whose log is more
+  up to date refuses. A server that is no voter of its own configuration never asks
+  (D-033). A sitting leader without such a majority commits only by what a quarantined
+  replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
+  changes, and no configuration does either, so the range stays as it is.
 
-**What this amends.**
+Both hold for the state the trace ends in, and a change can still be under way there. The
+review of this change judged 80,000 random worlds of real cores at once, let them settle,
+and judged them again
+([run 51320900977](https://github.com/pchrysostomou/ananke/actions/runs/51320900977)).
+Settled, the rule and the cores agreed on all of them. At once, the rule called 12 live that
+were dead for good within three rounds, and excused one that was served in the end. In each
+of the 12 the leader had a change in hand. In one, a joint entry that could never commit was
+still on its way to two voters. In two, the leader that the change leaves out lost its
+office by check quorum before it had handed the last configuration on. So the workload that
+draws moves should let its changes finish before a run ends.
 
-- D-152 item 4 (c) and (d) kept CI's test commands and `scripts/gate.sh` as they were. They now
-  name a profile. The gate is still one command that CI runs whole, and the required check
-  still needs every job.
-- D-156's limit of three groups at a time. Its order of the groups and the nightly's limit of
-  sixteen stay.
-- D-197's sentence "The 20- and 100-seed tests keep their current profile."
-- D-201 priced the groups in the dev profile. Its assignments stay. The gate now takes longer
-  than any group, so no other division of the groups would end a run sooner.
+In one state the rule follows the core where the core gives up more than the thesis does
+(#349). A leader appends the last configuration of a change that leaves it out, and leaves
+office before enough voters have the entry. The thesis (§4.2.2) lets it campaign again, and
+here it may not (D-033). Its log is ahead, so it refuses its vote to the others, and they
+need it on the old side. Nobody can be elected, though a majority is able on each side. The
+rule excuses that range, since nobody can serve it.
 
-**Measured 2026-12-23,** on GitHub. A trial run puts a tree on a branch that never merges, with
-its `ci.yml` under the nightly workflow's file name, because GitHub starts by hand only a
-workflow that main has.
+A crash of the leader and one lost voter make that state, and so does a change alone. A
+range moves from {1, 3, 4} to {1, 5, 6}. Servers 3 and 4 have the last configuration, and
+nobody else does. Server 3 led, and hears from nobody for an election timeout. Every voter
+is up, and nobody can be elected again. Of 40,000 random worlds of real cores that had
+settled, 51 were in this state, 28 of them with no voter lost
+([run 51328280045](https://github.com/pchrysostomou/ananke/actions/runs/51328280045)).
+Main's rule would ask 27 of those 28 for writes that cannot complete, and so report them.
+This rule asks none, and no other check would show them. That is why `dead_ends` counts
+them. Whether D-033 should change is not decided here.
 
-- **The two builds print the same.** One tree, that of `384a278`, ran with all groups at once and
-  `--nocapture` added, in dev
-  ([run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017)) and in
-  `sweep` ([run 51297666121](https://github.com/pchrysostomou/ananke/actions/runs/51297666121)).
-  Both are green. The 1,920 verdicts are the same: 960 in the gate, 252 in the six groups and
-  708 in the workspace group. So are the 941 lines that the tests print, such as catch rates,
-  the first seed caught and the leaders by range. cargo's build lines, libtest's times and
-  thread numbers are set aside.
-- **The old CI and the new one run the same tests.** On the same code, the old CI
-  ([run 51302504822](https://github.com/pchrysostomou/ananke/actions/runs/51302504822), on
-  `a17fe75`) and the new one
-  ([run 51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474)) give the
-  same verdicts job by job: 961 tests in the gate, 252 in the six groups, 709 in the workspace
-  group. The new CI has item 6's two tests besides, in the gate and in the workspace group.
-- **The commands differ only in the profile.** A stand-in for cargo wrote down every call that the
-  scripts make in the four tiers. Before and after, it is the same 354 commands, with the same
-  seeds and flags. 118 of them, in the gate and the six groups, gained `--profile sweep`.
-- **CI's own work takes 6 to 10 minutes instead of 33 to 45.** The table gives each run's times
-  in minutes and seconds. In dev they are the three runs above and then 51302504822. In `sweep`
-  they are [51301435389](https://github.com/pchrysostomou/ananke/actions/runs/51301435389),
-  [51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474) and
-  [51311693715](https://github.com/pchrysostomou/ananke/actions/runs/51311693715). The first
-  of these is of the commit before item 6's tests, and it found no cache of the `sweep` build. The
-  other two are of the final code.
+Two cases of one move from {1, 2, 3} to {1, 2, 4} show both sides. Servers 2 and 4 are lost
+in each.
 
-  | Job | dev, three groups at a time | `sweep`, all at once |
-  |---|---|---|
-  | 20-seed gate | 32:03, 19:15, 45:03, 19:43 | 10:19, 6:07, 6:25 |
-  | group 1, 100 seeds | 16:12, 15:44, 15:56, 11:28 | 3:02, 3:52, 3:32 |
-  | group 2, 100 seeds | 5:14, 6:20, 5:05, 10:16 | 2:45, 2:57, 3:00 |
-  | group 3, 100 seeds | 16:59, 16:45, 12:13, 17:06 | 3:19, 3:45, 4:30 |
-  | group 4, 100 seeds | 15:32, 19:09, 15:27, 15:19 | 4:57, 3:48, 3:42 |
-  | group 5, 100 seeds | 30:14, 12:46, 29:10, 20:45 | 3:36, 4:46, 4:57 |
-  | group 6, 100 seeds | 11:16, 13:04, 18:27, 8:10 | 4:27, 4:11, 4:11 |
-  | workspace group | 1:31, 1:23, 1:19, 1:36 | 1:24, 1:09, 1:36 |
-  | all jobs together | 130:34, 105:37, 144:15, 105:29 | 34:55, 31:36, 32:58 |
-  | the whole run | 34:25, 33:46, 45:22, 42:03 | 11:43, 34:18, 26:52 |
-  | the same without waits for a machine | 33:55, 33:05, 45:08, 32:57 | 10:23, 6:12, 6:31 |
+- Server 1 has the joint entry and server 3 does not. Server 1 needs 2 or 4 for the new
+  side. Server 3 needs one more of the old three, and only server 1 is left, whose log is
+  ahead and who refuses. Nobody can be elected, and the range is excused.
+- Only the two lost servers had the joint entry. Server 3 is elected by server 1 under the
+  old three, or the other way round, and the range is asked.
 
-  The last row is worked out from the jobs' own times, as if a machine had been free for each. For
-  the first three runs it is within 41 s of the row above it. Three of the later runs met an account
-  full of other trial runs. In 51303629474 the tests were done after 13 min 47 s, and then the last
-  check, five seconds long, waited 20 minutes for a machine. So this change shortens what CI does,
-  not a wait for machines. But a CI run now takes 32 to 35 minutes of machine time instead of 105 to
-  144, which leaves more machines for the rest.
-- **Plants.** Each was seen to fail.
-  - *An overflow* on a path that the sweeps reach: the simulator counts its records in eight bits
-    where the system under test records an event. *A false debug assertion:* a decision
-    traced one nanosecond in the future. On either, `every_seed_passes_on_the_correct_sharded_sweep`
-    fails at 100 seeds in dev and in `sweep`, with the same message, and passes in release
-    ([run 51309166086](https://github.com/pchrysostomou/ananke/actions/runs/51309166086),
-    [run 51301710434](https://github.com/pchrysostomou/ananke/actions/runs/51301710434)).
-  - *The same overflow in the whole CI.* The new CI is red in the gate, the six groups, the
-    workspace group and the required check
-    ([run 51311714068](https://github.com/pchrysostomou/ananke/actions/runs/51311714068)). The
-    old CI, on the same plant, is red in the same jobs
-    ([run 51316834147](https://github.com/pchrysostomou/ananke/actions/runs/51316834147)). The
-    same tests fail in both: 244 of the groups' 252, and in the gate and the workspace group the
-    two that stop them.
-  - *One place hangs instead.* The first plant sat where the simulator records a poll. There
-    `Sim::poll` drops the task's future while it holds the simulator's lock, and a socket's
-    destructor takes that lock again. So a panic at that record hangs a sweep, in dev and in
-    `sweep` alike ([run 51318814694](https://github.com/pchrysostomou/ananke/actions/runs/51318814694)).
-    Such a job ends red at its limit of 90 minutes (D-201).
-  - *The profile without one of its two lines.* That line's test fails and the other passes.
-    Without `overflow-checks`, a sweep over a planted overflow is green, which is why the tests
-    are there ([run 51302282674](https://github.com/pchrysostomou/ananke/actions/runs/51302282674)).
+Where every able server has the same configuration, the rule is a majority of able voters
+on each side, and no log is read. That is every range on main, where it gives the old
+answer.
 
-**What is not lost.** Every test runs in the job it ran in, at the seeds it ran at, with the
-same assertions. The shard check still finds all 252 simulation tests, none missing and none
-twice. Both builds have overflow checks and debug assertions on, and no code of ours reads
-`cfg(debug_assertions)`. So the optimization is all that differs.
+### Not chosen
 
-**What is given up.** No sweep runs unoptimized any more. The gate's and CI's were the last. What
-that could hide:
+- **The voters of the range's latest descriptor.** It changes where `C_new` applies, so it
+  names the old side alone through the joint phase. With 2 and 4 lost and the joint entry
+  on every server it counts one voter of three as lost and calls a dead range live. A
+  uniform run would then ask it for writes it can never complete.
+- **The range's last `RaftConfig` in the trace, whoever traced it.** A server that lags, or
+  that the range has left, states an older configuration at its next start, after everyone
+  else.
+- **The configuration at the highest index any server ever held.** If only lost servers had
+  that entry, no election asks for its voters.
+- **A majority on both sides as soon as any server holds the joint entry.** A server that
+  has the final entry is elected by the new side alone.
+- **Each server's own configuration with no log compared.** A server whose log is behind
+  would count as electable by voters that refuse it.
 
-- *A result that depends on the optimization.* A sweep runs seeds `0..count`, so CI ran seeds 0
-  to 99 unoptimized, and the premerge and the nightly ran the same seeds optimized. A sweep that
-  fails in only one of the two builds would have turned one of those runs red. Now one build
-  judges every sweep. We know of no such case. The comparison above found none, there is no
-  `unsafe` code in the workspace, and what ships is optimized too.
-- *A stack overflow.* Unoptimized code uses larger stack frames. A deep call could overflow a
-  test thread's 2 MiB there and nowhere else. A plain `cargo test` would meet it, and CI would
-  not.
-- *A race that only slow code opens.* Simulated time does not depend on the host's. The tests
-  that use a real clock, socket or disk are outside `sim/tests`, and the workspace group still
-  runs them unoptimized.
+### Checked
 
-If unoptimized sweeps are ever wanted back, the scheduled nightly can run the gate's 20 seeds in
-dev. There they would keep no pull request waiting.
+Unit tests in `sim/raft.rs`. `a_range_is_live_exactly_where_a_core_can_still_be_elected`
+holds the rule to the core. It takes four servers of a range that moves from {1, 2, 3} to
+{1, 2, 4}, gives each one of four logs, and loses every set of them in turn: 4,096
+states. In each it starts an election on the real `Raft` cores. The rule and the cores
+agree on all of them, 1,856 live.
+`a_leader_its_new_configuration_leaves_out_still_hands_it_on` does the same for the
+sitting leader, and `a_change_can_leave_every_voter_up_and_nobody_to_elect` runs the move
+from {1, 3, 4} to {1, 5, 6} above into its dead end. Each test was run with an old or a
+rejected reading planted, and failed:
 
-**Not measured:** the time of `scripts/gate.sh` on the laptop.
+- `a_moved_ranges_majority_uses_its_latest_voters`. Main's rule fails at "a former voter's
+  refusal excuses nothing": servers 1 and 3 impaired and the range not live, for server 3
+  alone and live. The range's last `RaftConfig`, whoever traced it, gives the same at "the
+  last configuration traced is not the range's".
+- `a_joint_configurations_range_needs_a_majority_on_each_side`. The descriptor's voters fail
+  at "one voter of three on the new side": server 2 impaired and the range live, for servers
+  2 and 4 and not live. Main's rule fails at "two voters of three on each side", which it
+  calls not live.
+- `a_range_whose_servers_disagree_on_its_voters_is_read_as_an_election_reads_it`. The
+  descriptor's voters, the range's last `RaftConfig`, and no log compared each fail at the
+  first case, where they call a range live that can elect nobody. Main's rule fails at the
+  second, which it excuses. With a creation that states no configuration it fails at "server
+  3 asks the voters its creation named".
+- `a_range_is_live_exactly_where_a_core_can_still_be_elected`. Main's rule, the descriptor's
+  voters, and no log compared each fail at one state: server 1 is re-seeded, server 3 has
+  the final entry, and servers 2 and 4 have the no-op alone. They call it live, and no core
+  is elected.
+- `a_leader_its_new_configuration_leaves_out_still_hands_it_on`. With such a leader not
+  counted, it fails at "the rule, where server 1 leads", which it excuses. With the terms of
+  its voters not read, it fails at "both voters are in a later term", and with a crash that
+  does not end its office at "server 1 has crashed". It calls both live.
+- `a_change_can_leave_every_voter_up_and_nobody_to_elect`. Main's rule fails at "nobody
+  leads", which it calls live, and so does a count that names no dead end. With every
+  excused range counted it fails at "the new side has lost its majority".
+- `two_voters_of_four_are_no_majority`. With half of a side read as a majority, it calls a
+  range of four voters live that has lost two.
+- `a_replicas_log_ends_where_its_records_leave_it`. With a truncation that moves no log's
+  end it fails at step 3, with the end at index 3 for index 1.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_moved_ranges_majority
+a_joint_configurations_range a_range_whose_servers_disagree a_range_is_live_exactly
+a_leader_its_new_configuration a_change_can_leave_every two_voters_of_four
+a_replicas_log_ends_where`.
+
+On the correct system at twenty seeds, the old rule and the new one were run side by side
+over the reports of all four sweeps. They named the same live ranges and the same impaired
+voters on every seed:
+
+```text
+raft:    20 ranges,  13 impaired voters,  2 ranges not live
+ranges: 120 ranges,   0 impaired voters,  0 ranges not live
+node:   153 ranges,   0 impaired voters,  0 ranges not live
+shard:  159 ranges, 119 impaired voters, 16 ranges not live
+```
+
+The test that ran them held a copy of main's rule, and is not kept. The node and sharded
+sweeps found no dead end, since they move no range:
+
+```text
+node:  dead_ends: 0
+shard: the majority rule excused 0 ranges with a majority of voters able on each side, on 0
+       seeds (D-186, #349)
+```
+
+The pinned seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded
+sweep, and 137 and 189 of the node sweep.
+
+A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
+waits for the moves workload, and its seed has to be found on the tree that draws them.
+
+---
+
+## D-187 — The majority rule reads a placement by range and node, so a replica that a move placed is down when its node loses its store (SHARD.md §8; decided under the owner's delegation)
+
+A node that refuses its store knows only the ranges its configuration gave it, and names
+those (D-077). The rule reads the others from the node's own `RangeCreated`s (D-113). It
+told the two apart by the range alone: a range that a bootstrap made anywhere was
+configuration's everywhere. A move can put such a range on a node whose configuration never
+had it. When that node then lost its store, the rule waited for a `RaftReplicaRefused` that
+never comes, and counted the replica as up. A range with one voter left of three could be
+called live, and a correct run would fail the checks about time.
+
+**No run on main reaches this yet.** No sweep there moves a range, so every node that has a
+bootstrap's range got it from the bootstrap. The sharded sweep will reach it when it draws
+moves. Nothing on main traces a removal either. That comes when a node removes the replica
+a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. Configuration placed a replica where that node traced a `RangeCreated` of the range
+   with the cause `bootstrap`, and on no other node. Every other replica goes down with
+   its node's `RaftRefused`.
+2. A `RangeRemoved` ends that placement, and with it everything the rule had read of the
+   replica: its refusal, its quarantine, its configuration and its term. If a later move
+   puts the range back on the node, that replica is the move's.
+3. While the node holds nothing of the range, the replica is not able (D-186), whatever
+   configuration still names it. All it could answer from is a placeholder, which grants
+   nothing (D-109).
+4. A `RangeCreated` ends the removal, and so does a `RaftRecovered`. A crash can cut the
+   creation that follows an install's durable switch, and the next start then states the
+   replica with no creation in the trace. Check 21 fails such a start today, as rule 4 of
+   D-174 says.
+
+### Not chosen
+
+- **Having the node name every range it lost.** It refuses the store before it opens it,
+  so it does not know them (D-077, #178).
+- **Taking every replica of a refused node for down.** A node that names too few of its
+  configuration's ranges is the fault `RefuseOneRangeOnly`, and the rule must not cover for
+  it (D-113).
+- **Leaving a removed replica to the configurations that still name it.** They can name it
+  for as long as one server is behind, and it would count as a vote that nobody can cast.
+
+### Checked
+
+Unit tests in `sim/raft.rs`, each run with the old reading planted, where it failed:
+
+- `a_replica_a_move_placed_is_down_when_its_node_loses_its_store`. With what configuration
+  placed read by range, as main was, it finds server 2 impaired and the range live, for
+  servers 2 and 4 and not live.
+- `collection_ends_a_replicas_bootstrap_placement_on_that_node`. The same plant, and a
+  removal that leaves the bootstrap's placement, each fail at "the replica the move put back
+  is down with its node's store": nobody is impaired, for server 1.
+- `a_replica_its_node_removed_helps_elect_nobody`. With a removed replica counted as able it
+  finds server 1 impaired and the range live, for servers 1 and 3 and not live. With a
+  removal that only a creation ends, its last step finds servers 1 and 3 and not live, for
+  server 1 and live.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_replica_a_move_placed
+collection_ends_a_replicas_bootstrap a_replica_its_node_removed`.
+
+D-186's comparison of the old rule and the new one covers this change too. As there, a
+pinned seed waits for the moves workload.
 
 ---
 
