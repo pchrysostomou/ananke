@@ -117,7 +117,9 @@ place, and only the vote is early: the leader feeds the new voter as any
 other. On every seed of shape (a) check 13 fails on it, the hold keeps X's
 snapshot from node 4, and the hold's write stays unanswered. The Raft checks
 are compared over the move's runs as the range layer's are, in pieces against
-whole.
+whole. Check 13 can fail a correct run in which a leader that was replaced ends
+its round late. No run here reaches that. It has to be settled before moves join
+the sharded sweep.
 
 **2026-12-23, Stage D, the replication factor through a move (D-168).**
 `sim/move.rs` holds its first directed move, shape (a). A stayer crashes the

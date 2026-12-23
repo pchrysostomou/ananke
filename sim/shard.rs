@@ -64,9 +64,9 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 22, in one incremental checker that stops the run at its first
-//! violation and again over the whole trace (D-046), of which 14, 15, 21 and 22 judge moves
-//! and removals, and this sweep draws none yet (D-168); linearizability of
+//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! draws none yet (D-168) — in one incremental checker that stops the run at its first
+//! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
 //! safety under drift, as Phase 2 built it; pre-vote's property per (range, server);
 //! and, on uniformly scheduled seeds, the timer check and the write bound, per key and
