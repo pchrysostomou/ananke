@@ -12,7 +12,7 @@ use std::hash::Hasher as _;
 
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
-use ananke_raft::client::Command;
+use ananke_raft::apply::Command;
 use ananke_raft::core::Variants;
 use ananke_shard::client::{CollectionRead, is_ranged};
 use ananke_shard::range_variant::RangeVariants;
