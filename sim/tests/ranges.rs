@@ -36,7 +36,9 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, lease, ranges, seeds, sweep, verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -95,7 +97,10 @@ fn every_seed_passes_on_the_correct_node() {
     let mut multi_range_frames = 0usize;
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
-        let outcome = report.check();
+        // D-215: no replica votes while a lease can count on its promise. No clock drifts here.
+        let outcome = report
+            .check()
+            .and_then(|()| lease::promises_kept(seed, report.records(), &[]));
         if outcome.is_err() {
             write_trace(&format!("ranges-{seed}"), &report.checked.jsonl());
         }
