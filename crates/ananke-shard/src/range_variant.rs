@@ -37,7 +37,7 @@
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Ten are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Thirteen are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
@@ -63,8 +63,13 @@
 //!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep.
 //!   [`RangeVariant::SplitIgnoresHeldRightHalf`] keeps a split's apply as it was built, on a
 //!   node that holds the right half, or a part of it, already (D-214).
+//!   Three keep parts of the node's `meta` task and of its two commands as they were:
+//!   [`RangeVariant::MetaHintOutlivesItsLeader`] and
+//!   [`RangeVariant::RefillTurnMovesTwice`] (D-209), and
+//!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
+//!   was before the two decisions, schedule for schedule.
 //!
-//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-eight and the ten
+//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-eight and the thirteen
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
@@ -83,6 +88,7 @@
 // D-211: `LeaseAnswersACollector`, `ReturnsBelowRemoval` and `ReturnsInTheStreamsTerm`, §10's
 // variants for what such an answer rests on and for how the node comes back.
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
+// D-209, D-210: the `meta` task and its two commands as they were.
 
 use std::fmt;
 
@@ -337,6 +343,33 @@ pub enum RangeVariant {
     /// and D-214's directed tests each harm.
     // D-214
     SplitIgnoresHeldRightHalf,
+    /// A leader drops every copy of a request whose entry is in its log, as D-026 has it do
+    /// with a client's write, also where the request is a refill or a meta update and its
+    /// entry has applied. That entry gave its answer when it applied. If the network lost the
+    /// answer, the node that asked sends the same request again and hears nothing, until the
+    /// leader changes or forgets the request. For as long, a node with no replica of range 0
+    /// gets no block of range ids, and a node's update of the meta range is not acknowledged.
+    /// D-210 has the leader propose such a copy again. A test instrument outside §10's count:
+    /// D-210's directed tests catch it.
+    // D-210
+    AppliedCopyDropped,
+    /// The node's `meta` task keeps the leader an answer named although that server answers
+    /// nothing: every resend of an update or of a refill goes there. If the server is gone for
+    /// good, the update never lands and the refill never gets its block (issue #355). D-209 has
+    /// the task drop such a name at the end of a resend period in which no answer came. A test
+    /// instrument outside §10's count: D-209's directed tests catch it. With
+    /// [`RangeVariant::RefillTurnMovesTwice`] on as well, the task is the one before D-209 in
+    /// everything (`meta_sender`).
+    // D-209
+    MetaHintOutlivesItsLeader,
+    /// The node's `meta` task moves to the next voter when an answer names no leader, and once
+    /// more at the next resend, unless an answer has named a leader by then. So one failed
+    /// attempt passes a server over (issue #260). It does so for the updates and for the refill.
+    /// D-209 has the resend alone move the target. A test instrument outside §10's count:
+    /// D-209's directed tests catch it. With [`RangeVariant::MetaHintOutlivesItsLeader`] on as
+    /// well, the task is the one before D-209 in everything (`meta_sender`).
+    // D-209
+    RefillTurnMovesTwice,
 }
 
 impl RangeVariant {
@@ -367,6 +400,9 @@ impl RangeVariant {
         RangeVariant::ReturnsBelowRemoval,
         RangeVariant::ReturnsInTheStreamsTerm,
         RangeVariant::SplitIgnoresHeldRightHalf,
+        RangeVariant::AppliedCopyDropped,
+        RangeVariant::MetaHintOutlivesItsLeader,
+        RangeVariant::RefillTurnMovesTwice,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -418,7 +454,12 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => 1 << 19,
             // D-166: a leader that answers the collector of a node it names.
             RangeVariant::CollectionAnswersNamedAsker => 1 << 20,
-            // Bits 21 to 26 are left to branches that this tree does not carry.
+            // Bits 21 to 23 are left to branches that this tree does not carry.
+            // D-210: a copy of an applied refill or meta update dropped.
+            RangeVariant::AppliedCopyDropped => 1 << 24,
+            // D-209: a hint kept when nothing answers, and a turn moved twice.
+            RangeVariant::MetaHintOutlivesItsLeader => 1 << 25,
+            RangeVariant::RefillTurnMovesTwice => 1 << 26,
             // D-214: a split's apply that does not ask for the right half first.
             RangeVariant::SplitIgnoresHeldRightHalf => 1 << 28,
             // D-211: a node that comes back from before its removal, a lease that answers a
@@ -459,7 +500,10 @@ impl RangeVariant {
             | RangeVariant::IncarnationFromRangeStream
             | RangeVariant::ClientRetriesRefuser
             | RangeVariant::ClientKeepsSeqPastPending
-            | RangeVariant::SplitIgnoresHeldRightHalf => false,
+            | RangeVariant::SplitIgnoresHeldRightHalf
+            | RangeVariant::AppliedCopyDropped
+            | RangeVariant::MetaHintOutlivesItsLeader
+            | RangeVariant::RefillTurnMovesTwice => false,
         }
     }
 
@@ -492,6 +536,9 @@ impl RangeVariant {
             RangeVariant::ReturnsBelowRemoval => "ReturnsBelowRemoval",
             RangeVariant::ReturnsInTheStreamsTerm => "ReturnsInTheStreamsTerm",
             RangeVariant::SplitIgnoresHeldRightHalf => "SplitIgnoresHeldRightHalf",
+            RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
+            RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
+            RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
         }
     }
 }
@@ -632,9 +679,10 @@ mod tests {
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
-        // D-195's two, for the client as built and for K3 as first ruled, and D-214's one
-        // for a split's apply as built, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 25);
+        // D-195's two, for the client as built and for K3 as first ruled, D-214's one
+        // for a split's apply as built, and D-209's two and D-210's one for the `meta`
+        // task and its commands as they were, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 28);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -653,7 +701,8 @@ mod tests {
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
-        // client as built and K3 as first ruled, and D-214's split as built.
+        // client as built and K3 as first ruled, D-214's split as built, and D-210's and
+        // D-209's, which keep the `meta` task and its commands as they were.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -671,7 +720,10 @@ mod tests {
                 "IncarnationFromRangeStream",
                 "ClientRetriesRefuser",
                 "ClientKeepsSeqPastPending",
-                "SplitIgnoresHeldRightHalf"
+                "SplitIgnoresHeldRightHalf",
+                "AppliedCopyDropped",
+                "MetaHintOutlivesItsLeader",
+                "RefillTurnMovesTwice"
             ],
             "the range layer's instruments outside §10's count"
         );

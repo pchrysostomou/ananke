@@ -4248,18 +4248,14 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
     ));
     let before_last = schedule.gaps.len() - 2;
     schedule.gaps[before_last] += Duration::from_millis(100);
-    let run = |node| {
-        shard::run_with(
-            seed,
-            schedule.clone(),
-            Variants::correct(),
-            node,
-            RangeVariants::correct(),
-        )
-    };
-    let mut report = run(as_found(NodeVariants::correct()));
+    let run =
+        |node, ranges| shard::run_with(seed, schedule.clone(), Variants::correct(), node, ranges);
+    let mut report = run(
+        as_found(NodeVariants::correct()),
+        ranges_as_found(RangeVariants::correct()),
+    );
     // D-195: the situation, absent from the correct node's run.
-    let now = run(NodeVariants::correct());
+    let now = run(NodeVariants::correct(), RangeVariants::correct());
     now.check().unwrap();
     now.meta_converges().unwrap();
     moved_by_d195(

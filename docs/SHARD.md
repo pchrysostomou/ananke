@@ -301,7 +301,10 @@ never proposed there, and a range's map needs no knowledge of another's.
 
 **Why a resend takes a fresh `seq` (Q10).** A leader skips a request whose `(client,
 seq)` it recorded while that entry is still in its log, and answers it only "when that
-entry applies, once" (node.rs:873-879). Suppose a write is refused at apply in P after a
+entry applies, once" (node.rs:873-879). A `MetaUpdate` (§1) and a refill of a node's block
+of range ids (§5) are the exception: once the entry has applied, the leader proposes a copy
+of it again. A node sends either until it is answered, the network can lose the one answer,
+and either may apply twice (D-210). Suppose a write is refused at apply in P after a
 split, R later merges back into P, and the client follows R's `RangeMismatch` back to P.
 Resent under the same `seq` to a leader of P that has not changed, with the entry not
 compacted, it finds the record, proposes nothing and never answers, and the client

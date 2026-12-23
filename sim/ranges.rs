@@ -1589,6 +1589,8 @@ pub mod held;
 pub mod placeholder;
 
 #[cfg(test)]
+mod meta_task;
+#[cfg(test)]
 mod registration;
 
 #[cfg(test)]
