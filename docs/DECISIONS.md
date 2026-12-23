@@ -31327,8 +31327,8 @@ report began. Its state now lives until the input returns, beside the report's o
 of the records. How much that is depends on the seed. With one worker the seeds run one
 after the other, so the peak is the heaviest seed's. Over the 1,000 seeds it was 1,624 MB
 with the change and 1,210 MB without it, which is 34 % more. Over seeds 0 to 19 it was
-653 MB and 622 MB. With eight workers the heaviest seeds rarely run together: the peak in
-the table is 6 % higher on average, and two runs of one side differ by more than that. The
+653 MB and 623 MB. With eight workers the peak depends on which seeds run together. In the
+table it is 6 % higher on average, and two runs of one side differ by more than that. The
 10,000-seed nightly passed on GitHub's runners with the same retention (run 50657714962,
 on `0fa10ad`).
 
