@@ -101,6 +101,14 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the replication factor through a move (D-168).**
+`sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
+moment node 3 is out, and on every seed the range still takes a write through
+node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
+write unanswered on every seed. The sharded sweep folds check 15 too, but it
+draws no move yet, so shape (a) is where the check is exercised. D-168, D-169
+and D-170 land before #312 is rebuilt.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
