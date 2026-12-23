@@ -270,11 +270,19 @@ server has refused it (D-195).
 
 A write that goes on past such a refusal can take effect twice, where a client that
 stopped at that node would have applied it at most once. The network's late copy of one
-of its sends reaches the server that send went to after the write has returned, and that
-server leads the range by then and has no record of the write, so it proposes it again.
-It can be a replica that had answered the send `NotLeader`. It can be the node that had
-refused it, once that node holds the range: a voter that had not applied a split yet is
-such a node. Client sessions close both (issue #21; Q10).
+of its sends reaches the server that send went to, which leads the range by then and has
+no record of the write, so it proposes it again. That server can be:
+
+- a replica that had answered the send `NotLeader`;
+- the node that had refused it, once that node holds the range, as a voter does that had
+  not applied a split yet;
+- the replica that proposed the write. It holds its record in memory, and loses it when it
+  restarts, and once the entry has left its log.
+
+If that last replica has lost the lead too, it answers the copy `NotLeader`, and a client
+still waiting there sends the write on to the leader, which proposes it again. A `Cas` can
+then answer that it failed, though it took effect. Client sessions close all of these
+(issue #21; Q10).
 
 A write that gets no answer is abandoned as pending, as today (D-026; client.rs:12-19),
 because a retry across that ambiguity is a second write until client sessions exist,
@@ -1567,11 +1575,14 @@ either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` 
 `seq` of one operation close that one operation, which returns once. A replica's refusal
 of a late duplicate can still race the write's own outcome, and the resend can then apply
 the one operation twice: Q10's residual, left open (D-195, issue #327). So can a late copy
-of a send that a replica answered `NotLeader`, or that a node with no replica refused, once
-that server leads the range: it proposes the one operation again under the same `seq`,
-after the operation returned (§3, Q10; D-195, issue #21). The history holds that operation
-once, so it shows the second effect only where another operation on the key met it. The
-trace closes pending operations as today, by their entries' fate, with two changes. Today
+of a send, under the same `seq`, at a server that leads the range by then and has no record
+of the operation: a replica that answered the send `NotLeader`, a node that refused it with
+no replica, or the replica that proposed the operation and has lost its record. If that last
+one no longer leads, the client can be what sends the operation on (issue #21; §3, Q10,
+D-195). The history holds that operation once, so it shows the second effect only where
+another operation on the key met it, or where the operation is a `Cas` that was given its
+second proposal's answer, a failure that nothing else on the key explains. The trace
+closes pending operations as today, by their entries' fate, with two changes. Today
 `RaftProposed` records `(index, term)` and `RaftApply` records the first apply of
 `(index, entry_term)` on any server (sim/lin.rs:93-109), so with several groups in one
 trace an operation proposed at `(5, 2)` in one range would be closed by the first apply
@@ -3116,18 +3127,22 @@ after that replica applied a split. It is refused with the new descriptors, sinc
 receipt check runs before any role or record is read, and that refusal races the write's
 own outcome, so a resend under a fresh number can apply the write twice. That residual
 is recorded and left open (D-195, issue #327). A second one waits for client sessions
-(D-195, issue #21): the network's late copy of a send, proposed again after the write
-returned by the server that send went to, which leads the range by then and has no
-record of the write. It can be a replica that answered the send `NotLeader`, or a node
-that refused it with no replica and holds the range since, as a voter does that had not
-applied a split yet. A write that goes on past such a node's refusal can so take effect
-twice, where a client that stopped there would have applied it at most once. The hole
-the review found — a refused write forgotten by the leader, resent, applied in R, then R
-merged back so a delayed copy of the original applies again — is the same class as seed
-42's duplicate-proposal bug (D-026, DECISIONS.md:872-876), and the implementing entry
-says so. Reason: a receipt check alone lets a split miss proposals in flight, and the
-apply check makes `RangeMismatch` definite; a fresh `seq` with the original's record
-kept answers the resend without letting a copy of the original apply twice (§3, §9).
+(D-195, issue #21): the network's late copy of a send, proposed again by the server that
+send went to, which leads the range by then and has no record of the write. It can be a
+replica that answered the send `NotLeader`; a node that refused it with no replica and
+holds the range since, as a voter does that had not applied a split yet; or the replica
+that proposed the write, once it has lost its record, by a restart or because the entry has
+left its log. If that replica has lost the lead too, its `NotLeader` to the copy sends a
+client still waiting there on to the leader, which proposes the write again, and a `Cas` can
+answer that it failed though it took effect. So a write that goes on past the refusal of a
+node with no replica can take effect twice, where a client that stopped there would have
+applied it at most once. The hole the review found — a refused write forgotten by the
+leader, resent, applied in R, then R merged back so a delayed copy of the original
+applies again — is the same class as seed 42's duplicate-proposal bug (D-026,
+DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt check alone
+lets a split miss proposals in flight, and the apply check makes `RangeMismatch`
+definite; a fresh `seq` with the original's record kept answers the resend without
+letting a copy of the original apply twice (§3, §9).
 
 **Q11. Client sessions in Phase 3.** _Answered by precedent._ No client sessions in
 Phase 3 (CLAUDE.md: never widen scope inside a phase; D-026). A write with no answer is
