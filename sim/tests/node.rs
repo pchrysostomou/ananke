@@ -80,8 +80,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, node_as_found, seeds, sweep, tally, variant_violation, verdict,
+    violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -108,10 +108,11 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
-// D-195
+/// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions changed
+/// of the node is off as well ([`node_as_found`]).
+// D-195, D-217
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`correct`] as its seed was found ([`as_found`]).
@@ -10494,45 +10495,4 @@ fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
     traffic
         .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
         .count()
-}
-
-#[test]
-fn probe_wrong_installs_under_a_shared_directory() {
-    for seed in [2047, 3478] {
-        let report = buggy_as_found(seed, Variant::SharedSnapshotDir);
-        let checker = invariants::folded(&report.records);
-        println!("PROBE seed {seed}: check 24 {:?}", checker.verdict_of(Fold::InstalledState));
-        println!("PROBE seed {seed}: folds in violation {:?}", checker.verdicts().iter().filter(|(_, v)| v.is_err()).map(|(f, _)| *f).collect::<Vec<_>>());
-        println!("PROBE seed {seed}: verdict {:?}", checker.verdict());
-        println!("PROBE seed {seed}: check() {:?}", report.check());
-        println!("PROBE seed {seed}: checked() {:?}", checked(&report));
-        println!("PROBE seed {seed}: {}", invariants::judged(&report.records));
-        let now = buggy(seed, Variant::SharedSnapshotDir);
-        println!("PROBE seed {seed} as the node stands: check 24 {:?}", invariants::folded(&now.records).verdict_of(Fold::InstalledState));
-        let Err(words) = checker.verdict_of(Fold::InstalledState) else { continue };
-        let number = |after: &str| -> u64 {
-            let rest = &words[words.find(after).expect(after) + after.len()..];
-            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a number")
-        };
-        let range = number(" range ");
-        for (n, record) in report.records.iter().enumerate() {
-            let show = match &record.event {
-                TraceEvent::RaftSnapshot { range: r, .. }
-                | TraceEvent::RaftSnapshotState { range: r, .. }
-                | TraceEvent::RaftSnapshotStartOver { range: r, .. }
-                | TraceEvent::RaftSnapshotGaveUp { range: r, .. }
-                | TraceEvent::RangeCreated { range: r, .. }
-                | TraceEvent::RaftRecovered { range: r, .. } => *r == range,
-                TraceEvent::CheckpointWritten { .. } | TraceEvent::RaftSnapshotDeleted { .. } | TraceEvent::RaftSnapshotReused { .. } => format!("{:?}", record.event).contains(&format!("snap-r{range}-")),
-                TraceEvent::NodeCrashed { .. } | TraceEvent::NodeRestarted { .. } => true,
-                TraceEvent::SpanInstalled { .. } => true,
-                _ => false,
-            };
-            if show {
-                let mut text = format!("{:?}", record.event);
-                text.truncate(420);
-                println!("PROBE {n} {:?} {:?} {text}", record.at, record.node);
-            }
-        }
-    }
 }

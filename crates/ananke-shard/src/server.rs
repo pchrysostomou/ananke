@@ -5137,6 +5137,53 @@ pub(crate) async fn split_applied<E: Environment>(
     )
 }
 
+/// A take of `range` at `index` as the `apply` task makes it, for `install.rs`'s directed test
+/// of a take that meets the clean-up of the range's old versions: the real
+/// [`ServerApplier::take`] over `store`, the host's `table` and the `snapshot` task's `sock` and
+/// `snaps`, under the correct node's variants.
+// D-217
+#[cfg(test)]
+pub(crate) async fn take_made<E: Environment>(
+    env: E,
+    store: Arc<RaftStore<E>>,
+    sock: Arc<<E::Net as Network>::Socket>,
+    table: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
+    snaps: Queue<SnapJob>,
+    (range, index): (RangeId, Index),
+) {
+    let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    let applier = ServerApplier {
+        env,
+        id: ServerId(1),
+        sock,
+        stores: Arc::default(),
+        replicas: Arc::default(),
+        local: Queue::new(),
+        snaps,
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+        cores: Variants::default(),
+        descriptors: table,
+        applied: Arc::new(Mutex::new(
+            [(
+                range,
+                Applied {
+                    index,
+                    term: 1,
+                    config,
+                },
+            )]
+            .into(),
+        )),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: Arc::default(),
+        configured: Arc::default(),
+    };
+    applier.take(range, &store, true).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
