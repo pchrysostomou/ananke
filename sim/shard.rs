@@ -64,7 +64,7 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! checks 7 to 10 and 14 to 23 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
 //! draws none yet (D-168) — in one incremental checker that stops the run at its first
 //! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
@@ -1537,9 +1537,10 @@ struct Watch {
 }
 
 impl Watch {
-    /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
-    fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::for_moves();
+    /// A watch over a run whose cores carry `variants`. Its checkers stop the run, or, for
+    /// [`run_to_the_end`], fold nothing.
+    fn new(variants: Variants, stops: bool) -> Self {
+        let mut checks = raft::Watch::for_moves(variants);
         checks.stops = stops;
         Self {
             checks,
@@ -1723,13 +1724,12 @@ pub fn run_to_the_end(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
-    run_watched(
+    run_to_the_end_with(
         seed,
         Schedule::draw(seed),
         variants.into(),
         node_variants,
         range_variants,
-        Watch::new(false),
     )
 }
 
@@ -1748,7 +1748,7 @@ pub fn run_to_the_end_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(false),
+        Watch::new(variants, false),
     )
 }
 
@@ -1767,7 +1767,7 @@ pub fn run_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(true),
+        Watch::new(variants, true),
     )
 }
 
@@ -3968,7 +3968,8 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
+    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -3980,7 +3981,8 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
         }
-        self.losses_are_named()
+        self.losses_are_named()?;
+        self.checked.no_vote_after_a_loss()
     }
 }
 
@@ -4063,7 +4065,7 @@ mod tests {
                 learners: Vec::new(),
             });
         };
-        let mut watch = Watch::new(true);
+        let mut watch = Watch::new(Variants::default(), true);
         holds(&[1, 2, 3]);
         env.trace(TraceEvent::RaftLeader {
             server: 1,
@@ -5069,6 +5071,7 @@ mod tests {
                 generation: 2,
                 incarnation: 1,
                 cause: RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         records.extend(installed_quarantined(40));
