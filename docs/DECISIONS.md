@@ -35149,7 +35149,9 @@ The others hold one point each:
 passed ([51402428914](https://github.com/pchrysostomou/ananke/actions/runs/51402428914),
 [51408728703](https://github.com/pchrysostomou/ananke/actions/runs/51408728703),
 [51409608179](https://github.com/pchrysostomou/ananke/actions/runs/51409608179)). Every change was
-caught. The table gives the tests by their first words.
+caught. The first run is red for one of them, "a name is not heard". Five tests caught it, but not
+all of those that the run had listed. The second run is that change again, with the five listed. The
+table gives the tests by their first words.
 
 | Changed | Tests that failed |
 |---|---|

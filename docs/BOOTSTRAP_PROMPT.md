@@ -104,10 +104,10 @@ _Update this section at the end of every session._
 **2026-12-23, Stage D, the node's `meta` task (D-209, D-210).** A node leaves a
 server that says nothing for one resend period, for its updates of the meta range
 and for its refill of range ids apart (#355). A late answer that names that
-server keeps it for one period more. One failed attempt moves the target once
-(#260), and no voter is passed over but the one that the last resend asked. A
-refill or a meta update that has applied is proposed again when a copy of it
-comes, because the network can lose its one answer. A node's second refill no
+server, or an outcome, keeps it for one period more. One failed attempt moves the
+target once (#260), and no voter is passed over but the one that the last resend
+asked. A refill or a meta update that has applied is proposed again when a copy of
+it comes, because the network can lose its one answer. A node's second refill no
 longer ends on the grant of its first. Both decisions move the sweeps' schedules.
 A pin found before them turns the three variants on with `ranges_as_found`, the
 one place where the batch's other parts add theirs. The pins that moved are
