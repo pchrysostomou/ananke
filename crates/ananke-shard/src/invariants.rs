@@ -707,9 +707,9 @@ pub struct Excused {
 /// that a crash cut from the trace is read off its restatement as a first one is.
 ///
 /// Each restatement is asked as it stood when it closed, and asked of every split, also of
-/// one that becomes known later. So a removal of P or of R after a restatement hides no loss
-/// that the restatement shows, and an R that comes back after a restatement is not taken for
-/// one lost in it.
+/// one that becomes known later. So nothing that follows a restatement hides a loss that it
+/// shows: no later install or restatement (#256), and no removal of P or of R. And an R that
+/// moved off before a restatement and came back after it is not taken for one lost in it.
 ///
 /// One case the clause gets wrong: a crash after a removal of R is durable and before its
 /// `RangeRemoved` is traced. The restart rightly states no R, and the clause takes it for
@@ -5790,6 +5790,58 @@ mod tests {
             } else {
                 assert_eq!(verdict, Ok(()), "{case}");
             }
+        }
+    }
+
+    /// A right half lost before any replica has traced its split is caught once one has, and
+    /// nothing that falls between hides it (#256). A crash cut node 3's apply of the split,
+    /// and its start has no right half. Then a switch of range 2 that never landed, or an
+    /// install, comes before another start. Or an install had put node 3 past the split, the
+    /// right half was made there, and the start has lost it.
+    // D-107
+    #[test]
+    fn a_right_half_lost_before_its_split_is_traced_is_caught_once_it_is() {
+        let restarts = |at: u64, index: u64| {
+            vec![
+                at_ms(at, crashed(3)),
+                at_ms(at, recovered(3, 2, index)),
+                at_ms(at, stated(3, 2, index, b"a", b"m", 2)),
+                at_ms(at, restated(3, &[2])),
+            ]
+        };
+        let switch = at_ms(150, switched(3, vec![raft_span(2), keys(b"a", b"m")]));
+        let landed = vec![
+            switch.clone(),
+            at_ms(151, snapshot_installed(3, 2, 20)),
+            at_ms(151, stated(3, 2, 20, b"a", b"m", 2)),
+        ];
+        let made = at_ms(200, installed_as_created(3, 6, 12, b"m", b"z", 2));
+        for (case, node_3) in [
+            (
+                "a switch that never landed",
+                [restarts(50, 12), vec![switch], restarts(300, 12)],
+            ),
+            ("an install", [restarts(50, 12), landed, restarts(300, 20)]),
+            (
+                "made after an install",
+                [
+                    node_3_installed_past_the_split().to_vec(),
+                    vec![made],
+                    restarts(300, 12),
+                ],
+            ),
+        ] {
+            let mut records = three_voters();
+            records.extend([1, 2, 3].map(|node| restated(node, &[2])));
+            records.extend(node_3.concat());
+            assert_eq!(right_half_verdict_of(&records), Ok(()), "{case}");
+            records.extend(a_split_on(1, true));
+            let why = right_half_verdict_of(&records).expect_err(case);
+            assert!(
+                why.contains("node 3 is a voter")
+                    && why.contains("at its restatement it holds no replica of the right half 6"),
+                "{case}: {why}"
+            );
         }
     }
 
