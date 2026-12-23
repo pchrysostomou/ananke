@@ -4449,8 +4449,9 @@ impl Report {
         {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18, folded over the whole trace
-        // of a run that traces descriptors: the node's. One group traces none (Q40).
+        // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
+        // folded over the whole trace of a run that traces descriptors: the node's. One
+        // group traces none (Q40).
         // D-097
         if self.traces_descriptors()
             && let Err(violation) = range_layer(&self.records)
@@ -10549,8 +10550,9 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7, 9, 10, 16, 17 and 18 — fed the
-    /// same records at the same looks (Q40). Inactive on one group.
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, of them 15 only in a
+    /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
+    /// Inactive on one group.
     // D-097
     shard: ananke_shard::invariants::Checker,
     /// How many trace records the checker has been fed.
@@ -15771,9 +15773,10 @@ mod right_half_arrival {
     }
 }
 
-/// Check 16's clause for a run's end (D-192), planted in a run that passed: what every
-/// check of a whole run must ask, and a [`ananke_shard::invariants::Checker::verdict`] does
-/// not.
+/// A run that passed, with one more thing wrong at its end: check 16's clause for a run's
+/// end (D-192), which every check of a whole run must ask and a
+/// [`ananke_shard::invariants::Checker::verdict`] does not, and check 15, which the checks of
+/// the runs that move or place replicas must ask.
 // D-168
 #[cfg(test)]
 pub(crate) mod run_end {
@@ -15844,8 +15847,41 @@ pub(crate) mod run_end {
         waiting
     }
 
+    /// `records` with a configuration of two voters in force at their end, on the last leader
+    /// of the first range. Only check 15 judges the size of a configuration.
+    pub(crate) fn two_voters_in_force(records: &[TraceRecord]) -> Vec<TraceRecord> {
+        let range = ananke_shard::system::FIRST_USER_RANGE;
+        let last = records.last().expect("a run");
+        let (node, server) = records
+            .iter()
+            .rev()
+            .find_map(|record| match record.event {
+                TraceEvent::RaftLeader {
+                    range: led, server, ..
+                } if led == range => Some((record.node, server)),
+                _ => None,
+            })
+            .expect("the range has a leader");
+        let short = TraceRecord {
+            at: last.at,
+            decided: last.at,
+            node,
+            event: TraceEvent::RaftConfig {
+                server,
+                range,
+                index: u64::MAX,
+                old: vec![1, 2],
+                new: Vec::new(),
+                joint: false,
+                learners: Vec::new(),
+            },
+        };
+        [records, &[short]].concat()
+    }
+
     /// The node sweep's check and the sharded sweep's both ask the clause: each passes its
-    /// own run, and fails it with a descriptor left waiting, in the clause's words.
+    /// own run, and fails it with a descriptor left waiting, in the clause's words. The
+    /// sharded sweep's asks check 15 too, and fails its run with two voters in force.
     #[test]
     fn both_checks_of_a_report_ask_the_clause_for_a_runs_end() {
         let mut node = run_on_the_node(
@@ -15854,18 +15890,22 @@ pub(crate) mod run_end {
             NodeVariants::correct(),
             RangeVariants::correct(),
         );
-        let mut sharded = crate::shard::run(0).checked;
+        let mut sharded = crate::shard::run(0);
         assert_eq!(node.check(), Ok(()));
-        assert_eq!(sharded.check_by_final_range(), Ok(()));
+        assert_eq!(sharded.check(), Ok(()));
+        let records = sharded.checked.records.clone();
         node.records = left_waiting(&node.records);
-        sharded.records = left_waiting(&sharded.records);
-        for why in [node.check(), sharded.check_by_final_range()] {
+        sharded.checked.records = left_waiting(&records);
+        for why in [node.check(), sharded.check()] {
             let why = why.expect_err("a descriptor still waits");
             assert!(
                 why.starts_with("seed 0: ") && why.contains(STILL_WAITS),
                 "{why}"
             );
         }
+        sharded.checked.records = two_voters_in_force(&records);
+        let why = sharded.check().expect_err("two voters are too few");
+        assert!(why.starts_with("seed 0: replication factor: "), "{why}");
     }
 }
 

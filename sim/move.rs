@@ -59,7 +59,7 @@ const HOLD_CLIENT: u64 = 79;
 /// The longest frame that reaches node 4 during the hold.
 pub const FRAME_LIMIT: usize = 1024;
 /// How long the hold lasts: over four times the slowest write of the correct system over a
-/// thousand seeds, 48.7 ms under a hold of one second, measured before this was asserted
+/// thousand seeds, 48.64 ms under a hold of one second, measured before this was asserted
 /// (Q39, D-168).
 pub const HOLD: Duration = Duration::from_millis(200);
 /// How far apart the driver looks for the configuration without node 3, and so how late
@@ -551,7 +551,7 @@ mod tests {
     use ananke_shard::range_variant::RangeVariant;
 
     use super::*;
-    use crate::raft::run_end::{STILL_WAITS, left_waiting};
+    use crate::raft::run_end::{STILL_WAITS, left_waiting, two_voters_in_force};
 
     /// Seed 0's correct move passes, and fails with one more thing wrong in its records: a
     /// configuration of two voters in force on X's leader, a second leader of a term, or a
@@ -561,6 +561,10 @@ mod tests {
         let mut run = crash_stayer(0, RangeVariants::correct());
         assert_eq!(run.check(), Ok(()));
         let records = run.records.clone();
+        run.records = two_voters_in_force(&records);
+        let why = run.check().expect_err("two voters are too few");
+        assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+
         let led = records.iter().rev().find(|record| {
             matches!(
                 record.event,
@@ -570,30 +574,11 @@ mod tests {
                 }
             )
         });
-        let led = led.expect("X has a leader").clone();
-        let TraceEvent::RaftLeader { server, .. } = led.event else {
+        let mut second = led.expect("X has a leader").clone();
+        let TraceEvent::RaftLeader { server, .. } = &mut second.event else {
             unreachable!("found by its event");
         };
-
-        let mut short = led.clone();
-        short.event = TraceEvent::RaftConfig {
-            server,
-            range: FIRST_RANGE,
-            index: u64::MAX,
-            old: vec![1, 2],
-            new: Vec::new(),
-            joint: false,
-            learners: Vec::new(),
-        };
-        run.records.push(short);
-        let why = run.check().expect_err("two voters are too few");
-        assert!(why.starts_with("seed 0: replication factor: "), "{why}");
-
-        let mut second = led;
-        let TraceEvent::RaftLeader { server: also, .. } = &mut second.event else {
-            unreachable!("found by its event");
-        };
-        *also = if server == INCOMING { 1 } else { INCOMING };
+        *server = if *server == INCOMING { 1 } else { INCOMING };
         run.records.clone_from(&records);
         run.records.push(second);
         let why = run.check().expect_err("one term has two leaders");
