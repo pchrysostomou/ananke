@@ -511,6 +511,10 @@ struct Coverage {
     /// before its read-back, and on how many seeds (PROPOSED D-141, review F5).
     crash_cut_installs: usize,
     crash_cut_install_seeds: usize,
+    /// The splits a node applied while it held their right half already, or a part of it, and
+    /// on how many seeds (D-214).
+    splits_beside_right: usize,
+    splits_beside_right_seeds: usize,
     /// The installed voters' waits (PROPOSED D-141), measured and not asserted: ended by
     /// their node's creation of the right half, how long each took; ended by a restatement
     /// holding it, how long each took (round 3); ended by a refusal; still open at the
@@ -650,6 +654,8 @@ impl std::fmt::Debug for Coverage {
             )
             .field("crash_cut_installs", &self.crash_cut_installs)
             .field("crash_cut_install_seeds", &self.crash_cut_install_seeds)
+            .field("splits_beside_right", &self.splits_beside_right)
+            .field("splits_beside_right_seeds", &self.splits_beside_right_seeds)
             .field("installed_waits", &self.installed_waits.len())
             .field("installed_wait_max", &self.installed_waits.iter().max())
             .field("installed_restated", &self.installed_restated.len())
@@ -730,6 +736,10 @@ impl Coverage {
         }
         self.crash_cut_installs += owners.crash_cut_installs();
         self.crash_cut_install_seeds += usize::from(owners.crash_cut_installs() > 0);
+        // D-214
+        let beside = owners.splits_beside_their_right_half();
+        self.splits_beside_right += beside;
+        self.splits_beside_right_seeds += usize::from(beside > 0);
         self.installed_seeds += usize::from(!owners.installed_voters().is_empty());
         if let Some(late) = raft::right_half_late(
             owners.installed_voters(),
@@ -1055,6 +1065,8 @@ impl Coverage {
             right_half_excused_unheld_seeds,
             crash_cut_installs,
             crash_cut_install_seeds,
+            splits_beside_right,
+            splits_beside_right_seeds,
             installed_waits,
             installed_restated,
             installed_refused,
@@ -1202,6 +1214,8 @@ impl Coverage {
         self.right_half_excused_unheld_seeds.sort_unstable();
         self.crash_cut_installs += crash_cut_installs;
         self.crash_cut_install_seeds += crash_cut_install_seeds;
+        self.splits_beside_right += splits_beside_right;
+        self.splits_beside_right_seeds += splits_beside_right_seeds;
         self.installed_waits.extend(installed_waits);
         self.installed_restated.extend(installed_restated);
         self.installed_refused += installed_refused;
@@ -1827,6 +1841,13 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.right_half_excused_unheld_seeds,
         coverage.crash_cut_installs,
         coverage.crash_cut_install_seeds,
+    );
+    // D-214. Printed and not asserted. It takes a lost store, a parent whose log nobody
+    // compacted, and a right half that reaches the node before its parent does.
+    println!(
+        "node: splits that found their right half, or a part of it, on their node already \
+         (D-214): {} on {}/{seeds} seeds",
+        coverage.splits_beside_right, coverage.splits_beside_right_seeds,
     );
     println!(
         "node: installed voters (PROPOSED D-141), measured and not asserted: {} on {}/{seeds} \
@@ -3484,8 +3505,8 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 /// (`the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span`).
 /// Its created-twice clause stops a run and is asserted absent
 /// here with the others ([`Fold::VERDICT`]), and its comparison in violation comes with
-/// `IdBlockResumed` on nodes whose split is as built (D-214;
-/// `the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed`).
+/// `IdBlockResumed`
+/// (`the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed`).
 /// Its right half's clause, under the owner's reading R, stops no run and is asserted
 /// absent here beside the stopping folds, as the correct node's sweep asserts it
 /// (PROPOSED D-141); its pinned seed, 2388 ([`RIGHT_HALF_PINNED`], seed 45 until PROPOSED
@@ -4296,27 +4317,13 @@ fn by_the_range_id_clause(violation: &str) -> bool {
 /// pinned: `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second`)
 /// and on none of `sim/split.rs` (i)'s. The run's own verdict names check 18 or an
 /// earlier check on every one of the 630, since the clause is asked last.
-///
-/// **The split as built goes with it** (D-214). A split now leaves a right half that its node
-/// holds, so with `IdBlockResumed` alone no voter makes the reused id's range again, and the
-/// clause has nothing to trip on. With `SplitIgnoresHeldRightHalf` beside it the runs are those
-/// from before D-214, and so are the figures above. `IdBlockResumed` alone is
-/// `a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split`'s, by check 18's
-/// clause, and the sharded sweep's.
 // D-106: the range layer's folds compared fold by fold, per pair.
 // D-116: and check 8's created-twice clause, its tripping variant.
-// D-214: with the split's apply as built.
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("IdBlockResumed, the split as built", seeds, |seed| {
-        node_records(
-            seed,
-            &[
-                RangeVariant::IdBlockResumed,
-                RangeVariant::SplitIgnoresHeldRightHalf,
-            ],
-        )
+    let found = range_folds_under("IdBlockResumed", seeds, |seed| {
+        node_records(seed, &[RangeVariant::IdBlockResumed])
     });
     let reused = |seed: &FoldsFound| {
         [Fold::RangeIds, Fold::SplitLineage].iter().any(|fold| {

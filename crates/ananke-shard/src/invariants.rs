@@ -515,7 +515,9 @@ enum Passed {
     /// It applied the split: a `RangeSplit`, a `RaftApply` of the split with effect `took`,
     /// or a restatement past the split where nothing else put it there.
     Applied,
-    /// An install put it past the split: at this index, its switch at this instant.
+    /// An install put it past the split: at this index, its switch at this instant. Or it
+    /// applied the split where the node held a part of the right half and not the right half,
+    /// which made none (D-214): at the split, when it traced that.
     // PROPOSED(D-141)
     Installed(u64, Instant),
 }
@@ -530,7 +532,8 @@ struct Account {
     applied: BTreeSet<u64>,
     /// The indexes it was seen to stand at, rising: where an install put it, with the instant
     /// of the switch, and where its node's starts stated it, with none, once one of them
-    /// closed.
+    /// closed. A split that made no right half beside a part of it stands with the installs
+    /// (D-214).
     reached: Vec<(u64, Option<Instant>)>,
 }
 
@@ -588,15 +591,19 @@ impl Restatement {
     /// its replica of the parent past the split: a crash cut the apply that made the right
     /// half. The first statement of the parent past the split is the one read, be it a cut
     /// start's. Where an install put the parent past the split, a right half the node never
-    /// had is excused ([`Excused`]), and one it had removed is neither.
+    /// had is excused ([`Excused`]), and one it had removed is neither. An apply that a crash
+    /// cut made no right half either where the node holds one of `parts`, the ranges that
+    /// `right` has split into: nothing is asked for there.
     // D-107
     // PROPOSED(D-141): what an install excuses.
+    // D-214: a part of the right half.
     fn ask(
         &self,
         parent: u64,
         index: u64,
         right: u64,
         voters: &[u64],
+        parts: &BTreeSet<u64>,
     ) -> Result<Option<Excused>, String> {
         if !voters.contains(&self.server) {
             return Ok(None);
@@ -609,7 +616,8 @@ impl Restatement {
             .find(|statement| statement.at >= index)
             .map(|statement| statement.before.passed(index));
         let held = self.held.contains(&right);
-        if !held && (past == Some(None) || self.lost.contains(&right)) {
+        let in_part = !self.held.is_disjoint(parts);
+        if !held && ((past == Some(None) && !in_part) || self.lost.contains(&right)) {
             let passed = past.map(|passed| passed.unwrap_or(Passed::Applied));
             let at = "at its restatement";
             return Err(OneOwnerPerKey::missing(
@@ -646,7 +654,11 @@ impl Restatement {
 /// that. An R that moved off before the node ever held it left no removal in the node's
 /// trace, so its wait opens and does not end. The sweeps' printed lines count it with the
 /// others and say so.
+///
+/// A voter that applied `s` where it held a range that R had split into, and not R, made no R
+/// (D-214). It is an installed voter too: its wait opens at that apply, at `s`.
 // PROPOSED(D-141)
+// D-214
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledVoter {
     /// The node.
@@ -668,7 +680,8 @@ pub struct InstalledVoter {
 /// A restatement of P at or past a split `s` by a voter of P at `s` whose replica of P had
 /// not applied `s`, which the right half's clause did not read as an apply of `s` because an
 /// install had put that replica at or past `s` when the restatement stated it (PROPOSED
-/// D-141): where reading R and §8's reading differ. It carries whether the node held R when
+/// D-141), or because its apply of `s` had made no R beside a part of it (D-214): where
+/// reading R and §8's reading differ. It carries whether the node held R when
 /// its restatement closed. Where it held none, the shape D-107 found the clause tripping on,
 /// §8's reading fails the restatement and reading R does not; where it held R, the two give
 /// the same verdict, since the installed voter owes R from the moment it holds it. A voter
@@ -718,7 +731,14 @@ pub struct Excused {
 /// measures and does not yet bound. From the moment it holds R — its creation of R or a
 /// restatement holding R, either of which ends its wait, or the install itself where R is
 /// already among its spans — it owes R as a voter that applied `s` does, kept across its
-/// restarts. A split is known from the first replica to trace it — its
+/// restarts.
+///
+/// **A voter can apply `s` and rightly make no R** (D-214): where it holds a range that R has
+/// split into since, and not R. It lost its store, and that range reached it before P's log
+/// did. Its R then comes as that range came, by its own leader, so the clause takes it for an
+/// installed voter, from its apply of `s`.
+///
+/// A split is known from the first replica to trace it — its
 /// `RangeSplit` and, after it in the fixed order, its descriptor of P at `s`, which names
 /// P's voters, or R's first `RangeCreated { cause: split }`, which names the voters of P's
 /// plain configuration at `s`, whichever comes first (check 18 holds the two equal) — so the first voter to
@@ -771,14 +791,18 @@ pub struct Excused {
 /// hold R — created there, or restated there since its last crash, with no
 /// `RangeRemoved` of R and no `RaftRefused` of the node between — is a violation,
 /// whatever made either creation: a split's apply, an install or a bootstrap. It is
-/// SHARD.md §5's "the apply asserts" that R is not "already initialised here", which
-/// the overlap rule and a fresh right half's id make unreachable, asked of the trace
-/// rather than of the node: as a node failure it stopped every voter of a split whose
+/// SHARD.md §5's "the apply asserts" that R is not "already initialised here", asked of the
+/// trace rather than of the node: as a node failure it stopped every voter of a split whose
 /// id was taken twice before check 18 could read the reused id (D-109 §2),
 /// and a fold stops nothing (D-116). It reads the spans the overlap clause
 /// folds, which a crash forgets and the node's restatement states again: what the node
 /// holds is what its trace has said since its last start, and a node that restates no R
 /// holds none, which for a voter of R's split is the right half's clause's to see.
+///
+/// The overlap rule and a fresh right half's id do not keep every node from it. A node that
+/// lost its store can get R by an install before its parent's log brings it to the split, or a
+/// range that R has split into since. The split's apply makes no R beside either (D-214), and
+/// the fold counts how often it finds one ([`OneOwnerPerKey::splits_beside_their_right_half`]).
 ///
 /// Each clause keeps its own verdict ([`OneOwnerPerKey::overlap_verdict`],
 /// [`OneOwnerPerKey::right_half_verdict`], [`OneOwnerPerKey::install_verdict`],
@@ -843,6 +867,10 @@ pub struct OneOwnerPerKey {
     /// read-back, counted over the fold (PROPOSED D-141).
     // PROPOSED(D-141)
     crash_cut_installs: usize,
+    /// Splits that a node applied while it held their right half, or a range that the right half
+    /// has split into, counted over the fold.
+    // D-214
+    beside: usize,
     /// Per (node, range), an install whose switch the node traced (`SpanInstalled`) and
     /// whose read-back (`RaftSnapshot { taken: false }`) it has not traced yet: the
     /// switch's instant.
@@ -898,20 +926,51 @@ impl OneOwnerPerKey {
         self.released.remove(&(node, range));
     }
 
-    /// Records that `node`'s replica of `parent` applied the split at `index`, which makes
-    /// `right` on a voter, unless the voter had left `right` at a later generation than its
-    /// first.
-    fn applied_split(&mut self, node: u64, parent: u64, index: u64, right: u64) {
-        self.accounts
-            .entry((node, parent))
-            .or_default()
-            .applied
-            .insert(index);
+    /// The ranges that `range` has split into, however often, by the splits known.
+    // D-214
+    fn parts_of(&self, range: u64) -> BTreeSet<u64> {
+        let mut parts = BTreeSet::new();
+        let mut split = vec![range];
+        while let Some(range) = split.pop() {
+            for (_, (right, _)) in self.splits.range((range, 0)..=(range, u64::MAX)) {
+                if parts.insert(*right) {
+                    split.push(*right);
+                }
+            }
+        }
+        parts
+    }
+
+    /// Whether `node` holds the right half `right`, and whether it holds a range that `right`
+    /// has split into.
+    // D-214
+    fn holds_of(&self, node: u64, right: u64) -> (bool, bool) {
+        let (held, parts) = (self.spans.get(&node), self.parts_of(right));
+        (
+            held.is_some_and(|held| held.contains_key(&right)),
+            held.is_some_and(|held| held.keys().any(|range| parts.contains(range))),
+        )
+    }
+
+    /// Records that `node`'s replica of `parent` applied the split at `index`, at `at`, which
+    /// makes `right` on a voter, unless the voter had left `right` at a later generation than its
+    /// first (D-211). Where the node holds a part of `right` and not `right`, it makes none either
+    /// (D-214): the node is an installed voter from there, if it has not left `right`.
+    fn applied_split(&mut self, node: u64, parent: u64, index: u64, right: u64, at: Instant) {
+        let holds = self.holds_of(node, right);
         // D-211
         let left_later = self
             .left
             .get(&(node, right))
             .is_some_and(|left| self.births.get(&right).is_none_or(|birth| left > birth));
+        let account = self.accounts.entry((node, parent)).or_default();
+        // D-214
+        if holds == (false, true) && !left_later {
+            account.reach(index, Some(at));
+            self.open_installed_voters(node, parent, index..=index);
+            return;
+        }
+        account.applied.insert(index);
         if !left_later {
             self.owe(node, right);
         }
@@ -958,10 +1017,11 @@ impl OneOwnerPerKey {
         }
         self.splits
             .insert((parent, index), (right, voters.to_vec()));
+        let parts = self.parts_of(right);
         let answers = self
             .closed
             .iter()
-            .map(|closed| closed.ask(parent, index, right, voters))
+            .map(|closed| closed.ask(parent, index, right, voters, &parts))
             .collect();
         self.answered(answers);
         // PROPOSED(D-141): a node whose P an install put at or past the split is an
@@ -1027,7 +1087,9 @@ impl OneOwnerPerKey {
         let answers = self
             .splits
             .iter()
-            .map(|((parent, index), (right, voters))| closed.ask(*parent, *index, *right, voters))
+            .map(|((parent, index), (right, voters))| {
+                closed.ask(*parent, *index, *right, voters, &self.parts_of(*right))
+            })
             .collect();
         self.answered(answers);
         self.closed.push(closed);
@@ -1290,7 +1352,10 @@ impl OneOwnerPerKey {
                 index,
                 ..
             } => {
-                self.applied_split(node, *range, *index, *right);
+                // D-214
+                let (whole, part) = self.holds_of(node, *right);
+                self.beside += usize::from(whole || part);
+                self.applied_split(node, *range, *index, *right, record.at);
                 self.splitting.insert(node, (*range, *index, *right));
                 // PROPOSED(D-141): a non-voter's step switches P's keys with the right
                 // span's, and is no install.
@@ -1316,7 +1381,7 @@ impl OneOwnerPerKey {
                 ..
             } if self.splits.contains_key(&(*range, *index)) => {
                 let (right, _) = self.splits[&(*range, *index)];
-                self.applied_split(node, *range, *index, right);
+                self.applied_split(node, *range, *index, right, record.at);
                 if self.right_half.is_none() {
                     self.right_half =
                         self.owed_and_missing(node, &format!("at its apply of {index}"));
@@ -1459,6 +1524,18 @@ impl OneOwnerPerKey {
     #[must_use]
     pub fn crash_cut_installs(&self) -> usize {
         self.crash_cut_installs
+    }
+
+    /// How many splits a node applied while it held their right half R already, or a range that
+    /// R has split into (D-214): an install gave it that range before the parent's log brought
+    /// it to the split. The apply leaves the range as it is. Under `SplitIgnoresHeldRightHalf`
+    /// it makes R, a second time, which the created-twice clause names, or over a part of R,
+    /// which the overlap clause names. Where the node was no voter of the parent it removes the
+    /// range's keys, which the install clause names.
+    // D-214
+    #[must_use]
+    pub fn splits_beside_their_right_half(&self) -> usize {
+        self.beside
     }
 
     /// The overlap clause's first violation.
@@ -4840,6 +4917,161 @@ mod tests {
         }
         apart.push(&installed_as_created(3, 6, 14, b"m", b"z", 2));
         assert!(apart.verdict().is_ok(), "{:?}", apart.verdict());
+    }
+
+    /// A split on a node that holds its right half already is counted, and where its apply
+    /// makes nothing no clause is broken (D-214). Node 3 starts with neither half and gets R by
+    /// an install at 12. Then its parent's log brings it to the split at 9. The statement of R at
+    /// a restart in between counts as its creation does. An apply that makes R again is counted
+    /// too, and is the created-twice clause's. A split that finds no R is not counted.
+    // D-214
+    #[test]
+    fn a_split_beside_its_right_half_is_counted_and_breaks_no_clause() {
+        let after = |of_node_3: &[&[TraceRecord]]| {
+            let mut records = a_split_applied();
+            records.extend(of_node_3.concat());
+            folded_owners(&records)
+        };
+        let installed = [
+            restated(3, &[]),
+            installed_as_created(3, 6, 12, b"m", b"z", 2),
+        ];
+        let started_again = [
+            crashed(3),
+            recovered(3, 6, 12),
+            stated(3, 6, 12, b"m", b"z", 2),
+            restated(3, &[6]),
+        ];
+        let (leaves_it, makes_it) = (a_split_on(3, false), a_split_on(3, true));
+        for before in [
+            vec![&installed[..]],
+            vec![&installed[..], &started_again[..]],
+        ] {
+            let left = after(&[&before[..], &[&leaves_it[..]]].concat());
+            assert_eq!(left.splits_beside_their_right_half(), 1);
+            assert_eq!(left.verdict(), Ok(()));
+            let made = after(&[&before[..], &[&makes_it[..]]].concat());
+            assert_eq!(made.splits_beside_their_right_half(), 1);
+            assert!(made.created_twice_verdict().is_err());
+        }
+        let alone = after(&[&makes_it[..]]);
+        assert_eq!(alone.splits_beside_their_right_half(), 0);
+        assert_eq!(alone.verdict(), Ok(()));
+    }
+
+    /// A voter that applies a split beside a part of its right half makes no right half, and
+    /// is an installed voter from that apply (D-214). Range 6 split at 14 into 7 at `t`, and 7
+    /// at 22 into 8 at `w`. Node 3 lost its store and was given 7 at 18, or 8 at 30, by an
+    /// install. Then range 2's log brings it to the split at 9. No clause is broken, the split is
+    /// counted, and the node waits for 6 from its apply on. A start without 6 is excused. When
+    /// 6 has come the wait ends, and a start without it is caught. Where a crash cuts the apply
+    /// from the trace, the start past the split owes no 6 either, and nor does the next.
+    ///
+    /// Where node 3 holds no range at all, or range 5, which is no part of 6, it owes 6 as
+    /// before: at its apply, and at its start.
+    // D-214
+    #[test]
+    fn a_voter_that_applies_a_split_beside_a_part_of_its_right_half_waits_for_it() {
+        /// A range on node 3: its id, its applied index, its span and its generation.
+        type Here = (u64, u64, &'static [u8], &'static [u8], u64);
+        // Node 3 on an empty store, and `other` installed there.
+        let given = |other: Option<Here>| {
+            let mut records = three_voters();
+            records.extend([a_split_on(1, true), a_split_on(2, true)].concat());
+            for node in [1, 2] {
+                records.extend(split_records(node, 6, 14, 2, b"t", b"m", b"z", 2, 7));
+                records.extend(split_records(node, 7, 22, 2, b"w", b"t", b"z", 3, 8));
+            }
+            records.extend([crashed(3), refused(3), restated(3, &[])]);
+            records.extend(other.map(|(range, at, start, end, generation)| {
+                installed_as_created(3, range, at, start, end, generation)
+            }));
+            records
+        };
+        let applies = || {
+            let applied = a_split_on(3, false);
+            applied.into_iter().map(|record| at_ms(300, record))
+        };
+        // A start of node 3 on range 2 at `at`, and on `other`.
+        let starts = |at: u64, other: Option<Here>| {
+            let mut records = vec![
+                crashed(3),
+                recovered(3, 2, at),
+                stated(3, 2, at, b"a", b"m", 2),
+            ];
+            let mut held = vec![2];
+            if let Some((range, at, start, end, generation)) = other {
+                records.push(recovered(3, range, at));
+                records.push(stated(3, range, at, start, end, generation));
+                held.push(range);
+            }
+            records.push(restated(3, &held));
+            records
+        };
+        let waits = InstalledVoter {
+            node: 3,
+            parent: 2,
+            index: 9,
+            right: 6,
+            installed_at: 9,
+            since: Instant::from_nanos(300_000_000),
+            ended: None,
+        };
+        let excused = Excused {
+            node: 3,
+            parent: 2,
+            index: 9,
+            right: 6,
+            held: false,
+        };
+        let parts: [Here; 2] = [(7, 18, b"t", b"z", 3), (8, 30, b"w", b"z", 4)];
+        for part in parts {
+            let (range, part) = (part.0, Some(part));
+            let there = given(part);
+            let mut applied = [there.clone(), applies().collect()].concat();
+            for (more, excuses) in [
+                (Vec::new(), vec![]),
+                (starts(9, part), vec![excused]),
+                (starts(12, part), vec![excused, excused]),
+            ] {
+                applied.extend(more);
+                let owners = folded_owners(&applied);
+                assert_eq!(owners.verdict(), Ok(()), "{range}");
+                assert_eq!(owners.right_half_verdict(), Ok(()), "{range}");
+                assert_eq!(owners.splits_beside_their_right_half(), 1, "{range}");
+                assert_eq!(owners.installed_voters(), [waits.clone()], "{range}");
+                assert_eq!(owners.excused(), excuses, "{range}");
+            }
+            applied.push(at_ms(700, installed_as_created(3, 6, 16, b"m", b"t", 3)));
+            let ended = Some((Instant::from_nanos(700_000_000), WaitEnded::Created));
+            assert_eq!(folded_owners(&applied).installed_voters()[0].ended, ended);
+            applied.extend(starts(12, part));
+            let why = right_half_verdict_of(&applied).unwrap_err();
+            assert!(why.contains(NODE_3_LEFT_WITHOUT_ITS_RIGHT_HALF), "{why}");
+
+            let mut cut = there;
+            for at in [9, 12] {
+                cut.extend(starts(at, part));
+                let owners = folded_owners(&cut);
+                assert_eq!(owners.right_half_verdict(), Ok(()), "{range}, at {at}");
+                assert_eq!(owners.installed_voters(), [], "{range}, at {at}");
+                assert_eq!(owners.excused(), [], "{range}, at {at}");
+            }
+        }
+        let unrelated: Here = (5, 30, b"z", b"zz", 4);
+        for other in [None, Some(unrelated)] {
+            let there = given(other);
+            for (after, at) in [
+                (applies().collect(), "at its apply of 9"),
+                (starts(9, other), "at its restatement"),
+            ] {
+                let owners = folded_owners(&[there.clone(), after].concat());
+                let why = owners.right_half_verdict().unwrap_err();
+                let lacks = format!("{at} it holds no replica of the right half 6");
+                assert!(why.contains(&lacks), "{other:?}: {why}");
+                assert_eq!(owners.splits_beside_their_right_half(), 0);
+            }
+        }
     }
 
     /// The created-twice clause in the checker (D-116): asked last, after the

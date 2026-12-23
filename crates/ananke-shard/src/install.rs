@@ -668,14 +668,25 @@ pub(crate) fn admission(
     if variants.contains(RangeVariant::SnapshotOverlapsReplica) {
         return Admission::Install;
     }
-    let overlaps = held.iter().any(|(other, held)| {
-        *other != range && held.start < streamed.end && streamed.start < held.end
-    });
-    if overlaps {
+    if held_by_another(range, &(streamed.start.clone()..streamed.end.clone()), held) {
         Admission::Overlaps
     } else {
         Admission::Install
     }
+}
+
+/// Whether a range of `held` other than `range` holds a key of `span`: the overlap rule's
+/// question (SHARD.md §5, Q27). An install asks it of its snapshot's span ([`admission`]). A
+/// split of `range` asks it of its right half's span, before it makes that right half or
+/// removes the span's keys (`ServerApplier::split`).
+// D-214: one question for an install and for a split.
+pub(crate) fn held_by_another(
+    range: RangeId,
+    span: &KeyRange<Bytes>,
+    held: &BTreeMap<RangeId, RangeDescriptor>,
+) -> bool {
+    held.iter()
+        .any(|(other, held)| *other != range && held.start < span.end && span.start < held.end)
 }
 
 /// The spans the switch of an install onto a store of `prefix` replaces, where the host
@@ -729,12 +740,14 @@ fn switched_spans(
 /// split's read of its descriptor to both halves' descriptors in the host's table, and the
 /// host, which lets go of a switched range's hold when it steps `Switched`.
 ///
-/// **So do the two that can make a right half R on a node** (D-214): its parent's split, and
-/// the install into its placeholder. The split holds R as well, from its look at the host's
-/// table for R to both descriptors in it. The install holds R from its last look at the
-/// table to R's descriptor in it (`Task::install_placeholder`). So the later of the two finds
+/// **So do the two that can make a replica in the span of a right half R** (D-214): the split
+/// that makes R, and an install into a placeholder, of R or of a range that R has split into
+/// since. Each holds its range and the span it makes it over (`enter_to_make`), so two of
+/// them wait for each other where their spans share a key. The split holds R from its look at
+/// the host's table to both descriptors in it, and the install from its last look at the table
+/// to its range's descriptor in it (`Task::install_placeholder`). So the later of the two finds
 /// what the earlier one made. This hold ends in the table and not at `Switched`, since the
-/// split writes nothing of an R that it finds.
+/// split writes nothing of a replica that it finds.
 ///
 /// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
 /// and then R. The `snapshot` task holds nothing while it waits for a range, and once it holds
@@ -767,18 +780,20 @@ fn switched_spans(
 /// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the parent, and
 /// [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right half.
 // PROPOSED(D-133)
-// D-214: the right half, held by its parent's split and by its placeholder's install.
+// D-214: the right half, held by its parent's split and by an install into a placeholder.
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
-/// at `Switched`.
+/// at `Switched`, and the span of each that a replica may be made of.
 #[derive(Debug, Default)]
 struct Holds {
     held: BTreeSet<RangeId>,
     until_switched: BTreeSet<RangeId>,
+    // D-214
+    making: BTreeMap<RangeId, KeyRange<Bytes>>,
 }
 
 impl SwitchOrSplit {
@@ -795,6 +810,34 @@ impl SwitchOrSplit {
             if let Some(inside) = self.try_enter(range) {
                 return inside;
             }
+            env.clock().sleep(crate::server::INSTALL_RETRY).await;
+        }
+    }
+
+    /// Holds `range` as [`enter`](Self::enter) does, for one that may make a replica of it over
+    /// `span`: once no one else may make one over any key of `span` either. While it waits for
+    /// that it holds nothing.
+    // D-214
+    pub(crate) async fn enter_to_make<E: Environment>(
+        self: &Arc<Self>,
+        env: &E,
+        range: RangeId,
+        span: KeyRange<Bytes>,
+    ) -> Inside {
+        loop {
+            let inside = self.enter(env, range).await;
+            {
+                let mut state = lock(&self.state);
+                let taken = state
+                    .making
+                    .values()
+                    .any(|made| made.start < span.end && span.start < made.end);
+                if !taken {
+                    state.making.insert(range, span);
+                    return inside;
+                }
+            }
+            drop(inside);
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
     }
@@ -835,7 +878,9 @@ impl Inside {
 impl Drop for Inside {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
-            lock(&owner.state).held.remove(&self.range);
+            let mut state = lock(&owner.state);
+            state.held.remove(&self.range);
+            state.making.remove(&self.range);
         }
     }
 }
@@ -955,8 +1000,8 @@ pub struct Task<E: Environment> {
     at_the_switch:
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
     /// Shared with the `apply` task: a range's switch and its split's apply exclude each
-    /// other (PROPOSED D-133), and so do a right half's install into its placeholder and its
-    /// parent's split (D-214).
+    /// other (PROPOSED D-133), and so do an install into a placeholder and a split whose right
+    /// half shares a key with it (D-214).
     switching: Arc<SwitchOrSplit>,
     /// What a directed test spawns once the switch is numbered, at `Engine::install_spans`'s
     /// call, and before it is awaited: where a split's apply that begins inside the switch
@@ -2268,15 +2313,15 @@ impl<E: Environment> Task<E> {
     /// node. The refusal is answered `Overlaps` as well, since the leader has the same to do,
     /// and traced `StartOver::Outdated`.
     ///
-    /// **The rule is asked twice**, the second time under the range's hold and right before the
-    /// engine numbers the switch (D-214). A parent that holds no descriptor is not in the
-    /// host's table, so the rule lets the right half in beside it, and that parent's split can
-    /// apply at any moment. The hold keeps such a split out from the second ask until the
-    /// range's descriptor is in the table: it waits, finds the range here and leaves it as it
-    /// is. And this install waits for a split that is in flight. If that split made the range,
-    /// the second ask refuses the install. If it removed the range's span, on a node that was
-    /// no voter, the install goes in after it. `SplitIgnoresHeldRightHalf` asks once and holds
-    /// nothing.
+    /// **The rule is asked twice**, the second time under the hold of the range and its span and
+    /// right before the engine numbers the switch (D-214). A parent that holds no descriptor is
+    /// not in the host's table, so the rule lets the right half in beside it, or a range that
+    /// the right half has split into since. That parent's split can apply at any moment. The
+    /// hold keeps such a split out from the second ask until the range's descriptor is in the
+    /// table: it waits, finds the range here and leaves it as it is. And this install waits for
+    /// a split that is in flight. If that split made the right half, the second ask refuses the
+    /// install. If it removed the right half's span, on a node that was no voter, the install
+    /// goes in after it. `SplitIgnoresHeldRightHalf` asks once and holds nothing.
     ///
     /// Otherwise the repair is a placeholder's: the stream's term, no vote, no kept
     /// tail and an incarnation drawn fresh from the node's generator (Q26, D-042). **A node
@@ -2358,8 +2403,8 @@ impl<E: Environment> Task<E> {
                 landing.await;
             }
         }
-        // The rule again, under the range's hold: nothing awaits between it and the engine's
-        // numbering of the switch below.
+        // The rule again, under the hold of the range and its span: nothing awaits between it
+        // and the engine's numbering of the switch below.
         // D-214
         let inside = if self
             .range_variants
@@ -2367,7 +2412,8 @@ impl<E: Environment> Task<E> {
         {
             None
         } else {
-            let inside = self.switching.enter(&self.env, range).await;
+            let span = descriptor.start.clone()..descriptor.end.clone();
+            let inside = self.switching.enter_to_make(&self.env, range, span).await;
             let admitted = admission(
                 range,
                 Some(&descriptor),
@@ -2452,7 +2498,8 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
-        // A split of the range's parent that waited finds the range here now (D-214).
+        // A split that waited, of the range's parent or of a range before it, finds the range
+        // here now (D-214).
         drop(inside);
         // What landed, read back out of the engine before the store is opened on it
         // (`read_back`): counting events says a stream flowed, and nothing about what is
@@ -5744,45 +5791,50 @@ pub(crate) mod tests {
         matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install")
     }
 
-    /// R9's install into its placeholder and the split of R2 that makes R9 meet on one node
-    /// (D-214). The node lost its store, and R2 came back by its log. It holds no descriptor,
-    /// so the host's table does not name it, and the overlap rule lets R9 in beside it. The
-    /// split at 9, through the real [`ServerApplier::split`](crate::server::split_applied_by),
-    /// cuts configuration's `[k0, k9)` at `k5`. R9's snapshot is at 40 in term 2, with a
-    /// descriptor of generation 4 and the key `k7x`. On a disk of a millisecond or two an
-    /// operation, so a switch takes tens of them.
+    /// An install into a placeholder and the split of R2 that makes the right half R9 meet on
+    /// one node (D-214). The node lost its store, and R2 came back by its log. It holds no
+    /// descriptor, so the host's table does not name it, and the overlap rule lets the install
+    /// in beside it. The split at 9, through the real
+    /// [`ServerApplier::split`](crate::server::split_applied_by), cuts configuration's
+    /// `[k0, k9)` at `k5`. The install brings R9, or R12, which R9 split into since at `k7`. Its
+    /// snapshot is at 40 in term 2, with a descriptor of generation 4 and the key `k7x`. On a
+    /// disk of a millisecond or two an operation, so a switch takes tens of them.
     ///
-    /// On the correct node each waits for the other, whichever is first, and R9 is made once. A
-    /// split that begins once the install is numbered waits until R9 is in the table, and
-    /// leaves it as the snapshot made it. An install that finds the split in flight waits for
-    /// it. On node 1, a voter, the split has made R9, and the install is refused as an overlap.
-    /// On node 4, which is no voter, the split has removed R9's span, and the install goes in.
+    /// On the correct node each waits for the other, whichever is first, and one range is made
+    /// in R9's span, once. A split that begins once the install is numbered waits until the
+    /// range is in the table, and leaves it as the snapshot made it. An install that finds the
+    /// split in flight waits for it. On node 1, a voter, the split has made R9, and the install
+    /// is refused as an overlap. On node 4, which is no voter, the split has removed R9's span,
+    /// and the install goes in.
     ///
-    /// Under `SplitIgnoresHeldRightHalf` neither waits. On node 1 R9 is made twice, and check
-    /// 8's created-twice clause names it. If the split came second, its state of R9 lies over
-    /// the installed one. On node 4 a split that begins after the numbering waits for the
-    /// engine alone, and then deletes the installed key. Check 8's install clause names it. An
-    /// install that finds node 4's split in flight does not get the engine and starts over.
+    /// Under `SplitIgnoresHeldRightHalf` neither waits. On node 1 the split and the install both
+    /// make a range. If that is R9 twice, check 8's created-twice clause names it, and if the
+    /// split came second, its state of R9 lies over the installed one. If it is R9 and R12, the
+    /// overlap clause names them, and the install clause the switch, which replaced keys of R9.
+    /// On node 4 a split that begins after the numbering waits for the engine alone, and then
+    /// deletes the installed key. The install clause names it. An install that finds node 4's
+    /// split in flight does not get the engine and starts over.
     // D-214
     #[test]
-    fn a_right_halfs_install_and_its_parents_split_make_it_once() {
+    fn an_install_and_a_split_that_meet_in_one_span_make_one_range_there() {
         use ananke_env::RangeCause;
 
         const SPLIT: Index = 9;
-        /// R9 as the node's engine holds it: its descriptor's generation, and the applied
-        /// index and term its store opens at.
+        const R12: RangeId = RangeId(12);
+        /// The installed range as the node's engine holds it: its descriptor's generation, and
+        /// the applied index and term its store opens at.
         type Stored = Option<(u64, Index, Term)>;
         struct Case {
             meets: Meets,
             id: ServerId,
             buggy: bool,
             sent: SnapshotStatus,
-            /// What made R9, in order.
+            /// What made a range, in order.
             created: &'static [RangeCause],
             /// Whether `k7x` is there at the end.
             key: bool,
             stored: Stored,
-            /// The generation of R9's descriptor in the host's table.
+            /// The generation of the installed range's descriptor in the host's table.
             in_table: Option<u64>,
         }
         let installed: Stored = Some((4, 40, 2));
@@ -5803,26 +5855,30 @@ pub(crate) mod tests {
         let twice: &[RangeCause] = &[RangeCause::Split, RangeCause::Snapshot];
         let (done, overlaps) = (SnapshotStatus::Installed, SnapshotStatus::Overlaps);
         let restart = SnapshotStatus::Restart;
-        let cases = [
-            case(after, 1, false, done, once, true, installed, Some(4)),
-            case(after, 4, false, done, once, true, installed, Some(4)),
-            case(
-                in_flight,
-                1,
-                false,
-                overlaps,
-                by_split,
-                false,
-                split,
-                Some(2),
-            ),
-            case(in_flight, 4, false, done, once, true, installed, Some(4)),
-            case(after, 1, true, done, twice, true, split, Some(4)),
-            case(after, 4, true, done, once, false, installed, Some(4)),
-            case(in_flight, 1, true, done, twice, true, installed, Some(4)),
-            case(in_flight, 4, true, restart, &[], false, None, None),
-        ];
-        for case in cases {
+        // Where the split makes R9, what the node has of the installed range at the end: `alone`
+        // after an install that was refused, and `over` after a split that came second. The
+        // split makes no R12.
+        let cases_of = |of: RangeId| {
+            let (alone, over) = if of == R9 {
+                ((split, Some(2)), split)
+            } else {
+                ((None, None), installed)
+            };
+            [
+                case(after, 1, false, done, once, true, installed, Some(4)),
+                case(after, 4, false, done, once, true, installed, Some(4)),
+                case(
+                    in_flight, 1, false, overlaps, by_split, false, alone.0, alone.1,
+                ),
+                case(in_flight, 4, false, done, once, true, installed, Some(4)),
+                case(after, 1, true, done, twice, true, over, Some(4)),
+                case(after, 4, true, done, once, false, installed, Some(4)),
+                case(in_flight, 1, true, done, twice, true, installed, Some(4)),
+                case(in_flight, 4, true, restart, &[], false, None, None),
+            ]
+        };
+        let cases = [R9, R12].map(|of| cases_of(of).map(|case| (of, case)));
+        for (of, case) in cases.into_iter().flatten() {
             let (meets, id, buggy) = (case.meets, case.id, case.buggy);
             let range_variants = if buggy {
                 RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf])
@@ -5839,11 +5895,12 @@ pub(crate) mod tests {
                             .await
                             .expect("an apply");
                     }
-                    let source = PathBuf::from("/n1/staging-r9-s3");
-                    let streamed = described(R9, "k5", "k9", 4);
-                    checkpoint_with(&env, R9, 40, Some(&streamed), &["k7x"], &source).await;
+                    let source = PathBuf::from("/n1/staging-s3");
+                    let start = if of == R9 { "k5" } else { "k7" };
+                    let streamed = described(of, start, "k9", 4);
+                    checkpoint_with(&env, of, 40, Some(&streamed), &["k7x"], &source).await;
                     let placeholder = Install {
-                        range: R9,
+                        range: of,
                         from: FOLLOWER,
                         at: Identity {
                             term: 2,
@@ -5851,7 +5908,7 @@ pub(crate) mod tests {
                             last_term: 2,
                         },
                         source,
-                        spans: vec![KeyPrefix::group(R9.get()).span()],
+                        spans: vec![KeyPrefix::group(of.get()).span()],
                         repair_in_switch: true,
                         reopens_engine: false,
                         adopted: false,
@@ -5901,13 +5958,13 @@ pub(crate) mod tests {
                             }));
                         }
                     }
-                    task.install_placeholder(R9, FOLLOWER, placeholder).await;
+                    task.install_placeholder(of, FOLLOWER, placeholder).await;
                     while lock(&took).is_none() {
                         env.clock().sleep(Duration::from_millis(1)).await;
                     }
                     assert_eq!(*lock(&took), Some(true), "the split takes");
                     let sent = answered(&env, &follower).await;
-                    let prefix = KeyPrefix::group(R9.get());
+                    let prefix = KeyPrefix::group(of.get());
                     let engine = store.engine();
                     let key_there = engine.get(&key("k7x")).await.expect("a read").is_some();
                     let descriptor = engine
@@ -5917,23 +5974,25 @@ pub(crate) mod tests {
                         .map(|bytes| RangeDescriptor::decode(bytes).expect("a descriptor"));
                     let stored: Stored = match descriptor {
                         Some(descriptor) => {
-                            let (right, _) = store.open_sibling(prefix).await.expect("R9's store");
-                            Some((descriptor.generation, right.applied(), right.term()))
+                            let (made, _) = store.open_sibling(prefix).await.expect("its store");
+                            Some((descriptor.generation, made.applied(), made.term()))
                         }
                         None => None,
                     };
-                    let in_table = lock(&task.descriptors)
-                        .get(&R9)
-                        .map(|right| right.generation);
-                    let free = !task.switching.holds(R2) && !task.switching.holds(R9);
+                    let in_table = lock(&task.descriptors).get(&of).map(|made| made.generation);
+                    let free = [R2, R9, of]
+                        .iter()
+                        .all(|range| !task.switching.holds(*range));
                     let held_in_flight = lock(&held_in_flight).take();
                     (sent, held_in_flight, key_there, stored, in_table, free)
                 });
-            let name = format!("{meets:?}, node {}, buggy: {buggy}", id.0);
+            let name = format!("{of:?}, {meets:?}, node {}, buggy: {buggy}", id.0);
             let created: Vec<RangeCause> = trace
                 .iter()
                 .filter_map(|record| match &record.event {
-                    TraceEvent::RangeCreated { range, cause, .. } if *range == R9.get() => {
+                    TraceEvent::RangeCreated { range, cause, .. } => {
+                        let made = if *cause == RangeCause::Split { R9 } else { of };
+                        assert_eq!(*range, made.get(), "{name}: what a {cause:?} makes");
                         Some(*cause)
                     }
                     _ => None,
@@ -5954,7 +6013,7 @@ pub(crate) mod tests {
             match (meets, buggy) {
                 (Meets::AfterTheNumbering, false) => assert!(
                     first(&makes) < split,
-                    "{name}: the split waits until R9 is made"
+                    "{name}: the split waits until the range is made"
                 ),
                 (Meets::AfterTheNumbering, true) if id == ServerId(1) => assert!(
                     first(&numbers_a_switch) < split && split < first(&switches),
@@ -5975,28 +6034,76 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(sent, Some(case.sent), "{name}: what the sender is told");
-            assert_eq!(created, case.created, "{name}: what made R9");
-            assert_eq!(key_there, case.key, "{name}: R9's key");
-            assert_eq!(stored, case.stored, "{name}: R9 in the engine");
-            assert_eq!(in_table, case.in_table, "{name}: R9 in the host's table");
+            assert_eq!(created, case.created, "{name}: what made a range");
+            assert_eq!(key_there, case.key, "{name}: the installed key");
+            assert_eq!(stored, case.stored, "{name}: the range in the engine");
+            assert_eq!(
+                in_table, case.in_table,
+                "{name}: the range in the host's table"
+            );
             assert!(free, "{name}: nothing is held at the end");
             // Check 8, over the same trace.
             let mut checker = crate::invariants::Checker::new(true);
             checker.extend(&trace);
             let verdict = |fold| checker.verdict_of(fold);
             let twice = verdict(crate::invariants::Fold::CreatedTwice);
+            let overlap = verdict(crate::invariants::Fold::Overlap);
             let removed = verdict(crate::invariants::Fold::InstallSpan);
+            let both = case.created.len() == 2;
             assert_eq!(
-                twice.is_err(),
-                case.created.len() == 2,
-                "{name}: check 8's created-twice clause: {twice:?}"
+                (twice.is_err(), overlap.is_err()),
+                (both && of == R9, both && of == R12),
+                "{name}: check 8's created-twice and overlap clauses: {twice:?}, {overlap:?}"
             );
+            let deletes = buggy && meets == Meets::AfterTheNumbering && id == ServerId(4);
             assert_eq!(
                 removed.is_err(),
-                buggy && meets == Meets::AfterTheNumbering && id == ServerId(4),
+                deletes || (both && of == R12),
                 "{name}: check 8's install clause: {removed:?}"
             );
         }
+    }
+
+    /// Two that may each make a replica wait for each other where their spans share a key, and
+    /// nowhere else (D-214). R9 is being made over `[k5, k7)` and is let go after 5 ms. A range
+    /// next to it on either side does not wait. One that shares a key with it does, whether it
+    /// reaches past the start, past the end or past both, and so does R9 itself, wherever it is
+    /// made. Nothing is held at the end.
+    // D-214
+    #[test]
+    fn two_that_make_a_replica_wait_where_their_spans_meet_and_nowhere_else() {
+        const HELD: Duration = Duration::from_millis(5);
+        let (waits, _) = on_a_node(|env| async move {
+            let switching: Arc<SwitchOrSplit> = Arc::default();
+            let mut waits = Vec::new();
+            for (range, from, to) in [
+                (R5, "k0", "k5"),
+                (R5, "k7", "k9"),
+                (R5, "k0", "k6"),
+                (R5, "k6", "k9"),
+                (R5, "k0", "k9"),
+                (R9, "k7", "k9"),
+            ] {
+                let made = switching.enter_to_make(&env, R9, key("k5")..key("k7"));
+                let made = made.await;
+                env.spawn("made", {
+                    let env = env.clone();
+                    async move {
+                        env.clock().sleep(HELD).await;
+                        drop(made);
+                    }
+                });
+                let asked = env.clock().now();
+                let inside = switching.enter_to_make(&env, range, key(from)..key(to));
+                drop(inside.await);
+                waits.push(env.clock().now() >= asked + HELD);
+                env.clock().sleep(HELD * 2).await;
+                assert!(!switching.holds(R5) && !switching.holds(R9));
+                assert!(lock(&switching.state).making.is_empty());
+            }
+            waits
+        });
+        assert_eq!(waits, [false, false, true, true, true, true]);
     }
 
     /// A split's two holds make no circle with a switch of its range (D-214). R9 is here, its
