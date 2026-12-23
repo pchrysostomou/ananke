@@ -1187,6 +1187,25 @@ pub enum TraceEvent {
         /// The range the placeholder stands for.
         range: u64,
     },
+    /// A placeholder's rejection of an AppendEntries went back to the transport sender of
+    /// the frame that carried it, because the node holds no route to the leader it
+    /// answers: no address in configuration, and none range 0 registered that the node
+    /// has looked up (SHARD.md §5; D-180). Traced once per such rejection, as it is put in
+    /// the frame that leaves in the same round, and never where a route exists.
+    // D-180
+    PlaceholderRefusalReturned {
+        /// The node whose placeholder rejected the append.
+        server: u64,
+        /// The leader whose append it rejected, as the Raft frame named it. The rejection
+        /// went to the address that frame came from, which `MessageSent` carries.
+        leader: u64,
+        /// The range the placeholder stands for.
+        range: u64,
+        /// The append's term, which the rejection repeats.
+        term: u64,
+        /// The append's previous index, which the rejection repeats.
+        prev_index: u64,
+    },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
