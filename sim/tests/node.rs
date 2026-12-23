@@ -69,6 +69,7 @@ use ananke_raft::core::{Variant, Variants};
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{seeds, sweep, verdict, write_trace};
@@ -4025,6 +4026,54 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
             stopping.is_empty(),
             "seed {seed}: the correct membership node tripped {stopping:?}"
         );
+    }
+}
+
+/// Check 14's clause on what a leader answers against `CollectionAnswersNamedAsker` (SHARD.md §8,
+/// §12), over two directed runs of the collector (`sim/collection.rs`): the blocked leader, whose
+/// change in flight names the node that asks it, and the learner restarted behind its log, which
+/// its leader's configuration in force names. Each has the leader asked on every seed, so the
+/// clause is compared in violation, by both of the things it reads, on every compared seed: the
+/// sweeps ask a leader that names its asker on 4 seeds in a hundred. The pair's correct half is
+/// the correct node on the same runs, which trips no fold.
+// D-166
+#[test]
+fn the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker()
+{
+    let compared = range_folds_compared();
+    let taken = RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker]);
+    for (shape, named_by) in [
+        (collection::Shape::Blocked, "its change in flight"),
+        (collection::Shape::Restarted, "its configuration in force"),
+    ] {
+        let system = format!("CollectionAnswersNamedAsker on {}", shape.name());
+        let found = range_folds_under(&system, compared, |seed| {
+            collection::run(seed, shape, taken).records
+        });
+        let by_it = found
+            .iter()
+            .filter(|seed| {
+                seed.tripped
+                    .get(&Fold::RemovalProof)
+                    .is_some_and(|words| words.contains(named_by))
+            })
+            .count();
+        assert_eq!(
+            by_it,
+            found.len(),
+            "check 14 did not trip by {named_by} on every compared seed of {system}"
+        );
+        let system = format!("the correct node on {}", shape.name());
+        let correct = range_folds_under(&system, compared, |seed| {
+            collection::run(seed, shape, RangeVariants::correct()).records
+        });
+        for (seed, outcome) in correct.iter().enumerate() {
+            assert!(
+                outcome.tripped.is_empty(),
+                "seed {seed}: {system} tripped {:?}",
+                outcome.tripped
+            );
+        }
     }
 }
 

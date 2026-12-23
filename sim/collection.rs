@@ -66,8 +66,9 @@
 //! range dropped it. Either way it collects the right half and keeps X.
 //!
 //! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
-//! another while its collection runs, and the sweeps' client is sent there once it is over.
-//! Each gets the refusal of a node with no replica, and the client goes on to the next server.
+//! another, from before its collector asks until after it has deleted the replica, and then the
+//! sweeps' client is sent there. What comes after the deletion gets the refusal of a node with
+//! no replica, and the client goes on to another server.
 //!
 //! **A success of the replica that is gone** ([`Shape::HeldSuccess`]). `n`'s acknowledgement of
 //! the entry that dropped it is lost, `n` collects its replica and is added back by the same
@@ -131,8 +132,9 @@ const CLIENT_KEY: &str = "k0";
 const OPERATOR: u64 = 90;
 /// The client id of the requests [`Shape::Unheld`] sends `n` while its collection runs.
 pub const PROBER: u64 = 91;
-/// The sweeps' client in [`Shape::Unheld`], and the id its first process sends under.
+/// The sweeps' client in [`Shape::Unheld`].
 const CLIENT: u64 = 1;
+/// The id that client's first process sends under.
 pub const CLIENT_PROCESS: u64 = CLIENT << 32;
 
 /// What the driver runs before it looks at the trace again. It is under the network's least
@@ -170,9 +172,11 @@ const BACKLOG_LEAD: Duration = Duration::from_millis(25);
 const AGAIN: u64 = 8;
 /// How long the operator waits for what it asked a leader for before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
-/// How long the prober asks `n` in [`Shape::Unheld`], and how often.
-const PROBE: Duration = Duration::from_millis(60);
+/// How long the prober asks `n` in [`Shape::Unheld`], how often, and how long before `n`'s
+/// collector is due to read it starts: past two reads there and back and the deletion.
+const PROBE: Duration = Duration::from_millis(100);
 const PROBE_EVERY: Duration = Duration::from_micros(500);
+const PROBE_LEAD: Duration = Duration::from_millis(10);
 /// How long the sweeps' client has there: past its longest deadline.
 const CLIENT_RUN: Duration = Duration::from_millis(800);
 
@@ -413,6 +417,11 @@ fn config_of(record: &TraceRecord, server: u64) -> Option<(u64, &[u64], &[u64])>
         } if *on == server => Some((*index, old, new)),
         _ => None,
     }
+}
+
+/// The key the operator writes in `range`: X, its left half once it split, or its right one.
+fn key_of(range: u64) -> Bytes {
+    Bytes::from_static(if range == X { KEY } else { RIGHT_KEY }.as_bytes())
 }
 
 /// The payload `record` sends from server `from` to server `to`, and its messages about X.
@@ -752,7 +761,7 @@ async fn converse<E: Environment>(
             if sock.send(server_addr(to), request.encode()).await.is_err() {
                 return;
             }
-            next = next + every;
+            next += every;
         }
         let until = if requests.peek().is_some() {
             next
@@ -1141,14 +1150,43 @@ impl Bench {
         (first, replies)
     }
 
-    /// The value the operator's one read is answered with.
-    fn read(&mut self, range: u64, to: u64, command: Command) -> Result<Option<Bytes>, String> {
+    /// Asks `range`'s leader for `command` until a record from now on gives something, and returns
+    /// the record's index and what it gave. A leader that has lost its office, or cannot take
+    /// the command yet, refuses it, so the operator asks whoever leads by then again.
+    fn until_asked<T>(
+        &mut self,
+        range: u64,
+        command: &Command,
+        what: &str,
+        mut found: impl FnMut(&TraceRecord) -> Option<T>,
+    ) -> Result<(usize, T), String> {
+        let from = self.now();
+        let deadline = self.sim.now() + STEP;
+        loop {
+            let leader = self.leader_of(range)?;
+            let _ = self.ask(range, leader, vec![command.clone()]);
+            match self.until(from, ASK_AGAIN, what, &mut found) {
+                Err(_) if self.sim.now() < deadline => {}
+                hit => return hit,
+            }
+        }
+    }
+
+    /// The value server `to` answers `command` with as `range`'s leader, asked for until it
+    /// gives one.
+    fn read(&mut self, range: u64, to: u64, command: &Command) -> Result<Option<Bytes>, String> {
         let what = format!("node {to}'s answer to {command:?}");
-        let (seq, replies) = self.ask(range, to, vec![command]);
-        self.until_seen(STEP, &what, |_| lock(&replies).contains_key(&seq))?;
-        match lock(&replies).get(&seq) {
-            Some(Reply::Outcome(Outcome::Value(value))) => Ok(value.clone()),
-            other => Err(format!("{what} was {other:?}")),
+        let deadline = self.sim.now() + STEP;
+        loop {
+            self.lead(range, to)?;
+            let (seq, replies) = self.ask(range, to, vec![command.clone()]);
+            let answered = self.until_seen(ASK_AGAIN, &what, |_| lock(&replies).contains_key(&seq));
+            let reply = lock(&replies).get(&seq).cloned();
+            match reply {
+                Some(Reply::Outcome(Outcome::Value(value))) => return Ok(value),
+                _ if self.sim.now() < deadline => {}
+                reply => return Err(format!("{what} was {reply:?}: {answered:?}")),
+            }
         }
     }
 
@@ -1160,8 +1198,8 @@ impl Bench {
             .ok_or_else(|| format!("range {range} has no leader"))
     }
 
-    /// `server` leads each of `ranges`, with everything it committed there applied, an entry
-    /// of its own term included: a leader takes a change only then.
+    /// `server` leads `range` with everything it committed there applied, an entry of its own
+    /// term included: a leader takes a change only then.
     fn settled(seen: &Seen, server: u64, range: u64) -> bool {
         let at = (server, range);
         seen.leaders.get(&range).is_some_and(|&(term, leader)| {
@@ -1176,17 +1214,31 @@ impl Bench {
         })
     }
 
-    /// Hands `range`'s leadership to `to`, unless it has it. Whoever leads by then is asked
-    /// again until it has: a leader that its own change drops loses the office on the way.
+    /// Hands `range`'s leadership to `to`, unless it has it.
     fn lead(&mut self, range: u64, to: u64) -> Result<(), String> {
-        let what = format!("node {to} leads range {range}");
+        self.leads(&[(range, to)])
+    }
+
+    /// Hands the leadership of each range of `wanted` to the server beside it. Whoever leads by
+    /// then is asked again until all have it: a leader that its own change drops loses the
+    /// office on the way. One request a range at a time: a second would have the new leader
+    /// campaign again.
+    fn leads(&mut self, wanted: &[(u64, u64)]) -> Result<(), String> {
+        let what = format!("the ranges and their leaders are {wanted:?}");
         let deadline = self.sim.now() + STEP;
         loop {
-            let from = self.leader_of(range)?;
-            if from != to {
-                let _ = self.ask(range, from, vec![Command::Transfer { to }]);
+            for &(range, to) in wanted {
+                let from = self.leader_of(range)?;
+                if from != to {
+                    let _ = self.ask(range, from, vec![Command::Transfer { to }]);
+                }
             }
-            match self.until_seen(ASK_AGAIN, &what, |seen| Self::settled(seen, to, range)) {
+            let led = self.until_seen(ASK_AGAIN, &what, |seen| {
+                wanted
+                    .iter()
+                    .all(|&(range, to)| Self::settled(seen, to, range))
+            });
+            match led {
                 Err(_) if self.sim.now() < deadline => {}
                 led => return led,
             }
@@ -1196,50 +1248,40 @@ impl Bench {
     /// Every range elects, and then `leader` leads X and `other` every other range, the meta
     /// range among them: a cut between X's leader and a third node cuts it from nothing else.
     fn place(&mut self, leader: u64, other: u64) -> Result<(), String> {
-        let ranges: Vec<u64> = (ROOT_RANGE..ROOT_RANGE + HOSTED).collect();
+        let ranges = ROOT_RANGE..ROOT_RANGE + HOSTED;
         self.until_seen(STEP, "a leader for every range", |seen| {
-            ranges.iter().all(|range| {
+            ranges.clone().all(|range| {
                 seen.leaders
-                    .get(range)
-                    .is_some_and(|&(_, server)| Self::settled(seen, server, *range))
+                    .get(&range)
+                    .is_some_and(|&(_, server)| Self::settled(seen, server, range))
             })
         })?;
-        for &range in &ranges {
-            let to = if range == X { leader } else { other };
-            let from = self.leader_of(range)?;
-            if from != to {
-                let _ = self.ask(range, from, vec![Command::Transfer { to }]);
-            }
-        }
-        for &range in &ranges {
-            self.lead(range, if range == X { leader } else { other })?;
-        }
-        Ok(())
+        let wanted: Vec<(u64, u64)> = ranges
+            .clone()
+            .map(|range| (range, if range == X { leader } else { other }))
+            .collect();
+        self.leads(&wanted)
     }
 
     /// Asks `range`'s leader for `voters` until it takes the change on: the record at which it
     /// did.
     fn change(&mut self, range: u64, voters: &[u64]) -> Result<usize, String> {
-        let from = self.now();
         let mut wanted = voters.to_vec();
         wanted.sort_unstable();
         let what = format!("a leader of range {range} accepts {wanted:?}");
-        let deadline = self.sim.now() + STEP;
-        loop {
-            let leader = self.leader_of(range)?;
-            let voters = wanted.clone();
-            let _ = self.ask(range, leader, vec![Command::Change { voters }]);
-            let accepted = self.until(from, ASK_AGAIN, &what, |record| match &record.event {
+        let voters = wanted.clone();
+        self.until_asked(
+            range,
+            &Command::Change { voters },
+            &what,
+            |record| match &record.event {
                 TraceEvent::RaftChangeAccepted {
                     range: of, voters, ..
                 } if *of == range && *voters == wanted => Some(()),
                 _ => None,
-            });
-            match accepted {
-                Err(_) if self.sim.now() < deadline => {}
-                accepted => return accepted.map(|(at, ())| at),
-            }
-        }
+            },
+        )
+        .map(|(at, ())| at)
     }
 
     /// Each of `servers` states `range` at `generation`.
@@ -1254,50 +1296,49 @@ impl Bench {
         })
     }
 
-    /// Asks `range`'s leader for `count` puts at once, each of `bytes` or a few, and waits
-    /// until it proposed them all: the last one's index and value.
-    fn puts(&mut self, range: u64, count: usize, bytes: usize) -> Result<(u64, Bytes), String> {
-        let leader = self.leader_of(range)?;
-        let from = self.now();
-        let key = if range == X { KEY } else { RIGHT_KEY };
-        let values: Vec<Bytes> = (0..count)
-            .map(|i| {
-                let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
-                value.resize(value.len().max(bytes), b'.');
-                Bytes::from(value)
-            })
-            .collect();
-        let commands = values
-            .iter()
-            .map(|value| Command::Put {
-                key: Bytes::from_static(key.as_bytes()),
-                value: value.clone(),
-            })
-            .collect();
-        let (first, _) = self.ask(range, leader, commands);
-        let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
-        let mut last = (0, 0);
-        self.until(
-            from,
-            STEP,
-            &format!("node {leader} proposes {count} puts"),
-            |record| match record.event {
+    /// Asks X's leader for `count` puts at once, each of `bytes` or a few, and waits until it
+    /// proposed them all: the last one's index. A leader that has just lost its office proposes
+    /// none of them, and whoever leads by then is asked.
+    fn puts(&mut self, count: usize, bytes: usize) -> Result<u64, String> {
+        let what = format!("X's leader proposes {count} puts");
+        let deadline = self.sim.now() + STEP;
+        loop {
+            let leader = self.leader_of(X)?;
+            self.lead(X, leader)?;
+            let from = self.now();
+            let commands = (0..count)
+                .map(|i| {
+                    let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
+                    value.resize(value.len().max(bytes), b'.');
+                    Command::Put {
+                        key: key_of(X),
+                        value: Bytes::from(value),
+                    }
+                })
+                .collect();
+            let (first, _) = self.ask(X, leader, commands);
+            let numbers = first..first + count as u64;
+            let proposed = |record: &TraceRecord| match record.event {
                 TraceEvent::RaftProposed {
-                    range: of,
+                    range: X,
                     client: OPERATOR,
                     seq,
                     index,
                     ..
-                } if of == range && asked.remove(&seq) => {
-                    last = last.max((index, seq));
-                    asked.is_empty().then_some(())
-                }
+                } if numbers.contains(&seq) => Some(index),
                 _ => None,
-            },
-        )?;
-        let (index, seq) = last;
-        let at = usize::try_from(seq - first).expect("small");
-        Ok((index, values[at].clone()))
+            };
+            if self.until(from, ASK_AGAIN, &what, proposed).is_err() && self.sim.now() < deadline {
+                continue;
+            }
+            let (mut missing, mut last) = (count, 0);
+            self.until(from, STEP, &what, |record| {
+                last = last.max(proposed(record)?);
+                missing -= 1;
+                (missing == 0).then_some(())
+            })?;
+            return Ok(last);
+        }
     }
 
     fn applied(&self, server: u64, range: u64) -> u64 {
@@ -1316,14 +1357,14 @@ impl Bench {
         let threshold = self.report.shape.threshold();
         let more = threshold.saturating_sub(self.applied(leader, X));
         if more > 0 {
-            let (index, _) = self.puts(X, usize::try_from(more).expect("small"), 0)?;
+            let index = self.puts(usize::try_from(more).expect("small"), 0)?;
             self.until_seen(STEP, "the leader applies the puts", |seen| {
                 seen.applied
                     .get(&(leader, X))
                     .is_some_and(|&applied| applied >= index)
             })?;
         }
-        self.puts(X, 1, 0)?;
+        self.puts(1, 0)?;
         let (_, last) = self.until(from, STEP, "a checkpoint of X", |record| {
             match record.event {
                 TraceEvent::RaftSnapshot {
@@ -1494,7 +1535,23 @@ impl Bench {
     fn writes(&mut self, range: u64, voters: &[u64]) -> Result<Bytes, String> {
         let leader = self.leader_of(range)?;
         self.lead(range, leader)?;
-        let (index, value) = self.puts(range, 1, 0)?;
+        let first = self.seq + 1;
+        let value = Bytes::from(format!("w{first}"));
+        let put = Command::Put {
+            key: key_of(range),
+            value: value.clone(),
+        };
+        let what = format!("a leader of range {range} proposes a put");
+        let (_, index) = self.until_asked(range, &put, &what, |record| match record.event {
+            TraceEvent::RaftProposed {
+                range: of,
+                client: OPERATOR,
+                seq,
+                index,
+                ..
+            } if of == range && seq >= first => Some(index),
+            _ => None,
+        })?;
         let what = format!("range {range}'s entry {index} applied on {voters:?}");
         self.until_seen(STEP, &what, |seen| {
             voters.iter().all(|server| {
@@ -1509,8 +1566,8 @@ impl Bench {
     /// X's descriptor as the meta range has it.
     fn located(&mut self) -> Result<RangeDescriptor, String> {
         let meta = self.leader_of(META_RANGE)?;
-        let key = Bytes::from_static(KEY.as_bytes());
-        let found = self.read(META_RANGE, meta, Command::Lookup { key })?;
+        let key = key_of(X);
+        let found = self.read(META_RANGE, meta, &Command::Lookup { key })?;
         found
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
             .ok_or_else(|| "the meta range holds no descriptor of X".to_owned())
@@ -1565,7 +1622,7 @@ impl Bench {
             Dropped::FedPast => {
                 // Every answer of n's to one of these brings it what follows, though it is a
                 // member no longer, and with that the commit of the change that dropped it.
-                self.puts(X, BACKLOG, 0)?;
+                self.puts(BACKLOG, 0)?;
                 self.reaches(&[n], X, 2)?;
             }
         }
@@ -1665,14 +1722,14 @@ impl Bench {
         let checkpoint = self.checkpoint(l)?;
         self.change(X, &[l, m])?;
         self.reaches(&[l], X, 2)?;
-        self.puts(X, LAG, 0)?;
+        self.puts(LAG, 0)?;
         self.change(X, &[l, m, o])?;
         self.reaches(&[l], X, 3)?;
         // `o` goes on answering the leader and gets no entry from the large put on. So the
         // change that adds node 4 needs node 4's word, once to commit its joint entry and once
         // more to end.
         self.starve(l, o);
-        self.puts(X, 1, LARGE)?;
+        self.puts(1, LARGE)?;
         let added = self.change(X, &[l, m, o, n])?;
         self.mark(Mark::Added, added);
         let created = self.created(added, n, Some(checkpoint))?;
@@ -1714,7 +1771,7 @@ impl Bench {
         // The leader compacts past the change without `f`, which it gives up waiting for.
         let from = self.now();
         let past = self.applied(l, X);
-        self.puts(X, usize::try_from(THRESHOLD).expect("small") + 4, 0)?;
+        self.puts(usize::try_from(THRESHOLD).expect("small") + 4, 0)?;
         self.compacted(from, l, past)?;
         self.sim.heal();
         self.part(n, &[l, m, f]);
@@ -1752,7 +1809,7 @@ impl Bench {
             },
         )?;
         self.registers(n)?;
-        self.puts(X, 4, 0)?;
+        self.puts(4, 0)?;
         let from = self.now();
         let first = self.moves(o)?;
         let what = "the leader takes the move on";
@@ -1788,9 +1845,7 @@ impl Bench {
         let second = self.moves(o)?;
         self.moved(&second)?;
         let written = self.serves(&[l, m, n], 2)?;
-        self.lead(X, n)?;
-        let key = Bytes::from_static(KEY.as_bytes());
-        let held = self.read(X, n, Command::Get { key })?;
+        let held = self.read(X, n, &Command::Get { key: key_of(X) })?;
         self.report.read_back = Some((held, written));
         Ok(())
     }
@@ -1799,7 +1854,7 @@ impl Bench {
     fn registers(&mut self, n: u64) -> Result<(), String> {
         let root = self.leader_of(ROOT_RANGE)?;
         let address = Bytes::from(server_addr(n).to_string());
-        let added = self.read(ROOT_RANGE, root, Command::AddNode { node: n, address })?;
+        let added = self.read(ROOT_RANGE, root, &Command::AddNode { node: n, address })?;
         added
             .map(|_| ())
             .ok_or_else(|| format!("the root did not register node {n}"))
@@ -1880,20 +1935,13 @@ impl Bench {
         self.place(l, m)?;
         self.change(X, &[l, m])?;
         self.reaches(&[l], X, 2)?;
-        self.run_for(IN_FLIGHT);
         // The puts reach the leader just before the read does, commit together and apply one
         // at a time. The read waits for the last of them.
-        let heard = self
-            .last_heard(n)
-            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
-        let early = (heard + silence())
-            .checked_sub(BACKLOG_LEAD)
-            .ok_or("the read is due at once")?;
-        self.sim.run_until(early);
+        self.nearly_silent(n, BACKLOG_LEAD)?;
         let from = self.now();
         let commands = (0..BACKLOG)
             .map(|i| Command::Put {
-                key: Bytes::from_static(KEY.as_bytes()),
+                key: key_of(X),
                 value: Bytes::from(format!("b{i}")),
             })
             .collect();
@@ -1911,6 +1959,20 @@ impl Bench {
         let added = self.change(X, &[l, m, n])?;
         self.mark(Mark::Added, added);
         self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// Runs until `lead` before node `n`, which X's leader has stopped talking to, has heard
+    /// nothing for as long as its collector waits.
+    fn nearly_silent(&mut self, n: u64, lead: Duration) -> Result<(), String> {
+        self.run_for(IN_FLIGHT * 3);
+        let heard = self
+            .last_heard(n)
+            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
+        let early = (heard + silence())
+            .checked_sub(lead)
+            .ok_or("the read is due at once")?;
+        self.sim.run_until(early);
         Ok(())
     }
 
@@ -1953,11 +2015,18 @@ impl Bench {
         self.cast(if led { m } else { l }, n);
         self.place(l, m)?;
         self.writes(X, &[l, m, n])?;
+        // A leader names a right half from its node's block of range ids, which the root grants
+        // it. It has one before the cut: asked for from a node that is cut off, none comes.
+        self.until(0, STEP, "a block of range ids for X's leader", |record| {
+            matches!(record.event, TraceEvent::RangeIdsLeased { node, .. } if node == l)
+                .then_some(())
+        })?;
+        self.run_for(IN_FLIGHT);
         if !led {
             self.part(n, &[l, m]);
         }
         let from = self.now();
-        let right = self.splits(l)?;
+        let right = self.splits()?;
         self.report.range = right;
         self.until_seen(STEP, "the right half has a leader", |seen| {
             [l, m, n]
@@ -1986,26 +2055,17 @@ impl Bench {
         Ok(())
     }
 
-    /// Splits X, which `leader` leads, at [`SPLIT_KEY`]: the right half. A leader with no range
-    /// id left refuses, and takes a block from the root, so the operator asks until one is
-    /// taken.
-    fn splits(&mut self, leader: u64) -> Result<u64, String> {
-        let from = self.now();
-        let deadline = self.sim.now() + STEP;
-        loop {
-            let key = Bytes::from_static(SPLIT_KEY.as_bytes());
-            let _ = self.ask(X, leader, vec![Command::Split { key, right: 0 }]);
-            let split = self.until(from, ASK_AGAIN, "X splits", |record| match record.event {
-                TraceEvent::RangeSplit {
-                    range: X, right, ..
-                } => Some(right),
-                _ => None,
-            });
-            match split {
-                Err(_) if self.sim.now() < deadline => {}
-                split => return split.map(|(_, right)| right),
-            }
-        }
+    /// Splits X at [`SPLIT_KEY`]: the right half.
+    fn splits(&mut self) -> Result<u64, String> {
+        let key = Bytes::from_static(SPLIT_KEY.as_bytes());
+        let split = Command::Split { key, right: 0 };
+        self.until_asked(X, &split, "X splits", |record| match record.event {
+            TraceEvent::RangeSplit {
+                range: X, right, ..
+            } => Some(right),
+            _ => None,
+        })
+        .map(|(_, right)| right)
     }
 
     /// See [`Shape::Unheld`].
@@ -2013,11 +2073,12 @@ impl Bench {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, m)?;
-        let dropped = self.change(X, &[l, m])?;
-        let asked = self.asks(dropped, l)?;
-        self.mark(Mark::Asked, asked);
-        // From the read on, a request every half millisecond: before the collection, while it
-        // holds the replica, and after it.
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        // A request every half millisecond from before the collector's first read on: they reach
+        // `n` before the collection, while it holds the replica, and after it.
+        self.nearly_silent(n, PROBE_LEAD)?;
+        let from = self.now();
         let probes = Replies::default();
         let count = u64::try_from(PROBE.as_nanos() / PROBE_EVERY.as_nanos()).expect("small");
         let requests: Vec<RangedRequest> = (0..count)
@@ -2028,7 +2089,7 @@ impl Bench {
                     client: PROBER,
                     seq,
                     command: Command::Put {
-                        key: Bytes::from_static(KEY.as_bytes()),
+                        key: key_of(X),
                         value: Bytes::from(format!("p{seq}")),
                     },
                 },
@@ -2047,6 +2108,8 @@ impl Bench {
                 probes.clone(),
             ),
         );
+        let asked = self.asks(from, l)?;
+        self.mark(Mark::Asked, asked);
         let retired = self.collects(asked)?;
         self.mark(Mark::Retired, retired);
         self.run_for(PROBE + IN_FLIGHT * 3);
