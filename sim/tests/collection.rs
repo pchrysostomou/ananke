@@ -19,6 +19,7 @@
 //! check 23 names what that node did, on every seed.
 // D-166
 
+use ananke_env::sim::TraceRecord;
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_shard::invariants::{self, Fold};
@@ -926,29 +927,15 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
                 return Err(format!("the asker came back with {restated:?}"));
             }
             invariants::folded(&report.records).verdict_of(Fold::RightHalf)?;
-            let mut kept: Vec<_> = report
+            let kept: Vec<_> = report
                 .records
                 .iter()
                 .filter(|record| !matches!(record.event, TraceEvent::RangeRemoved { .. }))
                 .cloned()
                 .collect();
             invariants::folded(&kept).verdict_of(Fold::RightHalf)?;
-            for record in &mut kept {
-                if let TraceEvent::RangesRestated { departed, .. } = &mut record.event {
-                    departed.clear();
-                }
-            }
-            let lost = format!(
-                "at its restatement it holds no replica of the right half {}",
-                report.range
-            );
-            match invariants::folded(&kept).verdict_of(Fold::RightHalf) {
-                Err(words) if words.contains(&lost) => Ok(latency),
-                other => Err(format!(
-                    "with the removal left out, and the start's word for it, check 8's right \
-                     half's clause says {other:?}, and not that {lost}"
-                )),
-            }
+            untold_removal_is_a_lost_right_half(report, kept)?;
+            Ok(latency)
         });
         println!(
             "{}: {} seeds, one collection each of generation {own} on an answer at {answered}, \
@@ -957,6 +944,86 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
             latencies.len(),
             span_of(latencies.into_iter().flatten())
         );
+    }
+}
+
+/// A node crashes inside the switch that deletes its replica of a right half. `CURRENT` has its
+/// new name and the directory is not synced, so the crash keeps the name or loses it, and each
+/// tier prints how often. Neither the switch nor the removal is in the trace.
+///
+/// Where the name is lost the node holds the right half again, with the mark of its removal
+/// beside it (D-211). It collects it a second time, and that is the one removal that the trace
+/// says. Where the name is kept the replica is gone, and no record says so. Its node applied the
+/// split and holds no right half, which is what check 8 takes for one that was lost. The node
+/// says at its start that it left the range, so the check passes, and every other check does.
+/// With that word taken out of the trace check 8 fails, on each of these seeds.
+// D-167
+#[test]
+fn a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it() {
+    for how in [SplitBorn::LedOut, SplitBorn::CreatedLate] {
+        let shape = Shape::InTheSwitch(how);
+        let kept = correct(shape, |report| {
+            let kept = report.kept_in_the_switch()?;
+            let restarted = report.at(Mark::Restarted);
+            let restated = &report.records[restarted].event;
+            if !matches!(restated, TraceEvent::RangesRestated { departed, .. }
+                if departed.contains(&(report.range, 3)))
+            {
+                return Err(format!(
+                    "the asker was told that it is out at generation 3, and came back with \
+                     {restated:?}"
+                ));
+            }
+            let collected: Vec<usize> = report.collections(0).iter().map(|one| one.at).collect();
+            match (kept, &collected[..]) {
+                (true, []) => {}
+                (false, [once]) if *once > restarted => {}
+                _ => {
+                    return Err(format!(
+                        "CURRENT kept its new name: {kept}. The asker restated its ranges at \
+                         record {restarted} and removed its replica at {collected:?}"
+                    ));
+                }
+            }
+            invariants::folded(&report.records).verdict_of(Fold::RightHalf)?;
+            if kept {
+                untold_removal_is_a_lost_right_half(report, report.records.clone())?;
+            }
+            Ok(kept)
+        });
+        let of = kept.len();
+        let kept = kept.into_iter().filter(|kept| *kept).count();
+        println!(
+            "{}: {of} seeds: the crash kept the new name of CURRENT, and with it a removal that \
+             no record says, on {kept}",
+            shape.name()
+        );
+        assert!(kept > 0, "{}: no crash kept the deletion", shape.name());
+    }
+}
+
+/// Check 8 takes the right half that the asker of `report` left for lost where `records`, the
+/// run's without its removal, do not have the start's word for it either.
+// D-167
+fn untold_removal_is_a_lost_right_half(
+    report: &Report,
+    mut records: Vec<TraceRecord>,
+) -> Result<(), String> {
+    for record in &mut records {
+        if let TraceEvent::RangesRestated { departed, .. } = &mut record.event {
+            departed.clear();
+        }
+    }
+    let lost = format!(
+        "at its restatement it holds no replica of the right half {}",
+        report.range
+    );
+    match invariants::folded(&records).verdict_of(Fold::RightHalf) {
+        Err(words) if words.contains(&lost) => Ok(()),
+        other => Err(format!(
+            "with the removal left out, and the start's word for it, check 8's right half's \
+             clause says {other:?}, and not that {lost}"
+        )),
     }
 }
 
