@@ -534,11 +534,13 @@ const MARKER_WHOLE: &[u8] = b"ananke raft store\n";
 // D-044: a durable refusal, and a refused engine that does no work.
 const MARKER_LOST: &[u8] = b"ananke raft store lost\n";
 
-/// What `engine_dir`'s marker says.
+/// What an engine directory's marker ([`STORE_MARKER`]) says of the store there.
 // D-044: a durable refusal, and a refused engine that does no work.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Marker {
-    /// No marker: the directory has never opened as a store.
+pub enum Marker {
+    /// No marker: the directory has never opened as a store, it holds the store of a node
+    /// of many ranges, which marks its configured directory only when it loses state, or
+    /// a re-seed was building it when the process ended (D-212).
     Absent,
     /// A store, whole as far as the marker knows.
     Whole,
@@ -546,23 +548,41 @@ enum Marker {
     Lost(String),
 }
 
-/// What `engine_dir`'s marker says. Any content that is not exactly a whole
-/// store's is a lost one: the marker is written in place, so a write that a
-/// crash cut short leaves a file that is neither, and the store it stands for is
-/// the one the refusal was writing about (RAFT.md §3, D-022).
-// D-044: a durable refusal, and a refused engine that does no work.
-async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
-    let Some(bytes) = read_whole(env, &marker_path(engine_dir)).await? else {
-        return Ok(Marker::Absent);
-    };
-    if bytes.as_ref() == MARKER_WHOLE {
-        return Ok(Marker::Whole);
+impl Marker {
+    /// What a marker file that holds `bytes` says, or its absence for `None`. Any content
+    /// that is not exactly a whole store's is a lost one: the marker is written in place,
+    /// so a write that a crash cut short leaves a file that is neither. The store it stands
+    /// for is then the one that a refusal was writing about (RAFT.md §3, D-022), or one
+    /// that a re-seed had not finished (D-212).
+    #[must_use]
+    pub fn of(bytes: Option<&[u8]>) -> Self {
+        let Some(bytes) = bytes else {
+            return Marker::Absent;
+        };
+        if bytes == MARKER_WHOLE {
+            return Marker::Whole;
+        }
+        Marker::Lost(match bytes.strip_prefix(MARKER_LOST) {
+            Some(rest) => String::from_utf8_lossy(rest).trim().to_owned(),
+            None => "the marker itself cannot be read".to_owned(),
+        })
     }
-    let reason = match bytes.as_ref().strip_prefix(MARKER_LOST) {
-        Some(rest) => String::from_utf8_lossy(rest).trim().to_owned(),
-        None => "the marker itself cannot be read".to_owned(),
-    };
-    Ok(Marker::Lost(reason))
+}
+
+/// What `engine_dir`'s marker says ([`Marker::of`]).
+///
+/// [`refuse_lost_store`] asks this of the directory a server is about to open. A node of
+/// many ranges asks it of every engine directory it has kept, before it chooses the one
+/// its start looks at, because a directory that a re-seed built opens only if that
+/// re-seed marked it whole at its end (SHARD.md §11, storage 8; D-066, D-212).
+///
+/// # Errors
+///
+/// The filesystem's.
+// D-044: a durable refusal, and a refused engine that does no work.
+pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
+    let bytes = read_whole(env, &marker_path(engine_dir)).await?;
+    Ok(Marker::of(bytes.as_deref()))
 }
 
 /// The check before the engine opens: a directory whose store marker
@@ -609,6 +629,10 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
 /// snapshot, which replaces the store and with it whatever the marker said
 /// about the one before (D-044).
 ///
+/// A node of many ranges writes it at one moment alone: at the end of a re-seed, into the
+/// directory the re-seed built, once the refused mark of the last replica in it is
+/// durable. There it says that the directory may be opened at all (D-212).
+///
 /// # Errors
 ///
 /// The filesystem's.
@@ -645,12 +669,10 @@ pub async fn mark_store_lost<E: Environment>(
 /// Whether `engine_dir`'s marker says the store there lost state.
 ///
 /// [`refuse_lost_store`] asks the same question of the directory a server is
-/// about to open and turns a yes into a refusal. A node that keeps several
-/// engine directories needs to ask it of a directory it is *choosing between*,
-/// where a yes is not an error but the reason to look at an older one
-/// (SHARD.md §11, storage 8; D-066's rule that a node opens the newest directory
-/// not marked lost). A directory with no marker at all has never opened as a
-/// store and is not lost.
+/// about to open and turns a yes into a refusal. This is what an audit of a node's
+/// directories asks: a refused one stays marked lost for good, however many re-seeds
+/// have been built beside it (D-041, D-066). A directory with no marker at all is not
+/// lost ([`Marker::Absent`]).
 ///
 /// # Errors
 ///
