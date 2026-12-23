@@ -13,6 +13,8 @@
 //! | `PartitionStarted` / `PartitionHealed`   | `fault` `partition` / `heal`                  |
 //! | `LinkBlocked` / `LinkUnblocked`          | `log` `ananke.link.blocked` / `.unblocked`    |
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
+//! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
+//! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
 //! | `PollBudgetExceeded`                     | `log` `ananke.task.budget-exceeded`           |
 //! | `FsyncLost` / `WriteTorn`                | `log` `ananke.fs.fsync-lost` / `.write-torn`  |
@@ -1791,6 +1793,33 @@ fn convert(
             t,
             node: node.get(),
         }),
+        TraceEvent::NodePaused { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.node.paused".to_owned(),
+            data: None,
+        }),
+        TraceEvent::NodeResumed { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.node.resumed".to_owned(),
+            data: None,
+        }),
+        TraceEvent::DiskDelaySet { node, min, max } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.fs.delay-set".to_owned(),
+            data: Some(Json::obj(vec![
+                (
+                    "minNs",
+                    int(u64::try_from(min.as_nanos()).unwrap_or(u64::MAX)),
+                ),
+                (
+                    "maxNs",
+                    int(u64::try_from(max.as_nanos()).unwrap_or(u64::MAX)),
+                ),
+            ])),
+        }),
         TraceEvent::PartitionStarted { groups } => Some(Event::Partition {
             t,
             groups: groups_of(groups),
@@ -1960,6 +1989,34 @@ mod tests {
         assert!(
             has("\"unit\":\"ns\"") && has("\"t\":20000000,"),
             "t is in nanoseconds"
+        );
+    }
+
+    /// What a scenario did to a node's process and to its disk is on the node's own line.
+    // D-215
+    #[test]
+    fn a_pause_and_a_disk_delay_are_lines_of_their_node() {
+        let mut sim = Sim::new(SimConfig::new(1));
+        let (_, node) = (sim.add_node(), sim.add_node());
+        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(2));
+        sim.pause(node);
+        sim.run_until(Instant::from_nanos(5));
+        sim.resume(node);
+        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        let has = |needle: &str| jsonl.contains(needle);
+        assert!(
+            has(
+                "\"node\":2,\"event\":\"ananke.fs.delay-set\",\"data\":{\"minNs\":1000000,\"maxNs\":2000000}"
+            ),
+            "{jsonl}"
+        );
+        assert!(
+            has("\"node\":2,\"event\":\"ananke.node.paused\""),
+            "{jsonl}"
+        );
+        assert!(
+            has("\"node\":2,\"event\":\"ananke.node.resumed\""),
+            "{jsonl}"
         );
     }
 
