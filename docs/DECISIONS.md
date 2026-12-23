@@ -32728,7 +32728,9 @@ change still under it, locally, in release.
   and 16.
 - The tree as it stands, without #92's first version, gives each of these twenty-seed figures
   again, on GitHub
-  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327456793)).
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327456793)). The whole
+  gate passed there too
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327435269)).
 
 **At a thousand seeds**, on GitHub: the premerge tier, on `3ca1f27`
 ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51310844951)). It passed.
