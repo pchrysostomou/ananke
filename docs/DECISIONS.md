@@ -35644,12 +35644,21 @@ this entry adds. A pin whose seed was found before this entry turns the variant 
 (`sim/lib.rs`), the one place for the variants of the range layer.
 
 **The correct node.** Every test passes at 1,000 seeds
-([51426303978](https://github.com/pchrysostomou/ananke/actions/runs/51426303978)). No pin moved. Seed 522's, whose
-situation this rule takes away, runs with the variant on. No line that a correct node's test printed before
-changed. Two arms of other variants print other numbers. On the node sweep under `IdBlockResumed` a right half
-can have the id of a range that is there, and four splits in 100 seeds wait for that range's own install. On
-the sharded sweep under `SnapshotOverlapsReplica`, which puts ranges over each other, splits and installs find
-R there. Check 8's created-twice clause names no run of 100, where it named 5, and 37 fail, where 39 did.
+([51426303978](https://github.com/pchrysostomou/ananke/actions/runs/51426303978)). No line that a correct
+node's test printed before changed. Two arms of other variants print other numbers. On the node sweep under
+`IdBlockResumed` a right half can have the id of a range that is there, and four splits in 100 seeds wait for
+that range's own install. On the sharded sweep under `SnapshotOverlapsReplica`, which puts ranges over each
+other, splits and installs find R there. Check 8's created-twice clause names no run of 100, where it named
+5, and 37 fail, where 39 did.
+
+**One pin moves.** In that suite the pins of `sim/tests/node.rs` and `sim/tests/shard.rs` run with the
+variant on. With the rule on in them too, one of the 123 tests of the two files fails
+([51431956004](https://github.com/pchrysostomou/ananke/actions/runs/51431956004)):
+`seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second`. It runs under
+`SnapshotOverlapsReplica`. A split makes range 14 on node 1 at 16.334 s. As built, an install of 14
+that had passed its check by then makes it again at 16.419 s. With the rule that install asks once more, at
+16.353 s, and is refused ([51432903294](https://github.com/pchrysostomou/ananke/actions/runs/51432903294)).
+The pin stays on the run that its seed was found on. No other seed was looked for.
 
 **The nightly's rows.** The six tests ran alone at 1,000 seeds beside the reference test on two machines
 ([51413545381](https://github.com/pchrysostomou/ananke/actions/runs/51413545381)). They weigh 579.9, 493.1,
