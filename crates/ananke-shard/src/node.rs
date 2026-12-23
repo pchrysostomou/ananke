@@ -1389,6 +1389,7 @@ mod tests {
                 env: env.clone(),
                 log: Arc::new(Mutex::new(Vec::new())),
                 sent: Arc::default(),
+                settled: false,
                 stamped: Arc::default(),
                 failures: Arc::default(),
                 delays: delays.iter().copied().collect(),
@@ -1618,6 +1619,7 @@ mod tests {
             }],
             commit: 0,
             sent: 0,
+            settled: false,
         }
     }
 
@@ -1838,6 +1840,7 @@ mod tests {
             log: log.lock().expect("the log").clone(),
             terms,
             sent: sent.lock().expect("the sent log").clone(),
+            settled: false,
             stamped: stamped.lock().expect("the stamps").clone(),
             trace: sim.trace(),
             meters,
@@ -3093,6 +3096,7 @@ mod tests {
                     entries: vec![entry(1), entry(2)],
                     commit: 1,
                     sent: 0,
+                    settled: false,
                 },
             )
         }
@@ -3108,6 +3112,7 @@ mod tests {
                     entries: Vec::new(),
                     commit: 2,
                     sent: 0,
+                    settled: false,
                 },
             )
         }

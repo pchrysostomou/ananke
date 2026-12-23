@@ -1590,6 +1590,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(follower.membership(), &joint, "adopted on append");
@@ -1619,6 +1620,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(
