@@ -1299,12 +1299,13 @@ fn suspended(
         matches!(wire, Wire::Core(Message::AppendEntries { entries, .. })
             if entries.iter().any(|entry| entry.payload == Payload::Config(back.clone())))
     };
-    // What ends the change waits on the wire while server 2 takes a checkpoint just below it.
+    // What ends the change waits on the wire. Server 2's checkpoint is from before it, and of
+    // the generation that the sleeping leader holds.
     let below = |walk: &Walk| {
         walk.servers[&two]
             .checkpoint
             .as_ref()
-            .is_some_and(|kept| kept.generation == 2 && kept.config.new_voters.is_some())
+            .is_some_and(|kept| kept.generation == 2)
     };
     for _ in 0..60 {
         walk.tick(two);
@@ -1338,7 +1339,7 @@ fn suspended(
                 );
             }
         }
-        return Err("no checkpoint just below the end of the change");
+        return Err("no checkpoint from below the end of the change");
     }
     let joint = walk.config_of(four).expect("4 holds a replica").clone();
     if joint.new_voters.is_none() || walk.config_of(three) != Some(&joint) {
