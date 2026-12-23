@@ -223,11 +223,14 @@ longer ambiguous on a node that holds many ranges.
 **Where a server checks, and against what.** Always against its own descriptor, never
 the client's, in three places:
 
-1. *At receipt.* A node with no replica of `range` answers `RangeMismatch` with every
-   descriptor it holds whose span contains the key. A replica whose descriptor does not
-   contain the key, or is subsumed, answers `RangeMismatch` with its own descriptor and
-   every other it holds that contains the key — at a split, the right half it created in
-   the same apply. Nothing is proposed.
+1. *At receipt.* A node with no replica of `range` answers a keyed command
+   `RangeMismatch` with every non-subsumed descriptor it holds whose span contains the
+   key, often none; its `RangeMismatch` to a command that touches no key, such as a
+   lookup, carries none; while it is creating `range`, its descriptor or store in place
+   and its core not yet, it answers `NotLeader` with no leader (D-195). A replica whose
+   descriptor does not contain the key, or is subsumed, answers `RangeMismatch` with its
+   own descriptor and every other non-subsumed one it holds that contains the key — at a
+   split, the right half it created in the same apply. Nothing is proposed.
 2. *At a read's serving.* The core hands a read ready at an index and the server serves
    it from applied state (node.rs:2131-2150); the server checks the key against the
    descriptor at the applied index it serves at, so a split or subsume applied between
@@ -248,11 +251,19 @@ check is what makes a split take effect for proposals already in flight — a wr
 parent's leader appended after the split entry, before it had applied the split — and is
 safety for writes. The read check is safety for reads.
 
-**What `RangeMismatch` guarantees.** A write answered `RangeMismatch` did not take
-effect: refused at receipt, it was never proposed; refused at apply, its entry applied
-as nothing on every replica. The client sends it again to the range the descriptors
-name, under a fresh sequence number that the history pairs with the original's (§9), and
-the leader keeps its record of the original (Q10). A write that gets no
+**What `RangeMismatch` guarantees.** A delivery of a write that a replica answered
+`RangeMismatch` did not take effect: refused at receipt, it was never proposed; refused
+at apply, its entry applied as nothing on every replica. Another delivery of the same
+write may have taken effect, or may yet (Q10's residual, issue #327). The client sends
+the write again to the range the descriptors name, under a fresh sequence number that the
+history pairs with the original's (§9), and the leader keeps its record of the original
+(Q10). A refusal from a node with no replica of the range is likewise definite for that
+delivery alone: the client sends the write again, under the same sequence number and to
+the same range only, if every send of that number so far was refused by such a node.
+Otherwise, and when a replica refuses the write after such a node has, it sends nothing
+more, waits out the write's deadline for its outcome, and abandons it as pending if none
+comes. With nothing to wait for, it abandons the write as pending at once when the key
+has moved to another range or every server has refused it (D-195). A write that gets no
 answer is abandoned as pending, as today (D-026; client.rs:12-19), because a retry
 across that ambiguity is a second write until client sessions exist, issue #21 (Q11).
 The history treats `RangeMismatch` as it treats `NotLeader`: followed inside the client,
@@ -286,10 +297,14 @@ range. It merges by the generation rule of §1: a descriptor learned replaces th
 entries it overlaps that carry a lower generation, and where an entry of a higher
 generation overlaps it, the entry stays and the learned descriptor is dropped for that
 part. Descriptors are learned from meta lookups and from `RangeMismatch`. A
-`RangeMismatch` that carries nothing evicts the entry and looks the key up again;
-`NotLeader` updates the hint; a get with no answer tries another replica, a write with
-no answer is abandoned, as the sweep's client loop does today for one group
-(sim/raft.rs:3015-3042), which has no cache, no lookup and no `RangeMismatch` to follow
+`RangeMismatch` that carries nothing keeps the entry and evicts nothing: the client,
+where it goes on, tries the range's hint, then its cached voters, then every other
+server, passing over each that refused it, and once every one has, the range is looked
+up, at once for a get, and for a write, which is abandoned, at the client's next route to
+it (D-195); `NotLeader` updates the hint; a get with no answer
+tries another replica, a write with no answer is abandoned, as the sweep's client loop
+does today for one group (sim/raft.rs:3015-3042), which has no cache, no lookup and no
+`RangeMismatch` to follow
 (§11, raft item 16). The cache is advisory: with the three checks above, a stale cache
 costs a round trip and never a wrong answer. That is the
 rule §10's `TrustStaleDescriptor` breaks.
@@ -300,8 +315,10 @@ routing converges without meta. After a merge a client sends a right-half key to
 subsumed range; a node that still holds it frozen answers with its own descriptor and
 the merged range's if it holds that; a node that holds neither answers with nothing and
 the client reads meta, which names the merged range once its leader has sent the update
-(§6). After a move the client's replicas may have left; `NotLeader` hints and replica
-rotation reach the new ones, and `RangeMismatch` with the new voters corrects the cache.
+(§6). After a move the client's replicas may have left; a node that no longer holds the
+range answers with what it holds, and the client moves to another replica (D-195);
+`NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
+the cache.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
@@ -313,7 +330,7 @@ decision; nothing in Phase 3 promises that 10 000 ranges run.
 **Today's unit is a group.** One server is one Raft group. `run` binds one socket and
 spawns `net` (node.rs:349, 357), `apply` (node.rs:1088) and `snapshot` (node.rs:617-618),
 and runs the `raft` loop itself, racing its inbox against one `sleep_until` per tick
-(node.rs:718-728); its engine spawns a `flusher` (engine.rs:969) and a `wal-writer`
+([node.rs:1032–1044][single-group-ticker]); its engine spawns a `flusher` (engine.rs:969) and a `wal-writer`
 (wal.rs:647). Each `run` takes its own listen address and engine directory
 (`NodeConfig`, node.rs:122-142), so N groups in one process are N `run` calls, each with
 all of that. Nothing on the wire, in the store or in the trace names a group: a frame is
@@ -403,7 +420,7 @@ groups (Q2, Q14):
   `Persist` — its sends, `Apply`, `ReadReady` and `ReadDropped`, snapshot actions and
   the step's trace events — is executed only when that core's own persist resolves, as
   `execute` handles each of them only after `store.persist(..)` returns today
-  (node.rs:2083-2180). Before the sync go only the outputs that precede a core's
+  ([node.rs:2447–2559][single-group-outputs]). Before the sync go only the outputs that precede a core's
   `Persist` and all outputs of a core that persisted nothing. An `Apply` handed out
   early would let the `apply` task make an applied index durable above the durable log,
   since a follower's step appends entries and pushes `Apply` for them in one step
@@ -417,7 +434,7 @@ groups (Q2, Q14):
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
   and ticks are stepped in the order they arrived or fell due, every missed tick
   stepped, none collapsed, as today's loop steps each tick it missed while `execute`
-  awaited a persist (node.rs:718-728). Sends leave through a per-peer outbox, one frame
+  awaited a persist ([node.rs:1032–1044][single-group-ticker]). Sends leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
@@ -469,7 +486,7 @@ three ways to share heartbeats, not exclusive, and Phase 3 builds only the first
   nothing, so an idle node's 500 000 steps a second at 10 000 ranges fall to those of
   the ranges not quiesced; its first proposal pays a wake, the leader's next
   AppendEntries. But a quiesced follower has no timer to notice its leader's death, a
-  quiesced leader runs no check quorum (RAFT.md:262-276) and holds no lease, and noticing
+  quiesced leader runs no check quorum ([RAFT.md:375–389][raft-check-quorum]) and holds no lease, and noticing
   a dead leader needs a signal the tree does not have; CockroachDB uses a node-liveness
   record for it.
 
@@ -777,7 +794,7 @@ learner at `next = last + 1` (core.rs:1930-1937) and feeds a snapshot only to a 
 designated snapshot-fed or whose `next` is at or below the compacted prefix
 (core.rs:2071); designation needs the follower more than `snapshot_threshold` entries
 behind its match and quiet for two minimum election timeouts (core.rs:1446-1455;
-RAFT.md:250-257). A silent placeholder of a range whose last index is at most 4096 is
+[RAFT.md:338–346][raft-snapshot-fed]). A silent placeholder of a range whose last index is at most 4096 is
 never fed, and any other waits at least two minimum election timeouts. A placeholder
 therefore answers every AppendEntries as a refused server does (RAFT.md:507-511): a
 rejection with a hint of 1, an echo of zero and store incarnation 0. The hint moves the
@@ -831,7 +848,7 @@ and never between the engine's numbering of the switch and the switch (D-133). A
 initialised, so the rule lets a right half in beside it: its install replaces its Raft
 interval and the snapshot's span, as a placeholder's does, and no key configuration
 names for it beyond that (D-128). A node's replica of P that already applied past a
-snapshot answers it installed without switching (RAFT.md:222-224), asked at the switch as well
+snapshot answers it installed without switching ([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
 as when the stream completes (D-132), so a replica of P that applied `s` is never set
 back below it. The same rule makes the apply's "R already initialised here" unreachable:
 R could have been installed on the node only if no initialised replica of P covered its
@@ -1198,7 +1215,7 @@ New events:
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the store incarnation the follower's answer carried: the first rise after the leader recorded that incarnation, whether as its first record or by a change (D-042) | `range`, `follower`, `incarnation`, `matched` |
 | `RaftLearnerRound` | a leader ended a catch-up round for a learner (§7) | `range`, `learner`, `from_index`, `to_index`, `ticks`, `caught_up` |
 | `RaftChangeAccepted` | a leader accepted a `Change` | `range`, `voters`, `applied`, `term` |
-| `RangeMismatchSent` | a server answered `RangeMismatch` | `range`, `client`, `seq`, `at`: `receipt`, `read` or `apply`, `descriptors` as (range, generation) |
+| `RangeMismatchSent` | a replica answered `RangeMismatch`; a node with no replica of the range traces `RangeUnheldAnswered` (D-195) | `range`, `client`, `seq`, `at`: `receipt`, `read` or `apply`, `descriptors` as (range, generation) |
 | `MetaApplied` | a replica of the meta range applied a `MetaUpdate`, and at bootstrap for range 1's initial record (index 0) | `index`, and per descriptor `range`, `start`, `end`, `generation`, `voters` and the sub-intervals it won |
 | `RebalanceMove` | the rebalancer began a move, saw it done, or gave it up | `range`, `from`, `to`, `phase` |
 | `NodeAdded`, `NodeRemoved` | a replica of range 0 applied an operator's `AddNode` or `RemoveNode` | `node` |
@@ -1529,10 +1546,14 @@ sharding changes is how the history is closed, and nothing about how it is searc
 `Put`, `Get`, `Delete` and `Cas` (trace.rs:742-770), paired by `(client, seq)`
 (sim/lin.rs:70-92). A `RangeMismatch` is followed inside the client, like `NotLeader`
 (sim/raft.rs:3022-3034), and is never a return; an operation sent to three ranges
-returns once. A write resent after a definite `RangeMismatch` goes under a fresh `seq`
-(Q10, §3), and the history pairs it with the original: each `ClientSend` names the
-`seq` of its operation's `ClientInvoke` as `invoked`, so the proposals made under every
-`seq` of one operation close that one operation, which returns once. The trace closes
+returns once. A write resent after a replica's `RangeMismatch` goes under a fresh `seq`
+(Q10, §3), and one resent after a refusal from a node with no replica of the range keeps
+its `seq`, on that range only (D-195); the history pairs a resend with the original
+either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` as
+`invoked`, so the proposals made under every
+`seq` of one operation close that one operation, which returns once. A replica's refusal
+of a late duplicate can still race the write's own outcome, and the resend can then apply
+the one operation twice: Q10's residual, left open (D-195, issue #327). The trace closes
 pending operations as today, by their entries' fate, with two changes. Today
 `RaftProposed` records `(index, term)` and `RaftApply` records the first apply of
 `(index, entry_term)` on any server (sim/lin.rs:93-109), so with several groups in one
@@ -1733,7 +1754,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node 1 is cut off from node 3, and node 2's link to node 1 is blocked one way, so the
   coordinator hears from neither other replica of L and still leads when it gives up,
   since check quorum ends an office only at a window with no majority heard
-  (RAFT.md:263-266). It appends `MergeAbort`, which cannot commit; R, led from node 2,
+  ([RAFT.md:375–378][raft-step-down]). It appends `MergeAbort`, which cannot commit; R, led from node 2,
   still commits through node 3, which catches up past `f`. Node 2 holds the abort in its
   log, so once check quorum ends node 1's office node 2 is elected L's leader with
   node 3's vote and commits the abort. After a hold every cut heals. The scenario
@@ -1741,7 +1762,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   of the attempt took effect before its office ended;
   (e) `Merge` before an abort in L's log, run with the coordinator's wait bound set below
   a minimum election timeout, so that a leader of L that hears from no other replica
-  still leads when its wait passes the bound (RAFT.md:263-266): R's leader on node 2
+  still leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on node 2
   and the coordinator on node 3. Once the coordinator's wait has ended, node 3's link to
   node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1 and 3
   and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m` where
@@ -1769,8 +1790,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 - `sim/move.rs`, directed, every seed: range X, its log compacted, on nodes 1, 2 and 3,
   moved from 3 to 4, in three shapes: (a) the moment node 3 leaves the configuration in
   force on X's leader, a stayer crashes and a frame-length limit toward node 4 holds
-  snapshot chunks, over a hold; the scenario asserts per seed that the limit and the
-  crash were in place, and in a variant's run whether node 4's chunks were dropped while
+  snapshot chunks, over a hold; the scenario asserts per seed that the limit and the crash
+  were in place, and in `JointBeforeCaughtUp`'s run that node 4's chunks were dropped while
   X's appends to node 4 were delivered; (b) X's leader cut off with `C_new` appended on
   node 3 and not committed, and a new leader elected without it, as the membership
   scenario's partition phase is built (sim/membership.rs:565-614); (c) the move
@@ -1796,7 +1817,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ClientIgnoresMismatch` | §3: a client merges the descriptors a `RangeMismatch` carries into its cache before it sends again; the variant resends to the range and generation it had (Q38) | check 17 at the first resend; the liveness bound of §8 on uniform seeds | any split with load: the sharded sweep |
 | `SnapshotOverlapsReplica` | §5: a snapshot installs on a node only where it overlaps no other initialised replica; the variant installs every one | check 8 at the install's `RangeCreated { cause: snapshot }` | `sim/split.rs` (i) |
 | `UninitialisedReplicaVotes` | §5: a placeholder grants no vote or pre-vote (Q22); the variant grants them from a placeholder, with nothing durable | check 20 at the first grant | `sim/split.rs` (ii) |
-| `PlaceholderAcknowledges` | §5: a placeholder acknowledges no append (Q22); the variant answers an AppendEntries at its `next` as matched, with nothing in any log | commit by majority, check 3: a commit counted node 4, which traced no `RaftAppend` of the entry | `sim/move.rs` (a) |
+| `PlaceholderAcknowledges` | §5: a placeholder acknowledges no append (Q22); the variant answers an AppendEntries at its `next` as matched, with nothing in any log | commit by majority, check 3: a commit counted node 4, which traced no `RaftAppend` of the entry; and check 13 at the joint entry: node 4's log never reached the target of the round that its answer ended | `sim/move.rs` (a) |
 | `SplitCreatesRightOnNonVoter` | §5: R's state is written only on a voter of P's configuration at `s`, and a learner gets a range delete; the variant writes R on every replica that applies `s` | check 8's clause that a node that is not a voter of P's configuration at `s` traces no `RangeCreated { cause: split }` of R | the sharded sweep's move just after a split |
 | `IdBlockResumed` | §5 and Q17: a node adopts only a block of range ids granted to its current run, so no id is taken twice; the variant's node adopts, at its start, the block its lease record names, whatever run it was granted to, and takes ids from that block's first | check 18 at the first apply of a split whose `right` a `RangeCreated` or `RangeSplit` named before it, or whose `right` lies in a block of another run of the node that led it (D-137) | the sharded sweep's crash and restart of a node that has taken an id from its block, followed by a split led from that node |
 | `MergeDivergentReplicas` | SPEC §4 and §6: identical replica sets. The variant drops every voter-set check — the coordinator's, `MergeBegin`'s and `Subsume`'s `voters` re-checks, and `Merge`'s check that L's configuration has R's voters — and keeps adjacency, the states, the wait for every replica of R and each node's own check | check 11 at the first `RangeMerged` anywhere, on a node that holds both: L's configuration at `m − 1` and R's at `f` differ. Not linearizability: each node's own check stalls a replica of L with no R and re-seeds it with the merged range's data | `sim/merge.rs` (a) |
@@ -1902,10 +1923,10 @@ and its Phase 2 variants, and never names a descriptor or a span.
    `Outcome` or `NotLeader` (client.rs:39-59). The batch frame of §4 and a studio
    decoder that yields several messages per frame (`studio`, message.rs:659) are new.
 2. *A node that runs many groups.* `run` is one group: one socket, one core, one ticker
-   (node.rs:315-357, 718-728). §4's node steps many cores on one ticker and keeps each
+   ([node.rs:689–697][single-group-socket], [876–890][single-group-core], [1032–1044][single-group-ticker]). §4's node steps many cores on one ticker and keeps each
    core's order of outputs as `execute` keeps one core's today, awaiting each persist
-   before the outputs that follow it (node.rs:2073-2180, the outputs handled in order at
-   2098-2178; RAFT.md §3, D-026): it flushes before the round's sync the sends RAFT.md
+   before the outputs that follow it ([node.rs:2447–2559][single-group-outputs];
+   RAFT.md §3, D-026): it flushes before the round's sync the sends RAFT.md
    §3 lets leave early, submits the round's persists together for one group-commit sync,
    executes every output that follows a persisting core's `Persist` — sends, `Apply`,
    `ReadReady` and `ReadDropped`, snapshot actions and trace events — only when that
@@ -2253,10 +2274,10 @@ the membership scenario's extension, with what it found (Q34).
 1. *Follower compaction* (§11, raft 13). SHARD.md needs it and leaves open which of two
    mechanisms: a follower compacts "to its own applied checkpoint, or to one its leader
    names" (SHARD.md:1893-1897). No answer in §13 settles it. It changes RAFT.md's rule
-   that a leader compacts (RAFT.md:249; SHARD.md:334-337), so its entry supersedes that
+   that a leader compacts ([RAFT.md:338–339][raft-leader-compaction]; SHARD.md:334-337), so its entry supersedes that
    text with a forward pointer, as D-048 did.
 2. *Installs on the node.* Which installs go through Stage A's live install, whether the
-   whole-store staged install adopted at the next start (RAFT.md:225-247) survives on the
+   whole-store staged install adopted at the next start ([RAFT.md:291–313][raft-staged-install]) survives on the
    node, what `RaftAdopted`, which §8 keeps per node (SHARD.md:1127-1129), then records,
    and the node code path each install-path Phase 2 variant breaks (below, under the
    variants). The plan's proposal is in the builds.
@@ -2302,7 +2323,7 @@ the membership scenario's extension, with what it found (Q34).
   live install into the running engine. Today's install ends the server's run-loop
   incarnation and reopens the engine, "which in a shared node would restart every range
   on it" (SHARD.md:1793-1795), so the whole-store staged install adopted at the next
-  start (RAFT.md:225-247) is not kept for a replica's install. This is question 2's
+  start ([RAFT.md:291–313][raft-staged-install]) is not kept for a replica's install. This is question 2's
   proposal. It carries issue #72: from the first live install on a node's engine, a read
   served from a pinned version can straddle an install's switch on its own span, since a
   read below the install's number sees the replaced span as empty (D-069; D-054). The item
@@ -2444,7 +2465,7 @@ breaks. The plan proposes:
 - `SnapshotWithoutCurrentLast` breaks "the staged `CURRENT` written last, after the
   repair" (RAFT.md:694). On the node the commit point of an install is the live install's
   manifest switch, and the rule becomes that the switch is made only with the range's
-  repair (RAFT.md:225-233) durable or carried in it; the variant makes the switch as the
+  repair ([RAFT.md:291–299][raft-snapshot-repair]) durable or carried in it; the variant makes the switch as the
   stream's last chunk arrives. Its catch and need stay Phase 2's: state machine safety
   after `Fault::CrashInstalling` crashes the follower mid-install.
 - `AdoptionAsBuilt` breaks three rules (RAFT.md:696). The first, copy and switch before
@@ -2478,7 +2499,7 @@ constants, not measured; with the four ranges per node, the step cost as measure
 apply lag and the take's hold. `RaftRead` moved from the core to the server, read at one
 engine version (§11, raft 15). Snapshot files and receivers keyed by range: staging,
 version directories and their sweep per range, one assembly per (range, sender), the
-receive caps (§11, raft 14; D-043). Follower compaction, superseding RAFT.md:249 with a
+receive caps (§11, raft 14; D-043). Follower compaction, superseding [RAFT.md:338–339][raft-leader-compaction] with a
 forward pointer (question 1), with the follower log bound as measured. Installs on the
 node and the install-path variants (question 2). Q15's refusal and re-seed, with #45,
 per-replica incarnation and quarantine (Q26), the re-seed shape and its variant
@@ -2750,11 +2771,11 @@ hashes in Stage B and move none here.
 
 - `PlaceholderAcknowledges` — breaks Q22's rule that a placeholder acknowledges nothing;
   caught by commit by majority, check 3: a commit counted node 4, which traced no
-  `RaftAppend` of the entry; `sim/move.rs` (a). Its catch needs node 4's chunks dropped
-  while X's appends to node 4 are delivered, which §10's (a) asserts in a variant's run
-  only as "whether" (SHARD.md:1704-1706). *Every seed* once (a) asserts that per seed in
-  the variant's run; until it does, *rate*, with the seeds on which the shape was reached
-  printed.
+  `RaftAppend` of the entry; and by check 13, a rule fold that sees the joint entry take
+  node 4 on before its log reached the round's target; `sim/move.rs` (a); *every seed*, by
+  both. No chunk of X goes to node 4 in the variant's run: X's leader takes node 4's first
+  answer for a match, so it never sees the refusal that asks for a snapshot (§5). Of X's
+  voters (a)'s crash leaves its leader and node 4, so what commits in the hold counts it.
 - `SplitCreatesRightOnNonVoter` — breaks §5's rule, Q23's, that only a voter of P at `s`
   writes R and a learner range-deletes the right span; caught by check 8's non-voter
   clause; the sharded sweep's move just after a split; *rate*. No learner replays `s`
@@ -3064,10 +3085,18 @@ range 0 (§2).
 **Q10. Requests, `RangeMismatch`, retries.** _Load-bearing._ Every request carries
 (range, generation); the span is checked at arrival (advisory), at a read's serving and
 at apply (both safety); range ids are a fixed 8 bytes; `RangeMismatch` carries the
-node's descriptors for the key; a write answered `RangeMismatch` is resent under a fresh
-sequence number that the history pairs with the original, and the leader keeps (does
-not forget) its record of the original. The hole the review found — a refused write
-forgotten by the leader, resent, applied in R, then R merged back so a delayed copy of
+node's descriptors for the key; a write a replica answered `RangeMismatch` is resent
+under a fresh sequence number that the history pairs with the original, and the leader
+keeps (does not forget) its record of the original; one a node with no replica of the
+range answered is resent under the same number, to the same range only, or abandoned as
+pending if the key has moved (D-195). "Definite" is for the one delivery refused: a
+duplicate of a write can reach any replica that an earlier send of the same number went
+to, the leader that proposed it or a follower that answered it `NotLeader`, after that
+replica applied a split. It is refused with the new descriptors, since the receipt check
+runs before any role or record is read, and that refusal races the write's own outcome,
+so a resend under a fresh number can apply the write twice. That residual is recorded and
+left open (D-195, issue #327). The hole the review found — a refused write forgotten by
+the leader, resent, applied in R, then R merged back so a delayed copy of
 the original applies again — is the same class as seed 42's duplicate-proposal bug
 (D-026, DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt
 check alone lets a split miss proposals in flight, and the apply check makes
@@ -3321,7 +3350,7 @@ DECISIONS.md:831-834); chunks batched with heartbeats would lose small messages 
 large ones under a frame-length limit (§4, §10). Keeping that order covers every output
 that follows a core's `Persist`, not only its sends: its `Apply`, `ReadReady` and
 `ReadDropped`, snapshot actions and trace events also wait for that core's own persist,
-as `execute` makes them wait today (node.rs:2098-2178), and the core's messages and
+as `execute` makes them wait today ([node.rs:2447–2559][single-group-outputs]), and the core's messages and
 ticks are held until then (§4).
 
 **Q42. How the rebalancer chooses a move.** _Tunable._ Start with the draft's policy
@@ -3372,3 +3401,15 @@ states it.
   "Its range's leader", the approval's wording, and "the leader meta names" coincide in
   practice: a replica silent that long can find its range's leader only through meta. The
   implementing entry (Stage D) says so.
+
+[raft-check-quorum]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L375-L389
+[raft-snapshot-fed]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L346
+[raft-installed-without-switching]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L288-L290
+[raft-step-down]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L375-L378
+[raft-leader-compaction]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L339
+[raft-staged-install]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L313
+[raft-snapshot-repair]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L299
+[single-group-socket]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L689-L697
+[single-group-core]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L876-L890
+[single-group-ticker]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L1032-L1044
+[single-group-outputs]: https://github.com/pchrysostomou/ananke/blob/6baa99c786ce4da601c490abdd04d7c2f1c4c4aa/crates/ananke-raft/src/node.rs#L2447-L2559
