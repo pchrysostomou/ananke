@@ -12,14 +12,11 @@
 //! also lost state, which the start that checked lost state first re-seeded instead;
 //! and the same holds on a real filesystem.
 
-mod support;
-
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv, TraceEvent};
@@ -112,6 +109,27 @@ fn engine_config() -> EngineConfig {
     config.quiesce_on_loss = true;
     config.background_compaction = false;
     config
+}
+
+type Out<T> = Arc<Mutex<Option<T>>>;
+
+/// Runs `f` on `node` until it finishes and returns what it produced.
+fn on_node<T: Send + 'static>(
+    sim: &mut Sim,
+    node: ananke_env::NodeId,
+    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
+) -> T {
+    let out: Out<T> = Arc::default();
+    let o = out.clone();
+    let env = sim.env(node);
+    let fut = f(env.clone());
+    env.spawn("test", async move {
+        *o.lock().unwrap() = Some(fut.await);
+    });
+    while out.lock().unwrap().is_none() {
+        sim.run_for(Duration::from_millis(1));
+    }
+    out.lock().unwrap().take().expect("the task finished")
 }
 
 /// Puts the fixture's files under [`DIR`] on `env`'s disk, synced.
