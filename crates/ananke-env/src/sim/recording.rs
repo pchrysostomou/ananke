@@ -96,7 +96,7 @@ thread_local! {
 /// Runs a closure and retains its latest simulator recording only if it panics.
 /// Nested invocations have independent recordings. If the closure handles a
 /// simulator's panic and later panics itself, the recording is still the handled
-/// simulator's, unless another one has started since.
+/// simulator's, unless another one has started or finished since.
 ///
 /// # Errors
 ///
