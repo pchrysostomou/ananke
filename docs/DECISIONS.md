@@ -32330,10 +32330,11 @@ them, and cannot fail. No test holds a new sweep to this rule.
 
 Nested sweeps print in the order in which they end, and that depends on the workers. If a
 closure handles the panic of one simulator while an outer one is alive, and a later panic
-stops the outer one too, the trace is still the inner one's. No sweep does that today. A
-destructor that panics during unwinding still aborts the process, and then nothing is
-named. Two runs of one test in one checkout at the same time can replace each other's
-traces.
+stops the outer one too, the trace is still the inner one's. No sweep does that today.
+
+A destructor that panics during unwinding still aborts the process. A panic at the record
+of a task's poll hangs the sweep (D-205). Nothing is named in either case. Two runs of one
+test in one checkout at the same time can replace each other's traces.
 
 **The normal path.** The Raft sweep `the_correct_server_passes_every_seed` ran at 1,000
 seeds in release, with eight workers on a laptop: three runs with the change and three on
@@ -32377,9 +32378,9 @@ must be the same, with two exceptions. The split scenarios take their header bef
 last address is bound, so their own export shows the messages from it as unmapped. Only the
 header and those lines may differ there, and the panic's trace must show more of such a
 message than its length. The install and re-seed scenarios have no export, so there the
-test holds only that the messages are decoded. This makes the test binary 5 to 9 % slower
-in debug, which is 5 to 9 s. Each of four measurements ran the old and the new binary one
-after the other on the same runner.
+test holds only that the messages are decoded. In the `sweep` profile, which CI uses
+(D-205), this makes the test binary 1.3 to 2.5 s slower, which is 8 to 12 %. Each of six
+measurements ran the old and the new binary one after the other on the same runner.
 
 Fifty-three mistakes were planted one at a time, and at least one of these tests failed each
 time:
