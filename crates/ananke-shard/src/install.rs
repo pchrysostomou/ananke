@@ -1250,7 +1250,16 @@ impl<E: Environment> Task<E> {
             }),
         };
         // D-167: traced at the switch, by the engine.
-        if let Err(error) = store.engine().delete_ranges_traced(spans, removed).await {
+        let deleted = if self
+            .range_variants
+            .contains(RangeVariant::RemovalNotDurable)
+        {
+            self.delete_unsynced(&store, spans, removed).await
+        } else {
+            let deletion = store.engine().delete_ranges_traced(spans, removed);
+            deletion.await.map(|_| ())
+        };
+        if let Err(error) = deleted {
             if store.engine().quiesced() {
                 return Err(error);
             }
@@ -1276,6 +1285,29 @@ impl<E: Environment> Task<E> {
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
         Ok(true)
+    }
+
+    /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
+    /// `spans` hold, all in one batch of `store`'s engine, which is not synced. `removed` is
+    /// traced as soon as the batch can be read.
+    // D-167
+    async fn delete_unsynced(
+        &self,
+        store: &RaftStore<E>,
+        spans: Vec<KeyRange<Bytes>>,
+        removed: TraceEvent,
+    ) -> io::Result<()> {
+        let engine = store.engine();
+        let now = engine.snapshot();
+        let mut deletes = ananke_storage::WriteBatch::new();
+        for span in spans {
+            for (key, _) in engine.scan(&span.start[..]..&span.end[..], &now).await? {
+                deletes.delete(key);
+            }
+        }
+        engine.write(deletes, false).await?;
+        self.env.trace(removed);
+        Ok(())
     }
 
     fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
@@ -4350,75 +4382,16 @@ pub(crate) mod tests {
     fn a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark() {
         let mut seen: BTreeMap<(bool, bool), u64> = BTreeMap::new();
         for seed in 0..60 {
-            let mut config = ananke_env::sim::SimConfig::new(seed);
-            config.fs.latency_min = Duration::from_millis(1);
-            config.fs.latency_max = Duration::from_millis(2);
-            let mut sim = ananke_env::sim::Sim::new(config);
-            let node = sim.add_node();
-            let ready: Arc<std::sync::Mutex<bool>> = Arc::default();
-            sim.env(node).spawn("collects", {
-                let (env, ready) = (sim.env(node), ready.clone());
-                async move {
-                    let (mut task, _, proof, _) = out_at_four(&env, (5, Some(ServerId(3)))).await;
-                    *lock(&ready) = true;
-                    env.clock().sleep(Duration::from_millis(5)).await;
-                    let _ = task.collect(proof).await;
-                    std::future::pending::<()>().await;
-                }
-            });
-            while !*lock(&ready) {
-                sim.run_for(Duration::from_millis(1));
-            }
-            sim.run_for(Duration::from_millis(4 + seed * 2));
-            sim.crash(node);
-            sim.restart(node);
-            let found: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
-            sim.env(node).spawn("starts again", {
-                let (env, found) = (sim.env(node), found.clone());
-                async move {
-                    let names = env
-                        .fs()
-                        .read_dir(Path::new("/"))
-                        .await
-                        .expect("a directory");
-                    let marked = names
-                        .iter()
-                        .any(|name| name.as_path() == Path::new("n1-dynamic-r2-g4-t5-v3"));
-                    let prefix = KeyPrefix::group(R2.get());
-                    let (store, _) = RaftStore::open_dir(
-                        env.clone(),
-                        ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
-                        prefix.clone(),
-                    )
-                    .await
-                    .expect("the store opens");
-                    let descriptor = store.engine().get(&prefix.descriptor_key()).await;
-                    let held = descriptor.expect("a read").is_some();
-                    *lock(&found) = Some((held, marked));
-                }
-            });
-            sim.run_for(Duration::from_secs(5));
-            let (held, marked) = lock(&found).expect("the node started again");
+            let CollectedAndCrashed {
+                held,
+                marked,
+                said,
+                switched,
+            } = collected_and_crashed(seed, RangeVariants::correct());
             assert!(
                 held || marked,
                 "seed {seed}: the replica is gone and nothing says that it was here"
             );
-            let (mut deletes, mut switched, mut said) = (None, false, false);
-            for record in sim.trace() {
-                match record.event {
-                    TraceEvent::SpanInstalled {
-                        manifest,
-                        added,
-                        repair: None,
-                        ..
-                    } if added.is_empty() => deletes = Some(manifest),
-                    TraceEvent::CurrentSwitched { manifest } => {
-                        switched |= deletes == Some(manifest);
-                    }
-                    TraceEvent::RangeRemoved { .. } => said = true,
-                    _ => {}
-                }
-            }
             assert_eq!(said, switched, "seed {seed}: the record and the switch");
             assert!(!said || !held, "seed {seed}: the replica said to be gone");
             *seen.entry((held, marked)).or_default() += 1;
@@ -4429,6 +4402,120 @@ pub(crate) mod tests {
                 seen.contains_key(&crash),
                 "no crash landed at {crash:?}: {seen:?}"
             );
+        }
+    }
+
+    /// Under `RemovalNotDurable` a node says that its replica is gone, and a crash can bring the
+    /// replica back. Its mark is beside it then.
+    // D-167
+    #[test]
+    fn a_collection_that_is_not_synced_can_lose_the_removal_that_it_said() {
+        let variants = RangeVariants::of(&[RangeVariant::RemovalNotDurable]);
+        let (mut said, mut back) = (0, Vec::new());
+        for seed in 0..60 {
+            let run = collected_and_crashed(seed, variants);
+            assert!(!run.switched, "seed {seed}: the variant switches nothing");
+            if run.said {
+                assert!(run.marked, "seed {seed}: the mark comes first");
+                said += 1;
+                back.extend(run.held.then_some(seed));
+            }
+        }
+        println!(
+            "RemovalNotDurable: {said} of 60 runs say that the replica is gone, and it is back at \
+             the next start on {}: {back:?}",
+            back.len()
+        );
+        assert!(!back.is_empty(), "no crash lost the unsynced deletion");
+    }
+
+    /// What a crash in or after a collection of R2 left: whether the next start finds the
+    /// replica and its mark, whether the trace says that the replica is gone, and whether it
+    /// holds the switch of a deletion.
+    // D-167
+    struct CollectedAndCrashed {
+        held: bool,
+        marked: bool,
+        said: bool,
+        switched: bool,
+    }
+
+    /// A node under `variants` with a replica of R2 at generation 2 collects it on an answer of
+    /// generation 4 and crashes `2 * seed` milliseconds later or about that, on a disk whose
+    /// operations take one or two milliseconds each. Then it starts again.
+    // D-211, D-167
+    fn collected_and_crashed(seed: u64, variants: RangeVariants) -> CollectedAndCrashed {
+        let mut config = ananke_env::sim::SimConfig::new(seed);
+        config.fs.latency_min = Duration::from_millis(1);
+        config.fs.latency_max = Duration::from_millis(2);
+        let mut sim = ananke_env::sim::Sim::new(config);
+        let node = sim.add_node();
+        let ready: Arc<std::sync::Mutex<bool>> = Arc::default();
+        sim.env(node).spawn("collects", {
+            let (env, ready) = (sim.env(node), ready.clone());
+            async move {
+                let (mut task, _, proof, _) = out_at_four(&env, (5, Some(ServerId(3)))).await;
+                task.range_variants = variants;
+                *lock(&ready) = true;
+                env.clock().sleep(Duration::from_millis(5)).await;
+                let _ = task.collect(proof).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        while !*lock(&ready) {
+            sim.run_for(Duration::from_millis(1));
+        }
+        sim.run_for(Duration::from_millis(4 + seed * 2));
+        sim.crash(node);
+        sim.restart(node);
+        let found: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
+        sim.env(node).spawn("starts again", {
+            let (env, found) = (sim.env(node), found.clone());
+            async move {
+                let names = env
+                    .fs()
+                    .read_dir(Path::new("/"))
+                    .await
+                    .expect("a directory");
+                let marked = names
+                    .iter()
+                    .any(|name| name.as_path() == Path::new("n1-dynamic-r2-g4-t5-v3"));
+                let prefix = KeyPrefix::group(R2.get());
+                let (store, _) = RaftStore::open_dir(
+                    env.clone(),
+                    ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
+                    prefix.clone(),
+                )
+                .await
+                .expect("the store opens");
+                let descriptor = store.engine().get(&prefix.descriptor_key()).await;
+                let held = descriptor.expect("a read").is_some();
+                *lock(&found) = Some((held, marked));
+            }
+        });
+        sim.run_for(Duration::from_secs(5));
+        let (held, marked) = lock(&found).expect("the node started again");
+        let (mut deletes, mut switched, mut said) = (None, false, false);
+        for record in sim.trace() {
+            match record.event {
+                TraceEvent::SpanInstalled {
+                    manifest,
+                    added,
+                    repair: None,
+                    ..
+                } if added.is_empty() => deletes = Some(manifest),
+                TraceEvent::CurrentSwitched { manifest } => {
+                    switched |= deletes == Some(manifest);
+                }
+                TraceEvent::RangeRemoved { .. } => said = true,
+                _ => {}
+            }
+        }
+        CollectedAndCrashed {
+            held,
+            marked,
+            said,
+            switched,
         }
     }
 
