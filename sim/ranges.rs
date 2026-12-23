@@ -1585,6 +1585,8 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
 }
 
 pub(crate) mod fixture;
+pub mod held;
+pub mod mix;
 pub mod placeholder;
 
 #[cfg(test)]
