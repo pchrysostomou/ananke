@@ -181,8 +181,8 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
 
 /// The leader that takes node 4 on has settled its loss and told it so, and no later leader has
 /// to do it again. The control moves X to a node that lost nothing: there is no fence and no
-/// word, and every round runs to the no-op of the change. The snapshot makes the first of them a
-/// slow one, and a second follows it.
+/// word, and every round runs to the no-op of the change. There is a second one where the
+/// snapshot made the first too slow.
 #[test]
 fn a_node_on_a_rebuilt_engine_is_told_before_it_is_taken_on() {
     let run = |seed: u64| -> Result<[Duration; 3], String> {
