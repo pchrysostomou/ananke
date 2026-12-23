@@ -19,7 +19,7 @@
 //! client's — so a stale cache costs a round trip and never a wrong answer (§3).
 // D-097: the generation on every request, and the client's cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -36,6 +36,9 @@ use crate::range::RangeId;
 pub const RANGED_REQUEST_TAG: u8 = 0x50;
 /// The first byte of a ranged response.
 pub const RANGED_RESPONSE_TAG: u8 = 0x51;
+/// A collection inquiry uses the same envelope as a read, with a tag that
+/// permits the receiver to discard superseding polls while one is outstanding.
+pub(crate) const COLLECTION_READ_TAG: u8 = 0x52;
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
@@ -47,7 +50,7 @@ fn bad(what: &str) -> io::Error {
 pub fn is_ranged(payload: &[u8]) -> bool {
     matches!(
         payload.first(),
-        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG)
+        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG | &COLLECTION_READ_TAG)
     )
 }
 
@@ -88,9 +91,17 @@ impl RangedRequest {
     /// The wire form.
     #[must_use]
     pub fn encode(&self) -> Bytes {
+        self.encode_with_tag(RANGED_REQUEST_TAG)
+    }
+
+    pub(crate) fn encode_collection_read(&self) -> Bytes {
+        self.encode_with_tag(COLLECTION_READ_TAG)
+    }
+
+    fn encode_with_tag(&self, tag: u8) -> Bytes {
         let inner = self.request.encode();
         let mut out = BytesMut::with_capacity(17 + inner.len());
-        out.put_u8(RANGED_REQUEST_TAG);
+        out.put_u8(tag);
         out.put_u64_le(self.range.get());
         out.put_u64_le(self.generation);
         out.put_slice(&inner);
@@ -103,15 +114,33 @@ impl RangedRequest {
     ///
     /// `InvalidData` for anything [`encode`](Self::encode) did not produce.
     pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
-        let range = header(&mut bytes, RANGED_REQUEST_TAG)?;
+        let collection = bytes.first() == Some(&COLLECTION_READ_TAG);
+        let tag = if collection {
+            COLLECTION_READ_TAG
+        } else {
+            RANGED_REQUEST_TAG
+        };
+        let range = header(&mut bytes, tag)?;
         if bytes.len() < 8 {
             return Err(bad("ranged client packet too short"));
         }
         let generation = bytes.get_u64_le();
+        let request = Request::decode(bytes)?;
+        if collection
+            && !matches!(
+                &request.command,
+                ananke_raft::apply::Command::Lookup { .. }
+                    | ananke_raft::apply::Command::DescribeRange
+            )
+        {
+            return Err(bad(
+                "collection inquiry needs a location or descriptor read",
+            ));
+        }
         Ok(Self {
             range,
             generation,
-            request: Request::decode(bytes)?,
+            request,
         })
     }
 }
@@ -179,17 +208,21 @@ impl Cached {
 /// generation is a contradiction the rule of §1 excludes, and the first learned
 /// keeps its place. So the entries never overlap, and a lookup finds at most one.
 ///
-/// Descriptors are learned from meta lookups and from `RangeMismatch` (§3); a
-/// `RangeMismatch` that carries nothing evicts the entry, and the client looks the
-/// key up again. The cache is advisory: with the server's three checks a stale
-/// cache costs a round trip and never a wrong answer, which is the rule
-/// `TrustStaleDescriptor` breaks on the server (§10, Q38).
+/// Descriptors are learned from meta lookups and from `RangeMismatch` (§3). A
+/// `RangeMismatch` from a node with no replica of the range, which carries no
+/// descriptor of it and often nothing, keeps the entry: the client tries another of
+/// the range's servers, and when every one has refused it marks the range for a lookup
+/// at its next route ([`Cache::mark_stale`]; D-195, K4 and K5). The cache is advisory:
+/// with the server's three checks a stale cache costs a round trip and never a wrong
+/// answer, which is the rule `TrustStaleDescriptor` breaks on the server (§10, Q38).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cache {
     /// The entries, keyed by end key: no two overlap.
     entries: BTreeMap<Bytes, Cached>,
     /// The leader last heard of, per range.
     hints: BTreeMap<RangeId, ServerId>,
+    /// The ranges to look up again at the next route (D-195, K4).
+    stale: BTreeSet<RangeId>,
 }
 
 impl Cache {
@@ -301,11 +334,27 @@ impl Cache {
         changed
     }
 
-    /// Forgets the entry that contains `key`: a `RangeMismatch` that carried nothing
-    /// (SHARD.md §3).
+    /// Forgets the entry that contains `key`: what the client as built did on a
+    /// `RangeMismatch` that carried nothing, and what `ClientRetriesRefuser` keeps
+    /// (D-195). The correct client keeps the entry (K5).
     pub fn evict(&mut self, key: &[u8]) -> Option<Cached> {
         let end = self.lookup(key).map(|entry| entry.end.clone())?;
         self.entries.remove(&end)
+    }
+
+    /// Marks `range` to be looked up again at the client's next route: every server
+    /// an operation could send it to refused it with no replica (SHARD.md §3; D-195,
+    /// K4). The entry stays until the lookup answers.
+    // D-195
+    pub fn mark_stale(&mut self, range: RangeId) {
+        self.stale.insert(range);
+    }
+
+    /// Whether `range` was marked by [`Cache::mark_stale`], clearing the mark: the
+    /// route that reads it looks the range up.
+    // D-195
+    pub fn take_stale(&mut self, range: RangeId) -> bool {
+        self.stale.remove(&range)
     }
 
     /// The leader last heard of for `range`.
@@ -356,6 +405,21 @@ mod tests {
         // the first byte, which is what the node's `net` task reads.
         assert!(!is_client(&wire));
         assert_eq!(RangedRequest::decode(wire).unwrap(), ranged);
+
+        assert!(RangedRequest::decode(ranged.encode_collection_read()).is_err());
+        let mut probe = ranged;
+        for command in [
+            Command::Lookup {
+                key: Bytes::from_static(b"k"),
+            },
+            Command::DescribeRange,
+        ] {
+            probe.request.command = command;
+            let wire = probe.encode_collection_read();
+            assert!(is_ranged(&wire));
+            assert_ne!(wire[0], probe.encode()[0]);
+            assert_eq!(RangedRequest::decode(wire).unwrap(), probe);
+        }
     }
 
     #[test]
@@ -476,5 +540,21 @@ mod tests {
         assert_eq!(cache.hint(RangeId(3)), None);
         // An empty span is not a descriptor the cache takes.
         assert!(!cache.learn(&descriptor(9, "q", "q", 5)));
+    }
+
+    /// A range every server refused with no replica is marked for one lookup and keeps
+    /// its entry and its other ranges' hints until then (D-195, K4 and K5).
+    #[test]
+    fn a_stale_mark_is_taken_once_and_keeps_the_entry() {
+        let mut cache = Cache::seeded(&[descriptor(2, "a", "m", 1), descriptor(3, "m", "z", 1)]);
+        cache.set_hint(RangeId(2), ServerId(1));
+        assert!(!cache.take_stale(RangeId(3)));
+        cache.mark_stale(RangeId(3));
+        assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
+        assert_eq!(cache.hint(RangeId(2)), Some(ServerId(1)));
+        assert!(!cache.take_stale(RangeId(2)));
+        assert!(cache.take_stale(RangeId(3)));
+        assert!(!cache.take_stale(RangeId(3)));
+        assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
     }
 }
