@@ -65,7 +65,7 @@ use ananke_raft::{Input, Message, Output, Persist, Raft};
 use ananke_storage::{EngineConfig, WriteBatch};
 use bytes::Bytes;
 
-use crate::client::{RangedRequest, RangedResponse, is_ranged};
+use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
     Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof,
 };
@@ -689,8 +689,8 @@ pub enum Local {
     CollectionRead {
         /// The collector's socket.
         from: SocketAddr,
-        /// The location or descriptor read.
-        ranged: RangedRequest,
+        /// The location or descriptor read, with the node that asks.
+        read: CollectionRead,
     },
     /// A client's request, with the range it named.
     Request {
@@ -1458,7 +1458,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::Applied { range, .. }
             | Local::ConfigurationApplied { range, .. }
             | Local::RangeAdded { range, .. } => *range,
-            Local::CollectionRead { ranged, .. } => ranged.range,
+            Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
             Local::CollectionFinished { range, .. } => *range,
@@ -1706,9 +1706,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 from,
                 request,
             } => (range, from, request),
-            Local::CollectionRead { from, ranged } => {
-                let request = ranged.request;
-                if self.replica(ranged.range).is_some_and(|replica| {
+            Local::CollectionRead { from, read } => {
+                let request = read.request;
+                if self.replica(read.range).is_some_and(|replica| {
                     lock(&replica).reads.values().any(|(sender, pending)| {
                         *sender == from
                             && pending.client == request.client
@@ -1717,7 +1717,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 }) {
                     return None;
                 }
-                (ranged.range, from, request)
+                (read.range, from, request)
             }
         };
         // §3, at receipt, against this node's own descriptors and never the
@@ -4068,15 +4068,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 };
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
-                        if bytes.first() == Some(&crate::client::COLLECTION_READ_TAG) {
-                            local.push(Local::CollectionRead { from, ranged });
-                        } else {
-                            local.push(Local::Request {
-                                range: ranged.range,
-                                from,
-                                request: ranged.request,
-                            });
-                        }
+                        local.push(Local::Request {
+                            range: ranged.range,
+                            from,
+                            request: ranged.request,
+                        });
+                    } else if let Ok(read) = CollectionRead::decode(bytes.clone()) {
+                        local.push(Local::CollectionRead { from, read });
                     } else if let Ok(answered) = RangedResponse::decode(bytes) {
                         if answered.response.client == collection_client(id) {
                             collection_jobs.push(MetaJob::RemovalReply {
@@ -5256,6 +5254,9 @@ pub(crate) async fn split_applied<E: Environment>(
         Some((ApplyEffect::Took, _))
     )
 }
+
+#[cfg(test)]
+mod collection_tests;
 
 #[cfg(test)]
 mod tests {

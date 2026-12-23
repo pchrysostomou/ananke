@@ -87,7 +87,7 @@ pub mod snapshot;
 pub mod system;
 pub mod variant;
 
-pub use client::{RangedRequest, RangedResponse, is_ranged};
+pub use client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 pub use frame::{Decoded, Tagged, decode, encoded_len, studio};
 pub use inbox::{Admission, Inbox, Received, carries_data, is_heartbeat};
 pub use node::{

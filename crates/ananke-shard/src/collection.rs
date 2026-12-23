@@ -1,4 +1,7 @@
 //! Collecting a silent replica requires a read from its range leader (SHARD.md §7, Q27).
+//!
+//! The collector's reads name the node that asks ([`CollectionRead`]).
+// D-166
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -14,7 +17,7 @@ use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
 use bytes::Bytes;
 
-use crate::client::{RangedRequest, RangedResponse};
+use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
 use crate::round::Cores;
@@ -156,12 +159,12 @@ struct Query {
 /// The request and its permitted responders. All reads share the node socket.
 pub(crate) struct Read {
     targets: BTreeSet<SocketAddr>,
-    request: RangedRequest,
+    request: CollectionRead,
 }
 
 impl Read {
     pub(crate) async fn send<S: Socket>(&self, socket: &S) {
-        let bytes = self.request.encode_collection_read();
+        let bytes = self.request.encode();
         for target in &self.targets {
             let _ = socket.send(*target, bytes.clone()).await;
         }
@@ -174,7 +177,8 @@ pub(crate) enum Observed {
 }
 
 /// At most one outstanding lookup per range. Sequence numbers are unique to
-/// this collection client in this run and across its two read stages.
+/// this collection client in this run and across its two read stages: the first
+/// read of a run carries the number after the run's nonce, and each read the next.
 pub(crate) struct Queries {
     client: u64,
     seq: u64,
@@ -201,6 +205,7 @@ impl Queries {
         command: Command,
     ) -> Read {
         self.seq = self.seq.wrapping_add(1);
+        let asker = candidate.node;
         if let Some(old) = self.active.insert(candidate.descriptor.range, self.seq) {
             self.requests.remove(&old);
         }
@@ -214,9 +219,10 @@ impl Queries {
         );
         Read {
             targets,
-            request: RangedRequest {
+            request: CollectionRead {
                 range,
                 generation,
+                asker,
                 request: Request {
                     client: self.client,
                     seq: self.seq,
@@ -382,6 +388,13 @@ mod tests {
         let begin = |q: &mut Queries| q.begin(local.clone(), BTreeSet::from([meta])).unwrap();
         let first = begin(&mut queries);
         let current = begin(&mut queries);
+        assert_eq!(
+            [&first, &current].map(|read| read.request.request.seq),
+            [18, 19],
+            "a run's reads are numbered from its nonce on"
+        );
+        assert_eq!(current.request.asker, local.node);
+        assert_eq!(current.request.proving(), None, "a location proves nothing");
         let mut excluded = local.descriptor.clone();
         excluded.generation += 1;
         excluded.voters = vec![ServerId(1), ServerId(2), ServerId(4)];
@@ -401,6 +414,7 @@ mod tests {
             panic!("meta only locates voters")
         };
         assert_eq!(confirm.request.request.command, Command::DescribeRange);
+        assert_eq!(confirm.request.proving(), Some(local.node));
         let mut wrong = reply(&confirm, &excluded);
         wrong.range = META_RANGE;
         assert!(queries.observe(voter, wrong, |_| None).is_none());
