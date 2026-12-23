@@ -79,6 +79,9 @@ pub mod outbox;
 pub mod range;
 pub mod range_variant;
 pub mod registry;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod rev_main;
 pub mod reseed;
 pub mod round;
 pub mod server;
