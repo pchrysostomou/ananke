@@ -8090,16 +8090,17 @@ fn seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_mo
         );
     }
     let (past_placeholders, _) = resets_past_placeholders(&stream.records);
-    let pair_verdict = checked(&pair).err();
+    let pair_outcome = VariantOutcome::reported(checked(&pair));
+    assert_decided([&pair_outcome]);
     println!(
         "seed {seed}: the stream half resets {past_placeholders} progresses past a \
          placeholder's answer, and the pair {}",
-        pair_verdict
-            .as_deref()
+        pair_outcome
+            .violation()
             .map_or("passes".to_owned(), |why| format!("fails: {why}"))
     );
     assert!(
-        past_placeholders == 0 || pair_verdict.is_none(),
+        past_placeholders == 0 || pair_outcome == VariantOutcome::Passed,
         "seed {seed}: the stream half resets a progress past a placeholder's answer and the \
          pair fails, the shape this pin was for: upgrade it back to asserting its mechanism \
          step by step (PROPOSED D-111)"

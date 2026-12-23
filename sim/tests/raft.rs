@@ -1357,7 +1357,7 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
     // list is empty and asserted empty, so the day a run of these eleven steps a leader
     // down leaving a follower uncounted this test says which.
     const UNCOUNTED_STEP_DOWN: [u64; 0] = [];
-    let verdicts = sweep(pairs.len() as u64, |i| {
+    let outcomes = sweep(pairs.len() as u64, |i| {
         let (seed, variant, _, original) = pairs[usize::try_from(i).expect("small")];
         let report = raft::run(seed, variant);
         assert_straddle_gone(&report, original, KEPT.contains(&seed));
@@ -1370,12 +1370,14 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
             "seed {seed} under {variant:?}: whether a leader steps down leaving a follower \
              uncounted has moved (found {uncounted}); re-audit the pin"
         );
-        (seed, variant, report.check().err())
+        (seed, variant, VariantOutcome::reported(report.check()))
     });
-    for (seed, variant, verdict) in &verdicts {
-        eprintln!("seed {seed} under {variant:?}: {verdict:?}");
+    assert_decided(outcomes.iter().map(|(_, _, outcome)| outcome));
+    for (seed, variant, outcome) in &outcomes {
+        eprintln!("seed {seed} under {variant:?}: {:?}", outcome.violation());
         assert_eq!(
-            verdict, &None,
+            outcome,
+            &VariantOutcome::Passed,
             "seed {seed} under {variant:?}: the run no longer passes the check outright"
         );
     }
@@ -1581,7 +1583,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             assert_straddle_gone(&report, was, KEPT.contains(&seed));
         }
         let moved = Mutex::new(MovedSeeds::default());
-        let verdict = checked(&report, &moved).err();
+        let outcome = VariantOutcome::reported(checked(&report, &moved));
         let moved = moved.into_inner().unwrap();
         // D-056, then D-060: seed 5153's own timer gap, asserted gone from the replay
         // by durability time, with what that replay does find beside it.
@@ -1592,13 +1594,14 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             seed,
             variant,
             was,
-            verdict,
+            outcome,
             moved.removed,
             moved.added,
             (gaps.len(), names_the_nightlys, asked),
         )
     });
-    for (seed, variant, was, verdict, removed, added, gaps) in &runs {
+    assert_decided(runs.iter().map(|(_, _, _, outcome, ..)| outcome));
+    for (seed, variant, was, outcome, removed, added, gaps) in &runs {
         let (durable_gaps, names_the_nightlys, asked) = *gaps;
         for (_, line) in removed {
             eprintln!("seed {seed} under {variant:?}: removed: {line}");
@@ -1614,7 +1617,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             "seed {seed} under {variant:?} removes the nightly's catch again: upgrade the test to \
              assert it removed, and the run passing"
         );
-        eprintln!("seed {seed} under {variant:?}: {verdict:?}");
+        eprintln!("seed {seed} under {variant:?}: {:?}", outcome.violation());
         if *seed == 5153 {
             // The key layout and the format record (D-060) moved this schedule, and the
             // read's move to the server that serves it (D-069) moved it again: the count
@@ -1684,13 +1687,14 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
         };
         if let Some(expected) = own_bug {
             assert!(
-                verdict.as_ref().is_some_and(|v| v.starts_with(expected)),
+                outcome.violation().is_some_and(|v| v.starts_with(expected)),
                 "seed {seed} under {variant:?} is no longer caught over its own bug with \
-                 `{expected}`: {verdict:?}; re-audit the pin"
+                 `{expected}`: {outcome:?}; re-audit the pin"
             );
         } else {
             assert_eq!(
-                verdict, &None,
+                outcome,
+                &VariantOutcome::Passed,
                 "seed {seed} under {variant:?}: the run no longer passes the check"
             );
         }

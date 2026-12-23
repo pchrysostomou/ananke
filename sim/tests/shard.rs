@@ -2941,14 +2941,18 @@ fn seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_ent
     // Seeds 3870 and 5303 carried the shape until PROPOSED D-127 moved their schedules: under
     // the variant neither fails on leader completeness now.
     // PROPOSED(D-127)
-    for seed in [3870, 5303] {
+    let moved = [3870, 5303].map(|seed| {
         let variant = pinned_of(
             seed,
             Variants::default(),
             NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
             RangeVariants::correct(),
         );
-        if let Err(why) = variant.check() {
+        (seed, VariantOutcome::reported(variant.check()))
+    });
+    assert_decided(moved.iter().map(|(_, outcome)| outcome));
+    for (seed, outcome) in &moved {
+        if let Some(why) = outcome.violation() {
             assert!(
                 !why.contains("leader completeness"),
                 "seed {seed} fails on leader completeness under the variant again: its shape may \
@@ -4172,7 +4176,9 @@ fn seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_h
         ),
     ] {
         report.check().unwrap();
-        if let Err(why) = variant.check() {
+        let outcome = VariantOutcome::reported(variant.check());
+        assert_decided([&outcome]);
+        if let Some(why) = outcome.violation() {
             assert!(
                 !why.contains("and removes that replica's keys"),
                 "seed 5620: an install replaces a right half's keys under the variant again on \
