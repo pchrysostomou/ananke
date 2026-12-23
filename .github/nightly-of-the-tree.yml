@@ -1,0 +1,46 @@
+name: D-206 measurement
+# Trial only, on a branch that never merges (D-206): one test before and after its lock's change,
+# and plants on the check of the nightly's table.
+run-name: "D-206: a test's lock before and after, and plants on the table's check"
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Unused: the scripts name the seed counts."
+        type: choice
+        options:
+          - nightly
+          - premerge
+          - both
+        default: premerge
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+jobs:
+  lock:
+    name: lock ${{ matrix.machine }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: rustup toolchain install
+      - run: python3 -I scripts/d206-lock.py ${{ matrix.machine }}
+  plants:
+    name: plants
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
+      - run: rustup toolchain install
+      # The check reads the nightly's own workflow, whose name this file has taken.
+      - run: cp scripts/d206-nightly.yml .github/workflows/nightly.yml
+      - run: cargo test --profile sweep --workspace --all-targets --all-features --no-run
+      - run: bash --version | head -1; python3 -I scripts/d206-plants.py --profile sweep

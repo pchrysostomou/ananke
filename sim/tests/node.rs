@@ -838,6 +838,278 @@ impl Coverage {
             .or_default() += 1;
     }
 
+    /// Adds the counts of another coverage. A sweep reads each run's trace into a coverage
+    /// of its own, with [`Coverage::add`], and holds the one its workers share only for this.
+    ///
+    /// Whatever order the runs come in, the result is what `add` gives over the same runs one
+    /// after another: a count is summed, a largest and a least are kept, and a list that names
+    /// seeds stays in the order of the seeds. Every field is named here, without a `..`, so
+    /// that a field which a later change adds and this function forgets does not compile.
+    // D-206
+    fn merge(&mut self, other: Self) {
+        fn sum<K: Ord, C: Default + std::ops::AddAssign>(
+            into: &mut BTreeMap<K, C>,
+            from: BTreeMap<K, C>,
+        ) {
+            for (key, count) in from {
+                *into.entry(key).or_default() += count;
+            }
+        }
+        fn least<T: Ord>(one: Option<T>, other: Option<T>) -> Option<T> {
+            one.into_iter().chain(other).min()
+        }
+        let Self {
+            seeds,
+            uniform_seeds,
+            partitions,
+            one_way_blocks,
+            crashes,
+            isolate_leader_faults,
+            leader_crashes,
+            stale_sender_faults,
+            figure_eight_faults,
+            burst_puts,
+            drift_exceeded_seeds,
+            lease_reads,
+            read_index_reads,
+            lease_revokes,
+            quorum_losses,
+            duplicates,
+            drops,
+            leaders,
+            terms_above_one,
+            truncations,
+            commits,
+            applies,
+            inbox_drops,
+            snapshot_actions,
+            least_actions,
+            took_an_index_twice,
+            retook_into_one_directory,
+            refusals,
+            refused,
+            reads_outstanding_worst,
+            highest_index,
+            puts,
+            gets,
+            deletes,
+            cas,
+            completed,
+            abandoned,
+            redirected,
+            mismatched,
+            mismatches_at,
+            client_mismatches,
+            lookups_served,
+            client_lookups,
+            meta_applies,
+            meta_took,
+            ids_granted,
+            ids_granted_fewest,
+            live_install_holds,
+            live_install_holds_first,
+            splits,
+            split_coverage,
+            live_half_install_seeds,
+            leaders_by_range,
+            applies_by_range,
+            multi_range_frames,
+            arms_hit,
+            arms_fired,
+            install_aims_by_range,
+            stream_aims_by_range,
+            installs_fired,
+            aims_kept_the_draw,
+            aims,
+            lags_by_range,
+            holds,
+            holds_dropped_for_a_crash,
+            records,
+            per_range_per_second,
+            busiest_range_per_second,
+            largest_follower_log,
+            follower_log_multiples,
+            restatements,
+            descriptors_stated,
+            takes_restated,
+            takes_restated_seeds,
+            right_half_not_restated,
+            right_half_excused,
+            right_half_excused_seeds,
+            right_half_excused_unheld,
+            right_half_excused_unheld_seeds,
+            crash_cut_installs,
+            crash_cut_install_seeds,
+            installed_waits,
+            installed_restated,
+            installed_refused,
+            installed_open,
+            installed_seeds,
+            installed_late,
+            placeholders,
+            placeholder_seeds,
+            placeholder_install_seeds,
+            overlap_refusal_seeds,
+        } = other;
+        self.seeds += seeds;
+        self.uniform_seeds += uniform_seeds;
+        self.partitions += partitions;
+        self.one_way_blocks += one_way_blocks;
+        self.crashes += crashes;
+        self.isolate_leader_faults += isolate_leader_faults;
+        self.leader_crashes += leader_crashes;
+        self.stale_sender_faults += stale_sender_faults;
+        self.figure_eight_faults += figure_eight_faults;
+        self.burst_puts += burst_puts;
+        self.drift_exceeded_seeds += drift_exceeded_seeds;
+        self.lease_reads += lease_reads;
+        self.read_index_reads += read_index_reads;
+        self.lease_revokes += lease_revokes;
+        self.quorum_losses += quorum_losses;
+        self.duplicates += duplicates;
+        self.drops += drops;
+        self.leaders += leaders;
+        self.terms_above_one += terms_above_one;
+        self.truncations += truncations;
+        self.commits += commits;
+        self.applies += applies;
+        sum(&mut self.inbox_drops, inbox_drops);
+        self.snapshot_actions += snapshot_actions;
+        self.least_actions = least(self.least_actions, least_actions);
+        self.took_an_index_twice += took_an_index_twice;
+        self.retook_into_one_directory += retook_into_one_directory;
+        self.refusals += refusals;
+        self.refused.extend(refused);
+        self.refused.sort_by_key(|&(seed, _, _)| seed);
+        if let Some((seed, server, range, outstanding)) = reads_outstanding_worst {
+            self.record_read_peak(seed, Some((server, range, outstanding)));
+        }
+        self.highest_index = self.highest_index.max(highest_index);
+        self.puts += puts;
+        self.gets += gets;
+        self.deletes += deletes;
+        self.cas += cas;
+        self.completed += completed;
+        self.abandoned += abandoned;
+        self.redirected += redirected;
+        self.mismatched += mismatched;
+        sum(&mut self.mismatches_at, mismatches_at);
+        self.client_mismatches += client_mismatches;
+        self.lookups_served += lookups_served;
+        self.client_lookups += client_lookups;
+        self.meta_applies += meta_applies;
+        self.meta_took += meta_took;
+        self.ids_granted += ids_granted;
+        self.ids_granted_fewest = least(self.ids_granted_fewest, ids_granted_fewest);
+        self.live_install_holds += live_install_holds;
+        self.live_install_holds_first =
+            least(self.live_install_holds_first, live_install_holds_first);
+        let raft::SplitStats {
+            asked,
+            done,
+            refused: splits_refused,
+            unanswered,
+            // What one run's last split left for its next fault: `add` counts neither.
+            proposer: _,
+            range: _,
+            from_restarted,
+            from_restarted_done,
+        } = splits;
+        self.splits.asked += asked;
+        self.splits.done += done;
+        sum(&mut self.splits.refused, splits_refused);
+        self.splits.unanswered += unanswered;
+        self.splits.from_restarted += from_restarted;
+        self.splits.from_restarted_done += from_restarted_done;
+        let raft::SplitCoverage {
+            applied,
+            right_replicas,
+            right_leaders,
+            right_writes,
+            right_reopened,
+            halves_installed,
+            live_half_installs,
+            refused_at_apply,
+        } = split_coverage;
+        self.split_coverage.applied += applied;
+        self.split_coverage.right_replicas += right_replicas;
+        self.split_coverage.right_leaders += right_leaders;
+        self.split_coverage.right_writes += right_writes;
+        self.split_coverage.right_reopened += right_reopened;
+        self.split_coverage.halves_installed += halves_installed;
+        self.split_coverage.live_half_installs += live_half_installs;
+        self.split_coverage.refused_at_apply += refused_at_apply;
+        self.live_half_install_seeds += live_half_install_seeds;
+        sum(&mut self.leaders_by_range, leaders_by_range);
+        sum(&mut self.applies_by_range, applies_by_range);
+        self.multi_range_frames += multi_range_frames;
+        self.arms_hit += arms_hit;
+        self.arms_fired += arms_fired;
+        sum(&mut self.install_aims_by_range, install_aims_by_range);
+        sum(&mut self.stream_aims_by_range, stream_aims_by_range);
+        self.installs_fired += installs_fired;
+        self.aims_kept_the_draw += aims_kept_the_draw;
+        self.aims += aims;
+        for (range, lags) in lags_by_range {
+            self.lags_by_range.entry(range).or_default().extend(lags);
+        }
+        self.holds.extend(holds);
+        self.holds_dropped_for_a_crash += holds_dropped_for_a_crash;
+        self.records += records;
+        self.per_range_per_second = self.per_range_per_second.max(per_range_per_second);
+        self.busiest_range_per_second = self.busiest_range_per_second.max(busiest_range_per_second);
+        self.largest_follower_log = self.largest_follower_log.max(largest_follower_log);
+        sum(&mut self.follower_log_multiples, follower_log_multiples);
+        self.restatements += restatements;
+        self.descriptors_stated += descriptors_stated;
+        self.takes_restated += takes_restated;
+        self.takes_restated_seeds += takes_restated_seeds;
+        self.right_half_not_restated.extend(right_half_not_restated);
+        self.right_half_not_restated.sort();
+        self.right_half_excused += right_half_excused;
+        self.right_half_excused_seeds
+            .extend(right_half_excused_seeds);
+        self.right_half_excused_seeds.sort_unstable();
+        self.right_half_excused_unheld += right_half_excused_unheld;
+        self.right_half_excused_unheld_seeds
+            .extend(right_half_excused_unheld_seeds);
+        self.right_half_excused_unheld_seeds.sort_unstable();
+        self.crash_cut_installs += crash_cut_installs;
+        self.crash_cut_install_seeds += crash_cut_install_seeds;
+        self.installed_waits.extend(installed_waits);
+        self.installed_restated.extend(installed_restated);
+        self.installed_refused += installed_refused;
+        self.installed_open.extend(installed_open);
+        self.installed_seeds += installed_seeds;
+        self.installed_late.extend(installed_late);
+        self.installed_late.sort();
+        let raft::PlaceholderCoverage {
+            made,
+            by_split,
+            installed,
+            forgotten,
+            open_at_end,
+            refused_for_overlap,
+            installed_voters_waited,
+            installed_voters_never,
+            answered_for_a_replica,
+        } = placeholders;
+        self.placeholders.made += made;
+        self.placeholders.by_split += by_split;
+        self.placeholders.installed += installed;
+        self.placeholders.forgotten += forgotten;
+        self.placeholders.open_at_end += open_at_end;
+        self.placeholders.refused_for_overlap += refused_for_overlap;
+        self.placeholders
+            .installed_voters_waited
+            .extend(installed_voters_waited);
+        self.placeholders.installed_voters_never += installed_voters_never;
+        self.placeholders.answered_for_a_replica += answered_for_a_replica;
+        self.placeholder_seeds += placeholder_seeds;
+        self.placeholder_install_seeds += placeholder_install_seeds;
+        self.overlap_refusal_seeds += overlap_refusal_seeds;
+    }
+
     /// Everything the sweep must have seen, at every tier.
     ///
     /// The floors were measured on the correct node at 100 seeds before they were
@@ -1179,10 +1451,19 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         let reports = sweep(2, |seed| {
             let report = correct(seed);
             assert_eq!(report.reads_outstanding_worst().unwrap().2, 2);
-            coverage.lock().unwrap().add(&report);
+            let mut mine = Coverage::default();
+            mine.add(&report);
+            coverage.lock().unwrap().merge(mine);
             report
         });
         let coverage = coverage.into_inner().unwrap();
+        // The sweep merges its runs' coverages in the order the runs end. That gives the
+        // coverage which reads the runs one after another (D-206).
+        let mut serial = Coverage::default();
+        for report in &reports {
+            serial.add(report);
+        }
+        assert_eq!(format!("{coverage:?}"), format!("{serial:?}"));
         // Force seed 1 first. The correct histories have no refusals. Add enough
         // distinct rows to detect reordering within a seed as well as across seeds.
         let refusals: Vec<_> = (0..32)
@@ -1192,7 +1473,9 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         for mut report in reports.into_iter().rev() {
             assert!(report.refused.is_empty());
             report.refused.clone_from(&refusals);
-            reversed.add(&report);
+            let mut mine = Coverage::default();
+            mine.add(&report);
+            reversed.merge(mine);
         }
         reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
         assert!(format!("{reversed:?}").contains("installed_open: [1ms, 3ms]"));
@@ -1228,7 +1511,9 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
         let outcome = checked(&report).and_then(|()| report.right_half_held());
-        coverage.lock().expect("the coverage").add(&report);
+        let mut mine = Coverage::default();
+        mine.add(&report);
+        coverage.lock().expect("the coverage").merge(mine);
         if outcome.is_err() {
             write_trace(&format!("node-{seed}"), &report.jsonl());
         }
