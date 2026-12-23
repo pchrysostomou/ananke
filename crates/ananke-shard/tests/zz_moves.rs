@@ -398,10 +398,38 @@ impl World {
         }
     }
 
+    /// The store loses an applied split: its parent goes back below it, and the right half and
+    /// what was split from that go.
+    fn goes_back(&mut self) {
+        if !self.shape.broken {
+            return;
+        }
+        let past: Vec<usize> = (0..6)
+            .filter(|&s| self.disk.get(&SPLITS[s].parent).is_some_and(|at| *at >= SPLITS[s].index))
+            .collect();
+        if past.is_empty() {
+            return;
+        }
+        let split = &SPLITS[past[self.rng.below(past.len() as u64) as usize]];
+        let least = floor(split.parent);
+        let at = least + self.rng.below(split.index - least);
+        self.disk.insert(split.parent, at);
+        let mut gone = vec![(split.parent, at)];
+        while let Some((parent, at)) = gone.pop() {
+            for other in &SPLITS {
+                if other.parent == parent && other.index > at && self.disk.remove(&other.right).is_some() {
+                    gone.push((other.right, 0));
+                }
+            }
+        }
+    }
+
     fn crashes(&mut self) {
         self.trace(TraceEvent::NodeCrashed { node: NodeId::new(1) });
         if self.rng.chance(30) {
             self.vanishes();
+        } else if self.rng.chance(20) {
+            self.goes_back();
         }
         loop {
             let unopened = std::mem::take(&mut self.unopened);
@@ -445,6 +473,8 @@ impl World {
                 self.trace(TraceEvent::NodeCrashed { node: NodeId::new(1) });
                 if self.rng.chance(30) {
                     self.vanishes();
+                } else if self.rng.chance(20) {
+                    self.goes_back();
                 }
                 continue;
             }
@@ -877,6 +907,73 @@ fn swept(name: &str, shape: Shape, worlds: u64) -> Tally {
 
 fn worlds() -> u64 {
     std::env::var("ANANKE_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(20) * 10_000
+}
+
+/// Node 1 applies the split at 9 with a crash that cuts it from the trace. Its next start
+/// states range 2 past the split, and a crash cuts that start before the right half. The
+/// start after it closes with no right half.
+#[test]
+fn cut_start_examples() {
+    let made = |world: &mut World| {
+        world.voter = [true; 6];
+        world.records.clear();
+        world.creates(2, 0, RangeCause::Bootstrap);
+        world.states(2, 0);
+        world.disk = BTreeMap::from([(2, 0)]);
+        world.should = BTreeSet::from([2]);
+        world.restates();
+    };
+    let crash = |world: &mut World| world.trace(TraceEvent::NodeCrashed { node: NodeId::new(1) });
+    let closes = |world: &mut World, held: &[(u64, u64)]| {
+        for (range, at) in held {
+            world.states(*range, *at);
+        }
+        world.disk = held.iter().copied().collect();
+        world.restates();
+    };
+    let verdicts = |world: &World| {
+        let mut new = invariants::OneOwnerPerKey::default();
+        let mut fixed = rev_fix::OneOwnerPerKey::default();
+        let mut main = rev_main::OneOwnerPerKey::default();
+        for record in &world.records {
+            new.push(record);
+            fixed.push(record);
+            main.push(record);
+        }
+        [new.right_half_verdict(), fixed.right_half_verdict(), main.right_half_verdict()]
+    };
+    for known_first in [true, false] {
+        let cases: [(&str, &[(u64, u64)]); 4] = [
+            ("neither half", &[]),
+            ("range 2 below the split", &[(2, 5)]),
+            ("range 2 past the split and no right half", &[(2, 12)]),
+            ("both halves", &[(2, 12), (6, 12)]),
+        ];
+        for (name, held) in cases {
+            let mut world = World::new(1, Shape::default());
+            made(&mut world);
+            if known_first {
+                world.split_on(10, 0, true);
+            }
+            crash(&mut world);
+            world.states(2, 12);
+            crash(&mut world);
+            closes(&mut world, held);
+            if !known_first {
+                world.split_on(10, 0, true);
+            }
+            let [new, fixed, main] = verdicts(&world);
+            println!(
+                "cut start, split known {}, then a start with {name}: new {}, fixed {}, main {}",
+                if known_first { "first" } else { "last" },
+                if new.is_err() { "FAILS it" } else { "passes it" },
+                if fixed.is_err() { "FAILS it" } else { "passes it" },
+                if main.is_err() { "FAILS it" } else { "passes it" },
+            );
+            println!("      {}", told(&world.records));
+            println!("      main says {main:?}");
+        }
+    }
 }
 
 #[test]

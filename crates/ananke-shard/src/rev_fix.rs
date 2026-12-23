@@ -548,6 +548,8 @@ struct Restatement {
     server: u64,
     /// What it stated of each replica.
     stated: BTreeMap<u64, Stated>,
+    /// What the starts that a crash cut since the last closed one had stated, in order.
+    cut: Vec<(u64, Stated)>,
     /// The ranges the node held at its close.
     held: BTreeSet<u64>,
     /// The ranges it owed and did not hold.
@@ -576,9 +578,12 @@ impl Restatement {
             return Ok(None);
         }
         let past = self
-            .stated
-            .get(&parent)
-            .filter(|statement| statement.at >= index)
+            .cut
+            .iter()
+            .filter(|(range, _)| *range == parent)
+            .map(|(_, statement)| statement)
+            .chain(self.stated.get(&parent))
+            .find(|statement| statement.at >= index)
             .map(|statement| statement.before.passed(index));
         let held = self.held.contains(&right);
         if !held && (past == Some(None) || self.lost.contains(&right)) {
@@ -784,6 +789,8 @@ pub struct OneOwnerPerKey {
     /// Per node, what its open restatement has stated so far, per range.
     // D-107
     stating: BTreeMap<u64, BTreeMap<u64, Stated>>,
+    /// Per node, what its starts that a crash cut had stated since its last closed one.
+    cut: BTreeMap<u64, Vec<(u64, Stated)>>,
     /// Every restatement closed so far, in order.
     // D-107
     closed: Vec<Restatement>,
@@ -919,6 +926,7 @@ impl OneOwnerPerKey {
             node,
             server: self.server_of(node),
             stated: self.stating.remove(&node).unwrap_or_default(),
+            cut: self.cut.remove(&node).unwrap_or_default(),
             lost: of(&self.owed).difference(&held).copied().collect(),
             removed: of(&self.released),
             held,
@@ -926,10 +934,6 @@ impl OneOwnerPerKey {
         self.accounts
             .retain(|(of, range), _| *of != node || closed.held.contains(range));
         for (range, statement) in &closed.stated {
-            // What a cut start stated and this one does not is asked for, and is gone.
-            if !closed.held.contains(range) {
-                continue;
-            }
             let account = self.accounts.entry((node, *range)).or_default();
             account.reach(statement.at, None);
         }
@@ -1272,6 +1276,8 @@ impl OneOwnerPerKey {
                     }
                 }
                 self.restated_installs.retain(|(of, ..)| *of != node);
+                let open = self.stating.remove(&node).unwrap_or_default();
+                self.cut.entry(node).or_default().extend(open);
             }
             TraceEvent::RaftRefused { .. } => {
                 self.spans.remove(&node);
@@ -1280,6 +1286,7 @@ impl OneOwnerPerKey {
                 self.accounts.retain(|(of, _), _| *of != node);
                 self.splitting.remove(&node);
                 self.stating.remove(&node);
+                self.cut.remove(&node);
                 // PROPOSED(D-141): installs count since the last refusal, and a refusal
                 // ends every wait.
                 self.switching.retain(|(of, _), _| *of != node);
