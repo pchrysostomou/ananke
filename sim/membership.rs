@@ -104,8 +104,8 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, LIVENESS_TIMEOUTS, SLICE, TICK,
-    admin_addr, client_on, election_max, leader_of_range, server_addr,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
+    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -1385,6 +1385,19 @@ impl Report {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// The timer check and the majority rule, asked of this run ([`Judged`]), and what the two
+    /// had to judge. No node loses its store here, so every voter is to be able to vote. Not in
+    /// [`Report::check`], whose verdict the variant's test reads.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-166
+    pub fn judged(&self) -> Result<Judged, String> {
+        raft::Report::over_the_trace(self.seed, self.run.clone(), self.records.clone())
+            .judged(&BTreeSet::new())
     }
 
     /// Every property the run must satisfy, or the first violation.

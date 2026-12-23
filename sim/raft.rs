@@ -103,6 +103,9 @@ use moirae_sched::Policy;
 
 use crate::lin::{self, History};
 
+pub mod judged;
+pub use judged::Judged;
+
 /// How many servers.
 pub const SERVERS: u64 = 3;
 /// How many clients, each on its own node.
@@ -3833,6 +3836,9 @@ struct Electorate {
     /// Whether it is not live though a majority of its voters is able on each side
     /// ([`Report::dead_ends`]).
     dead_end: bool,
+    /// Whether its able servers state different voters, so that their logs were compared.
+    // D-166: a report says what the rule had to judge.
+    disputed: bool,
 }
 
 /// What one replica's log looks like as the trace tells it, and whether the
@@ -4485,6 +4491,7 @@ impl Report {
                     live,
                     impaired,
                     dead_end,
+                    disputed: disputed.contains(&range),
                 };
                 (range, electorate)
             })
@@ -6256,8 +6263,15 @@ impl Report {
     // D-047: every trace record carries its decision time and its durability time.
     fn timers_fire_by(&self, time: RecordTime) -> Result<(), String> {
         let live = self.ranges_with_a_majority_up();
+        self.timers_fire_in(&live, time).map(|_| ())
+    }
+
+    /// [`Report::timers_fire_by`] of the ranges in `live`, and the replicas it asked for no
+    /// election ([`Report::timer_skips`]).
+    // D-166: a report says what the check had to judge.
+    fn timers_fire_in(&self, live: &BTreeSet<u64>, time: RecordTime) -> Result<TimerSkips, String> {
         let mut first = None;
-        self.replay_timers(
+        let replay = self.replay_timers(
             TimerResets::ALL,
             time,
             |gap| {
@@ -6269,7 +6283,7 @@ impl Report {
             },
             None,
         );
-        first.map_or(Ok(()), |gap| Err(gap.violation()))
+        first.map_or(Ok(replay.skips), |gap| Err(gap.violation()))
     }
 
     /// The timer check's bound for `server`: [`TIMER_TIMEOUTS`] maximum election

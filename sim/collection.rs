@@ -114,7 +114,7 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
-use crate::raft::{self, ClientStats, admin_addr, election_max, server_addr, spread_addr};
+use crate::raft::{self, ClientStats, Judged, admin_addr, election_max, server_addr, spread_addr};
 use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
 use crate::split;
 
@@ -782,6 +782,18 @@ impl Report {
             }
             folded.meta().ended()
         })
+    }
+
+    /// The timer check and the majority rule, asked of this run ([`Judged`]), and what the two
+    /// had to judge. A node whose store the schedule lost may be left with no vote.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn judged(&self) -> Result<Judged, String> {
+        let lost = self.shape.loses_the_store().then_some(self.asker);
+        raft::Report::over_the_trace(self.seed, self.run.clone(), self.records.clone())
+            .judged(&lost.into_iter().collect())
     }
 
     fn checked_by(&self, ranges: fn(&[TraceRecord]) -> Result<(), String>) -> Result<(), String> {

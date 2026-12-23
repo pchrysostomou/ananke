@@ -17,6 +17,9 @@
 //! The runs of a range that comes back to a node that left it ([`Shape::Back`]) are at the end.
 //! Each has the correct node, and one that leaves out the part of D-211 that the run is about:
 //! check 23 names what that node did, on every seed.
+//!
+//! The timer check and the majority rule are asked of every run of the correct node beside the
+//! checks of its shape, and each shape prints what the two had to judge ([`Judged`]).
 // D-166
 
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
@@ -26,6 +29,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
     self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
 };
+use ananke_sim::raft::Judged;
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, verdict, write_trace,
 };
@@ -47,14 +51,30 @@ fn correct<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
 ) -> Vec<T> {
-    swept(shape, RangeVariants::correct(), |report| {
-        report.built()?;
-        // Check 14 is what these runs are for, so a run that fails it among others says so.
+    // Check 14 is what these runs are for, so a run that fails it among others says so.
+    correct_by(shape, holds, |report| {
         report
             .check()
-            .map_err(|why| report.removal_proof().err().unwrap_or(why))?;
-        holds(report)
+            .map_err(|why| report.removal_proof().err().unwrap_or(why))
     })
+}
+
+/// [`correct`] with `check` for the run's checks. The timer check and the majority rule are asked
+/// of every run after them, and what they had to judge in the shape is printed.
+fn correct_by<T: Send>(
+    shape: Shape,
+    holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
+    check: impl Fn(&Report) -> Result<(), String> + Sync + Send,
+) -> Vec<T> {
+    let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
+        report.built()?;
+        check(report)?;
+        Ok((report.judged()?, holds(report)?))
+    })
+    .into_iter()
+    .unzip();
+    println!("{}: {}", shape.name(), judged.into_iter().sum::<Judged>());
+    held
 }
 
 /// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
@@ -1094,9 +1114,7 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
 /// goes on to the new replica, and appends the joint entry only once that one holds the no-op.
 #[test]
 fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
-    let rounds = swept(Shape::HeldSuccess, RangeVariants::correct(), |report| {
-        report.built()?;
-        report.check_beside_the_readd_window()?;
+    let holds = |report: &Report| -> Result<(), String> {
         let (l, n) = (report.leader, report.asker);
         let released = report.at(Mark::Released);
         let old = report
@@ -1155,7 +1173,12 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
             ));
         }
         Ok(())
-    });
+    };
+    let rounds = correct_by(
+        Shape::HeldSuccess,
+        holds,
+        Report::check_beside_the_readd_window,
+    );
     println!(
         "collection-held-success: {} seeds, the re-add window's violation on every one and no \
          round ended by it",
