@@ -28,7 +28,9 @@
 # shard would be the heaviest of all, divide all rows again by the same rule instead, from empty
 # shards, ties by binary and test name (D-156). The CI shard is chosen as D-201 says.
 #
-# A merge keeps the rows of both sides, each once, and adds up the headers again.
+# A merge keeps the rows of both sides, each once, and adds up the headers again. A row from a
+# branch whose table is older than D-206 is weighed again first, because its weight is in the old
+# unit, CPU seconds at 1 000 seeds.
 #
 # How a row was weighed belongs in the decision that adds the row. The notes that stood here before
 # D-206 were about weights and shards that are gone: git show e6c0737:scripts/nightly-shards.txt
