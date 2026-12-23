@@ -2,8 +2,9 @@ name: Plants
 
 # Runs chosen tests on a ref, each case in a job of its own, with a patch applied first
 # if the case has one (D-203). A plant is a defect put into the code on purpose, to see a
-# test catch it: the case expects its tests to fail, and the job is green only if they
-# do. A case that expects its tests to pass is a control, or a directed run of one test.
+# test catch it: the case expects a failure, and its job is green only if there is one. The
+# job does not show why the test failed, so a plant needs a control: the same tests without
+# the patch, expected to pass. A case like that can also be a directed run of one test.
 #
 # scripts/plants-dispatch.sh builds the inputs from a manifest and starts the run.
 # scripts/plant.sh runs one case. It is no check of a pull request: CI, the premerge and
