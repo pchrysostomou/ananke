@@ -33,6 +33,7 @@ pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
@@ -272,4 +273,135 @@ mod tests {
             assert!(err.contains(&format!("invalid {setting}=\"20x\"")), "{err}");
         }
     }
+}
+
+/// Probe, never merged: the first seed of a case.
+pub const PROBE_FROM: u64 = 1000;
+
+/// Probe, never merged: what one run says of its installs.
+#[allow(missing_docs)]
+pub struct Probed {
+    pub seed: u64,
+    pub judged: ananke_shard::invariants::Judged,
+    /// Live installs, those in whose hold the old core's queue applied an entry at or below the
+    /// snapshot, and those in whose hold it applied one past it.
+    pub live: usize,
+    pub below: usize,
+    pub past: usize,
+    pub verdict: Result<(), String>,
+    pub wrong: Option<String>,
+    pub lines: Vec<String>,
+}
+
+/// Probe, never merged.
+#[must_use]
+pub fn probe(seed: u64, records: &[TraceRecord], verdict: Result<(), String>) -> Probed {
+    use ananke_env::TraceEvent;
+    use ananke_shard::invariants::{self, Fold};
+    let mut probed = Probed {
+        seed,
+        judged: invariants::judged(records),
+        live: 0,
+        below: 0,
+        past: 0,
+        verdict,
+        wrong: invariants::folded(records)
+            .verdict_of(Fold::InstalledState)
+            .err(),
+        lines: Vec::new(),
+    };
+    for (n, record) in records.iter().enumerate() {
+        let TraceEvent::RaftSnapshot {
+            range,
+            last_index,
+            taken: false,
+            ..
+        } = &record.event
+        else {
+            continue;
+        };
+        if record.decided >= record.at {
+            continue;
+        }
+        probed.live += 1;
+        let inside: Vec<u64> = records[..n]
+            .iter()
+            .rev()
+            .take_while(|earlier| earlier.at > record.decided)
+            .filter(|earlier| earlier.node == record.node)
+            .filter_map(|earlier| match &earlier.event {
+                TraceEvent::RaftApply {
+                    range: of, index, ..
+                } if of == range => Some(*index),
+                _ => None,
+            })
+            .collect();
+        probed.below += usize::from(inside.iter().any(|index| index <= last_index));
+        probed.past += usize::from(inside.iter().any(|index| index > last_index));
+    }
+    if let Some(words) = &probed.wrong {
+        let number = |after: &str| -> u64 {
+            let rest = words
+                .find(after)
+                .map_or("", |at| &words[at + after.len()..]);
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap_or(0)
+        };
+        let (node, range, index) = (number("node "), number(" range "), number(" at index "));
+        let end = records.iter().position(|record| {
+            matches!(&record.event, TraceEvent::RaftSnapshotState { server, range: r, last_index, .. }
+                if (*server, *r, *last_index) == (node, range, index))
+        });
+        let end = end.unwrap_or(records.len() - 1);
+        let from = records[end].at.as_nanos().saturating_sub(400_000_000);
+        for (n, record) in records.iter().enumerate().take(end + 40) {
+            if record.at.as_nanos() < from
+                || record.node.map(|of| u64::from(of.get())) != Some(node)
+            {
+                continue;
+            }
+            let text = format!("{:?}", record.event);
+            let of_the_range = text.contains(&format!("range: {range},"));
+            if text.starts_with("SpanInstalled")
+                || text.starts_with("NodeCrashed")
+                || of_the_range && !text.starts_with("RaftSend") && !text.starts_with("RaftReceive")
+            {
+                probed.lines.push(format!(
+                    "seed {seed} AT {n} decided {:.6} at {:.6} n{node} {}",
+                    record.decided.as_nanos() as f64 / 1e9,
+                    record.at.as_nanos() as f64 / 1e9,
+                    text.chars().take(330).collect::<String>()
+                ));
+            }
+        }
+    }
+    probed
+}
+
+/// Probe, never merged.
+pub fn probe_print(what: &str, seen: &[Probed]) {
+    let mut judged = ananke_shard::invariants::Judged::default();
+    let (mut live, mut below, mut past) = (0, 0, 0);
+    for one in seen {
+        judged += one.judged;
+        live += one.live;
+        below += one.below;
+        past += one.past;
+        if let Err(why) = &one.verdict {
+            println!("WIDE {what} seed {} FAILS: {why}", one.seed);
+        }
+        if let Some(why) = &one.wrong {
+            println!("WIDE {what} seed {} WRONG: {why}", one.seed);
+        }
+        for line in &one.lines {
+            println!("WIDE {what} {line}");
+        }
+    }
+    let first = seen.first().map_or(0, |one| one.seed);
+    println!(
+        "WIDE {what}: {} seeds from {first}, {} fail; {live} live installs, {below} with an entry \
+         at or below the snapshot applied inside the hold, {past} with one past it; {judged}",
+        seen.len(),
+        seen.iter().filter(|one| one.verdict.is_err()).count(),
+    );
 }
