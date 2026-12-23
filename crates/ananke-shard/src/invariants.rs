@@ -947,7 +947,8 @@ fn raft_group_of(key: &[u8]) -> Option<u64> {
 // D-220
 #[derive(Clone, Debug, Default)]
 struct LastInstall {
-    /// The key spans that the switch replaced.
+    /// The spans that the switch replaced: of keys, and of the range's Raft state, which shares
+    /// no key with a right half's span.
     replaced: Vec<(Bytes, Bytes)>,
     /// The last entry of the snapshot, once the read-back has said it.
     at: Option<u64>,
@@ -1481,11 +1482,8 @@ impl OneOwnerPerKey {
                 self.replaced(node, spans);
                 // D-220: a split's non-voter's step names P's Raft keys too, and is no
                 // install. No read-back follows it, so nothing is judged by it.
-                let keys = spans
-                    .iter()
-                    .filter(|(start, _)| raft_group_of(start).is_none());
                 let switch = LastInstall {
-                    replaced: keys.cloned().collect(),
+                    replaced: spans.clone(),
                     ..LastInstall::default()
                 };
                 for range in spans.iter().filter_map(|(start, _)| raft_group_of(start)) {
