@@ -1148,8 +1148,9 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    timeout marks `d` caught up (`note_learner_round`, core.rs:2002-2026; RAFT.md §1).
    Caught up means a matched log index, not an applied one; a learner fed a snapshot
    counts once an append after its install succeeds within a round (core.rs:1766-1796,
-   2600-2620). That is D-029's round as built (RAFT.md:153-156), and a move adds no
-   applied-index or install gate to it (Q28).
+   2600-2620), and on an engine that a re-seed built not before X's leader has committed
+   the fence behind that loss (RAFT.md §1, D-212). That is D-029's round as built
+   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
    While joint, commits and elections need majorities of both voter sets
    (`Configuration::has_majority`, types.rs:121-127). A leader outside `C_new` steps
@@ -2750,7 +2751,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
-  once an append after its install succeeds within a round (Q28), its `RaftLearnerRound`
+  once an append after its install succeeds within a round (Q28), on a rebuilt engine not
+  before its fence is committed (D-212), its `RaftLearnerRound`
   traced since Stage B (§11, raft 9); at `C_new`'s apply the generation raised and the
   voters recorded, and the meta update sent (Q6); completion read from the moved range's
   leader (Q31); and the move traced `RebalanceMove` as `begun`, `done`, or `abandoned`
@@ -3336,7 +3338,9 @@ lagging replica of P writes right-half keys over the newer state R's snapshot pu
 
 **Q28. "Caught up" for a move.** _Answered by precedent._ "Caught up" for a move is
 D-029's round as built (RAFT.md:153-156): a snapshot-fed learner counts once an append
-after its install succeeds within a round; no applied-index or install gate.
+after its install succeeds within a round; no applied-index or install gate. On an engine
+that a re-seed built it does not count before the fence behind that loss is committed
+(RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads

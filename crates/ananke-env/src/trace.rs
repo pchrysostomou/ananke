@@ -859,7 +859,8 @@ pub enum TraceEvent {
     /// answered with the re-seeded mark, so the store it lost may have voted for a candidate
     /// that has not taken office yet. The leader appends a no-op at `index` in the same step,
     /// traced after this, and counts the follower in no majority until that entry is
-    /// committed without it. Once for a leader's term and a follower.
+    /// committed without it. Once for a leader's term and a follower, and once more for a
+    /// server that a change of the voters brings back.
     // D-212: a re-seeded follower counts behind a fence.
     RaftFenced {
         /// The leader.
@@ -1111,8 +1112,8 @@ pub enum TraceEvent {
         /// The match index the rise reached.
         matched: u64,
     },
-    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1).
-    /// The leader is the record's node.
+    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). No
+    /// round ends while the learner's fence is open (D-212). The leader is the record's node.
     // PROPOSED(D-069): SHARD.md §8's event, emitted here; the core already does
     // the work it reports.
     RaftLearnerRound {
@@ -1121,7 +1122,8 @@ pub enum TraceEvent {
         /// The learner.
         learner: u64,
         /// Where the round started from: 0 for the first round, and for a later one
-        /// the match index of the answer that ended the round before it (D-196).
+        /// the match index of the answer that ended the round before it (D-196). 0 again
+        /// for a learner that had caught up and lost its store (D-212).
         from_index: u64,
         /// The index the round ran to, which the answer that ends the round
         /// acknowledges: for the first round, the no-op the leader appended when it

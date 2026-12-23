@@ -110,9 +110,10 @@ later leader needs a fence for that store. The follower stays quarantined: the w
 that the lost vote is harmless and not what it was. The word belongs to the store. A
 restart keeps it and so does an install into that store, and the next store that a re-seed
 builds starts without it. A leader remembers no fence beyond its term, and none for a server
-that a change of the voters brings back. While no majority can form without the follower, its
-leader commits nothing. So a group of three whose third server is away waits for that server:
-the lost vote and that server's could together have elected somebody (D-212).
+that a change of the voters brings back. Until the fence is committed, and while no majority
+can form without the follower, its leader commits nothing. So a group of three whose third
+server is away waits for that server: the lost vote and that server's could together have
+elected somebody (D-212).
 
 **Reads (thesis §6.4).** Two paths, both linearizable by construction and both
 checked by the linearizability checker, never assumed.
@@ -226,6 +227,16 @@ reverts the entry excluding it restores its right to campaign. The exit criterio
 on the minority side during the change: the change completes both ways, and no gap
 between completed client operations, partition windows taken out, is longer than ten
 maximum election timeouts (D-029). The worst gap at 10 000 seeds was 549.359683 ms before D-058.
+
+A learner that lost its store holds the joint entry back until its fence (above) is committed
+(D-212). With the joint entry in the log the fence would need a majority of the new voters
+too, and the learner is in none of those. Where a voter that stays is away, or behind a fence
+of its own, there may be none, and the range would stop. So no answer ends a round while the
+learner's fence is open. The voters in force commit the fence, and the learner's next answer
+ends the round. A learner that loses the store it had caught up on starts over, from 0 to the
+leader's last index. So no joint entry brings in a server that its leader does not count. If
+an arriving server loses its store only after the joint entry, the range does wait for a voter
+that stays and is away.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
@@ -461,7 +472,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftServerFailed` | a server stopped on an I/O error | `reason` |
 | `RaftInboxDropped` | a full inbox dropped a message | `kind` |
 | `RaftReseeded` | a server starts on a store a re-seed rebuilt (D-035) | — |
-| `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term | `term`, `follower`, `index` |
+| `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term, and once more for a server that a change of the voters brings back | `term`, `follower`, `index` |
 | `RaftReseedSettled` | a rebuilt store took its leader's word that its loss is settled, and the word is durable (§1, D-212). At most once for a store | `term`: that leader's |
 | `RaftAdopted` | a server adopted a completed install at its start (D-041) | — |
 | `RaftProgressReset` | a leader forgot a follower's progress on a new store incarnation (D-042) | `follower`, `incarnation` |
@@ -469,7 +480,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftSnapshotReused` | a take answered with the recorded version (D-043) | `last_index`, `take` |
 | `RaftSnapshotDeleted` | a checkpoint version nothing reads was deleted (D-043) | `last_index`, `take` |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the incarnation the follower's answer carried (D-042, D-069) | `follower`, `incarnation`, `matched` |
-| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up`: the first round runs from 0 to the no-op the leader appended on accepting the change, a later one from the match the answer ending the round before it acknowledged to the leader's last index when it started (D-196) |
+| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up`: the first round runs from 0 to the no-op the leader appended on accepting the change, a later one from the match the answer ending the round before it acknowledged to the leader's last index when it started (D-196). A learner that had caught up and lost its store starts again from 0, to the leader's last index then (D-212) |
 | `RaftChangeAccepted` | a leader accepted a `Change`, holding none in flight (D-029, D-069) | `voters`, `applied`, `term` |
 | `ClientInvoke` | a client operation starts | `client`, `seq`, `op` |
 | `ClientReturn` | it returns | `client`, `seq`, `result` |
@@ -841,9 +852,9 @@ pre-vote, never campaigns and makes no lease promise, across any number of resta
 any later install on that history, since the state it lost may have included a vote. So it
 never confirms a read on that store, and with two of three quarantined the leader commits
 and refuses reads no lease covers until an operator puts a server with a new id in the
-place of one of them (§1, D-129). Every answer of a store that a re-seed built carries the
-re-seeded mark until a leader has told it that its loss is settled (§1, D-212): the
-re-seed mode's own, which has no store and is never told, those of the rebuilt store's
+place of one of them (§1, D-129). Every AppendEntries answer of a store that a re-seed built
+carries the re-seeded mark until a leader has told it that its loss is settled (§1, D-212):
+the re-seed mode's own, which has no store and is never told, those of the rebuilt store's
 core, and a placeholder's on a node whose engine a re-seed built, for the engine it lost
 may have held a replica of that range. A placeholder on any other node carries the refused
 mark and not this one.

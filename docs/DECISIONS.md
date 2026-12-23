@@ -35203,7 +35203,7 @@ pinned seed waits for the moves workload.
 
 ---
 
-## D-212 — A re-seeded follower counts behind a fence, and a re-seed that is not whole is not opened (RAFT.md §1, §2, §3; SHARD.md §5, §7, §8, §11, §12, §13; #348, #99; amends D-035, D-049, D-066, D-077 and D-129; decided under the owner's delegation)
+## D-212 — A re-seeded follower counts behind a fence, and a re-seed that is not whole is not opened (RAFT.md §1, §2, §3; SHARD.md §5, §7, §8, §11, §12, §13; #348, #99; amends D-035, D-049, D-066, D-077, D-129 and D-196; decided under the owner's delegation)
 
 A server that loses its store loses the votes it gave. A re-seed builds it a new store, and D-035
 quarantines that store for good: it gives no vote, so no vote is given twice. It goes on counting
@@ -35230,7 +35230,9 @@ vote elected a leader
 **Decided 2026-12-23** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), by the
 ruling on #348
-([8001084906](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8001084906)).
+([8001084906](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8001084906)). That a
+learner's fence holds back the joint entry (point 3) is not in the ruling. The review of this change
+found it.
 
 ### The rule
 
@@ -35252,7 +35254,10 @@ A server's *first store* is the one that could vote. A *later store* is one that
    which it has no fence in this term. It appends a no-op at the end of its log and sends it to the
    others at once. Only then does it take anything else from the answer.
 3. **The count.** Until the leader's commit index reaches the fence, the follower is in no majority
-   of that leader, for a commit or for check quorum. It helps no other follower's fence.
+   of that leader, for a commit or for check quorum. It helps no other follower's fence. Where the
+   follower is a learner, no answer ends its catch-up round before that either. A learner that loses
+   the store it had caught up on starts over. So no joint entry brings in a server that its leader
+   does not count.
 4. **The word.** From then on this leader's appends to that follower say `settled`. A marked replica
    takes the word only from the leader of its own term. It stores it with its quarantine flag, in
    the batch that stores the term, before the answer leaves. After that its answers carry no mark,
@@ -35300,8 +35305,8 @@ in each of its two sets.
 
 **Later leaders may believe the word.** The claim speaks of S and of T, and not of L. S takes the
 word in a term not below T, and its store never goes back below that term. So only leaders of that
-term and of later ones hear an answer without the mark, and to each of them S is a server that never
-voted.
+term and of later ones count by an answer without the mark, and to each of them S is a server that
+never voted.
 
 **One fence is enough** for a store that is lost twice in one term. No later store voted, so the
 first store's vote is the only one there is. If a crash takes the word before it is durable, the
@@ -35343,8 +35348,10 @@ not taken office yet.
 - **A store that was told is lost in its turn while the third server is away.** The leader that
   settled the first loss goes on. A leader that took office since waits for the third server.
 - **An arriving voter loses its store under a joint configuration**, while a voter that stays is
-  away. The change waits for that voter. No lost vote can elect anybody there without the old set,
-  so a finer rule could go on. It would need a second kind of majority for this one case.
+  away. The range waits for that voter: no write commits and nobody leads. No lost vote can elect
+  anybody there without the old set, so a finer rule could go on. It would need a second kind of
+  majority for this one case. A loss that the leader hears of before the joint entry does not come
+  to this. That entry waits for the fence, and the voters in force commit the fence alone.
 - **An even number of voters.** A group of two stops for good when one of the two loses its store.
   Every range has three voters (Q32), and so has each set of a joint change.
 - **After a restart of the whole cluster** the leader counts a replica that was told at once, though
@@ -35352,7 +35359,7 @@ not taken office yet.
   election, nine in ten within 24.3 ms and the slowest within 69.0 ms. Without the word each range
   waits until the third server has its snapshots. Where nobody could settle the loss before the
   restart that took 595 ms, 899 ms and 1,473 ms (80 ranges on 20 seeds;
-  [51406185086](https://github.com/pchrysostomou/ananke/actions/runs/51406185086)). The prototype
+  [51440849404](https://github.com/pchrysostomou/ananke/actions/runs/51440849404)). The prototype
   measured the same restart as 577 ms, 879 ms and 1,252 ms without the word, against 12, 16 and 33
   ms before this entry, on about 60 ranges of 20 seeds
   ([51369944900](https://github.com/pchrysostomou/ananke/actions/runs/51369944900),
@@ -35384,6 +35391,10 @@ not taken office yet.
 - **D-129.** "A store an operator replaces can confirm again", and "until an operator replaces a
   store or changes the membership", mean a server with a new id. The rule for reads stands. An
   answer of a settled store still echoes 0.
+- **D-196.** "Quarantined and re-seeded learners report true match indices, so their rounds end on
+  their first success at or past the no-op." While the learner's fence is open that success ends no
+  round, and the first one after the commit does. A learner that had caught up and loses its store
+  starts over. The leader went on with it before.
 
 ### The sentences changed in SHARD.md
 
@@ -35393,6 +35404,10 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
   "On a node whose engine a re-seed built it carries the re-seeded mark as well (RAFT.md §1, D-212):
   the engine that the node lost may have held a replica of the range, and that one may have voted.
   On any other node nothing was lost, and it carries none."
+- §7, step 2 of a move. Before: "… a learner fed a snapshot counts once an append after its install
+  succeeds within a round (core.rs:1766-1796, 2600-2620)." After: the same, and ", and on an engine
+  that a re-seed built not before X's leader has committed the fence behind that loss (RAFT.md §1,
+  D-212)."
 - §7. Before: "A replica on a store a re-seed rebuilt never votes again (D-035)." After: "A replica
   on a store a re-seed rebuilt never votes again (D-035), and it counts for commits once its range's
   leader has committed a fence behind the loss (RAFT.md §1, D-212)."
@@ -35404,6 +35419,9 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 - §12, Stage B's loss in the shared engine. Before: "… and a durable per-replica refused mark
   written into the new engine before it serves." After: the same, and "; and, since D-212, the new
   directory marked whole after the last of those marks, without which no start opens it."
+- §12, Stage D's move. Before: "… a snapshot-fed learner counting once an append after its install
+  succeeds within a round (Q28), its `RaftLearnerRound` traced since Stage B …" After: the same, with
+  "on a rebuilt engine not before its fence is committed (D-212)," put in after "(Q28),".
 - §13, Q7. Put in after "… looks fresh and can vote twice — issue #43.": "So no node starts on an
   empty disk under an id that has been in use (RAFT.md §3, D-212)."
 - §13, Q15. Before: "… with a durable per-replica refused mark written into the new engine before it
@@ -35411,6 +35429,8 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
   without which no start opens it (#99, D-212)." And before: "… which Q33's moves and issue #44 take
   up (§4, §11 storage 8)." After: the same, and ", and that each range's leader appends one entry, a
   fence, before it counts the re-seeded replica (RAFT.md §1, D-212)."
+- §13, Q28. Put in at its end: "On an engine that a re-seed built it does not count before the fence
+  behind that loss is committed (RAFT.md §1, D-212)."
 
 ### Not chosen
 
@@ -35422,6 +35442,9 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 - **To count the follower once half of the others hold an entry of after the loss.** It is right for
   even numbers of voters and can be made right for the joint case above. It keeps nothing either, so
   each new leader waits. Its proof is longer, and the first form of it was wrong.
+- **To hold the joint entry for the fence of a voter that stays as well.** The arriving server
+  counts by then. In a change from {1, 2, 3} to {1, 2, 4} it and the leader commit the fence of
+  server 2 for the new set.
 - **Never to count a re-seeded store.** From a loss until a move replaces the replica, the range
   would then stand no other failure. The danger lasts one round trip.
 - **To read the loss off what an answer says already.** A changed incarnation tells nothing to a
@@ -35444,29 +35467,39 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
   that came to a server after its first refusal never had a vote to lose, and a store that was lost
   with an empty log may have given one.
 - `no_vote_after_a_loss` is the lemma: a server that was refused gives no vote and no pre-vote
-  afterwards, and leads nothing. Nothing asked it of a whole run before.
+  afterwards, and leads nothing. Before, only the scenario of the installs asked its first half, and
+  only of the joiner.
 - `settled_once`: no store is told twice. A second word says that the first was lost.
 
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 15 directed schedules hold the schedule of #348, each stop under "Cost", the word said too
-early, a crash that takes the word, and what a leader may not remember. `sim/tests/cores.rs` adds
-random schedules: 300 for each seed in each of six worlds, of three and five voters, with changes of
-the voters and with reads. Losses, restarts, crashes before a batch, and messages held, lost,
-doubled and overtaken fall anywhere. The variants run on 20 seeds and the correct cores on up to 300
-([51406185086](https://github.com/pchrysostomou/ananke/actions/runs/51406185086)):
+Its 17 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
+quicker than its fence, the word said too early, a crash that takes the word, and what a leader may
+not remember. `sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six worlds,
+of three and five voters, with changes of the voters and with reads. Losses, restarts, crashes
+before a batch, and messages held, lost, doubled and overtaken fall anywhere. The variants run on 20
+seeds and the correct cores on up to 300
+([51440849404](https://github.com/pchrysostomou/ananke/actions/runs/51440849404)):
 
 | | schedules | a leader counted a store too early | two entries at one index |
 |---|---|---|---|
 | `ReseededCountsAtOnce`, the leader as it was | 36,000 | 5,549 | 50 |
-| `ReseededToldAtOnce`, the word before the commit | 36,000 | 1,075 | 0 |
+| `ReseededToldAtOnce`, the word before the commit | 36,000 | 1,074 | 0 |
 | the rule | 540,000 | 0 | 0 |
 
 And no group that lost a minority of its stores stops for good once its servers hear each other, but
-for the change of voters of #349, whose longest log is on a store that cannot vote. 392,123 such
+for the change of voters of #349, whose longest log is on a store that cannot vote. 392,167 such
 groups went on and 14 stopped at that change. The prototype ran nine million schedules of the rule
 and none broke ([51382956099](https://github.com/pchrysostomou/ananke/actions/runs/51382956099)).
+
+Each run is also asked that no joint entry brings in a server beside its open fence. Where that
+entry does not wait (point 3), 405 of 12,000 schedules with changes of the voters have one
+([51440012723](https://github.com/pchrysostomou/ananke/actions/runs/51440012723)). The
+review wrote a harness of its own, whose servers also take and stream snapshots, compact their logs
+and answer as placeholders. 1,200,000 of its schedules broke nothing, and no group that lost a
+minority of its stores stopped for good but 16 at the change of #349
+([51441031661](https://github.com/pchrysostomou/ananke/actions/runs/51441031661)).
 
 **The servers.**
 
@@ -35482,12 +35515,16 @@ and none broke ([51382956099](https://github.com/pchrysostomou/ananke/actions/ru
   runs.
 - `a_reseeded_server_is_told_once_for_each_store_it_loses` takes the one-group server through a
   loss, a restart, an install and a second loss.
+- `a_placeholder_keeps_the_mark_of_its_nodes_loss_over_a_restart` starts a node three times, before
+  the loss, with it and after the re-seed, while another server sends it appends for a range that it
+  does not hold. Its answers have no mark in the first life and the mark in both others.
 
 **Each line taken out**, one at a time, beside a control that passed
 ([51411121865](https://github.com/pchrysostomou/ananke/actions/runs/51411121865),
 [51406082687](https://github.com/pchrysostomou/ananke/actions/runs/51406082687),
 [51406115539](https://github.com/pchrysostomou/ananke/actions/runs/51406115539),
-[51406150511](https://github.com/pchrysostomou/ananke/actions/runs/51406150511)):
+[51406150511](https://github.com/pchrysostomou/ananke/actions/runs/51406150511),
+[51440012723](https://github.com/pchrysostomou/ananke/actions/runs/51440012723)):
 
 | Point | What was changed | Tests that fail |
 |---|---|---|
@@ -35499,6 +35536,7 @@ and none broke ([51382956099](https://github.com/pchrysostomou/ananke/actions/ru
 | 1 | The one-group server without a store sends no mark | `a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing` |
 | 1 | A placeholder on a rebuilt engine sends none | `a_placeholder_marks_its_answer_only_on_an_engine_that_a_reseed_built` |
 | 1 | A placeholder on any node sends one | `a_placeholder_marks_its_answer_only_on_an_engine_that_a_reseed_built`, `a_rejection_sent_back_teaches_the_node_no_address` |
+| 1 | A placeholder on a rebuilt engine sends none once the node starts again | `a_placeholder_keeps_the_mark_of_its_nodes_loss_over_a_restart` |
 | 2 | The fence comes after the rest of the answer | `the_first_marked_answer_raises_a_fence_before_anything_of_it_counts`, `no_schedule_of_the_cores_commits_twice_or_reads_stale` and 6 more |
 | 2 | Each marked answer brings a fence | `the_first_marked_answer_raises_a_fence_before_anything_of_it_counts`, `one_fence_serves_however_often_the_follower_loses_a_store` and 3 more |
 | 2 | The others are not asked for the fence at once | `the_first_marked_answer_raises_a_fence_before_anything_of_it_counts`, `a_refused_followers_rejections_count_for_check_quorum_only_beside_reseed_progress` |
@@ -35507,8 +35545,13 @@ and none broke ([51382956099](https://github.com/pchrysostomou/ananke/actions/ru
 | 3 | The follower counts for a commit behind an open fence | `the_first_marked_answer_raises_a_fence_before_anything_of_it_counts`, `an_open_fence_keeps_no_leader_in_office` and 25 more |
 | 3 | It counts for check quorum | `an_open_fence_keeps_no_leader_in_office`, `a_loss_while_the_third_server_is_away_waits_for_it` and 1 more |
 | 3 | What it holds above the fence waits for its next answer | `the_step_that_commits_a_fence_counts_what_the_follower_holds_above_it` |
+| 3 | The step that commits a fence counts once more and then stops | `a_commit_that_passes_one_fence_goes_on_to_the_next` |
 | 3 | What it holds above its own open fence counts, so it helps another's | `an_open_fence_keeps_no_leader_in_office`, `the_step_that_commits_a_fence_counts_what_the_follower_holds_above_it` and 4 more |
 | 3 | `uncounted` does not name it | `an_open_fence_keeps_no_leader_in_office` |
+| 3 | A joint entry waits for no learner's fence | `the_joint_entry_waits_for_a_learners_fence`, `no_schedule_of_the_cores_commits_twice_or_reads_stale` and 3 more |
+| 3 | An answer ends a learner's round beside its open fence | `a_learner_behind_an_open_fence_ends_no_round` |
+| 3 | A learner that is fenced after its round is not asked again | `a_learner_that_is_fenced_after_its_round_holds_the_joint_entry` |
+| 3 | A learner that loses the store it had caught up on is caught up still | `a_learner_that_loses_the_store_it_had_caught_up_on_starts_over` |
 | 4 | The word is never said | `a_leader_alone_commits_a_learners_fence_on_the_same_step`, `the_word_is_said_from_the_fences_commit_on_and_to_that_follower_alone` and 14 more |
 | 4 | It is said before the commit | `the_word_is_said_from_the_fences_commit_on_and_to_that_follower_alone`, `a_crash_that_takes_the_word_brings_the_mark_back` and 4 more |
 | 4 | It is said to every follower | `the_word_is_said_from_the_fences_commit_on_and_to_that_follower_alone` |
@@ -35526,17 +35569,19 @@ and none broke ([51382956099](https://github.com/pchrysostomou/ananke/actions/ru
 
 Where each marked answer brings a fence, one more test never ends: a leader and a re-seeded learner
 answer each other for ever. A word from an older term fails the directed test alone, because such a
-word is true: the log of every later leader has the fence. Thirteen more plants take the three
+word is true: the log of every later leader has the fence. Sixteen more plants take the three
 checks apart, one line at a time, and each fails a hand trace of
-`crates/ananke-raft/tests/invariants.rs`.
+`crates/ananke-raft/tests/invariants.rs`. The fifth run came later, with what the review asked for:
+the four rows on learners and the joint entry, the one on a step that counts once more, the one on a
+node that starts again, and three of the plants of the checks. The rows of the other runs do not
+count the tests that came with it.
 
 **The server as it was.** With `ReseededCountsAtOnce` and `UnfinishedReseedOpened` on, every run is
 the run of before this entry. 6,500 runs of seventeen shapes, on seeds from 0 to 999, were hashed
 record for record before it
 ([51403597023](https://github.com/pchrysostomou/ananke/actions/runs/51403597023),
 [51406851261](https://github.com/pchrysostomou/ananke/actions/runs/51406851261)) and with the two on
-([51406291253](https://github.com/pchrysostomou/ananke/actions/runs/51406291253),
-[51406917628](https://github.com/pchrysostomou/ananke/actions/runs/51406917628)). Each run is the
+([51440824166](https://github.com/pchrysostomou/ananke/actions/runs/51440824166)). Each run is the
 same, 665,578,696 records in all. At 1,000 seeds every test prints what it printed
 ([51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469),
 [51406219112](https://github.com/pchrysostomou/ananke/actions/runs/51406219112)), with three
@@ -35544,19 +35589,18 @@ exceptions. The figures of the quorum scenario count a refused node's marked ans
 refusal on and not from the cut on, because the cut waits for the fence now. The tests of
 `ReseededRootReplicaVotes`, `ReseededMetaReplicaVotes` and `RefuseOneRangeOnly` print one more
 witness. And the new checks are left out there, so the tests that ask for this entry's rule or for
-what the lemma says fail, as they must.
+what the lemma says fail, as they must. The second of these two runs came before the joint entry
+waited for a learner's fence, and under the variant it does not wait.
 
 **What moves.** A leader appends one more entry for each loss, a re-seed makes one more synced
 write, and a leader without its majority leaves office sooner. So a run moves only where a server
 loses its store. Of the same 6,500 runs of the correct server 4,462 are what they were
-([51406256569](https://github.com/pchrysostomou/ananke/actions/runs/51406256569),
-[51406882300](https://github.com/pchrysostomou/ananke/actions/runs/51406882300)): the node sweep,
+([51440802339](https://github.com/pchrysostomou/ananke/actions/runs/51440802339)): the node sweep,
 the membership scenarios of both servers, the ranges, the splits, the install and the move. What
 moved is 413 of 1,000 runs of the sharded sweep, 825 of 1,000 of the one-group server's, and each
-run of the re-seed and of the quorum scenarios. Every sweep of the correct server passes at 1,000
-seeds. Eleven pinned tests fail
-([51406185086](https://github.com/pchrysostomou/ananke/actions/runs/51406185086),
-[51406882300](https://github.com/pchrysostomou/ananke/actions/runs/51406882300)), and the one audit
+run of the re-seed and of the quorum scenarios. The wait of the joint entry moves none of the 6,500.
+Every sweep of the correct server passes at 1,000 seeds. Eleven pinned tests fail
+([51440849404](https://github.com/pchrysostomou/ananke/actions/runs/51440849404)), and the one audit
 of the batch that this lands in takes them up. A pin that was found before this entry runs as it was
 found with `raft_as_found` and `node_as_found` (`sim/lib.rs`).
 
@@ -35567,7 +35611,7 @@ D-206's rule. Each runs a fixed number of seeds there: 1,000 for the crash insid
 the random schedules of the correct cores, 200 for the early cut and for the restart, and one seed
 or 20 for the rest. So each has a tenth of its scaled weight. The heaviest is the crash, with 690.9.
 
-Replay with `cargo test -p ananke-raft --test fence`,
+Replay with `cargo test -p ananke-raft --test fence --test invariants`,
 `cargo test -p ananke-sim --lib -- cores::tests`, `cargo test -p ananke-sim --test cores` and
 `cargo test -p ananke-sim --test reseed -- crash_inside unfinished after_a_restart`.
 
@@ -35575,6 +35619,8 @@ Replay with `cargo test -p ananke-raft --test fence`,
 
 - The quarantine lasts until the replica is moved, as before (#44, #23).
 - Nothing in a cluster sees that a disk was emptied (#43). Point 7 is the operator's.
+- No scenario of whole servers brings one in on a rebuilt store. So the wait of the joint entry runs
+  in the schedules of the cores alone, until the sharded sweep moves replicas.
 - A change of the voters whose final configuration is only on a leader that it removes and on a
   rebuilt store stops for good (#349). With a server that is only down, in the store's place, it
   ends when that server is back.
