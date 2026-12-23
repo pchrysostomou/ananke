@@ -2147,7 +2147,8 @@ mod tests {
     /// A node that stood still owes the ticks that fell due meanwhile, and a heartbeat can wait
     /// for it. It steps those ticks first, all but one, so the promise that it makes with its
     /// answer is as long as the leader's lease takes it to be: it refuses a pre-vote that comes
-    /// 70 ms after the heartbeat was sent, and grants one that comes once the promise is over.
+    /// 70 ms after the heartbeat was sent, and grants one that comes once the promise is over. The
+    /// heartbeat is neither the first message of its round nor the last.
     ///
     /// The pair: `LateTicksAfterMessages` is the node that lets the lot say which comes first. On
     /// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
@@ -2177,9 +2178,19 @@ mod tests {
                 },
             )
         };
+        // It asked for no pre-vote, so this one says nothing to it.
+        let beside = arrival(
+            R1,
+            Message::PreVoteResponse {
+                term: 1,
+                granted: false,
+            },
+        );
         let feed = [
             (ms(5), arrival(R1, heartbeat.clone())),
+            (ms(79), beside.clone()),
             (ms(80), arrival(R1, heartbeat)),
+            (ms(81), beside),
             (ms(150), question.clone()),
             (ms(175), question),
         ];
@@ -2217,6 +2228,62 @@ mod tests {
             broken += usize::from(late[0]);
         }
         assert!(broken > 0, "the lot never gives the heartbeat first");
+    }
+
+    /// A node can stand still while it leads. The answers that keep it in office wait then beside
+    /// the ticks that fell due. A round waits for late ticks only if an append is in it, so a
+    /// round of answers has its turn by lot. If it waited too, check quorum's window would end
+    /// before it, and the node would give up an office that its followers confirm. On none of
+    /// these seeds do ten ticks win the lot one after another.
+    // D-215: an append waits for the ticks of a late loop, and nothing else does.
+    #[test]
+    fn a_node_that_stood_still_takes_the_answers_that_waited() {
+        let ms = Duration::from_millis;
+        let campaigns_at_100_ms = || {
+            let config = RaftConfig {
+                election_ticks: (10, 11),
+                ..RaftConfig::default()
+            };
+            vec![(R1, core_with(R1, config))]
+        };
+        let granted = true;
+        let (pre_vote, vote) = (
+            Message::PreVoteResponse { term: 1, granted },
+            Message::RequestVoteResponse { term: 1, granted },
+        );
+        let taken = Message::AppendEntriesResponse {
+            term: 1,
+            success: true,
+            prev_index: 0,
+            match_index: 1,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+        };
+        // It leads from 102 ms on, and its windows end at 200 ms and at 300 ms.
+        let feed = [
+            (ms(101), arrival(R1, pre_vote)),
+            (ms(102), arrival(R1, vote)),
+            (ms(150), arrival(R1, taken.clone())),
+            (ms(205), arrival(R1, taken)),
+        ];
+        for seed in 0..20 {
+            let run = run_with(Setup {
+                cores: campaigns_at_100_ms,
+                feed: &feed,
+                duration: ms(330),
+                still: Some((ms(201), ms(316))),
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let events = || run.trace.iter().map(|record| &record.event);
+            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            assert!(events().any(leads), "seed {seed}: it is never elected");
+            let lost = |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { .. });
+            assert!(!events().any(lost), "seed {seed}: it gives up its office");
+        }
     }
 
     /// A node-local input for a core whose persist is outstanding is **held**, and
