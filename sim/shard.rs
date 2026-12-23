@@ -8,8 +8,8 @@
 //! range is on those three. Nodes 4 and 5 join and hold nothing: no leader of this stage
 //! sends them anything, so they never hold even a placeholder (Q22), and the sweep
 //! asserts that on every seed. They are there for Stage D's moves, and until then they
-//! answer every request with a `RangeMismatch` that names nothing (§3), which a client
-//! that tries them takes as a reason to look its key up again.
+//! answer every request with a `RangeMismatch` that names nothing (§3), and a client that
+//! tries one passes it over for another of the range's servers (D-195).
 //!
 //! **The driver** (SHARD.md §10; Q18), on stream `shard`, draws its actions before the
 //! run starts and resolves each against the trace when it fires, so the stream's
@@ -64,8 +64,9 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7, 8, 9, 10, 16, 17, 18, 19 and 20, in one incremental checker that stops the run
-//! at its first violation and again over the whole trace (D-046); linearizability of
+//! checks 7 to 10 and 14 to 22, in one incremental checker that stops the run at its first
+//! violation and again over the whole trace (D-046), of which 14, 15, 21 and 22 judge moves
+//! and removals, and this sweep draws none yet (D-168); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
 //! safety under drift, as Phase 2 built it; pre-vote's property per (range, server);
 //! and, on uniformly scheduled seeds, the timer check and the write bound, per key and
@@ -1538,7 +1539,7 @@ struct Watch {
 impl Watch {
     /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
     fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::of_descriptors();
+        let mut checks = raft::Watch::for_moves();
         checks.stops = stops;
         Self {
             checks,
@@ -2131,12 +2132,7 @@ fn run_watched(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = lock(s);
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
-        clients_total.mismatched += s.mismatched;
-        clients_total.lookups += s.lookups;
+        clients_total.add(&lock(s));
     }
     let mut checked = raft::Report::over_a_run(raft::Run {
         seed,
@@ -4046,6 +4042,41 @@ mod tests {
                 }],
             },
         )
+    }
+
+    /// The watch over a run asks check 15 at every look: a leader's three voters let the run go
+    /// on, and two in their place stop it.
+    // D-168
+    #[test]
+    fn the_watch_stops_a_run_whose_leader_is_left_with_two_voters() {
+        let mut sim = Sim::new(SimConfig::new(0));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let holds = |voters: &[u64]| {
+            env.trace(TraceEvent::RaftConfig {
+                server: 1,
+                range: FIRST_RANGE,
+                index: 1,
+                old: voters.to_vec(),
+                new: Vec::new(),
+                joint: false,
+                learners: Vec::new(),
+            });
+        };
+        let mut watch = Watch::new(true);
+        holds(&[1, 2, 3]);
+        env.trace(TraceEvent::RaftLeader {
+            server: 1,
+            range: FIRST_RANGE,
+            term: 1,
+            last_index: 1,
+        });
+        watch.look(&sim);
+        assert_eq!(watch.checks.stopped, None);
+        holds(&[1, 2]);
+        watch.look(&sim);
+        let why = watch.checks.stopped.expect("two voters are too few");
+        assert!(why.starts_with("replication factor: "), "{why}");
     }
 
     /// D-092's asker read from the last fault's heal, on what #216's review found the check
