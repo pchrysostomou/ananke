@@ -38,7 +38,8 @@ pub enum Message {
     },
     /// Figure 2's RequestVote. With `transfer` set the leader asked for this
     /// election (thesis §3.10), and a follower that has heard from its leader votes
-    /// anyway.
+    /// anyway. The mark is for that one election: the candidate's next one carries none
+    /// (D-215).
     RequestVote {
         /// The candidate's term.
         term: Term,
@@ -78,7 +79,9 @@ pub enum Message {
     /// can tell a rejection of its outstanding probe from a stale one; `match_index`
     /// is `prev_index` plus the entries stored, moirae's deviation D1; `hint` is
     /// where the leader should resume after a rejection: the follower's last index
-    /// plus one, or the first index of the term that conflicted.
+    /// plus one, or the first index of the term that conflicted. That is an index of the
+    /// log, so it is 1 at least. A rejection with a `hint` of 0 is another answer: the
+    /// append was of an earlier term ([`Message::answers_an_earlier_term`]).
     AppendEntriesResponse {
         /// The responder's current term.
         term: Term,
@@ -89,6 +92,7 @@ pub enum Message {
         /// See above.
         match_index: Index,
         /// See above.
+        // D-215: a rejection with a hint of 0 answers an append of an earlier term.
         hint: Index,
         /// The request's `sent`, echoed.
         echo: u64,
@@ -288,6 +292,27 @@ impl Message {
             Message::InstallSnapshot { .. } => "install-snapshot",
             Message::InstallSnapshotResponse { .. } => "install-snapshot-response",
         }
+    }
+
+    /// Whether this answers an append of an earlier term than the answer's own: the responder was
+    /// in a later term when the append came, refused it for that, and told its term. A `hint`
+    /// of 0 on a rejection means this and nothing else. Whoever refuses an append of its own
+    /// term says where to resume, which is 1 at least: a follower whose log does not fit, a
+    /// refused server, and a node that holds no replica of the range (RAFT.md §3; D-180).
+    ///
+    /// If such an answer is in the term of a leader, that server led before, in an earlier term,
+    /// and maybe in a process that has ended. The leader takes nothing from it (RAFT.md §1).
+    // D-215: a leader takes nothing from an answer to an append of an earlier term.
+    #[must_use]
+    pub fn answers_an_earlier_term(&self) -> bool {
+        matches!(
+            self,
+            Message::AppendEntriesResponse {
+                success: false,
+                hint: 0,
+                ..
+            }
+        )
     }
 
     fn tag(&self) -> u8 {
