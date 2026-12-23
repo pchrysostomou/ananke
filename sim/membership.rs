@@ -1398,7 +1398,7 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        let mut checker = membership_checker();
+        let mut checker = membership_checker(self.variants);
         checker.extend(crate::traced(&self.records));
         if let Err(violation) = checker.verdict() {
             return fail(violation);
@@ -1583,7 +1583,9 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        invariants::settled_once(crate::traced(&self.records)).or_else(fail)?;
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 }
 
@@ -1669,19 +1671,24 @@ struct Leadership {
     waited: Duration,
 }
 
-fn membership_checker() -> invariants::Checker {
-    invariants::Checker::for_membership(
-        INITIAL_VOTERS as usize,
-        RaftConfig::default().election_ticks.0,
+/// The Raft checks of a run whose cores carry `variants` ([`crate::judging`]).
+fn membership_checker(variants: Variants) -> invariants::Checker {
+    crate::judging(
+        invariants::Checker::for_membership(
+            INITIAL_VOTERS as usize,
+            RaftConfig::default().election_ticks.0,
+        ),
+        variants,
     )
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`.
+    fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
-            checker: membership_checker(),
+            checker: membership_checker(variants),
             checked: 0,
         }
     }
@@ -2176,7 +2183,7 @@ pub fn run_on_with_node(
     let mut driver = Driver {
         cluster,
         sim,
-        watch: Watch::default(),
+        watch: Watch::of(variants),
         servers,
         clients,
         admin,
@@ -2208,10 +2215,7 @@ pub fn run_on_with_node(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = s.lock().unwrap();
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
+        clients_total.add(&s.lock().unwrap());
     }
     Report {
         seed,

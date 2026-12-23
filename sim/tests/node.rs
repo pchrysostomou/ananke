@@ -57,6 +57,13 @@
 //!   gets every range it is added to through its placeholder's install, asserted on
 //!   every seed, joiner by joiner and range by range. Until then a joiner here started
 //!   with D-076's interim replicas and the path was asserted absent.
+//!
+//! # The directed moves
+//!
+//! The last part is `sim/move.rs`: a replica of a compacted range moved from node 3 to
+//! node 4 on the same node, with the fault of SHARD.md §10's shape at the moment the
+//! shape names, and the variants that break a move's rules beside the correct run on every
+//! seed (D-168, D-169, D-170).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -72,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, lease, node_as_found, raft_as_found, seeds, sweep, tally,
+    variant_violation, verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -100,10 +107,12 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
-// D-195
+/// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
+/// changed is off as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores
+/// that such a run takes.
+// D-195, D-212
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`correct`] as its seed was found ([`as_found`]).
@@ -111,7 +120,7 @@ fn as_found(node: NodeVariants) -> NodeVariants {
 fn correct_as_found(seed: u64) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         RangeVariants::correct(),
     )
@@ -122,7 +131,7 @@ fn correct_as_found(seed: u64) -> raft::Report {
 fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        variants,
+        raft_as_found(variants),
         as_found(NodeVariants::correct()),
         RangeVariants::correct(),
     )
@@ -436,6 +445,11 @@ struct Coverage {
     /// takes the pinned seed off the hold (D-099, after seed 368).
     live_install_holds: usize,
     live_install_holds_first: Option<u64>,
+    /// Replicas the timer check asked no election of, since they may hold none: non-voters
+    /// of their own configuration in force, and replicas their node removed (D-174). This
+    /// scenario moves no range, so it has none of either.
+    timer_skipped_non_voters: usize,
+    timer_skipped_removed: usize,
     /// The split arm (SHARD.md §5; D-100): splits the admins asked, answered
     /// done, refused by reason and unanswered; and, read off the trace, splits that
     /// took effect, right halves' replicas created, terms a right half led in and
@@ -600,6 +614,8 @@ impl std::fmt::Debug for Coverage {
             .field("ids_granted_fewest", &self.ids_granted_fewest)
             .field("live_install_holds", &self.live_install_holds)
             .field("live_install_holds_first", &self.live_install_holds_first)
+            .field("timer_skipped_non_voters", &self.timer_skipped_non_voters)
+            .field("timer_skipped_removed", &self.timer_skipped_removed)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
             .field("live_half_install_seeds", &self.live_half_install_seeds)
@@ -889,6 +905,9 @@ impl Coverage {
                     .map_or(report.seed, |first| first.min(report.seed)),
             );
         }
+        let skips = report.timer_skips();
+        self.timer_skipped_non_voters += skips.non_voters.len();
+        self.timer_skipped_removed += skips.removed.len();
         self.multi_range_frames += report.frames_of_several_ranges();
         let (hit, fired) = report.arms_hit_their_ranges();
         self.arms_hit += hit;
@@ -1003,6 +1022,8 @@ impl Coverage {
             ids_granted_fewest,
             live_install_holds,
             live_install_holds_first,
+            timer_skipped_non_voters,
+            timer_skipped_removed,
             splits,
             split_coverage,
             live_half_install_seeds,
@@ -1106,6 +1127,8 @@ impl Coverage {
         self.live_install_holds += live_install_holds;
         self.live_install_holds_first =
             least(self.live_install_holds_first, live_install_holds_first);
+        self.timer_skipped_non_voters += timer_skipped_non_voters;
+        self.timer_skipped_removed += timer_skipped_removed;
         let raft::SplitStats {
             asked,
             done,
@@ -1590,8 +1613,9 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             report.refused.clone_from(&refusals);
             let mut mine = Coverage::default();
             mine.add(&report);
-            // No node without the range answers a client on these two seeds (D-195). Give each
-            // count a value of its own, so that one `merge` drops or mixes up is seen.
+            // No node without the range answers a client on these two seeds (D-195), and this
+            // scenario moves no range (D-174). Give each count a value of its own, so
+            // that one `merge` drops or mixes up is seen.
             mine.unheld_answers = raft::UnheldAnswers {
                 empty: 1,
                 carrying: 2,
@@ -1603,6 +1627,8 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             mine.unattributed = 7;
             mine.waited_out = 8;
             mine.returned_waiting = 9;
+            mine.timer_skipped_non_voters = 10;
+            mine.timer_skipped_removed = 11;
             reversed.merge(mine);
         }
         let merged = format!("{reversed:?}");
@@ -1612,6 +1638,10 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
                  unheld_refused: 8, completed_after_unheld: 10, resent_to_refuser: 12, \
                  unattributed: 14, waited_out: 16, returned_waiting: 18"
             ),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("timer_skipped_non_voters: 20, timer_skipped_removed: 22"),
             "{merged}"
         );
         reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
@@ -1651,10 +1681,12 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         // replica its client counted, a write keeps its number and range, and sends nothing
         // more once such a refusal finds a send no such node refused; and no operation goes
         // twice back to a server that had refused it.
+        // D-215: and no replica votes while a lease can count on its promise.
         let outcome = checked(&report)
             .and_then(|()| report.right_half_held())
             .and_then(|()| report.writes_keep_their_seq())
-            .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()));
+            .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()))
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts));
         let mut mine = Coverage::default();
         mine.add(&report);
         tally(&coverage).merge(mine);
@@ -1798,8 +1830,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         "node: installed voters (PROPOSED D-141), measured and not asserted: {} on {}/{seeds} \
          seeds, {} given their right half by its creation, median {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{seeds} \
-         seeds, first: {}",
+         run's end, counting each whose right half moved off before it held it, the longest \
+         {:?}; late against the candidate bound of {:?} on {}/{seeds} seeds, first: {}",
         waits.len()
             + coverage.installed_restated.len()
             + coverage.installed_refused
@@ -3221,13 +3253,21 @@ fn range_folds_compared() -> u64 {
 }
 
 /// What one seed's comparison found: the folds in violation over the whole run, each
-/// with its own words, and whether a split took effect on the run — the shape the
-/// split's variants need before any of them has anything to break.
+/// with its own words, the folds its checker asks, and whether a split took effect on the
+/// run — the shape the split's variants need before any of them has anything to break.
 #[derive(Debug, Default)]
 struct FoldsFound {
     tripped: BTreeMap<Fold, String>,
+    /// A fold the checker does not ask says `Ok` having judged nothing, and is printed as
+    /// not asked ([`invariants::Checker::asks`], D-168).
+    asked: BTreeSet<Fold>,
     split: bool,
 }
+
+/// A checker folded over a prefix of a run from its first record: [`invariants::folded`],
+/// or [`invariants::folded_for_moves`] where the run places or moves replicas, which asks
+/// check 15 too (D-168).
+type WholeFold = fn(&[TraceRecord]) -> invariants::Checker;
 
 /// One run's comparison, **fold by fold**: at eight prefixes, a checker fed the
 /// records thirty-seven at a time against the checker folded over the whole prefix from
@@ -3245,9 +3285,25 @@ fn compare_range_folds(
     system: &str,
     records: &[TraceRecord],
 ) -> Result<FoldsFound, String> {
-    let mut incremental = invariants::Checker::new(true);
+    compare_range_folds_with(seed, system, records, invariants::folded)
+}
+
+/// [`compare_range_folds`] with `whole_fold` as the fold over a prefix. Over no record it is
+/// the checker fed in chunks, so the two ask the same folds.
+// D-168
+fn compare_range_folds_with(
+    seed: u64,
+    system: &str,
+    records: &[TraceRecord],
+    whole_fold: WholeFold,
+) -> Result<FoldsFound, String> {
+    let mut incremental = whole_fold(&[]);
     let mut fed = 0;
     let mut found = FoldsFound {
+        asked: Fold::ALL
+            .into_iter()
+            .filter(|fold| incremental.asks(*fold))
+            .collect(),
         split: raft::splits_of(records).applied > 0,
         ..FoldsFound::default()
     };
@@ -3258,7 +3314,7 @@ fn compare_range_folds(
             incremental.extend(&records[fed..next]);
             fed = next;
         }
-        let whole = invariants::folded(&records[..stop]);
+        let whole = whole_fold(&records[..stop]);
         let at = |what: String| {
             format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, {what}",
@@ -3312,15 +3368,38 @@ fn compare_range_folds(
 /// Runs `system` over `seeds` seeds, compares the range layer's folds fold by fold on
 /// every run, fails on any disagreement, and prints each fold's trip count over the
 /// seeds compared, with the first violation of each, so a comparison that saw only
-/// `Ok` of a fold is visible at every tier.
+/// `Ok` of a fold is visible at every tier. A fold the checker does not ask is printed as
+/// not asked, and not as `Ok` on every seed (D-168).
 // D-106: the range layer's folds compared fold by fold, per pair.
 fn range_folds_under(
     system: &str,
     seeds: u64,
     run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
 ) -> Vec<FoldsFound> {
-    let outcomes: Vec<Result<FoldsFound, String>> =
-        sweep(seeds, |seed| compare_range_folds(seed, system, &run(seed)));
+    range_folds_with(system, seeds, invariants::folded, run)
+}
+
+/// [`range_folds_under`] with check 15 asked too, as the sharded sweep asks it for the moves
+/// it will draw. It draws none yet, so the check has nothing there that it could catch.
+// D-168
+fn range_folds_for_moves(
+    system: &str,
+    seeds: u64,
+    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+) -> Vec<FoldsFound> {
+    range_folds_with(system, seeds, invariants::folded_for_moves, run)
+}
+
+/// [`range_folds_under`] and [`range_folds_for_moves`], by the fold over a prefix.
+fn range_folds_with(
+    system: &str,
+    seeds: u64,
+    whole_fold: WholeFold,
+    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+) -> Vec<FoldsFound> {
+    let outcomes: Vec<Result<FoldsFound, String>> = sweep(seeds, |seed| {
+        compare_range_folds_with(seed, system, &run(seed), whole_fold)
+    });
     let mismatches: Vec<Result<(), String>> = outcomes
         .iter()
         .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
@@ -3332,11 +3411,10 @@ fn range_folds_under(
     let tripped: Vec<String> = Fold::ALL
         .iter()
         .map(|fold| {
-            let on = found
-                .iter()
-                .filter(|seed| seed.tripped.contains_key(fold))
-                .count();
-            format!("{fold} {on}/{seeds}")
+            if !found.iter().any(|seed| seed.asked.contains(fold)) {
+                return format!("{fold} not asked");
+            }
+            format!("{fold} {}/{seeds}", tripped_on(&found, *fold))
         })
         .collect();
     let first: BTreeMap<Fold, &str> = Fold::ALL
@@ -3639,7 +3717,7 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_
 fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep()
  {
     let compared = range_folds_compared();
-    let found = range_folds_under("ApplyIgnoresSpan on the sharded sweep", compared, |seed| {
+    let found = range_folds_for_moves("ApplyIgnoresSpan on the sharded sweep", compared, |seed| {
         ananke_sim::shard::run_to_the_end(
             seed,
             Variants::default(),
@@ -3721,7 +3799,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_d
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at_receipt_only() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("ReadCheckAtReceiptOnly", seeds, |seed| {
+    let found = range_folds_for_moves("ReadCheckAtReceiptOnly", seeds, |seed| {
         ananke_sim::shard::run_of(
             seed,
             Variants::default(),
@@ -3747,7 +3825,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("MetaOverwritesByArrival, sharded", seeds, |seed| {
+    let found = range_folds_for_moves("MetaOverwritesByArrival, sharded", seeds, |seed| {
         ananke_sim::shard::run_of(
             seed,
             Variants::default(),
@@ -4684,7 +4762,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     let on = |record: &TraceRecord| record.node.is_some_and(|n| n.get() == node);
     let variant = raft::run_on_the_node(
         seed,
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]),
     );
@@ -4815,7 +4893,10 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     // index again, and that was the run's verdict. On this seed it never trips: the
     // created-twice clause is the only check that sees the run, and the run's verdict.
     // PROPOSED(D-127)
-    let mut log = ananke_raft::invariants::Checker::new(raft::SERVERS as usize);
+    let mut log = ananke_sim::judging(
+        ananke_raft::invariants::Checker::new(raft::SERVERS as usize),
+        variant.variants,
+    );
     let raft_tripped = records.iter().position(|record| {
         log.extend(ananke_sim::traced(std::slice::from_ref(record)));
         log.verdict().is_err()
@@ -5452,7 +5533,8 @@ struct QuorumNodeFigures {
     /// The answers D-049's rule is about: rejections **carrying the refused mark**
     /// (PROPOSED D-087). Under the key this figure was written for — a rejection
     /// stamped incarnation 0 — it was 0 on every seed at every tier, because the
-    /// node has no store-less state. It is not 0 now.
+    /// node has no store-less state. It is not 0 now. Counted from the refusal on: the cut
+    /// waits for the refused node's fences, and most of these answers come before it (D-212).
     refused_rejections: usize,
     /// Answers from **no store at all**, stamped incarnation 0. D-077's node has
     /// none, which is the half of PROPOSED D-085's finding that D-087 leaves
@@ -5521,7 +5603,7 @@ impl QuorumNodeFigures {
         for hold in holds.values() {
             self.ranges_refused += usize::from(hold.replica_refused);
             self.ranges_reseeded += usize::from(hold.reseeded);
-            self.refused_rejections += hold.refused_rejections;
+            self.refused_rejections += hold.refused_rejections + hold.refused_before_the_cut;
             self.store_less_answers += hold.store_less_answers;
             self.marked_after_fitted += hold.marked_after_fitted;
             self.unmarked_before_fitted += hold.unmarked_before_fitted;
@@ -5679,6 +5761,10 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
 /// office needed a majority it should not have had. The clause that names it is the one
 /// the user ranges have always had: "became leader of it in the hold".
 ///
+/// **The second witness** is the check of D-035's promise itself (D-212): a server that lost
+/// its store gives no vote and no pre-vote. It is asked last, so it speaks on the seeds where
+/// the replica's word elected nobody in the hold. It must name `range`.
+///
 /// Any other verdict fails this test: the variant is one range's, and every other replica
 /// still keeps D-035. The vote could elect a candidate without an entry the range committed
 /// before the crash, as `RefuseOneRangeOnly`'s amnesiac vote once did on seed 2994, but no
@@ -5708,11 +5794,21 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
         verdict.contains(&elected_in_the_hold)
             && verdict.contains("became leader of it in the hold")
     };
+    // D-212
+    let of_the_range = format!(" of group {range}");
+    let by_the_promise =
+        |verdict: &str| verdict.contains(": a lost store: ") && verdict.ends_with(&of_the_range);
     let caught: Vec<&str> = outcomes
         .iter()
         .filter_map(|(o, ..)| o.violation())
         .collect();
     let by_clause = caught.iter().filter(|v| by_the_clause(v)).count();
+    let by_promise = caught.iter().filter(|v| by_the_promise(v)).count();
+    eprintln!(
+        "sharded quorum, {:?}: {by_promise} seeds caught by a vote after the loss that elected \
+         nobody in the hold",
+        Variants::from(variant)
+    );
     eprintln!(
         "sharded quorum, {:?}: caught on {} of {} seeds ({by_clause} by the hold's election \
          clause on range {range}); the cut left its leader on the far side on {} seeds and the \
@@ -5730,11 +5826,11 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
     );
     assert_decided(outcomes.iter().map(|(outcome, ..)| outcome));
     assert_eq!(
-        by_clause,
+        by_clause + by_promise,
         caught.len(),
-        "{variant:?} was caught by something other than the hold's election clause on range \
-         {range}, where every other replica keeps D-035; read it before admitting it: \
-         {caught:?}"
+        "{variant:?} was caught by something other than the hold's election clause and a vote \
+         after the loss on range {range}, where every other replica keeps D-035; read it before \
+         admitting it: {caught:?}"
     );
     // The mechanism, on every seed the clause caught: the vote that made the majority.
     for (outcome, cut_off, voted) in &outcomes {
@@ -5828,9 +5924,18 @@ fn a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario()
 /// and the variant's firing, one range refused per seed where the correct node refuses six
 /// (the review of D-136, N1). A fold that names any other catch fails this test as "caught
 /// by something other than", and is read before it is admitted.
+///
+/// D-212 gives the bug a **fifth witness**. The commit check asks which store holds an entry
+/// and not only which server. The variant's unrefused replicas stand in the engine that the
+/// re-seed built, carry no quarantine and so answer without the re-seeded mark, and a leader
+/// counts them at once: "on [2] only in a store built after its first was lost". The check is
+/// asked before the ranges' folds, so some seeds that check 20 or the meta range named are
+/// this one's now. Of group 0 it is not this bug, for that range is refused and its loss is
+/// fenced, and it fails the test.
 // PROPOSED(D-085): sharded is one fault and four answers, not the scenario four times.
 // D-101: leader completeness off group 0 is the third witness of the one bug.
 // PROPOSED(D-136): check 20 off group 0 is the fourth.
+// D-212: the commit check off group 0 is the fifth.
 #[test]
 fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario() {
     let (outcomes, figures) = quorum_node_sweep(
@@ -5862,16 +5967,26 @@ fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario()
         .iter()
         .filter(|v| unheld_grant_range(v) == Some(0))
         .collect();
+    let by_store = caught
+        .iter()
+        .filter(|v| rebuilt_store_group(v).is_some_and(|group| group != 0))
+        .count();
+    let store_on_the_root: Vec<&String> = caught
+        .iter()
+        .filter(|v| rebuilt_store_group(v) == Some(0))
+        .collect();
     eprintln!(
         "sharded quorum, RefuseOneRangeOnly: caught on {} of {} seeds ({by_fan_out} by the \
          fan-out clause, {by_meta} by state machine safety on the meta range, {by_vote} by \
          leader completeness off group 0, {} by leader completeness of group 0, \
-         {by_check_20} by check 20 off group 0, {} by check 20 on group 0), {figures:?}, \
+         {by_check_20} by check 20 off group 0, {} by check 20 on group 0, {by_store} by the \
+         commit check off group 0, {} by the commit check on group 0), {figures:?}, \
          first: {}",
         caught.len(),
         seeds(),
         on_the_root.len(),
         check_20_on_the_root.len(),
+        store_on_the_root.len(),
         caught.first().map_or("", String::as_str)
     );
     assert_eq!(
@@ -5908,12 +6023,35 @@ fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario()
          correct node does, so it is not the variant's unrefused replicas: \
          {check_20_on_the_root:?}"
     );
-    assert_eq!(
-        by_fan_out + by_meta + by_vote + by_check_20,
-        caught.len(),
-        "caught by something other than the fan-out, the meta range's state machine, \
-         leader completeness off group 0 or check 20 off group 0: {caught:?}"
+    assert!(
+        store_on_the_root.is_empty(),
+        "a leader of group 0 counted a rebuilt store before its loss was settled. The variant \
+         refuses that range exactly as the correct node does, so its fence failed: \
+         {store_on_the_root:?}"
     );
+    assert_eq!(
+        by_fan_out + by_meta + by_vote + by_check_20 + by_store,
+        caught.len(),
+        "caught by something other than the fan-out, the meta range's state machine, leader \
+         completeness off group 0, check 20 off group 0 or the commit check off group 0: \
+         {caught:?}"
+    );
+}
+
+/// The group of a commit that counted a store built after its server's first was lost, read
+/// off the words `ananke_raft::invariants` writes, "commit majority: leader {leader} committed
+/// index {index} of group {group} (term {entry_term}) in term {term} with it durable on
+/// {holders} of voters {voters}, and on {rebuilt} only in a store built after its first was
+/// lost", or `None` for any other verdict.
+// D-212: the commit check off group 0 is the fifth witness of the one bug.
+fn rebuilt_store_group(verdict: &str) -> Option<u64> {
+    let (_, after) = verdict.split_once(": commit majority: leader ")?;
+    let (_, after) = after.split_once(" of group ")?;
+    let (group, after) = after.split_once(" (term ")?;
+    if !after.contains(" only in a store built after its first was lost") {
+        return None;
+    }
+    group.parse().ok()
 }
 
 /// The range a check 20 verdict names when the grant is from a node that holds no replica
@@ -9867,7 +10005,8 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         }
         tally(&coverage).merge(mine);
         checked
-            .map(|_| ())
+            // D-215
+            .and_then(|_| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
             .inspect_err(|_| write_trace(&format!("node-membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();
@@ -9957,4 +10096,319 @@ fn a_node_changes_two_of_its_ranges_at_once() {
         report.ranges().contains(&first) && report.ranges().contains(&second),
         "both are ranges this node holds"
     );
+}
+
+use ananke_sim::r#move::{self, HeldMove};
+use ananke_sim::ranges::FIRST_RANGE;
+
+/// The voter sets of X that its leader accepted a change to, in the order it did.
+fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
+    records
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::RaftChangeAccepted {
+                range: FIRST_RANGE,
+                voters,
+                ..
+            } => Some(voters.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Compares the range layer's folds over one arm of a move, check 15 among them, as
+/// [`range_folds_for_moves`] does over a sweep's. `tripped` is the one violation the arm may
+/// hold, with its words, and `None` on the correct arm.
+fn compare_moves_folds(
+    system: &str,
+    run: &HeldMove,
+    tripped: Option<(Fold, &str)>,
+) -> Result<(), String> {
+    let found =
+        compare_range_folds_with(run.seed, system, &run.records, invariants::folded_for_moves)?;
+    let expected: BTreeMap<Fold, String> = tripped
+        .into_iter()
+        .map(|(fold, words)| (fold, words.to_owned()))
+        .collect();
+    if found.tripped == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: under {system} the folds in violation are {:?}, not {expected:?}",
+        run.seed, found.tripped
+    ))
+}
+
+/// Compares the Raft checks over one arm of a move, check 13 among them, as
+/// [`compare_range_folds_with`] does the range layer's (D-106): a checker fed the records in
+/// pieces against one folded over the whole prefix, their whole verdict and check 13's own.
+/// Over the whole run each of the two must be the one in `expected`.
+// D-169
+fn compare_moves_raft_checks(
+    system: &str,
+    run: &HeldMove,
+    expected: [Result<(), String>; 2],
+) -> Result<(), String> {
+    let (seed, records) = (run.seed, &run.records);
+    let said =
+        |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
+    let mut incremental = r#move::raft_checker();
+    let mut fed = 0;
+    for step in 1..=FOLD_PREFIXES {
+        let stop = records.len() * step / FOLD_PREFIXES;
+        while fed < stop {
+            let next = (fed + FOLD_CHUNK).min(stop);
+            incremental.extend(ananke_sim::traced(&records[fed..next]));
+            fed = next;
+        }
+        let mut whole = r#move::raft_checker();
+        whole.extend(ananke_sim::traced(&records[..stop]));
+        let (in_chunks, over_the_prefix) = (said(&incremental), said(&whole));
+        if in_chunks != over_the_prefix {
+            return Err(format!(
+                "seed {seed}: under {system}, over the first {stop} of {} records, the Raft \
+                 checks fed in chunks said {in_chunks:?} and folded over the whole prefix said \
+                 {over_the_prefix:?}",
+                records.len()
+            ));
+        }
+    }
+    let found = said(&incremental);
+    if found == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {seed}: under {system} the Raft checks and check 13 said {found:?}, not {expected:?}"
+    ))
+}
+
+/// That the operator's driver asked X's leader for these voter sets, in this order.
+fn asked_for(system: &str, run: &HeldMove, expected: &[&[u64]]) -> Result<(), String> {
+    let changes = accepted_changes(&run.records);
+    if changes == expected {
+        return Ok(());
+    }
+    Err(format!("seed {}: {system} asked for {changes:?}", run.seed))
+}
+
+/// What the run's one verdict said of a variant's arm, which must be `check`'s words and
+/// begin with `caught`.
+fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result<String, String> {
+    let seed = run.seed;
+    let Err(why) = run.check() else {
+        return Err(format!("seed {seed}: {system} passed every check"));
+    };
+    match why.strip_prefix(&format!("seed {seed}: ")) {
+        Some(words) if words.starts_with(caught) => Ok(words.to_owned()),
+        _ => Err(format!("{why} (check {check} did not come first)")),
+    }
+}
+
+/// The correct move of shape (a) on one seed: one change, every check to the run's end, and
+/// the hold's write answered while the stayer was down. How long the write took. With
+/// `compare` the folds are compared too, and none is in violation.
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Duration, String> {
+    let system = "the correct move";
+    let run = r#move::crash_stayer(seed, RangeVariants::correct());
+    asked_for(system, &run, &[&[1, 2, 4]])?;
+    run.check()?;
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Ok(()), Ok(())])?;
+    }
+    run.hold_write()?
+        .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))
+}
+
+/// The removal-first move of shape (a) on one seed: two changes, check 15 at the first one's
+/// configuration, and the hold's write unanswered, since both voters left must hold it and
+/// one is down. X's traffic toward node 4 in the hold ([`HeldMove::incoming_traffic`]).
+fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, usize), String> {
+    let system = "RemoveBeforeCaughtUp";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::RemoveBeforeCaughtUp]),
+    );
+    asked_for(system, &run, &[&[1, 2], &[1, 2, 4]])?;
+    if let Some(after) = run.hold_write()? {
+        return Err(format!(
+            "seed {seed}: two voters with one down committed the hold's write after {after:?}"
+        ));
+    }
+    let caught = format!(
+        "replication factor: leader {} of range {FIRST_RANGE} holds 3 voters, new Some(2), at ",
+        run.leader
+    );
+    let words = caught_first(system, &run, 15, &caught)?;
+    if compare {
+        compare_moves_folds(system, &run, Some((Fold::ReplicationFactor, &words)))?;
+    }
+    run.incoming_traffic()
+}
+
+/// Check 13's words, up to the term, for the joint entry by which X's leader took node 4 on.
+// D-169
+fn took_node_4_on(run: &HeldMove) -> String {
+    format!(
+        "incoming voters: leader {} added 4 to group {FIRST_RANGE} in term ",
+        run.leader
+    )
+}
+
+/// The early-joint move of shape (a) on one seed: one change, and check 13 at its joint
+/// entry, which takes node 4 on with no round behind it. X's leader feeds node 4 as it does
+/// any voter that lags. In the hold its appends arrive and the snapshot node 4 needs is
+/// dropped as too large, so node 4 holds nothing and the hold's write is unanswered.
+// D-169
+fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String> {
+    let system = "JointBeforeCaughtUp";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
+    );
+    asked_for(system, &run, &[&[1, 2, 4]])?;
+    let words = caught_first(system, &run, 13, &took_node_4_on(&run))?;
+    if !words.ends_with(" without a completed catch-up round") {
+        return Err(format!("seed {seed}: node 4 had a round: {words}"));
+    }
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Err(words.clone()), Err(words)])?;
+    }
+    let (dropped, delivered) = run.incoming_traffic()?;
+    if dropped == 0 || delivered == 0 {
+        return Err(format!(
+            "seed {seed}: under {system} the hold dropped {dropped} frames of X's snapshot to \
+             node 4 and delivered {delivered} appends"
+        ));
+    }
+    match run.hold_write()? {
+        None => Ok(()),
+        Some(after) => Err(format!(
+            "seed {seed}: under {system} the hold's write was answered after {after:?}"
+        )),
+    }
+}
+
+/// The move of shape (a) under `PlaceholderAcknowledges` on one seed: node 4 acknowledges
+/// every append of X and holds none, so the hold's write commits on the leader's log alone.
+/// Check 3 sees the first commit that counted node 4, and check 13 sees the joint entry that
+/// took node 4 on before its log reached the target of the round its answer ended. The words
+/// of the two checks.
+// D-170
+fn the_acknowledging_placeholder_is_caught(
+    seed: u64,
+    compare: bool,
+) -> Result<(String, String), String> {
+    let system = "PlaceholderAcknowledges";
+    let run = r#move::crash_stayer(
+        seed,
+        RangeVariants::of(&[RangeVariant::PlaceholderAcknowledges]),
+    );
+    asked_for(system, &run, &[&[1, 2, 4]])?;
+    if run.hold_write()?.is_none() {
+        return Err(format!(
+            "seed {seed}: {system} left the hold's write unanswered"
+        ));
+    }
+    let caught = format!("commit majority: leader {} committed index ", run.leader);
+    let commit = caught_first(system, &run, 3, &caught)?;
+    let index = commit[caught.len()..].split(' ').next();
+    let index = index.and_then(|index| index.parse().ok());
+    let index = index.ok_or_else(|| format!("seed {seed}: check 3 names no index: {commit}"))?;
+    run.commits_on_node_4s_word(index)?;
+    let joint = match run.raft_checks().incoming_voters() {
+        Err(words)
+            if words.starts_with(&took_node_4_on(&run))
+                && words.contains(" before the learner's log reached its round target ") =>
+        {
+            words
+        }
+        other => {
+            return Err(format!(
+                "seed {seed}: under {system} check 13 said {other:?}"
+            ));
+        }
+    };
+    if compare {
+        compare_moves_folds(system, &run, None)?;
+        compare_moves_raft_checks(system, &run, [Err(commit.clone()), Err(joint.clone())])?;
+    }
+    Ok((commit, joint))
+}
+
+/// What one seed of the move's test leaves to print.
+struct HeldArms {
+    latency: Duration,
+    removal_first: (usize, usize),
+    placeholder: (String, String),
+}
+
+/// Shape (a) of `sim/move.rs` (SHARD.md §10), on every seed. The correct driver moves the
+/// replica in one change. With a stayer down from the moment node 3 is out, X commits a
+/// write through its leader and node 4 before the hold ends. `RemoveBeforeCaughtUp` removes
+/// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
+/// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
+/// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
+/// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
+/// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
+/// seeds the tier compares, every arm compares every fold of the range layer at eight
+/// prefixes, and every arm but the removal-first one the Raft checks too.
+// D-168
+// D-169: the arm of `JointBeforeCaughtUp`.
+// D-170: the arm of `PlaceholderAcknowledges`.
+#[test]
+fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
+    let seeds = seeds();
+    let compared = range_folds_compared();
+    let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
+        let compare = seed < compared;
+        let latency = the_correct_move_holds(seed, compare)?;
+        let removal_first = the_removal_first_move_is_caught(seed, compare)?;
+        the_early_joint_move_is_caught(seed, compare)?;
+        Ok(HeldArms {
+            latency,
+            removal_first,
+            placeholder: the_acknowledging_placeholder_is_caught(seed, compare)?,
+        })
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let arms: Vec<HeldArms> = outcomes.into_iter().flatten().collect();
+    let mut latencies: Vec<Duration> = arms.iter().map(|arm| arm.latency).collect();
+    latencies.sort_unstable();
+    println!(
+        "move (a): {seeds} seeds, a hold of {:?}: the correct move's write was answered {:?} \
+         after the stayer's crash at the median and {:?} at most",
+        r#move::HOLD,
+        latencies[latencies.len() / 2],
+        latencies[latencies.len() - 1]
+    );
+    println!(
+        "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
+         a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \
+         on {}",
+        both_ways(arms.iter().map(|arm| arm.removal_first))
+    );
+    println!(
+        "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
+         X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
+    );
+    println!(
+        "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \
+         seeds; on seed 0: {}; {}",
+        arms[0].placeholder.0, arms[0].placeholder.1
+    );
+}
+
+/// On how many seeds a frame of X's snapshot was dropped and an append of X delivered.
+fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
+    traffic
+        .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
+        .count()
 }
