@@ -33,6 +33,7 @@ pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
