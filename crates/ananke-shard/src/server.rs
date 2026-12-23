@@ -2460,8 +2460,8 @@ struct ServerApplier<E: Environment> {
     /// The cores' parameters, for the right half's core at a split (D-100).
     raft: RaftConfig,
     /// Shared with the `snapshot` task: a range's switch and its split's apply exclude
-    /// each other (PROPOSED D-133), and so do a right half's install into its placeholder and
-    /// its parent's split (D-214).
+    /// each other (PROPOSED D-133), and so do an install into a placeholder and a split whose
+    /// right half shares a key with it (D-214).
     switching: Arc<install::SwitchOrSplit>,
     /// The descriptor each range configuration names starts with on a bootstrap node, its
     /// index-0 state's (SHARD.md §2, [`bootstrap_descriptor`]); empty on a node that joins,
@@ -2536,22 +2536,30 @@ impl<E: Environment> ServerApplier<E> {
     /// the floor, and both handed to the `raft` task as a range added.
     ///
     /// **A right half that this node holds already is left as it is** (D-214). Both steps
-    /// above act on R by the parent's log alone, which is right only where the node has no R.
-    /// A node that lost its store can have one. The parent, a range configuration names, comes
-    /// back by its log from the first entry and holds no descriptor until this apply
-    /// (PROPOSED D-138), so the overlap rule lets R's leader install R beside it first
-    /// (D-128). That R stands at the split or past it, with votes and a log of its own. So the
-    /// apply first looks for R in the host's table, which names every initialised replica of
-    /// the node. If R is there, the batch holds the parent's half alone: nothing is made,
-    /// nothing is deleted, and no core is handed over. A quarantined R is there, and so is an
-    /// R whose store did not open. A placeholder of R is not. It holds nothing, and R is made
-    /// or its span removed as above.
+    /// above act on R by the parent's log alone, which is right only where no other replica of
+    /// the node holds a key of R's span. A node that lost its store can have one that does. The
+    /// parent, a range configuration names, comes back by its log from the first entry and
+    /// holds no descriptor until this apply (PROPOSED D-138), so the overlap rule lets R's
+    /// leader install R beside it first (D-128). That R stands at the split or past it, with
+    /// votes and a log of its own. Where R has split since, one of the ranges it split into can
+    /// come first, and R later or never.
     ///
-    /// The apply looks **under R's own hold**, and keeps it until both descriptors are in the
-    /// table. The install that makes R from its placeholder takes the same hold
-    /// (`install_placeholder`). So an install in flight has put R in the table by then, and one
-    /// that begins later finds here what this apply made. `SplitIgnoresHeldRightHalf` takes no
-    /// such hold and does not look.
+    /// So the apply first asks the overlap rule's own question, of R's span and the host's
+    /// table, which names every initialised replica of the node (`install::held_by_another`).
+    /// If a range other than the parent holds a key of that span, the batch holds the parent's
+    /// half alone: nothing is made, nothing is deleted, and no core is handed over. A
+    /// quarantined replica counts, and so does one whose store did not open. A placeholder does
+    /// not. It holds nothing, and R is made or its span removed as above.
+    ///
+    /// Where a part of R is here without R, R comes as that part did, by its own leader's
+    /// stream. What the parent's replay wrote in the rest of R's span stays until an install of
+    /// it replaces it. No replica holds those keys, so none reads them.
+    ///
+    /// The apply asks **under a hold of R and of its span**, and keeps it until both
+    /// descriptors are in the table. An install into a placeholder takes the same hold
+    /// (`install_placeholder`). So an install in flight has put its range in the table by then,
+    /// and one that begins later finds here what this apply made. `SplitIgnoresHeldRightHalf`
+    /// takes no such hold and does not ask.
     ///
     /// Nothing else is owed where R was here. Such a parent is quarantined and never leads
     /// (D-035), so its leader, on another node, answers the client and tells the meta range of
@@ -2656,25 +2664,32 @@ impl<E: Environment> ServerApplier<E> {
         }
         let right_id = RangeId(right);
         let right_prefix = KeyPrefix::group(right);
-        // Whether R is here already, asked of the host's table under R's hold, which is taken
-        // after P's. An install of R that was in flight has put R's descriptor there by the
-        // time the hold is free. No one who holds R waits for P, so the two holds make no
-        // circle (`install::SwitchOrSplit`). Where an id is taken twice, R can be P itself
-        // (`IdBlockResumed`; check 18 sees it), and this task holds P already.
+        // Whether R is here already, or a range that R has split into since: whether a range
+        // other than P holds a key of R's span. It is asked of the host's table under a hold of
+        // R and that span, which is taken after P's. An install there that was in flight has
+        // put its descriptor in the table by the time the hold is free. No one who has this
+        // hold waits for P, so the two make no circle (`install::SwitchOrSplit`). Where an id
+        // is taken twice, R can be P itself (`IdBlockResumed`; check 18 sees it), and this task
+        // holds P already.
         // D-214
         let looks = !self
             .range_variants
             .contains(RangeVariant::SplitIgnoresHeldRightHalf);
+        let right_span = cut.clone()..parent.end.clone();
         println!("MEET split-asks");
-        if looks && right_id != range && self.switching.holds(right_id) {
+        if looks && right_id != range && self.switching.taken(right_id, &right_span) {
             println!("MEET split-waits");
         }
         let beside = if looks && right_id != range {
-            Some(self.switching.enter(&self.env, right_id).await)
+            let making = self
+                .switching
+                .enter_to_make(&self.env, right_id, right_span.clone());
+            Some(making.await)
         } else {
             None
         };
-        let right_is_here = looks && lock(&self.descriptors).contains_key(&right_id);
+        let right_is_here =
+            looks && install::held_by_another(range, &right_span, &lock(&self.descriptors));
         if right_is_here {
             println!("MEET split-finds");
         }
@@ -2721,7 +2736,7 @@ impl<E: Environment> ServerApplier<E> {
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
         if right_is_here {
-            // P's half alone. R's state and keys are its own (D-214).
+            // P's half alone. The state and the keys of what is here are its own (D-214).
             store.apply(index, batch).await?;
         } else if makes {
             batch.put(right_prefix.descriptor_key(), created.encode());
@@ -2746,14 +2761,7 @@ impl<E: Environment> ServerApplier<E> {
             // waited out, and an entry P's own install moves the store past is left
             // to it (`apply_removing_unless_installed`).
             // D-107
-            if !apply_removing_unless_installed(
-                &self.env,
-                store,
-                index,
-                &batch,
-                cut.clone()..parent.end.clone(),
-            )
-            .await?
+            if !apply_removing_unless_installed(&self.env, store, index, &batch, right_span).await?
             {
                 return Ok(None);
             }
@@ -2816,7 +2824,7 @@ impl<E: Environment> ServerApplier<E> {
         // D-114
         put_split_descriptors(&self.descriptors, left, makes.then_some(created));
         // The store and the table are the split's: a switch of P waiting on it reads them
-        // now (PROPOSED D-133), and so does an install of R into its placeholder (D-214).
+        // now (PROPOSED D-133), and so does an install into a placeholder in R's span (D-214).
         drop(inside);
         drop(beside);
         if !makes {
@@ -5600,7 +5608,8 @@ mod tests {
     /// - the state between, P narrowed with R absent, is one that rule admits, so it is
     ///   the state no reader may find;
     /// - the apply acquires the table twice, and finds P's descriptor alone each time. The
-    ///   first only reads: it asks whether R is here (D-214). The second puts both halves in.
+    ///   first only reads: it asks whether another range holds a key of R's span (D-214). The
+    ///   second puts both halves in.
     ///   Before D-214 the second was the only one.
     ///
     /// **What fails it.** A return to one acquisition for each half, in either order, under
@@ -5695,8 +5704,8 @@ mod tests {
     /// A non-voter of P is in no configuration of R and makes no R at the split, so an
     /// install is how R would reach it, and the overlap rule admitting one there is right.
     /// Its table goes from P to P narrowed in one acquisition, with the range beside P
-    /// untouched. The acquisition before it only asks whether R is here (D-214). See the
-    /// voter's test for what these read and what they do not see.
+    /// untouched. The acquisition before it only asks whether another range holds a key of R's
+    /// span (D-214). See the voter's test for what these read and what they do not see.
     // D-114
     #[test]
     fn a_non_voters_split_puts_ps_descriptor_in_the_hosts_table_in_one_acquisition() {
@@ -5732,8 +5741,9 @@ mod tests {
 
     /// Where a range id is taken twice (`IdBlockResumed`), a split can name its own range as
     /// its right half. The apply holds that range already, so it takes no second hold of it,
-    /// which it would wait for without end, and every range of the node with it. It finds the
-    /// range here and writes the left half alone, and check 18 reads the reused id.
+    /// which it would wait for without end, and every range of the node with it. No range but
+    /// the parent holds a key of the right half's span, so the apply makes the right half under
+    /// the parent's id, as it did before D-214, and check 18 reads the reused id.
     // D-214
     #[test]
     fn a_split_whose_right_half_is_its_own_range_does_not_wait_for_itself() {
@@ -5745,10 +5755,14 @@ mod tests {
             Some(Ok(Some(ApplyEffect::Took))),
             "the split's apply ends"
         );
-        assert_eq!(table, case.between, "P narrowed, and nothing made");
+        let made = RangeDescriptor {
+            range: p,
+            ..case.right.clone()
+        };
+        assert_eq!(table.get(&p), Some(&made), "the right half has P's id");
         assert!(
-            seen.iter().all(|(name, _)| name != "RangeCreated"),
-            "no right half is made: {seen:?}"
+            seen.iter().any(|(name, _)| name == "RangeCreated"),
+            "and it is made: {seen:?}"
         );
     }
 
@@ -7486,9 +7500,10 @@ mod tests {
         /// Every key under R's prefix, `KeyPrefix::group(9)`, with its value, in key order:
         /// R's descriptor and its Raft state, which only a voter's batch writes.
         right_state: Vec<(Bytes, Bytes)>,
-        /// The same, as it was before the split's apply: nothing, unless R was here.
+        /// Every key under the prefix of the range that was here ([`Held`]), with its value,
+        /// before the split's apply and after it. None where no range was.
         // D-214
-        right_before: Vec<(Bytes, Bytes)>,
+        here: [Vec<(Bytes, Bytes)>; 2],
         /// The value of each of [`split_on_keys`], in order, or `None` where the key is gone.
         values: Vec<Option<Bytes>>,
         /// The value of each of [`beside_keys`], in order, or `None` where the key is gone.
@@ -7504,6 +7519,9 @@ mod tests {
         /// R's store, where the apply opened one beside P's: its applied index and its
         /// current term.
         right_store: Option<(Index, Term)>,
+        /// The same of the range that was here, if its store was open.
+        // D-214
+        here_store: Option<(Index, Term)>,
     }
 
     /// The user keys [`split_on`]'s index 1 writes into P, `k0` to `k8`, each with a value
@@ -7543,38 +7561,45 @@ mod tests {
         split_beside(id, config, None, RangeVariants::correct())
     }
 
-    /// The right half R that the node of [`split_beside`] holds before the split. An install
-    /// at 20 in term 3 made it, over [`right_here`], with values of its own for the keys from
-    /// `k5` on ([`right_keys`]).
+    /// The range that the node of [`split_beside`] holds in the span of the right half R before
+    /// the split. An install at 20 in term 3 made it, with values of its own for its keys.
     // D-214
     #[derive(Clone, Copy, Debug)]
     struct Held {
-        /// Whether the install wrote R's quarantine, as it does on a re-seeded node.
+        /// Whether it is R's own right half and not R: R has split since at `k7`.
+        part: bool,
+        /// Whether the install wrote its quarantine, as it does on a re-seeded node.
         quarantined: bool,
-        /// Whether R's store is open. One that failed to open after its install leaves R's
+        /// Whether its store is open. One that failed to open after its install leaves its
         /// descriptor in the host's table and no store (`install_placeholder`).
         open: bool,
     }
 
-    /// R's descriptor where [`Held`] R is here: the split's, two changes of voters later.
-    // D-214
-    fn right_here() -> RangeDescriptor {
-        let mut right = split_case().right;
-        right.generation += 2;
-        right
-    }
+    impl Held {
+        /// Its descriptor: the split's of R, two generations later, or that of range 12 over
+        /// the part from `k7` on.
+        fn here(self) -> RangeDescriptor {
+            let mut here = split_case().right;
+            here.generation += 2;
+            if self.part {
+                here.range = RangeId(12);
+                here.start = user_key(b"k7");
+            }
+            here
+        }
 
-    /// The keys of [`split_on_keys`] that R's span holds, each with R's own value.
-    // D-214
-    fn right_keys() -> Vec<(Bytes, Bytes)> {
-        (5..9)
-            .map(|i| {
-                (
-                    user_key(format!("k{i}").as_bytes()),
-                    Bytes::from(format!("r{i}")),
-                )
-            })
-            .collect()
+        /// The keys of [`split_on_keys`] in its span, each with its own value.
+        fn keys(self) -> Vec<(Bytes, Bytes)> {
+            let first = if self.part { 7 } else { 5 };
+            (first..9)
+                .map(|i| {
+                    (
+                        user_key(format!("k{i}").as_bytes()),
+                        Bytes::from(format!("r{i}")),
+                    )
+                })
+                .collect()
+        }
     }
 
     /// Every key under `range`'s prefix, with its value, in key order.
@@ -7595,9 +7620,9 @@ mod tests {
     }
 
     /// [`split_on`] under `range_variants`, and, where `held` says so, on a node that holds R
-    /// already. There P is what lets R in: a re-seeded replica that its log brought back, with
-    /// no descriptor in its store or in the host's table (PROPOSED D-138). Configuration names
-    /// `case.parent` for it, and index 1 wrote the user keys alone.
+    /// or a part of it already. There P is what lets that range in: a re-seeded replica that
+    /// its log brought back, with no descriptor in its store or in the host's table (PROPOSED
+    /// D-138). Configuration names `case.parent` for it, and index 1 wrote the user keys alone.
     // D-214
     fn split_beside(
         id: ServerId,
@@ -7613,9 +7638,10 @@ mod tests {
         let node = sim.add_node();
         let env = sim.env(node);
         let mut before = case.before.clone();
-        if held.is_some() {
+        let here = held.map(Held::here);
+        if let Some(here) = &here {
             before.remove(&p);
-            before.insert(r, right_here());
+            before.insert(here.range, here.clone());
         }
         let table = Arc::new(Mutex::new(before));
         let found: Arc<Mutex<Option<SplitOn>>> = Arc::default();
@@ -7649,8 +7675,8 @@ mod tests {
                     store.apply(index, batch).await.expect("an apply");
                 }
                 let stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<SimEnv>>>>> = Arc::default();
-                if let Some(held) = held {
-                    let right = KeyPrefix::group(r.get());
+                if let (Some(held), Some(here)) = (held, &here) {
+                    let right = KeyPrefix::group(here.range.get());
                     let repair = ananke_raft::snapshot::Repair {
                         term: 3,
                         vote: None,
@@ -7666,17 +7692,21 @@ mod tests {
                         &config,
                         &BTreeSet::new(),
                     );
-                    batch.put(right.descriptor_key(), right_here().encode());
-                    for (key, value) in right_keys() {
+                    batch.put(right.descriptor_key(), here.encode());
+                    for (key, value) in held.keys() {
                         batch.put(key, value);
                     }
-                    store.engine().write(batch, true).await.expect("R's state");
+                    store.engine().write(batch, true).await.expect("its state");
                     if held.open {
-                        let (opened, _) = store.open_sibling(right).await.expect("R's store");
-                        lock(&stores).insert(r, Arc::new(opened));
+                        let (opened, _) = store.open_sibling(right).await.expect("its store");
+                        lock(&stores).insert(here.range, Arc::new(opened));
                     }
                 }
-                let right_before = raft_state(&store, r).await;
+                let here = here.map(|here| here.range);
+                let mut states = [Vec::new(), Vec::new()];
+                if let Some(here) = here {
+                    states[0] = raft_state(&store, here).await;
+                }
                 let sock = env
                     .net()
                     .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
@@ -7729,6 +7759,9 @@ mod tests {
                 let right = held.pop().flatten();
                 let left = held.pop().flatten();
                 let right_state = raft_state(&store, r).await;
+                if let Some(here) = here {
+                    states[1] = raft_state(&store, here).await;
+                }
                 let mut values = Vec::new();
                 for (key, _) in split_on_keys() {
                     values.push(engine.get(&key).await.expect("a read"));
@@ -7737,15 +7770,17 @@ mod tests {
                 for (key, _) in beside_keys() {
                     beside.push(engine.get(&key).await.expect("a read"));
                 }
-                let right_store = lock(&stores)
-                    .get(&r)
-                    .map(|store| (store.applied(), store.term()));
+                let stands = |range: RangeId| {
+                    lock(&stores)
+                        .get(&range)
+                        .map(|store| (store.applied(), store.term()))
+                };
                 *lock(&found) = Some(SplitOn {
                     answered,
                     left,
                     right,
                     right_state,
-                    right_before,
+                    here: states,
                     values,
                     beside,
                     table: lock(&table).clone(),
@@ -7754,7 +7789,8 @@ mod tests {
                     added: applier
                         .local
                         .count(|local| matches!(local, Local::RangeAdded { .. })),
-                    right_store,
+                    right_store: stands(r),
+                    here_store: here.and_then(stands),
                 });
             }
         });
@@ -8084,44 +8120,53 @@ mod tests {
         assert_eq!(found.table, case.after);
     }
 
-    /// A split leaves a right half that its node holds already as it is (D-214): on node 1, a
-    /// voter of {1, 2, 3} at the split, and on node 4, which is none. R came by an install at
-    /// 20 while P held no descriptor. It is the same for an R that is quarantined, and for one
-    /// whose store did not open. The split takes, P's left half is written, traced and in the
-    /// host's table, and nothing else changes: every key under R's prefix, R's user keys, R's
-    /// descriptor in the table and R's store are what they were. No creation is traced, and no
-    /// core is queued.
+    /// A split leaves what its node holds of its right half already as it is (D-214): on node 1,
+    /// a voter of {1, 2, 3} at the split, and on node 4, which is none. The node holds R, by an
+    /// install at 20 while P held no descriptor, or only the right half of a later split of R.
+    /// It is the same for a range that is quarantined, and for one whose store did not open. The
+    /// split takes, P's left half is written, traced and in the host's table, and nothing else
+    /// changes: every key under the range's prefix, its user keys, its descriptor in the table
+    /// and its store are what they were, and so are the other keys of R's span. No creation is
+    /// traced, and no core is queued.
     ///
-    /// Under `SplitIgnoresHeldRightHalf`, the apply as it was built, node 1 makes R a second
-    /// time. R's applied index goes from 20 back to 9, its term from 3 to 1 and its descriptor
-    /// two generations back, and a second core is queued. Node 4 deletes R's user keys and
-    /// leaves the rest of R in place.
+    /// Under `SplitIgnoresHeldRightHalf`, the apply as it was built, node 1 makes R. If R was
+    /// here, that is a second time: its applied index goes from 20 back to 9, its term from 3 to
+    /// 1 and its descriptor two generations back, and a second core is queued. If a part of it
+    /// was, R lies over that part. Node 4 deletes every user key of R's span, and the range that
+    /// held them is still in the table.
     // D-214
     #[test]
     fn a_split_leaves_a_right_half_the_node_holds_as_it_is() {
         let case = split_case();
         let (p, r) = (case.parent.range, case.r);
         let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
-        let ps = &split_on_keys()[..5];
-        let with_rights = |right: &RangeDescriptor| {
-            let mut table = case.after.clone();
-            table.insert(r, right.clone());
+        // P narrowed, and these beside it.
+        let table = |others: &[&RangeDescriptor]| {
+            let mut table = case.between.clone();
+            table.extend(others.iter().map(|other| (other.range, (*other).clone())));
             table
         };
-        for held in [
-            Held {
-                quarantined: false,
-                open: true,
-            },
-            Held {
-                quarantined: true,
-                open: true,
-            },
-            Held {
-                quarantined: true,
-                open: false,
-            },
+        // The keys of P's old span, the last of them with the values `own` gives.
+        let values = |own: Vec<Option<Bytes>>| {
+            let mut values = kept(split_on_keys());
+            values.truncate(values.len() - own.len());
+            values.extend(own);
+            values
+        };
+        for (part, quarantined, open) in [
+            (false, false, true),
+            (false, true, true),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+            (true, true, false),
         ] {
+            let held = Held {
+                part,
+                quarantined,
+                open,
+            };
+            let here = held.here();
             for id in [ServerId(1), ServerId(4)] {
                 let what = format!("node {}, {held:?}", id.0);
                 let run = |variants| split_beside(id, config.clone(), Some(held), variants);
@@ -8137,27 +8182,33 @@ mod tests {
                     case.after.get(&p),
                     "{what}: P's left half is written"
                 );
-                assert!(!found.right_before.is_empty(), "{what}: R was here");
+                let [before, after] = &found.here;
+                assert!(!before.is_empty(), "{what}: the range was here");
                 assert_eq!(
-                    found.right_state, found.right_before,
-                    "{what}: R's descriptor and Raft state are as they were"
+                    after, before,
+                    "{what}: its descriptor and Raft state are as they were"
                 );
-                assert_eq!(found.right, Some(right_here()), "{what}");
+                assert_eq!(found.right, (!part).then(|| here.clone()), "{what}");
+                assert_eq!(
+                    found.right_state,
+                    if part { Vec::new() } else { before.clone() },
+                    "{what}: nothing is written of R"
+                );
                 assert_eq!(
                     found.values,
-                    kept([ps, &right_keys()].concat()),
-                    "{what}: P's keys and R's own are there"
+                    values(kept(held.keys())),
+                    "{what}: P's keys and the range's own are there"
                 );
                 assert_eq!(found.beside, kept(beside_keys()), "{what}: range 5's keys");
                 assert_eq!(
                     found.table,
-                    with_rights(&right_here()),
-                    "{what}: the table holds P narrowed, and R as it was"
+                    table(&[&here]),
+                    "{what}: the table holds P narrowed, and the range as it was"
                 );
                 assert_eq!(
-                    found.right_store,
-                    held.open.then_some((20, 3)),
-                    "{what}: R's store, if it was open"
+                    found.here_store,
+                    open.then_some((20, 3)),
+                    "{what}: its store, if it was open"
                 );
                 assert_eq!(found.added, 0, "{what}: no core is queued");
                 assert_eq!(
@@ -8177,37 +8228,37 @@ mod tests {
                 let built = run(RangeVariants::of(&[
                     RangeVariant::SplitIgnoresHeldRightHalf,
                 ]));
-                assert_eq!(built.answered, found.answered, "{what}, as built");
-                assert_eq!(built.left, found.left, "{what}, as built");
+                let what = format!("{what}, as built");
+                assert_eq!(built.answered, found.answered, "{what}");
+                assert_eq!(built.left, found.left, "{what}");
+                let [before, after] = &built.here;
                 if id == ServerId(1) {
                     assert_eq!(
                         split_traced(&built.traced),
                         (true, true),
-                        "{what}, as built: R is made a second time"
+                        "{what}: R is made"
                     );
-                    assert_eq!(built.right.as_ref(), Some(&case.right), "{what}, as built");
-                    assert_eq!(built.table, with_rights(&case.right), "{what}, as built");
+                    assert_eq!(built.right.as_ref(), Some(&case.right), "{what}");
+                    assert_eq!(built.table, table(&[&here, &case.right]), "{what}");
+                    assert_eq!(built.values, found.values, "{what}: no key goes");
                     assert_eq!(
                         (built.right_store, built.added),
                         (Some((9, 1)), 1),
-                        "{what}, as built: R is back at the split, in term 1, with a second core"
+                        "{what}: R is at the split, in term 1, with a core of its own"
                     );
+                    assert_eq!(after == before, part, "{what}: R's state is written anew");
                 } else {
-                    assert_eq!(
-                        split_traced(&built.traced),
-                        (true, false),
-                        "{what}, as built"
-                    );
-                    let gone = vec![None; right_keys().len()];
+                    assert_eq!(split_traced(&built.traced), (true, false), "{what}");
+                    let gone = split_on_keys().len() - 5;
                     assert_eq!(
                         built.values,
-                        [kept(ps.to_vec()), gone].concat(),
-                        "{what}, as built: R's keys are deleted"
+                        values(vec![None; gone]),
+                        "{what}: every key of R's span is deleted"
                     );
                     assert_eq!(
-                        (&built.right_state, &built.table),
-                        (&built.right_before, &found.table),
-                        "{what}, as built: and R is still here"
+                        (after, &built.table),
+                        (before, &found.table),
+                        "{what}: and the range is still here"
                     );
                 }
             }
