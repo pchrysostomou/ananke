@@ -106,9 +106,8 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs` and `sim/ranges/placeholder.rs` keep no
-/// moirae header in their reports, so theirs is the records themselves, which is the moirae
-/// export's whole input but for the header.
+/// `sim/reseed.rs` and `sim/install.rs` keep no moirae header in their reports, so theirs
+/// is the records themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
