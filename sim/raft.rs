@@ -449,7 +449,6 @@ impl Cluster {
     /// What shows the packets of this cluster in an exported trace: the group's own frames and
     /// client packets, or the node's batch frames and ranged packets.
     // D-166: a node's packets showed as malformed.
-    #[must_use]
     pub fn decoder(self) -> &'static Decoder {
         match self {
             Self::OneGroup => &message::studio,
