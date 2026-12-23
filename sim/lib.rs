@@ -24,6 +24,7 @@ use std::sync::Mutex;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
+use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::Traced;
 use bytes::Bytes;
 
@@ -31,8 +32,10 @@ pub mod echo;
 pub mod engine;
 pub mod folds;
 pub mod install;
+pub mod lease;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
@@ -59,6 +62,29 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// The variants of the cores that keep a server as it was before the decisions that moved the
+/// sweeps' schedules, for the pins whose seeds were found before them ([`cores_as_found`]). With
+/// all of them on, a run is the one its seed was found on, record for record. A decision that
+/// moves schedules, and whose old behaviour is a variant of the core, adds that variant here.
+// D-215
+pub const CORES_AS_FOUND: &[Variant] = &[
+    // D-215
+    Variant::LeaseOutlivesHandOver,
+    Variant::HandOverMarkKept,
+    Variant::PromiseForgottenAtStart,
+    Variant::PromiseForgottenAtAnswer,
+];
+
+/// The core set of a pin's run as its seed was found: `cores` with [`CORES_AS_FOUND`] on as well.
+/// The node set of such a run is the test files' own `as_found` (D-195).
+// D-215
+#[must_use]
+pub fn cores_as_found(cores: impl Into<Variants>) -> Variants {
+    CORES_AS_FOUND
+        .iter()
+        .fold(cores.into(), |cores, variant| cores.with(*variant))
 }
 
 /// The default number of seeds a sweep runs.
