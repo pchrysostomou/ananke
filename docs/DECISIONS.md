@@ -35114,8 +35114,8 @@ nodes and once more with the variant.
   was, which the two variants together keep, sends the second refill once, and refuses the
   fourth split and one two seconds later.
 
-Unit tests in `ananke_shard::server` drive one target alone, or the task alone with every job and
-every answer. Three of them hold the rule over every case of a kind:
+Unit tests in `ananke_shard::server` drive one target alone, or the task alone, with every job and
+every answer given by the test. Three of them hold the rule over every case of a kind:
 
 - `a_tick_goes_by_the_last_answer_and_passes_over_only_the_server_the_last_tick_asked` holds the rule
   of a tick over every sequence of three periods with at most two answers in each. Two are enough. A
@@ -35127,15 +35127,15 @@ every answer. Three of them hold the rule over every case of a kind:
 - `a_request_reaches_a_server_that_leads_for_good_whatever_the_others_say` runs the task in 720
   steady states. A state is who leads and since when, how late each voter answers, and what the
   other two say. A refill reaches the leader in all of them. So does an update, while another is
-  handed over in every period. The task before this entry never gets there in some.
+  handed over in every period. In some of them the task before this entry does not get there.
 
 A private run went through 5,760 such states, with a refill, with one update, and with further
 updates at nine rates
 ([51402727540](https://github.com/pchrysostomou/ananke/actions/runs/51402727540)). The first
-request reached the leader in all of them, 791 ms after it took office at the latest. A tick that
-passes over the target of the moment kept it from the leader for good in 6 to 28 of the states, for
-every rate and for the refill. A tick that passes over the server of the last request did so in up
-to 28, and only where further updates came.
+request reached the leader in all of them, 791 ms after it took office at the latest. With a tick
+that passes over the target of the moment, it had not reached the leader when the run ended, after
+6 s, in 6 to 28 of the states, at every rate and with the refill. With a tick that passes over the
+server of the last request that was so in up to 28, and only where further updates came.
 
 The others hold one point each:
 `a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is`,
@@ -35149,9 +35149,9 @@ The others hold one point each:
 passed ([51402428914](https://github.com/pchrysostomou/ananke/actions/runs/51402428914),
 [51408728703](https://github.com/pchrysostomou/ananke/actions/runs/51408728703),
 [51409608179](https://github.com/pchrysostomou/ananke/actions/runs/51409608179)). Every change was
-caught. The first run is red for one of them, "a name is not heard". Five tests caught it, but not
-all of those that the run had listed. The second run is that change again, with the five listed. The
-table gives the tests by their first words.
+caught. The first run is red for its case 08, which is the eighth row here. Five tests caught it, but
+not all of those that the run had listed. The second run is that case again, with the five listed.
+The table gives the tests by their first words.
 
 | Changed | Tests that failed |
 |---|---|
@@ -35159,18 +35159,18 @@ table gives the tests by their first words.
 | an answer that names nobody moves the turn, and the tick moves it again | `an_answer_that_names_nobody_…`, `a_refill_answered_…`, and 5 more |
 | an answer that names nobody keeps the target | the same two, and 6 more |
 | a `RangeMismatch` is not heard | `a_tick_goes_by_…`, `with_both_…` |
-| an outcome does not keep the target | `updates_share_…`, `a_second_copy_…`, `a_tick_goes_by_…` |
+| an outcome keeps a server that an answer named, and no other | `updates_share_…`, `a_second_copy_…`, `a_tick_goes_by_…` |
 | an answer that names nobody drops the name at once | `a_server_that_an_answer_named_…`, `a_request_reaches_…`, `a_tick_goes_by_…` |
 | a name outlasts a later answer that names nobody | `a_tick_goes_by_…`, `a_silent_server_…` |
-| a name is not heard | `updates_share_…`, `a_tick_goes_by_…`, and 3 more |
-| a name counts from the next tick on | the same two, and 2 more |
+| a name counts for the next request and not at the tick | `updates_share_…`, `a_tick_goes_by_…`, and 3 more |
+| a name counts from the next tick on, for the requests too | the same two, and 2 more |
 | the turn stays when a name is dropped | `a_silent_server_…`, `an_answer_that_names_nobody_…`, and 8 more |
 | the turn passes over nobody | `a_silent_server_…`, `a_refill_leaves_…`, and 2 more |
 | it passes over a server only if that said nothing | `a_tick_goes_by_…` |
 | it passes over the target of the moment | `a_refill_reaches_…`, `a_server_that_an_answer_named_…`, and 3 more |
 | it passes over the server of the last request | `a_request_reaches_…`, `a_server_that_an_answer_named_…`, `a_tick_goes_by_…` |
-| the first tick passes over nobody | `a_tick_goes_by_…` |
-| every tick passes over the server that the errand began with | `a_request_reaches_…`, `a_silent_server_…`, and 4 more |
+| the server that the errand began with is not noted | `a_tick_goes_by_…` |
+| the server that a tick asks is not noted | `a_request_reaches_…`, `a_silent_server_…`, and 4 more |
 | the two variants together pass a server over | `with_both_…` |
 | a request begins the period again | `updates_share_…`, and 2 more |
 | so does every event | `a_server_that_answers_nothing_…`, and 6 more |
@@ -35180,7 +35180,7 @@ table gives the tests by their first words.
 | an errand with nothing outstanding ticks | `updates_share_…`, `an_update_leaves_…` |
 | a tick sends one update of several | `updates_share_…`, and 2 more |
 | a tick sends no refill | `a_refill_leaves_…`, `a_server_that_answers_nothing_…`, and 11 more |
-| a request between two ticks waits for the tick | `updates_share_…`, `an_answer_moves_…`, and 3 more |
+| an update handed over waits for the tick | `updates_share_…`, `an_answer_moves_…`, and 3 more |
 | an answer counts for an errand by its number | `an_answer_moves_…`, `a_second_copy_…` |
 | any outcome of range 0 ends the refill | `a_second_copy_…` |
 | an outcome ends updates of other numbers too | `updates_share_…`, `a_request_reaches_…` |
