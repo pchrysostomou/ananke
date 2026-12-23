@@ -31429,6 +31429,12 @@ stop at the first that fails, so they name one undecided run and not all of them
   catch, at this tier or at a higher one, or they read a fold or only print. 63 tests had
   no undecided run. 126 name each of theirs once, in seed order. The other four are the
   two above and two pins of one seed, which fail in words of their own.
+- *Each of the sixteen claims, on an undecided run.* With a budget of 1 eleven of them
+  fail in `assert_decided`. The other five do not get that far: in three every run at 20
+  seeds is caught before the search, and in two the floor fails first. So a plant read
+  every violation of an even seed as undecided
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
+  and name those seeds. With `assert_decided` planted out as well they pass.
 - *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
   With `ANANKE_SEEDS` at 1,000 the sixteen tests pass, and with 10,000 three of them do. No
   run was undecided.
