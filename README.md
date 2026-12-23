@@ -341,7 +341,7 @@ git clone https://github.com/pchrysostomou/ananke && cd ananke
 rustup toolchain install     # the toolchain pinned in rust-toolchain.toml
 
 scripts/gate.sh              # rustfmt, clippy, the direct-I/O check, docs, every test (20 seeds)
-scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in release, catch rates printed
+scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, see above) in the sweep profile (D-197), catch rates printed
 ```
 
 CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
