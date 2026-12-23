@@ -36,7 +36,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::RaftConfig;
-use ananke_raft::invariants::Checker;
+use ananke_raft::invariants::{Checker, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
@@ -49,6 +49,9 @@ use crate::raft::{admin_addr, leader_of_range, messages_of, server_addr, to_comm
 use crate::ranges::fixture::{Cluster, MoveResult, add, config, start, start_move};
 use crate::ranges::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
 use crate::traced;
+
+#[cfg(test)]
+mod rebuilt;
 
 /// The replica X loses.
 const OUTGOING: u64 = 3;
@@ -97,7 +100,8 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`Self::raft_checks`]).
+    /// change, check 13 among them ([`Self::raft_checks`]), that no store was told twice that
+    /// its loss is settled, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
@@ -105,6 +109,8 @@ impl HeldMove {
     pub fn check(&self) -> Result<(), String> {
         invariants::all_for_moves(&self.records)
             .and_then(|()| self.raft_checks().verdict())
+            .and_then(|()| settled_once(traced(&self.records)))
+            .and_then(|()| no_vote_after_a_loss(traced(&self.records)))
             .map_err(|violation| format!("seed {}: {violation}", self.seed))
     }
 
