@@ -261,11 +261,18 @@ pub struct Violation {
     pub exhausted: bool,
 }
 
+pub(crate) const UNDECIDED: &str = "undecided: ";
+
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "linearizability: key {:?}: {} of {} operations placed{}; could not place",
+            "{}key {:?}: {} of {} operations placed{}; could not place",
+            if self.exhausted {
+                UNDECIDED
+            } else {
+                "linearizability: "
+            },
             String::from_utf8_lossy(&self.key),
             self.deepest,
             self.ops,
