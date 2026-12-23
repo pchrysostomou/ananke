@@ -118,12 +118,13 @@ are the base's without it. No sweep draws a crash at a collection yet.
 node deletes its replica of a range it keeps three numbers outside the engine:
 the generation of the answer that told it that it is out, and its replica's last
 term and vote. It makes no replica of the range from an older state, and the new
-one goes on in that term. A leader gives such an answer only after a round, and
-never by its lease. Without this a node that was fed an old checkpoint after its
-removal was a voter of the old configuration again, and helped to elect a leader
-without a committed entry (#346). Check 23 holds each node to what it kept, and
-three variants leave the parts out. Every run of a returning range is directed
-so far: the sharded sweep draws no move yet.
+one goes on in that term. The numbers stay when the range comes back. A leader
+gives such an answer only after a round, and never by its lease. Without this a
+node that was fed an old checkpoint after its removal was a voter of the old
+configuration again, and helped to elect a leader without a committed entry
+(#346). Check 23 holds each node to what it kept, and three variants leave the
+parts out. Every run of a returning range is directed so far: the sharded sweep
+draws no move yet.
 
 **2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
 node that lost its store gets a configured range back by its log, and that range's
