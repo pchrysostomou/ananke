@@ -855,7 +855,7 @@ acknowledgement or a chunk answer would let the leader count as able a replica i
 hear from. A snapshot stream the node cannot answer takes no receive slot.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
-and each of them applies `s`. There are three exceptions. The first is a
+and each of them applies `s`. There are four exceptions. The first is a
 replica of P removed before it applied `s`: its node's R is then initialised only by a
 snapshot, after the stale P is collected (Q27). The second (PROPOSED D-113, #220) is a
 replica of P installed past `s`, which never applies `s`, so that its R is a placeholder
@@ -871,7 +871,8 @@ counts such a placeholder, where the voters able to vote and the placeholders ar
 The third is a replica of P that applies `s` on a node which holds a range that R has split
 into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Where
 that replica of P is quarantined, the exception counts the voter as it counts one that holds an
-R quarantined under D-130.
+R quarantined under D-130. The fourth is a replica of P that applies `s` on a node which has left
+R since (D-211, below). It makes no R either, and the exception counts its voter in the same way.
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
@@ -1600,8 +1601,8 @@ every write (sim/raft.rs:990-998), which a wedged range beside a live one would 
 it is asked per key. After the last heal, meta names every key's current descriptor
 within a bound, which asks nothing of a right half §5's second exception has left with
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
-as unable to vote there beside a placeholder, D-142, and so a voter of the third exception on
-a quarantined P, D-214); a move the rebalancer began is traced
+as unable to vote there beside a placeholder, D-142, and so a voter of the third or the fourth
+exception on a quarantined P, D-214 and D-211); a move the rebalancer began is traced
 done or abandoned within a bound;
 a subsumed range is merged or unfrozen within a bound (each bound measured on the
 correct system before it is asserted, Q39).

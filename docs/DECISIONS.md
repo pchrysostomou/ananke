@@ -35766,7 +35766,7 @@ Replay with `cargo test --profile sweep -p ananke-sim --test ranges -- a_split_`
 
 ---
 
-## D-211 — A replica comes back only at or above its removal, and only a majority may tell a node that it is out (SHARD.md §5, §7, §8; #346; corrects D-165; amends D-109; decided under the owner's delegation)
+## D-211 — A replica comes back only at or above its removal, and only a majority may tell a node that it is out (SHARD.md §5, §7, §8; #346; corrects D-165; amends D-109 and D-142; decided under the owner's delegation)
 
 **Question.** A node deletes its replica of a range that has dropped it (D-166). It can get the range back
 later: the range takes the node in again (Q26), or an old message reaches the node. How old may the state be
@@ -35921,6 +35921,8 @@ ruling stands.
   the replica's term and vote outlive it there, and what it acknowledged is not missed. So there is still no
   quarantine. The replica of such an install starts with the mark's term and vote, where D-109 has the
   stream's term and none.
+- **D-142**, and D-113 §6 which it extends: the exception of #220 also counts a voter whose mark refused the
+  R of a split that its quarantined P applied (below).
 - **D-166** comes to `main` together with this entry. Its own text is corrected, and says so at its end.
 - **D-035, D-042 and D-130** stay. A store that is lost is another question (below).
 
@@ -35950,6 +35952,17 @@ D-166 whether a lease confirmed the answer.
 split and applies the split again makes none, and now owes none. It is asked the same way where a crash cut
 that apply from the trace. And a crash can cut a collection's `RangeRemoved`: the next start names the range
 as left, and the check takes the replica for removed. D-166 had that as an open gap.
+
+### The exception of #220
+
+Meta has to name each right half within a bound, and the bound asks nothing of one that can elect no leader.
+For that it counts a voter as one that cannot vote if a split's apply made its R on a quarantined P (D-142).
+A node that left R, was taken back and then lost its store applies the split again, and its mark refuses that
+R. So the bound would ask of a range that it did not ask of before, and could fail on a correct node. The
+exception now counts such a voter too, beside D-214's (`RightHalf::had_left`): it had a vote in P at `s`, its P
+was quarantined, and since then its node has not lost its store again and has not been given an R. On a
+correct node this excuses no range that was not excused with the apply as it was. No run has such a voter,
+since the sweep that asks the bound makes no moves. A unit test has it.
 
 ### The variants
 
@@ -35984,6 +35997,9 @@ thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalite
   only a snapshot that the overlap rule allows, and the node's mark of R where it has one (both below)".
 - **§5, a new paragraph after the overlap rule's.** It begins "A range comes back no older than it left
   (D-211)." and says R1, what the leader hears, and what a refused split does.
+- **§5, the replicas of P that make no R.** It was, with D-214: "There are three exceptions." It is: "There are
+  four exceptions." After the third now follows: "The fourth is a replica of P that applies `s` on a node which
+  has left R since (D-211, below). It makes no R either, and the exception counts its voter in the same way."
 - **§6, step 3.** Before the merge's batch now stands: "R ends for good, so before the batch the node's mark of
   R (§5) is raised, durably, to a generation that refuses every state: *never* (D-211)." And of the stalled
   replica, after "replaces the replica of R that L's log merged at `m` (Q27)": ", and the node's mark of R
@@ -36019,6 +36035,8 @@ thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalite
   collected }` of range X on node `n` at generation g is a violation unless before it some replica of X traced
   a `RangeDescriptor` above g whose voters exclude `n`, or `n`'s own at g did, and a leader of X answered `n`
   so (D-166)".
+- **§8, the bound on meta.** It was, with D-214: "and so a voter of the third exception on a quarantined P,
+  D-214". It is: "and so a voter of the third or the fourth exception on a quarantined P, D-214 and D-211".
 - **§8, check 23** is new. It begins "A range comes back to a node no older than it left (a rule fold, D-211)."
 - **§8, the re-add window.** It was: "The implementing DECISIONS.md entry states the vote argument for re-added
   replicas (Q26)." It is: "It covers what a leader believes of the returned replica. The state that the replica
@@ -36166,6 +36184,7 @@ are named that were written for the line.
 | the review: the apply of a split has the marks as the start read them | `a_split_makes_no_right_half_that_its_node_left_since_it_started` |
 | the review: a start that finds two files of a range writes none that says what both say | `a_start_makes_one_file_of_two_marks_that_each_say_a_part` |
 | check 23: eleven of its lines, and then each of its 57 lines and comparisons by a switch in a private build ([51450330902](https://github.com/pchrysostomou/ananke/actions/runs/51450330902)) | a unit test of its clause, each. Without clause 1, 2 or the first term of 5 tests of `collection` fail too |
+| the exception of #220: each of its lines about a range that was left, by a switch in a private build ([51453128034](https://github.com/pchrysostomou/ananke/actions/runs/51453128034)) | `a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote`, each |
 | check 8's four lines about a range that was left | `a_split_applied_again_owes_no_right_half_that_its_node_left_later`, and the comparison with the model in three |
 
 **Three gaps in the tests** came out of the forty-five, and no code changed for them. A start that took the
@@ -36273,8 +36292,8 @@ seconds at 10,000 seeds they are 300.4 and 297.4 for the two random walks and 0.
 of `returning`, 162.1, 162.0, 150.1, 132.6, 88.2, 86.8 and 62.5 for the seven of `collection`, and 129.3 for the
 one of `ranges`. Three rows were weighed again. Two tests have a new arm: 53.4 to 97.0, and 54.0 to 60.1. The
 third runs every scenario of the node in the driver, which are fourteen more now, eleven of them the runs above:
-49.6 to 54.2. The table has 310 rows in 24 shards with 146,009.7 s, from 5,868.5 to 7,818.6. The most is still
-shard 1, which is one test.
+49.6 to 54.2. With D-214's rows the table has 311 in 24 shards with 146,093.1 s, from 5,881.1 to 7,818.6. The
+most is still shard 1, which is one test.
 
 ### Cost
 
