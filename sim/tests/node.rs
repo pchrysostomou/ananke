@@ -3527,6 +3527,10 @@ fn the_range_layers_folds_agree_one_by_one_on_the_correct_node() {
             stopping.is_empty(),
             "seed {seed}: the correct node tripped {stopping:?}"
         );
+        // D-216: and the clause asked at a run's end alone, whose variant is
+        // `RestartDropsRightHalves` too.
+        let start = outcome.tripped.get(&Fold::StartStates);
+        assert_eq!(start, None, "seed {seed}: the correct node");
     }
     assert!(
         found.iter().any(|seed| seed.split),
@@ -4168,7 +4172,11 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_repla
 /// seeds (`the_range_layers_folds_agree_one_by_one_on_the_correct_node`), which asserts the
 /// clause absent on every one of them, as the sibling instruments' tests leave it
 /// (CLAUDE.md's pair rule; review F6).
+///
+/// Check 8's start's clause trips too, at the first start that leaves out a replica which
+/// node 1's own records had shown, whoever is a voter of what (D-216).
 // PROPOSED(D-141)
+// D-216
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves() {
     let compared = range_folds_compared();
@@ -4193,6 +4201,25 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops
         caught > 0,
         "check 8's right half's clause did not trip on any of {compared} seeds of \
          RestartDropsRightHalves (PROPOSED D-141)"
+    );
+    let by_the_start = tripped_on(&found, Fold::StartStates);
+    for (seed, outcome) in found.iter().enumerate() {
+        if let Some(words) = outcome.tripped.get(&Fold::StartStates) {
+            assert!(
+                words.contains("node 1's start stated"),
+                "seed {seed}: check 8's start's clause caught RestartDropsRightHalves in other \
+                 words: {words}"
+            );
+        }
+    }
+    println!(
+        "node: RestartDropsRightHalves caught by check 8's start's clause on \
+         {by_the_start}/{compared} seeds"
+    );
+    assert!(
+        by_the_start > 0,
+        "check 8's start's clause did not trip on any of {compared} seeds of \
+         RestartDropsRightHalves"
     );
 }
 
@@ -10168,6 +10195,78 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
         Some(words) if words.starts_with(caught) => Ok(words.to_owned()),
         _ => Err(format!("{why} (check {check} did not come first)")),
     }
+}
+
+/// The node that a move put X on restarts, and its start states X (`sim/move.rs`). The correct
+/// node passes every check. Under `RestartDropsRightHalves` the start leaves X out, and check
+/// 8's start's clause says so on every seed. It is the only check that does: node 4 is a
+/// voter of no split's parent, so the right half's clause asks nothing of it, and what follows
+/// is a replica put there again. The range layer's folds are compared one by one too, on
+/// [`range_folds_compared`]'s seeds.
+// D-216
+#[test]
+fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
+    let seeds = seeds();
+    let compared = range_folds_compared();
+    let left_out = format!(
+        "one owner per key: node 4's start stated its replicas of ranges [] and not of \
+         [{FIRST_RANGE}], which its records had shown and nothing had taken away"
+    );
+    let outcomes: Vec<Result<Judged, String>> = sweep(seeds, |seed| {
+        let folds = |run: &r#move::ReceiverRestart, system: &str, expected: &[(Fold, &str)]| {
+            if seed >= compared {
+                return Ok(());
+            }
+            let whole = invariants::folded_for_moves;
+            let found = compare_range_folds_with(seed, system, &run.records, whole)?;
+            let tripped: Vec<(Fold, &str)> = found
+                .tripped
+                .iter()
+                .map(|(fold, words)| (*fold, words.as_str()))
+                .collect();
+            if tripped == expected {
+                return Ok(());
+            }
+            Err(format!("seed {seed}: {system}: in violation: {tripped:?}"))
+        };
+        let run = r#move::restart_receiver(seed, RangeVariants::correct());
+        run.check()?;
+        folds(&run, "the correct node", &[])?;
+        let judged = invariants::judged(&run.records);
+        let stated = run.stated()?;
+        if *stated != [FIRST_RANGE] || (judged.starts, judged.replicas) != (1, 1) {
+            return Err(format!(
+                "seed {seed}: node 4's start stated {stated:?}, and {judged}"
+            ));
+        }
+        let drops = RangeVariants::of(&[RangeVariant::RestartDropsRightHalves]);
+        let run = r#move::restart_receiver(seed, drops);
+        let system = "RestartDropsRightHalves";
+        folds(&run, system, &[(Fold::StartStates, left_out.as_str())])?;
+        let (stated, said) = (run.stated()?, run.check());
+        if !stated.is_empty() || said != Err(format!("seed {seed}: {left_out}")) {
+            return Err(format!(
+                "seed {seed}: {system}: node 4's start stated {stated:?}, and the run's checks \
+                 said {said:?}"
+            ));
+        }
+        Ok(judged)
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let mut judged = Judged::default();
+    for outcome in outcomes.into_iter().flatten() {
+        judged += outcome;
+    }
+    println!(
+        "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
+         8's start's clause alone on every one; the correct node: {judged}"
+    );
 }
 
 /// The correct move of shape (a) on one seed: one change, every check to the run's end, check
