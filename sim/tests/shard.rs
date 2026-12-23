@@ -88,7 +88,8 @@ struct Seen {
     /// The installs check 8's fold read off a restatement, a crash having cut the switch
     /// before its read-back (PROPOSED D-141, review F5).
     crash_cut_installs: usize,
-    /// The splits a node applied while it held their right half already (D-214).
+    /// The splits a node applied while it held their right half already, or a part of it
+    /// (D-214).
     splits_beside_right: usize,
     /// The installed voters, measured and not asserted (PROPOSED D-141): how long each given
     /// its right half by its creation waited, how long each whose wait a restatement holding
@@ -694,8 +695,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     );
     // D-214. Printed and not asserted, as in the node sweep and for its reason.
     println!(
-        "shard: splits that found their right half on their node already (D-214): {} on \
-         {}/{count} seeds",
+        "shard: splits that found their right half, or a part of it, on their node already \
+         (D-214): {} on {}/{count} seeds",
         seen.iter().map(|s| s.splits_beside_right).sum::<usize>(),
         seen.iter().filter(|s| s.splits_beside_right > 0).count(),
     );

@@ -5,9 +5,10 @@
 //! the log reaches P's split. No configuration names the right half R. R's leader reaches the
 //! node before P's does and has it install R, which overlaps nothing the node holds. Then the
 //! log brings the split. On a node that has no R, the split's apply makes R, or removes the keys
-//! of R's span where the node was no voter of P. Here R is on the node already.
+//! of R's span where the node was no voter of P. Here R is on the node already. Or R has split
+//! since, and the node holds R's own right half and no R.
 //!
-//! [`beside`] builds that on every seed, in three ways ([`Case`]). No message is lost at random,
+//! [`beside`] builds that on every seed, in five ways ([`Case`]). No message is lost at random,
 //! as in `super::placeholder` and for its reason. Duplicates, delays, reordering and the disk's
 //! latency stay.
 // D-214
@@ -35,16 +36,18 @@ const SPLIT_KEY: &str = "k1";
 /// The key past the right half's last.
 const RIGHT_END: &str = "k2";
 /// The right half's keys, written after the split. P's log names none of them, so no replay of
-/// it writes one.
-pub const KEYS: [&str; 4] = [SPLIT_KEY, "k10", "k11", "k12"];
-/// The right half's key that is written once the node has applied the split.
+/// it writes one. Where the right half splits too, it splits at the second.
+const KEYS: [&str; 4] = [SPLIT_KEY, "k10", "k11", "k12"];
+/// The key that is written once the node has applied the split, in the range that it holds.
 const AFTER: &str = "k13";
-/// The node that joins, for [`Case::NonVoter`].
+/// The node that joins, and has the place in a range that the node which loses its store has
+/// left.
 const JOINER: u64 = NODES + 1;
 /// How long a run goes on after [`AFTER`] is answered, for the node to be fed it.
 const SETTLE: Duration = Duration::from_millis(500);
 
-/// What the node is to P at the split, and whether it starts again before the split reaches it.
+/// What the node is to P at the split, what it holds of the right half R when the split reaches
+/// it, and whether it starts again before that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Case {
     /// A voter of P. The apply as it was makes R there.
@@ -55,6 +58,29 @@ pub enum Case {
     /// No voter of P: P leaves the node before the split and comes back after it. The apply as
     /// it was removes the keys of R's span.
     NonVoter,
+    /// A voter of P, and R has split since. R left the node before that and does not come back,
+    /// so the node holds R's right half alone. The apply as it was makes R over it.
+    Part,
+    /// The same on no voter of P.
+    NonVoterPart,
+}
+
+impl Case {
+    /// Whether the node is a voter of P at the split.
+    fn votes(self) -> bool {
+        !matches!(self, Self::NonVoter | Self::NonVoterPart)
+    }
+
+    /// Whether the node holds R's own right half, and no R.
+    fn in_part(self) -> bool {
+        matches!(self, Self::Part | Self::NonVoterPart)
+    }
+
+    /// The keys, written after the split, of the range that the node holds.
+    #[must_use]
+    pub fn keys(self) -> &'static [&'static str] {
+        if self.in_part() { &KEYS[1..] } else { &KEYS }
+    }
 }
 
 /// One run of [`beside`].
@@ -70,76 +96,89 @@ pub struct Beside {
     pub node: u64,
     /// The right half's id.
     pub right: u64,
+    /// The range that the node holds when the split reaches it: the right half, or the right
+    /// half's own.
+    pub held: u64,
     /// The index of the split in P's log.
     pub split: u64,
-    /// Where the node installed the right half.
+    /// Where the node installed that range.
     pub installed: usize,
     /// Where it applied the split.
     pub applied: usize,
-    /// The right half's user keys on the node's disk at the end.
+    /// The user keys of the right half's old span on the node's disk at the end.
     pub keys: BTreeSet<Bytes>,
 }
 
 /// What a split found on the node, and what it left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// How far past the split the node's right half was when the split came.
+    /// How far past the split the node's range was when the split came.
     pub ahead: u64,
-    /// How many of [`KEYS`] the node had at the end.
+    /// How many of [`Case::keys`] the node had at the end.
     pub kept: usize,
-    /// Whether it had [`AFTER`], so whether its right half followed its leader past the split.
+    /// Whether it had the key written after that, so whether its range followed its leader
+    /// past the split.
     pub follows: bool,
 }
 
 /// The split beside its right half, for `seed`, every node under `range`.
 ///
-/// Where the node was a voter of P, P's leader is cut off from it from its loss until R is
-/// installed. R's leader is the third node. Where it was none, node 4 has its place in P, and
-/// after the loss R takes the node in first and P second. The first of P's leaders took a
-/// checkpoint for node 4 and compacted its log, so another leads P from then on.
+/// Where the node was a voter of P, P's leader is cut off from it from its loss until the range
+/// that it is to hold is installed. That range's leader is the third node. Where it was none,
+/// node 4 has its place in P, and after the loss that range takes the node in first and P
+/// second. The first of P's leaders took a checkpoint for node 4 and compacted its log, so
+/// another leads P from then on. Where the node holds a part of R alone, node 4 has its place
+/// in R before R splits.
 ///
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
 pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, String> {
-    let last = NODES + u64::from(case == Case::NonVoter);
-    let mut run = Run::of(seed, last, |config| config.range_variants = range)?;
+    let joins = !case.votes() || case.in_part();
+    let mut run = Run::of(seed, NODES + u64::from(joins), |config| {
+        config.range_variants = range;
+    })?;
     let first = raft::leader_of_range(&run.cluster.sim, PARENT);
     let second = first % NODES + 1;
     let node = (1..=NODES).sum::<u64>() - first - second;
-    let (right, split) = if case == Case::NonVoter {
-        let voters = [first, second, JOINER];
+    let (configured, joined) = ([1, 2, 3], [first, second, JOINER]);
+    let voters = if case.votes() { configured } else { joined };
+    if !case.votes() {
         run.change(PARENT, voters)?;
         run.lead(PARENT, second, voters)?;
-        let made = run.split(PARENT, SPLIT_KEY, voters)?;
-        run.lead(made.0, second, voters)?;
-        made
-    } else {
-        let voters = [1, 2, 3];
-        let made = run.split(PARENT, SPLIT_KEY, voters)?;
-        run.lead(made.0, second, voters)?;
+    }
+    let (right, split) = run.split(PARENT, SPLIT_KEY, voters)?;
+    run.lead(right, second, voters)?;
+    let mut held = right;
+    if case.in_part() {
+        if case.votes() {
+            run.change(right, joined)?;
+        }
+        (held, _) = run.split(right, KEYS[1], joined)?;
+        run.lead(held, second, joined)?;
+    }
+    if case.votes() {
         run.lead(PARENT, first, voters)?;
-        made
-    };
-    for key in KEYS {
-        put(&mut run, right, key)?;
+    }
+    for key in case.keys() {
+        put(&mut run, held, key)?;
     }
 
     run.crash(node);
     let (lost, parents_leader) = (run.node(node), run.node(first));
-    if case != Case::NonVoter {
+    if case.votes() {
         run.sim().partition(&[lost], &[parents_leader]);
     }
     let from = run.restart(node, true, |_| {});
     let back = [first, second, node];
-    if case == Case::NonVoter {
-        run.change(right, back)?;
+    if joins {
+        run.change(held, back)?;
     }
     let installed = run.until(from, "the node was not fed the right half", |record| {
         on(record, node)
             && matches!(record.event, TraceEvent::RangeCreated {
                 range: of, cause: RangeCause::Snapshot, ..
-            } if of == right)
+            } if of == held)
     })?;
     if case == Case::Restarted {
         run.crash(node);
@@ -148,17 +187,17 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
             on(record, node) && matches!(record.event, TraceEvent::RangesRestated { .. })
         })?;
     }
-    if case == Case::NonVoter {
-        run.change(PARENT, back)?;
-    } else {
+    if case.votes() {
         run.sim().heal();
+    } else {
+        run.change(PARENT, back)?;
     }
     let applied = run.until(from, "the parent's log did not bring the split", |record| {
         on(record, node)
             && matches!(record.event, TraceEvent::RangeSplit { range: PARENT, index, .. }
                 if index == split)
     })?;
-    put(&mut run, right, AFTER)?;
+    put(&mut run, held, AFTER)?;
     run.sim().run_for(SETTLE);
 
     let records = run.sim().trace();
@@ -179,6 +218,7 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
         records,
         node,
         right,
+        held,
         split,
         installed,
         applied,
@@ -186,40 +226,41 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
     })
 }
 
-/// Puts `key` in the right half.
-fn put(run: &mut Run, right: u64, key: &'static str) -> Result<(), String> {
+/// Puts `key` in `range`.
+fn put(run: &mut Run, range: u64, key: &'static str) -> Result<(), String> {
     let (key, value) = (Bytes::from(key), Bytes::from(key));
-    run.done(right, Command::Put { key, value }).map(|_| ())
+    run.done(range, Command::Put { key, value }).map(|_| ())
 }
 
 impl Beside {
     /// The correct node's verdict: the split changed P and nothing else. The run is sound, so
-    /// no node refused an entry. The node made one replica of R since its loss, the install's.
-    /// It has every key of R, the one written after the split too. The fold counts the one split
-    /// that found its right half.
+    /// no node refused an entry. Since its loss the node made one replica in R's span, the
+    /// install's. It has every key of that range, the one written after the split too. The fold
+    /// counts the one split that found its right half. Where the node voted in the split and has
+    /// a part of R alone, the fold has it wait for R from its apply on. It made none.
     ///
-    /// One clause fails in [`Case::NonVoter`], **asserted open** (D-214). P's log changes P's
-    /// voters below the split, and that change's apply gives P a descriptor over its whole old
-    /// span, beside R (D-160). So check 8's overlap clause names the two from there, before
-    /// the split. Every other check holds.
+    /// One clause fails where the node was no voter of P, **asserted open** (D-214). P's log
+    /// changes P's voters below the split, and that change's apply gives P a descriptor over its
+    /// whole old span, beside what is there (D-160). So check 8's overlap clause names the two
+    /// from there, before the split. Every other check holds.
     ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Found, String> {
         let folds = invariants::folded_for_moves(&self.records);
+        let votes = self.case.votes();
         let mut wrong = Vec::new();
         match (sound(self.seed, &self.records), self.overlap_before()) {
-            (Ok(()), None) if self.case != Case::NonVoter => {}
-            (Err(why), Some(overlap)) if self.case == Case::NonVoter && why.ends_with(&overlap) => {
-            }
+            (Ok(()), None) if votes => {}
+            (Err(why), Some(overlap)) if !votes && why.ends_with(&overlap) => {}
             other => wrong.push(format!(
                 "sound, and the overlap before the split: {other:?}"
             )),
         }
         for (fold, verdict) in folds.verdicts() {
             if let Err(why) = verdict
-                && (self.case, fold) != (Case::NonVoter, Fold::Overlap)
+                && (votes, fold) != (false, Fold::Overlap)
             {
                 wrong.push(why);
             }
@@ -228,10 +269,25 @@ impl Beside {
         let (made, found) = (self.made(), self.found());
         if (counted, made) != (1, 1) {
             wrong.push(format!(
-                "{counted} splits found their right half, and the node made {made} replicas of it"
+                "{counted} splits found their right half, and the node made {made} replicas in \
+                 its span"
             ));
         }
-        if found.kept < KEYS.len() || !found.follows {
+        let waits: Vec<_> = folds
+            .owners()
+            .installed_voters()
+            .iter()
+            .filter(|wait| wait.node == self.node)
+            .map(|wait| (wait.parent, wait.index, wait.right, wait.ended.is_none()))
+            .collect();
+        let waits_for: Vec<_> = (votes && self.case.in_part())
+            .then_some((PARENT, self.split, self.right, true))
+            .into_iter()
+            .collect();
+        if waits != waits_for {
+            wrong.push(format!("the node waits for {waits:?}, not {waits_for:?}"));
+        }
+        if found.kept < self.case.keys().len() || !found.follows {
             wrong.push(format!("{found:?}, keys {:?}", self.keys));
         }
         self.verdict(wrong, found)
@@ -240,11 +296,12 @@ impl Beside {
     /// The verdict on `SplitIgnoresHeldRightHalf`'s run, `Ok` where check 8 catches it as the
     /// case says.
     ///
-    /// On a voter of P the split makes R a second time, and the created-twice clause names it.
-    /// R's store is the split's from then on, at the split's index, and its core is still the
-    /// install's. So the node refuses the next entry that R commits, and that replica applies
-    /// nothing more. On a node that was no voter the split removes every key that R had, and the
-    /// install clause names it.
+    /// On a voter of P the split makes R. Where R is there, that is a second time, and the
+    /// created-twice clause names it. R's store is the split's from then on, at the split's
+    /// index, and its core is still the install's. So the node refuses the next entry that R
+    /// commits, and that replica applies nothing more. Where a part of R is there, R lies over
+    /// it, and the overlap clause names the two. On a node that was no voter the split removes
+    /// every key that was there, and the install clause names it.
     ///
     /// # Errors
     ///
@@ -257,9 +314,10 @@ impl Beside {
             .into_iter()
             .filter_map(|(fold, verdict)| verdict.is_err().then_some(fold))
             .collect();
-        let (named, made): (&[Fold], usize) = match self.case {
-            Case::Voter | Case::Restarted => (&[Fold::CreatedTwice], 2),
-            Case::NonVoter => (&[Fold::Overlap, Fold::InstallSpan], 1),
+        let named: &[Fold] = match self.case {
+            Case::Voter | Case::Restarted => &[Fold::CreatedTwice],
+            Case::Part => &[Fold::Overlap],
+            Case::NonVoter | Case::NonVoterPart => &[Fold::Overlap, Fold::InstallSpan],
         };
         if failed != named {
             wrong.push(format!("the folds that fail are {failed:?}, not {named:?}"));
@@ -267,20 +325,19 @@ impl Beside {
         let found = self.found();
         let (right, split) = (self.right, self.split);
         let next = split + found.ahead + 1;
-        let (kept, refused) = match self.case {
-            Case::Voter | Case::Restarted => (
-                KEYS.len(),
-                vec![format!("range {right}: apply of {next} after {split}")],
-            ),
-            Case::NonVoter => (0, Vec::new()),
+        let refused = if matches!(self.case, Case::Voter | Case::Restarted) {
+            vec![format!("range {right}: apply of {next} after {split}")]
+        } else {
+            Vec::new()
         };
+        let votes = self.case.votes();
         let left = Found {
             ahead: found.ahead,
-            kept,
+            kept: if votes { self.case.keys().len() } else { 0 },
             follows: refused.is_empty(),
         };
         let did = (self.made(), found, self.refused());
-        if did != (made, left, refused) {
+        if did != (1 + usize::from(votes), left, refused) {
             wrong.push(format!(
                 "the replicas made, what is left, what is refused: {did:?}"
             ));
@@ -302,14 +359,14 @@ impl Beside {
         folds.verdict_of(Fold::Overlap).err()
     }
 
-    /// How many replicas of the right half the node made from its install on.
+    /// How many replicas the node made in the right half's span, from its install on.
     fn made(&self) -> usize {
         self.records[self.installed..]
             .iter()
             .filter(|record| {
                 on(record, self.node)
                     && matches!(record.event, TraceEvent::RangeCreated { range, .. }
-                        if range == self.right)
+                        if range == self.right || range == self.held)
             })
             .count()
     }
@@ -321,16 +378,16 @@ impl Beside {
             .filter_map(|record| match record.event {
                 TraceEvent::RangeCreated {
                     range, floor_index, ..
-                } if range == self.right => Some(floor_index),
-                TraceEvent::RaftApply { range, index, .. } if range == self.right => Some(index),
+                } if range == self.held => Some(floor_index),
+                TraceEvent::RaftApply { range, index, .. } if range == self.held => Some(index),
                 _ => None,
             })
             .max()
-            .expect("the run found the right half's creation there");
+            .expect("the run found the range's creation there");
         let has = |key: &str| self.keys.contains(key.as_bytes());
         Found {
             ahead: at.saturating_sub(self.split),
-            kept: KEYS.into_iter().filter(|key| has(key)).count(),
+            kept: self.case.keys().iter().filter(|key| has(key)).count(),
             follows: has(AFTER),
         }
     }
