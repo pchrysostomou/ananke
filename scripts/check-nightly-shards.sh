@@ -38,7 +38,7 @@ for column in 1 5; do
 done
 # The workflow keeps the nightly matrix on one line. Check its actual jobs too:
 # a row can be valid in the table while its job is absent from the workflow.
-sed -n 's/^[[:space:]]*shard: \[\(.*\)\]$/\1/p' .github/workflows/nightly.yml |
+sed -n 's/^[[:space:]]*shard: \[\(.*\)\]$/\1/p' scripts/nightly-real.yml |
     tr ',' '\n' | sed -E 's/^[[:space:]]*"([^"]+)"[[:space:]]*$/\1/' |
     sort > "$work/nightly-jobs"
 printf '%s\n' {1..16} rest | sort > "$work/expected-jobs"
