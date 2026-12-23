@@ -183,6 +183,12 @@ pub enum Variant {
     /// other: the second of the two ranges where the cluster's routing lives.
     // D-119: the hold clauses ask the system ranges too.
     ReseededMetaReplicaVotes,
+    /// A follower on a re-seeded store counts from its first acknowledgement: the leader
+    /// as built before issue 348. The store it lost may have elected a leader of a higher
+    /// term, and a deposed leader that re-seeds the voter first commits through it beside
+    /// that leader: two entries at one index.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    ReseededCountsAtOnce,
 }
 
 impl Variant {
@@ -211,6 +217,7 @@ impl Variant {
         Variant::UnconfirmableReadKept,
         Variant::ReseededRootReplicaVotes,
         Variant::ReseededMetaReplicaVotes,
+        Variant::ReseededCountsAtOnce,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -240,6 +247,7 @@ impl Variant {
             Variant::UnconfirmableReadKept => 1 << 17,
             Variant::ReseededRootReplicaVotes => 1 << 18,
             Variant::ReseededMetaReplicaVotes => 1 << 19,
+            Variant::ReseededCountsAtOnce => 1 << 20,
         }
     }
 }
@@ -702,6 +710,9 @@ struct Ack {
     /// The refused mark the answer carried (D-049, PROPOSED D-087): the answerer
     /// holds nothing of this log and can commit nothing until its re-seed does.
     refused: bool,
+    /// The answerer's first store of this group is gone.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    reseeded: bool,
     now: u64,
 }
 
@@ -856,6 +867,14 @@ struct Progress {
     /// measured over.
     // D-129: a leader refuses a read it can never confirm.
     echoed_zero: bool,
+    /// Set the first time in this term that an answer says the follower's store is a
+    /// re-seed's: the index of the entry this leader appended on hearing it. The follower
+    /// is in no majority this leader counts until that entry is committed
+    /// ([`Raft::counts`]). It is never cleared while the leader leads, whatever store
+    /// answers next: a store a re-seed built has cast no vote (D-035), so a later loss
+    /// adds nothing the entry does not already cover.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    fence: Option<Index>,
 }
 
 /// One server's protocol state.
@@ -1874,9 +1893,10 @@ impl Raft {
             } else {
                 progress.refused_answered && progress.stream_acked
             };
-            if progress.active || refused_counts {
+            // Issue 348: a leader is kept in office by the followers it can commit with.
+            if self.counts(progress) && (progress.active || refused_counts) {
                 heard.push(follower);
-            } else if progress.refused_answered {
+            } else if progress.active || progress.refused_answered {
                 uncounted.push(follower.0);
             }
         }
@@ -1966,6 +1986,7 @@ impl Raft {
                         incarnation: None,
                         match_started: false,
                         echoed_zero: false,
+                        fence: None,
                     },
                 )
             })
@@ -2133,6 +2154,60 @@ impl Raft {
             incarnation,
         });
         true
+    }
+
+    /// The first answer in this term that says `from`'s store is a re-seed's: this leader
+    /// appends an entry, and `from` is in no majority it counts until that entry is
+    /// committed ([`Raft::counts`]).
+    ///
+    /// The store that server lost may have voted, in a term above this one, for a candidate
+    /// this leader does not know of. That candidate stated its log before the vote, the vote
+    /// was cast before the loss, and the loss is before this answer: so its log lacks the
+    /// entry appended now. Once a majority without `from` holds the entry, each of its
+    /// members refuses that candidate (§5.4.1), and it can no longer be elected.
+    ///
+    /// The entry goes out at once and not with the next proposal: an idle group would
+    /// otherwise wait for one, and lose the follower's count if another server went away
+    /// first.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    fn fence(&mut self, from: ServerId) {
+        if self.config.variants.contains(Variant::ReseededCountsAtOnce) {
+            return;
+        }
+        let index = self.last_index() + 1;
+        match self.progress.get_mut(&from) {
+            Some(progress) if progress.fence.is_none() => progress.fence = Some(index),
+            _ => return,
+        }
+        self.trace(TraceEvent::RaftFenced {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            follower: from.0,
+            index,
+        });
+        self.append_local(vec![Entry {
+            term: self.term,
+            index,
+            payload: Payload::Noop,
+        }]);
+        // `from` gets it with what its answer asks for, at the end of the step.
+        for peer in self.replication_peers() {
+            if peer != from {
+                self.replicate(peer, false);
+            }
+        }
+        if self.membership.has_majority(&[self.id]) {
+            self.maybe_commit();
+        }
+    }
+
+    /// Whether a follower is in the majorities this leader counts, for a commit and for
+    /// check quorum: always on the store it started with, and on a store a re-seed built
+    /// from the commit of its fence on.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    fn counts(&self, progress: &Progress) -> bool {
+        progress.fence.is_none_or(|fence| self.commit >= fence)
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
@@ -2374,6 +2449,8 @@ impl Raft {
                 let noop = self.last_index() + 1;
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
+                    // Issue 348: what this leader heard of the server's lost store stands.
+                    let fence = self.progress.get(&learner).and_then(|p| p.fence);
                     self.progress.insert(
                         learner,
                         Progress {
@@ -2393,6 +2470,7 @@ impl Raft {
                             incarnation: None,
                             match_started: false,
                             echoed_zero: false,
+                            fence,
                         },
                     );
                     tracked.insert(
@@ -2731,6 +2809,7 @@ impl Raft {
                                     local: 0,
                                     incarnation: 0,
                                     refused: self.refused(),
+                                    reseeded: self.quarantined,
                                 },
                             );
                         }
@@ -2775,6 +2854,7 @@ impl Raft {
                 local,
                 incarnation,
                 refused,
+                reseeded,
                 ..
             } => self.on_append_entries_response(
                 from,
@@ -2787,6 +2867,7 @@ impl Raft {
                     local,
                     incarnation,
                     refused,
+                    reseeded,
                     now,
                 },
             ),
@@ -2950,6 +3031,7 @@ impl Raft {
                         local: 0,
                         incarnation: 0,
                         refused: false,
+                        reseeded: self.quarantined,
                     },
                 );
                 return;
@@ -2994,6 +3076,7 @@ impl Raft {
                     local: 0,
                     incarnation: 0,
                     refused: self.refused(),
+                    reseeded: self.quarantined,
                 },
             );
             return;
@@ -3050,6 +3133,7 @@ impl Raft {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: self.quarantined,
             },
         );
     }
@@ -3072,6 +3156,7 @@ impl Raft {
             local,
             incarnation,
             refused,
+            reseeded,
             now,
         } = ack;
         // An answer from a store other than the one recorded: what was known of
@@ -3080,6 +3165,11 @@ impl Raft {
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
+        // Before anything of this answer is counted.
+        // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+        if reseeded {
+            self.fence(from);
+        }
         let Some(progress) = self.progress.get_mut(&from) else {
             return;
         };
@@ -3196,7 +3286,23 @@ impl Raft {
     /// count, since [`Configuration::has_majority`] only counts members of each
     /// set: a leader outside `C_new` does not count itself for the majorities
     /// that commit it (thesis §4.3).
+    ///
+    /// A commit that reaches a follower's fence brings that follower into the count, so the
+    /// count is taken again until it stands still.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
     fn maybe_commit(&mut self) {
+        loop {
+            let before = self.commit;
+            self.commit_once();
+            let passed = |p: &Progress| p.fence.is_some_and(|f| before < f && f <= self.commit);
+            if self.role != Role::Leader || !self.progress.values().any(passed) {
+                return;
+            }
+        }
+    }
+
+    /// One count of [`Raft::maybe_commit`].
+    fn commit_once(&mut self) {
         let last = self.last_index();
         let mut index = last;
         while index > self.commit {
@@ -3209,7 +3315,7 @@ impl Raft {
                 let mut on: Vec<ServerId> = self
                     .progress
                     .iter()
-                    .filter(|(_, p)| p.matched >= index)
+                    .filter(|(_, p)| p.matched >= index && self.counts(p))
                     .map(|(&s, _)| s)
                     .collect();
                 on.push(self.id);
