@@ -7,7 +7,8 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{self, Abandoned, Mark, Shape, SplitBorn};
 use ananke_sim::{seeds, sweep};
 
-const SHAPES: [Shape; 12] = [
+const SHAPES: [Shape; 12] = Shape::ALL;
+const _OLD: [Shape; 12] = [
     Shape::Blocked,
     Shape::Replayed,
     Shape::Restarted,
@@ -21,6 +22,9 @@ const SHAPES: [Shape; 12] = [
     Shape::Unheld,
     Shape::HeldSuccess,
 ];
+
+/// What `dumps` prints.
+const DUMPS: &str = "collection-replayed:0:Created:120:260 collection-new-leader:15:Retried:3600:400";
 
 fn wanted(shape: Shape) -> bool {
     std::env::var("PROBE_SHAPES").map_or(true, |names| {
@@ -108,4 +112,79 @@ fn squash(what: &str) -> String {
         }
     }
     out
+}
+
+/// The events of one run, filtered to X and to what the driver did, as text.
+fn dump(report: &collection::Report, from: usize, span_ms: u128, limit: usize) {
+    use ananke_env::TraceEvent;
+    use ananke_sim::raft;
+    let start = report.records[from].at;
+    let mut printed = 0;
+    let mut kinds: BTreeMap<u64, String> = BTreeMap::new();
+    for (at, record) in report.records.iter().enumerate() {
+        let node = record.node.map(|n| n.get()).unwrap_or(0);
+        if let TraceEvent::MessageSent { id, from: by, to, payload } = &record.event {
+            let mut what: Vec<String> = Vec::new();
+            for (range, message) in raft::messages_of(payload) {
+                if range == report.range {
+                    let mut text = format!("{message:?}");
+                    text.truncate(260);
+                    what.push(text);
+                }
+            }
+            if what.is_empty() && ananke_shard::is_ranged(payload) {
+                let mut text = match ananke_shard::client::RangedResponse::decode(payload.clone()) {
+                    Ok(answer) => format!("{answer:?}"),
+                    Err(_) => match ananke_shard::client::CollectionRead::decode(payload.clone()) {
+                        Ok(read) => format!("{read:?}"),
+                        Err(_) => format!("{:?}", ananke_shard::client::RangedRequest::decode(payload.clone())),
+                    },
+                };
+                text.truncate(200);
+                what.push(text);
+            }
+            if !what.is_empty() {
+                kinds.insert(id.get(), format!("{by}->{to} {}", what.join(" | ")));
+            }
+        }
+        if at < from || printed >= limit {
+            continue;
+        }
+        if record.at.duration_since(start).as_millis() > span_ms {
+            break;
+        }
+        let since = record.at.duration_since(start).as_micros();
+        let number = |id: &ananke_env::MessageId| id.get();
+        let line = match &record.event {
+            TraceEvent::MessageSent { id, .. } => kinds.get(&number(id)).map(|k| format!("SENT {} {k}", number(id))),
+            TraceEvent::MessageDelivered { id, .. } => kinds.get(&number(id)).map(|k| { let mut k = k.clone(); k.truncate(90); format!("DELIVERED {} {k}", number(id)) }),
+            TraceEvent::MessageDropped { id, reason, .. } => kinds.get(&number(id)).map(|k| { let mut k = k.clone(); k.truncate(90); format!("DROPPED {} {reason:?} {k}", number(id)) }),
+            other => {
+                let text = format!("{other:?}");
+                (text.contains(&format!("range: {},", report.range)) || text.starts_with("Link") || text.starts_with("Partition") || text.starts_with("Node") || text.starts_with("Heal") || text.starts_with("Range"))
+                    .then(|| text.chars().take(330).collect())
+            }
+        };
+        if let Some(line) = line {
+            println!("  #{at} +{since}us n{node} {line}");
+            printed += 1;
+        }
+    }
+}
+
+#[test]
+fn dumps() {
+    // "shape:seed:mark or number:span ms:limit", separated by spaces.
+    for one in DUMPS.split_whitespace() {
+        let parts: Vec<&str> = one.split(':').collect();
+        let shape = SHAPES.into_iter().find(|s| s.name() == parts[0]).unwrap();
+        let seed = parts[1].parse().unwrap();
+        let variants = if parts.get(5) == Some(&"v") { RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker]) } else { RangeVariants::correct() };
+        let report = collection::run(seed, shape, variants);
+        println!("== dump {} seed {seed}: leader {} asker {} marks {:?} unbuilt {:?} moves {:?}", shape.name(), report.leader, report.asker, report.marks, report.unbuilt, report.moves);
+        let from = parts[2].parse::<usize>().ok().or_else(|| {
+            report.marks.iter().find(|(m, _)| format!("{m:?}") == parts[2]).map(|(_, at)| *at)
+        }).unwrap_or(0).min(report.records.len() - 1);
+        dump(&report, from, parts[3].parse().unwrap(), parts[4].parse().unwrap());
+    }
 }

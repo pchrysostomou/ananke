@@ -159,6 +159,11 @@ const LARGE: usize = 2 * split::FRAME_LIMIT;
 /// how long before the read is due they are sent.
 const BACKLOG: usize = 96;
 const BACKLOG_LEAD: Duration = Duration::from_millis(25);
+/// How often a node is added back and dropped again in [`Shape::HeldSuccess`] before the run is
+/// given up as not built.
+const AGAIN: u64 = 8;
+/// How long the operator waits for a split it asked for before it asks again.
+const SPLIT_AGAIN: Duration = Duration::from_millis(100);
 /// How long the prober asks `n` in [`Shape::Unheld`], and how often.
 const PROBE: Duration = Duration::from_millis(60);
 const PROBE_EVERY: Duration = Duration::from_micros(500);
@@ -212,6 +217,22 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Every shape.
+    pub const ALL: [Self; 12] = [
+        Shape::Blocked,
+        Shape::Replayed,
+        Shape::Restarted,
+        Shape::Installed,
+        Shape::Abandoned(Abandoned::NewLeader),
+        Shape::Abandoned(Abandoned::JointSurvives),
+        Shape::Abandoned(Abandoned::OldLeaderAgain),
+        Shape::Voided,
+        Shape::SplitBorn(SplitBorn::LedOut),
+        Shape::SplitBorn(SplitBorn::CreatedLate),
+        Shape::Unheld,
+        Shape::HeldSuccess,
+    ];
+
     /// The shape's name: its stream of draws, and its failing seeds' traces.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -326,6 +347,8 @@ pub struct Report {
     pub read_back: Option<(Option<Bytes>, Bytes)>,
     /// What the prober's requests were answered, by their number, in [`Shape::Unheld`].
     pub probes: BTreeMap<u64, Reply>,
+    /// How many requests the prober sent.
+    pub probes_sent: usize,
     /// The sweeps' client's counts, in [`Shape::Unheld`].
     pub client: ClientStats,
     /// Which step the driver could not take, if one.
@@ -349,7 +372,11 @@ fn node_of(record: &TraceRecord) -> Option<u64> {
 }
 
 /// What `record` says a leader made of a read of `asker`'s collector for `range`.
-fn ruling(record: &TraceRecord, range: u64, asker: u64) -> Option<(u64, Result<Held, CollectionRefusal>)> {
+fn ruling(
+    record: &TraceRecord,
+    range: u64,
+    asker: u64,
+) -> Option<(u64, Result<Held, CollectionRefusal>)> {
     match &record.event {
         TraceEvent::RangeCollectionAnswered {
             server,
@@ -620,10 +647,8 @@ pub fn config(seed: u64) -> SimConfig {
     config.fs.p_bitrot = 0.0;
     config.fs.latency_min = Duration::from_micros(100);
     config.fs.latency_max = Duration::from_millis(2);
-    config.run_length_hint = SimConfig::run_length_hint_for(
-        u32::try_from(NODES + 1).expect("small"),
-        silence() * 3,
-    );
+    config.run_length_hint =
+        SimConfig::run_length_hint_for(u32::try_from(NODES + 1).expect("small"), silence() * 3);
     config
 }
 
@@ -890,6 +915,7 @@ impl Bench {
                 moves: Vec::new(),
                 read_back: None,
                 probes: BTreeMap::new(),
+                probes_sent: 0,
                 client: ClientStats::default(),
                 unbuilt: None,
             },
@@ -1075,7 +1101,11 @@ impl Bench {
         seen.leaders.get(&range).is_some_and(|&(term, leader)| {
             leader == server
                 && seen.committed.get(&at).is_some_and(|&(of, index)| {
-                    of == term && seen.applied.get(&at).is_some_and(|&applied| applied >= index)
+                    of == term
+                        && seen
+                            .applied
+                            .get(&at)
+                            .is_some_and(|&applied| applied >= index)
                 })
         })
     }
@@ -1220,22 +1250,18 @@ impl Bench {
             })?;
         }
         self.puts(X, 1, 0)?;
-        let (_, last) =
-            self.until(
-                from,
-                STEP,
-                "a checkpoint of X",
-                |record| match record.event {
-                    TraceEvent::RaftSnapshot {
-                        server,
-                        range: X,
-                        last_index,
-                        taken: true,
-                        ..
-                    } if server == leader => Some(last_index),
-                    _ => None,
-                },
-            )?;
+        let (_, last) = self.until(from, STEP, "a checkpoint of X", |record| {
+            match record.event {
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range: X,
+                    last_index,
+                    taken: true,
+                    ..
+                } if server == leader => Some(last_index),
+                _ => None,
+            }
+        })?;
         self.compacted(from, leader, last)?;
         Ok(last)
     }
@@ -1412,6 +1438,22 @@ impl Bench {
         // The checkpoint n will be fed: of before the change that drops it.
         let checkpoint = self.checkpoint(l)?;
         let dropped = self.change(X, &[l, m])?;
+        let (_, end) = self.until(
+            dropped,
+            STEP,
+            "the end of the change",
+            |record| match &record.event {
+                TraceEvent::RaftConfig {
+                    server,
+                    range: X,
+                    index,
+                    old,
+                    joint: false,
+                    ..
+                } if *server == l && !old.contains(&n) => Some(*index),
+                _ => None,
+            },
+        )?;
         let retired = self.collects(dropped)?;
         self.mark(Mark::Retired, retired);
         let added = self.change(X, &[l, m, n])?;
@@ -1437,17 +1479,28 @@ impl Bench {
                  {checkpoint}"
             ));
         }
-        // The leader has heard of the install, and sends n the log past the checkpoint. What n
-        // says from here on is lost, so its round never ends.
+        // The leader sends n the log past the checkpoint, the change that dropped it included.
+        // What n says from here on is lost, so its round does not end.
         self.until(
             created,
             STEP,
-            "the leader hears of the install",
-            |record| match record.event {
-                TraceEvent::RaftMatchStarted {
-                    range: X, follower, ..
-                } if follower == n => Some(()),
-                _ => None,
+            "the leader sends n the entries that dropped it",
+            |record| {
+                let TraceEvent::MessageSent {
+                    from, to, payload, ..
+                } = &record.event
+                else {
+                    return None;
+                };
+                (*from == server_addr(l)
+                    && *to == server_addr(n)
+                    && !is_ranged(payload)
+                    && raft::messages_of(payload).iter().any(|(range, message)| {
+                        *range == X
+                            && matches!(message, Message::AppendEntries { entries, .. }
+                                if entries.last().is_some_and(|last| last.index >= end))
+                    }))
+                .then_some(())
             },
         )?;
         self.block(n, l);
@@ -1466,12 +1519,7 @@ impl Bench {
     /// The asker's read leaves for `l`, and the cut that kept `l`'s frames from it heals at
     /// that instant, `after` it anything the shape keeps cut: `l`'s answer races its next
     /// append to the asker. Returns once `l` ruled on the read, and what follows of it is over.
-    fn races(
-        &mut self,
-        from: usize,
-        l: u64,
-        after: impl FnOnce(&mut Self),
-    ) -> Result<(), String> {
+    fn races(&mut self, from: usize, l: u64, after: impl FnOnce(&mut Self)) -> Result<(), String> {
         let asked = self.asks(from, l)?;
         self.mark(Mark::Asked, asked);
         self.sim.heal();
@@ -1545,7 +1593,11 @@ impl Bench {
                 },
             )?;
         self.mark(Mark::JointCommitted, committed);
-        let generation = self.seen.held.get(&(n, X)).map_or(0, |held| held.generation);
+        let generation = self
+            .seen
+            .held
+            .get(&(n, X))
+            .map_or(0, |held| held.generation);
         if generation != 2 {
             return Err(format!(
                 "node 4 was at generation {generation} as the joint entry committed, and not \
@@ -1643,7 +1695,15 @@ impl Bench {
         let [l, m, o] = self.bootstrap_drawn();
         let n = JOINER;
         self.cast(l, n);
-        self.place(l, m)?;
+        // `m` is the leader the change survives on, and is cut from node 4 then.
+        self.place(
+            l,
+            if how == Abandoned::JointSurvives {
+                o
+            } else {
+                m
+            },
+        )?;
         self.registers(n)?;
         self.puts(X, 4, 0)?;
         let from = self.now();
@@ -1661,18 +1721,15 @@ impl Bench {
                 },
             )?;
         self.mark(Mark::Added, added);
-        let (created, ()) =
-            self.until(
-                added,
-                STEP,
-                "node 4's replica of X",
-                |record| match record.event {
-                    TraceEvent::RangeCreated { range: X, .. } if node_of(record) == Some(n) => {
-                        Some(())
-                    }
-                    _ => None,
-                },
-            )?;
+        let (created, ()) = self.until(
+            added,
+            STEP,
+            "node 4's replica of X",
+            |record| match record.event {
+                TraceEvent::RangeCreated { range: X, .. } if node_of(record) == Some(n) => Some(()),
+                _ => None,
+            },
+        )?;
         self.mark(Mark::Created, created);
         match how {
             Abandoned::NewLeader => self.joint_stays_behind([l, m, o], added)?,
@@ -1762,8 +1819,11 @@ impl Bench {
         self.block(JOINER, l);
         self.block(m, l);
         self.block(o, l);
-        self.until(created, STEP, "the leader loses its office", |record| {
-            match record.event {
+        self.until(
+            created,
+            STEP,
+            "the leader loses its office",
+            |record| match record.event {
                 TraceEvent::RaftTerm {
                     server,
                     range: X,
@@ -1771,8 +1831,8 @@ impl Bench {
                     ..
                 } if server == l => Some(()),
                 _ => None,
-            }
-        })?;
+            },
+        )?;
         self.sim.heal();
         // Somebody leads X in a later term, and hands the office back if it is not `l`.
         let (term, _) = self.seen.leaders.get(&X).copied().unwrap_or_default();
@@ -1871,21 +1931,7 @@ impl Bench {
         if how == SplitBorn::CreatedLate {
             self.part(n, &[l, m]);
         }
-        let from = self.now();
-        let _ = self.ask(
-            X,
-            l,
-            vec![Command::Split {
-                key: Bytes::from_static(SPLIT_KEY.as_bytes()),
-                right: 0,
-            }],
-        );
-        let (_, right) = self.until(from, STEP, "X splits", |record| match record.event {
-            TraceEvent::RangeSplit {
-                range: X, right, ..
-            } => Some(right),
-            _ => None,
-        })?;
+        let right = self.splits(l)?;
         self.report.range = right;
         self.until_seen(STEP, "the right half has a leader", |seen| {
             [l, m]
@@ -1923,6 +1969,35 @@ impl Bench {
         Ok(())
     }
 
+    /// Splits X, which `leader` leads, at [`SPLIT_KEY`]: the right half. A leader with no range
+    /// id left refuses, and takes a block from the root, so the operator asks until one is
+    /// taken.
+    fn splits(&mut self, leader: u64) -> Result<u64, String> {
+        let from = self.now();
+        let deadline = self.sim.now() + STEP;
+        loop {
+            let _ = self.ask(
+                X,
+                leader,
+                vec![Command::Split {
+                    key: Bytes::from_static(SPLIT_KEY.as_bytes()),
+                    right: 0,
+                }],
+            );
+            let split = self.until(from, SPLIT_AGAIN, "X splits", |record| match record.event {
+                TraceEvent::RangeSplit {
+                    range: X, right, ..
+                } => Some(right),
+                _ => None,
+            });
+            match split {
+                Ok((_, right)) => return Ok(right),
+                Err(why) if self.sim.now() >= deadline => return Err(why),
+                Err(_) => {}
+            }
+        }
+    }
+
     /// See [`Shape::Unheld`].
     fn unheld(&mut self) -> Result<(), String> {
         let [l, m, n] = self.bootstrap_drawn();
@@ -1934,8 +2009,8 @@ impl Bench {
         // From the read on, a request every half millisecond: before the collection, while it
         // holds the replica, and after it.
         let probes = Replies::default();
-        let count = PROBE.as_nanos() / PROBE_EVERY.as_nanos();
-        let requests = (0..u64::try_from(count).expect("small"))
+        let count = u64::try_from(PROBE.as_nanos() / PROBE_EVERY.as_nanos()).expect("small");
+        let requests: Vec<RangedRequest> = (0..count)
             .map(|seq| RangedRequest {
                 range: RangeId(X),
                 generation: FIRST_GENERATION,
@@ -1949,6 +2024,7 @@ impl Bench {
                 },
             })
             .collect();
+        self.report.probes_sent = requests.len();
         {
             let env = self.sim.env(self.operator);
             env.clone().spawn(
@@ -2013,25 +2089,40 @@ impl Bench {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, m)?;
-        let dropped = self.change(X, &[l, m])?;
-        // The leader's answers go on feeding n, so n holds the entry that dropped it. Its word
-        // that it does is lost, and the leader, hearing nothing more, sends nothing more.
-        let (holds, end) = self.until(
-            dropped,
-            STEP,
-            "n holds the end of the change",
-            |record| match &record.event {
-                TraceEvent::RaftConfig {
-                    server,
-                    range: X,
-                    index,
-                    old,
-                    joint: false,
-                    ..
-                } if *server == n && !old.contains(&n) => Some(*index),
-                _ => None,
-            },
-        )?;
+        // A leader sends a node nothing of its own accord once it has appended the entry that
+        // drops it, and answers what the node says. So n holds that entry where a word of its
+        // was on the way at that moment, and where none was it is added back and dropped again.
+        let mut generation = 1;
+        let (holds, end) = loop {
+            let dropped = self.change(X, &[l, m])?;
+            generation += 1;
+            let held = self.until(
+                dropped,
+                IN_FLIGHT * 8,
+                "n holds the end of the change",
+                |record| match &record.event {
+                    TraceEvent::RaftConfig {
+                        server,
+                        range: X,
+                        index,
+                        old,
+                        joint: false,
+                        ..
+                    } if *server == n && !old.contains(&n) => Some(*index),
+                    _ => None,
+                },
+            );
+            match held {
+                Ok(held) => break held,
+                Err(why) if generation > 2 * AGAIN => return Err(why),
+                Err(_) => {
+                    self.change(X, &[l, m, n])?;
+                    generation += 1;
+                    self.reaches(&[l, m, n], X, generation)?;
+                }
+            }
+        };
+        // Its word that it holds it is lost, and the leader, hearing nothing, sends no more.
         self.block(n, l);
         let (_, held) = self.until(holds, STEP, "n acknowledges it", |record| {
             let TraceEvent::MessageSent {
@@ -2063,7 +2154,7 @@ impl Bench {
             let env = self.sim.env(self.operator);
             env.clone().spawn("relay", release(env, 1, l, held));
         }
-        self.serves(&[l, m, n], 3)?;
+        self.serves(&[l, m, n], generation + 1)?;
         Ok(())
     }
 }
