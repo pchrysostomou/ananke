@@ -33928,8 +33928,9 @@ the tier, and the pairs a tenth of them and never fewer than twenty.
 ### Plants
 
 Each breaks one rule alone. Every one was caught, and the controls beside them passed
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). The two in
-the leader's core did not build there and ran again, beside their control
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). Two of them, the
+leader that keeps its progress and the leader that keeps the reads, did not build there and
+ran again, beside their control
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51318766195)).
 
 | what it breaks | what caught it |
@@ -33993,7 +33994,11 @@ same line on both trees. `UnconfirmableReadKept` is caught on 20 of 20 seeds. Th
 leader of its shape refuses 20,405 reads over 200 seeds and holds 10 at most.
 `UninitialisedReplicaVotes` is caught on 93 of 100 seeds of the node sweep and on 100 of 100
 of the sharded sweep, with 13,271 grants over 1000 seeds there and 3,041 on the split.
-`SilentWhileInstalling` is caught on 19 of 32. D-159's four registration tests pass.
+`SilentWhileInstalling` is caught on 19 of 32. D-159's four registration tests pass. The
+trace of one of them moved, `a_joined_leader_reaches_another_learner_at_its_registered_address`:
+at 8.621 s node 5's placeholder of range 2 answers leader 4 before range 0 has given node 5 its
+address. The other three are the same, and with this entry's two variants on so are all four
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51349624039)).
 `PlaceholderAcknowledges` is D-170's, which lands after this entry. Its test caught it on 1000
 of 1000 seeds of the Stage D stack before and after
 ([before](https://github.com/pchrysostomou/ananke/actions/runs/51307003232),
@@ -34232,9 +34237,11 @@ start from a snapshot. Nothing is led from node 3. The operator moves X from nod
   `a_client_that_stops_before_the_holds_end_proves_no_silence` is what its name says.
 - `sim/tests/node.rs`:
   `replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash`, both
-  arms on every seed of the tier. On the first hundred every fold of the range layer is
-  compared at eight prefixes (D-106), and the folds in violation are check 15 alone under
-  the variant and none under the correct driver.
+  arms on every seed of the tier. With the arms of D-169 and D-170 an input starts four
+  simulations, and each is checked before the next one starts. So it is one more of the
+  sweeps that D-198 counts, which were fourteen. On the first hundred every fold of the range
+  layer is compared at eight prefixes (D-106), and the folds in violation are check 15 alone
+  under the variant and none under the correct driver.
 - `sim/tests/parallel.rs`: the scenario joins the determinism test.
 - `sim/ranges/fixture.rs`, the node cluster that D-180 took out of the registration tests,
   now also holds the operator's move that they ran, so that this run can use it. A step of
