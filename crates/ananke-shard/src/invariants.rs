@@ -74,8 +74,13 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
-//! **Checks 14 and 21** require evidence for each collection or removal by merge.
-//! Recovery and restatement can only report a removed replica after a new creation.
+//! **Check 14** requires evidence before each removal: for one by merge, the merge it follows;
+//! for a collection, a descriptor that leaves its node out and a leader's answer to that
+//! node's collector which does too. And it requires that no leader answers a node's collector
+//! while its configuration in force or its change in flight names that node (D-033, D-166).
+//!
+//! **Check 21**: recovery and restatement can only report a removed replica after a new
+//! creation.
 //!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
@@ -102,9 +107,11 @@
 
 mod readd;
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod removal;
+use removal::RemovalEvidence;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
@@ -1679,10 +1686,7 @@ struct Candidate {
 /// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
 /// such append adds nothing. It can restate the configuration at startup, after
 /// truncation, or after an install. An install replaces the replica's log and
-/// ends any pairing with its previous append. On the correct node the install hold
-/// prevents the old core from appending between snapshot read-back and recovery.
-/// A snapshot take replaces no entry, so the pairing survives it. The configurations
-/// no entry carries are a creation's: a
+/// ends any pairing with its previous append. A snapshot take leaves the log intact. The configurations no entry carries are a creation's: a
 /// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
 /// P's configuration and traces none (`restore_compacted`), so a split of a right half
 /// reads the configuration its creation names (issue #138).
@@ -2950,64 +2954,21 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// SHARD.md §8, checks 14 and 21. A removal stays in force across crashes until
-/// the trace records a fresh creation of that range on that node.
+/// SHARD.md §8, check 21. A removal stays in force across crashes until the trace records a
+/// fresh creation of that range on that node.
 #[derive(Clone, Debug, Default)]
 struct Removals {
     removed: BTreeSet<(u64, u64)>,
-    merged_right: BTreeMap<u64, u64>,
-    proof_error: Option<String>,
-    durable_error: Option<String>,
+    violation: Option<String>,
 }
 
 impl Removals {
     fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
-        use ananke_env::RangeRemovedCause;
         let node = record.node.map(|node| u64::from(node.get()));
-        // In the merge path the two records are consecutive on this node.
-        let preceding_merge = if self.merged_right.is_empty() {
-            None
-        } else {
-            node.and_then(|id| self.merged_right.remove(&id))
-        };
         match &record.event {
-            TraceEvent::RangeMerged { right, .. } => {
+            TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(node) = node {
-                    self.merged_right.insert(node, *right);
-                }
-            }
-            TraceEvent::RangeRemoved {
-                range,
-                generation,
-                cause,
-                ..
-            } => {
-                let Some(node) = node else {
-                    self.proof_error.get_or_insert_with(|| {
-                        format!("removal proof: range {range} removed without a node")
-                    });
-                    return;
-                };
-                self.removed.insert((node, *range));
-                if self.proof_error.is_some() {
-                    return;
-                }
-                let proven = match cause {
-                    RangeRemovedCause::Collected => descriptors
-                        .stated_voters
-                        .range((
-                            Excluded((*range, *generation)),
-                            Included((*range, u64::MAX)),
-                        ))
-                        .any(|(_, voters)| !voters.contains(&node)),
-                    RangeRemovedCause::Merged => preceding_merge == Some(*range),
-                    _ => false,
-                };
-                if !proven {
-                    self.proof_error = Some(format!(
-                        "removal proof: node {node} removed range {range} at generation {generation} as {} without its preceding evidence",
-                        cause.as_str()
-                    ));
+                    self.removed.insert((node, *range));
                 }
             }
             TraceEvent::RangeCreated { range, .. } => {
@@ -3033,8 +2994,8 @@ impl Removals {
     }
 
     fn check_absent(&mut self, node: u64, range: u64) {
-        if self.durable_error.is_none() && self.removed.contains(&(node, range)) {
-            self.durable_error = Some(format!(
+        if self.violation.is_none() && self.removed.contains(&(node, range)) {
+            self.violation = Some(format!(
                 "removal durability: node {node} recovered or restated range {range} after removal without a new creation"
             ));
         }
@@ -3090,7 +3051,7 @@ pub enum Fold {
     Tiling,
     /// Check 22, the leader applied an entry from its term before accepting a change.
     ChangeAfterFirstApply,
-    /// Check 14, committed exclusion or the preceding merge.
+    /// Check 14, a removal follows its evidence, and no leader gives any to a node it names.
     RemovalProof,
     /// Check 21, a removed replica stays absent until a new creation.
     RemovalDurability,
@@ -3237,6 +3198,7 @@ pub struct Checker {
     // PROPOSED(D-140)
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
+    evidence: RemovalEvidence,
     removals: Removals,
     readd: ReaddWindow,
 }
@@ -3267,6 +3229,7 @@ impl Checker {
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
+        self.evidence.push(record, &self.descriptors);
         self.removals.push(record, &self.descriptors);
         self.readd.push(record);
     }
@@ -3327,8 +3290,8 @@ impl Checker {
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
-            Fold::RemovalProof => self.removals.proof_error.clone().map_or(Ok(()), Err),
-            Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
+            Fold::RemovalProof => self.evidence.verdict(),
+            Fold::RemovalDurability => self.removals.violation.clone().map_or(Ok(()), Err),
         }
     }
 
@@ -3411,6 +3374,8 @@ mod tests {
     use ananke_env::{ClientOp, Instant, NodeId};
 
     use super::*;
+
+    mod removal;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
@@ -6992,57 +6957,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn collection_requires_a_prior_higher_generation_excluding_the_removed_node() {
-        let gone = removed(4, 6);
-        let excluded = stated(1, 6, 12, b"a", b"z", 5);
-        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
-        assert!(proof(&[excluded.clone(), gone.clone()]).is_ok());
-        assert!(proof(&[gone.clone(), excluded]).is_err());
-        for premature in [
-            stated(1, 6, 12, b"a", b"z", 4),
-            stated(1, 7, 12, b"a", b"z", 5),
-            created(1, 6, b"a", b"z", 5, &[1, 2, 3]),
-        ] {
-            assert!(proof(&[premature, gone.clone()]).is_err());
-        }
-        let included = stated(2, 6, 12, b"a", b"z", 5);
-        assert!(proof(&[included, removed(3, 6)]).is_err());
-    }
-
-    #[test]
-    fn removal_by_merge_follows_the_merge_of_that_right_range_on_that_node() {
-        let merged = record(
-            1,
-            TraceEvent::RangeMerged {
-                range: 2,
-                right: 6,
-                begun: 7,
-                index: 10,
-                right_index: 8,
-                right_generation: 4,
-                right_applied: 8,
-            },
-        );
-        let gone = record(
-            1,
-            TraceEvent::RangeRemoved {
-                range: 6,
-                generation: 4,
-                incarnation: 9,
-                cause: ananke_env::RangeRemovedCause::Merged,
-            },
-        );
-        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
-        assert!(proof(&[merged.clone(), restated(2, &[2]), gone.clone()]).is_ok());
-        assert!(proof(&[merged.clone(), restated(1, &[2]), gone.clone()]).is_err());
-        let mut wrong_range = merged;
-        if let TraceEvent::RangeMerged { right, .. } = &mut wrong_range.event {
-            *right = 7;
-        }
-        assert!(proof(&[wrong_range, gone]).is_err());
     }
 
     #[test]
