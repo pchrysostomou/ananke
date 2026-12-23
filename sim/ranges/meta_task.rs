@@ -9,6 +9,8 @@
 //! the test, is in the unit tests of `ananke_shard::server`.
 // D-209, D-210
 
+use std::net::SocketAddr;
+
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::queue::Queue;
 use ananke_shard::descriptor::RangeDescriptor;
@@ -85,6 +87,27 @@ fn hand(cluster: &mut Cluster, range: u64, to: u64) {
     cluster.sim.run_for(PERIOD);
 }
 
+/// Registers node 4 and gives it the place of server `leaves` in the first user range, which
+/// server 3 leads. Server `root` leads range 0, and node 4 holds no replica of that. The
+/// cluster's snapshot threshold is below the 16 values written first, so that node 4 joins by a
+/// snapshot.
+fn node_4_joins(cluster: &mut Cluster, root: u64, leaves: u64) {
+    let registered = cluster.call(ROOT_RANGE, add(4, server_addr(4)));
+    assert!(matches!(
+        registered,
+        Reply::Outcome(Outcome::Value(Some(_)))
+    ));
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 16);
+    hand(cluster, FIRST_RANGE, 3);
+    hand(cluster, ROOT_RANGE, root);
+    let voters = (1..=4).filter(|voter| *voter != leaves).collect();
+    assert_eq!(
+        cluster.call(FIRST_RANGE, Command::Change { voters }),
+        done()
+    );
+    cluster.sim.run_for(Duration::from_secs(2));
+}
+
 /// The answer of server `at` to a split of the first user range at `key`.
 fn split(cluster: &mut Cluster, at: u64, key: &'static str) -> Reply {
     let command = Command::Split {
@@ -114,12 +137,14 @@ struct Ask {
 
 /// What `node`'s `meta` task asked of `range` since the trace's record `from`.
 fn asked(cluster: &Cluster, node: u64, range: u64, from: usize) -> Vec<Ask> {
+    let machine = machine(cluster, node);
     let mut asked = Vec::new();
     for record in cluster.sim.trace_from(from) {
         let TraceEvent::MessageSent { to, payload, .. } = record.event else {
             continue;
         };
-        if let Ok(sent) = RangedRequest::decode(payload)
+        if record.node == Some(machine)
+            && let Ok(sent) = RangedRequest::decode(payload)
             && sent.range == RangeId(range)
             && sent.request.client == meta_client(ServerId(node))
         {
@@ -346,6 +371,80 @@ fn a_refill_answered_with_no_name_goes_to_the_next_server() {
     assert_eq!(first_two(&[TWICE]), [[1, 3]; 3]);
 }
 
+/// Passes every packet between `node` and server `far` on after `wait`. The machine that does it
+/// has the address `at`, which is the one that `node` is configured with for `far`.
+fn long_link(cluster: &mut Cluster, node: u64, far: u64, at: SocketAddr, wait: Duration) {
+    let machine = cluster.sim.add_node();
+    let env = cluster.sim.env(machine);
+    env.clone().spawn("long link", async move {
+        let socket = Arc::new(env.net().bind(at).await.expect("a bind"));
+        while let Ok((from, bytes)) = socket.recv().await {
+            let to = if from == server_addr(node) { far } else { node };
+            let (socket, host) = (socket.clone(), env.clone());
+            env.clone().spawn("packet", async move {
+                host.clock().sleep(wait).await;
+                let _ = socket.send(server_addr(to), bytes).await;
+            });
+        }
+    });
+}
+
+/// A server that an answer named since the last tick has not been asked by it, so the next tick
+/// does not pass it over. Server 3 leads range 0. Server 2 is near node 4 and names 3. Server 1
+/// is far: its answer takes a period and a half. The link from 3 to 1 is cut, so 1 knows no
+/// leader. Node 4 holds no replica of range 0 and comes back with no block of ids. It asks 1, and
+/// at the first tick 2. Server 2 names 3, and then the answer of server 1 comes and names nobody.
+/// The second tick drops the name and asks 3 in its turn. The refill is granted, and node 4 leads
+/// a user range and splits it.
+///
+/// The task before D-209, which both of its variants together keep, asks servers 1 and 2 by turns
+/// and never 3. Node 4 gets no block, and refuses the split `NoRangeId`.
+// D-209
+#[test]
+fn a_refill_reaches_a_leader_that_a_near_voter_names_and_a_far_one_does_not_know() {
+    /// Server 1 to node 4: the machine that keeps up the long link has server 5's address.
+    const FAR: u64 = 5;
+    let far = |variants: &[RangeVariant]| {
+        let mut cluster = cluster(4, variants, |config| {
+            config.raft.snapshot_threshold = 12;
+            if config.id == ServerId(4) {
+                config.servers[0].1 = server_addr(FAR);
+            }
+        });
+        long_link(
+            &mut cluster,
+            4,
+            1,
+            server_addr(FAR),
+            Duration::from_millis(73),
+        );
+        node_4_joins(&mut cluster, 3, 1);
+        crash(&mut cluster, 4);
+        let (leader, cut_off) = (machine(&cluster, 3), machine(&cluster, 1));
+        cluster.sim.block(leader, cut_off);
+        cluster.sim.run_for(Duration::from_secs(1));
+        let from = cluster.sim.trace_len();
+        come_back(&mut cluster, 4);
+        cluster.sim.run_for(Duration::from_secs(2));
+        assert_eq!(raft::leader_of_range(&cluster.sim, ROOT_RANGE), 3);
+        assert_eq!(
+            answered(&cluster, 4, ROOT_RANGE, from)[..2],
+            [led_by(3), no_leader()],
+            "2 names 3, and then the answer of 1 comes"
+        );
+        let asked = targets(&asked(&cluster, 4, ROOT_RANGE, from));
+        let granted = granted(&cluster, 4, run_of(&cluster, 4)).len();
+        hand(&mut cluster, FIRST_RANGE, 4);
+        (asked, granted, split(&mut cluster, 4, "k1"))
+    };
+    assert_eq!(far(&[]), (vec![FAR, 2, 3], 1, done()));
+
+    let (asked, granted, split) = far(&[OUTLIVES, TWICE]);
+    assert!(asked.len() > 10, "{asked:?}");
+    assert!(!asked.contains(&3), "{asked:?}");
+    assert_eq!((granted, split), (0, no_range_id()));
+}
+
 /// What became of a request whose first answer was lost and of the one copy sent after.
 #[derive(Debug, PartialEq, Eq)]
 struct Copied {
@@ -534,23 +633,10 @@ fn a_copy_of_an_update_whose_answer_was_lost_is_answered_and_changes_nothing() {
 #[test]
 fn a_node_with_no_replica_of_range_0_gets_its_block_once_an_answer_arrives() {
     let lost = |variants: &[RangeVariant]| {
-        // The first user range's log passes the threshold, so that node 4 joins by a snapshot.
-        // Range 0's does not under the variant, so its leader still holds the refill's entry.
+        // Range 0's log stays below the threshold under the variant, so its leader still holds
+        // the refill's entry.
         let mut cluster = cluster(4, variants, |config| config.raft.snapshot_threshold = 12);
-        let registered = cluster.call(ROOT_RANGE, add(4, server_addr(4)));
-        assert!(matches!(
-            registered,
-            Reply::Outcome(Outcome::Value(Some(_)))
-        ));
-        cluster.write_first_range(&Bytes::from_static(b"k0"), 16);
-        hand(&mut cluster, FIRST_RANGE, 3);
-        hand(&mut cluster, ROOT_RANGE, 2);
-        let voters = Command::Change {
-            voters: vec![1, 3, 4],
-        };
-        assert_eq!(cluster.call(FIRST_RANGE, voters), done());
-        cluster.sim.run_for(Duration::from_secs(2));
-
+        node_4_joins(&mut cluster, 2, 2);
         crash(&mut cluster, 4);
         let (leader, node) = (machine(&cluster, 2), machine(&cluster, 4));
         cluster.sim.block(leader, node);
