@@ -409,7 +409,7 @@ pub fn verdict(results: &[Result<(), String>]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[test]
     fn results_come_back_in_seed_order() {
@@ -886,6 +886,11 @@ mod tests {
     /// input that waits, and with one worker nobody else does. Rayon gives a worker several
     /// inputs in one piece and runs those one after the other. So the input that sets `done`
     /// must be in another piece. The first and the last input of a sweep always are.
+    ///
+    /// Nor may the input that sets `done` wait for a sweep of its own before it does. While a
+    /// worker waits for a nested sweep it runs any input it can find, the one that waits here
+    /// among them. That input would then lie on top of the one that is to set `done`, and
+    /// neither would ever end.
     fn wait_for(done: &AtomicBool) {
         while !done.load(Ordering::SeqCst) {
             if rayon::yield_now() != Some(rayon::Yield::Executed) {
@@ -926,8 +931,10 @@ mod tests {
     #[test]
     fn what_a_nested_sweep_says_stays_with_the_input_that_started_it() {
         if std::env::var_os(SAYING).is_some() {
-            // Seed 0's nested sweep goes on only after the whole of seed 1.
+            // Seed 0's nested inputs go on only after both of seed 1's. The last of seed 1's sets
+            // the flag, and not seed 1 itself, which waits for its nested sweep first.
             let one_is_done = AtomicBool::new(false);
+            let ended = AtomicU64::new(0);
             let spoken = Mutex::new(Vec::new());
             let speak = |line: String| {
                 tally(&spoken).push(line.clone());
@@ -940,11 +947,11 @@ mod tests {
                         wait_for(&one_is_done);
                     }
                     speak(format!("seed {seed} nested {nested}"));
+                    if seed == 1 && ended.fetch_add(1, Ordering::SeqCst) == 1 {
+                        one_is_done.store(true, Ordering::SeqCst);
+                    }
                 });
                 speak(format!("seed {seed} ends"));
-                if seed == 1 {
-                    one_is_done.store(true, Ordering::SeqCst);
-                }
             });
             // The only worker ran seed 1 while seed 0 waited in its nested sweep.
             if rayon::current_num_threads() == 1 {
