@@ -379,7 +379,8 @@ impl Report {
         // seven folds — over this node scenario's trace (Q40; D-097, D-098).
         // Every node scenario folds them, the sharded quorum scenario since
         // D-106 (#140).
-        if let Err(violation) = ananke_shard::invariants::all(&self.records) {
+        // D-168: the operator places replicas on nodes 4 and 5, so check 15 is asked too.
+        if let Err(violation) = ananke_shard::invariants::all_for_moves(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
         self.reached()?;
@@ -972,7 +973,8 @@ impl JoinerReseed {
             .count()
     }
 
-    /// The run's checks: no node stopped, checks 1 to 4 and the range layer's folds.
+    /// The run's checks: no node stopped, checks 1 to 4, the commit majority, the range layer's
+    /// folds, check 15 among them (D-168), and no vote after a loss.
     ///
     /// # Errors
     ///
@@ -985,9 +987,13 @@ impl JoinerReseed {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        ananke_raft::invariants::all(crate::traced(&self.records))
+        // D-212: the commit majority too, because the joiner loses its store.
+        crate::raft_checks(&self.records, NODES_AT_ONCE, Variants::default())
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
-        ananke_shard::invariants::all(&self.records)
+        ananke_shard::invariants::all_for_moves(&self.records)
+            .map_err(|violation| format!("seed {seed}: {violation}"))?;
+        // D-212
+        ananke_raft::invariants::no_vote_after_a_loss(crate::traced(&self.records))
             .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 }
@@ -1122,5 +1128,29 @@ pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
             .enumerate()
             .map(|(at, node)| (*node, at as u64 + 1))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::run_end::two_voters_in_force;
+
+    /// Both runs take the user ranges from three voters to five, and both checks ask check
+    /// 15: seed 0 of each run passes, and fails once its records end with a configuration of
+    /// two voters in force on a leader. No other check sees that.
+    // D-168
+    #[test]
+    fn both_checks_ask_for_the_replication_factor() {
+        let mut installs = run(0, Variants::default(), NodeVariants::correct());
+        let mut reseeded = run_joiner_reseed(0);
+        assert_eq!(installs.check(), Ok(()));
+        assert_eq!(reseeded.check(), Ok(()));
+        installs.records = two_voters_in_force(&installs.records);
+        reseeded.records = two_voters_in_force(&reseeded.records);
+        for why in [installs.check(), reseeded.check()] {
+            let why = why.expect_err("two voters are too few");
+            assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+        }
     }
 }

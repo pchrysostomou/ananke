@@ -661,9 +661,10 @@ pub enum TraceEvent {
         range: u64,
         /// The term it led.
         term: u64,
-        /// The followers that answered in the window only as refused servers, with
-        /// no chunk of the leader's re-seed stream to them acknowledged in it, and
-        /// so were not counted (D-049); empty when no answer went uncounted.
+        /// The followers that answered in the window and were not counted: those that
+        /// answered only as refused servers, with no chunk of the leader's re-seed stream
+        /// to them acknowledged in it (D-049), and re-seeded ones whose fence was not
+        /// committed yet (D-212). Empty when no answer went uncounted.
         uncounted: Vec<u64>,
     },
     /// A Raft server started on what its store held: the term, the applied index
@@ -842,8 +843,9 @@ pub enum TraceEvent {
     },
     /// A Raft server that refused to start on a store that lost state is running in
     /// re-seed mode, or serving on a store a re-seed rebuilt (RAFT.md §3): it
-    /// replicates, applies and counts for commit majorities, but grants no vote and
-    /// no pre-vote and makes no lease promise for the rest of its life on that
+    /// replicates and applies, and counts for commit majorities once its leader has
+    /// committed a fence behind the loss ([`TraceEvent::RaftFenced`]), but grants no vote
+    /// and no pre-vote and makes no lease promise for the rest of its life on that
     /// store, because the lost state may have included a vote.
     RaftReseeded {
         /// The server.
@@ -852,6 +854,39 @@ pub enum TraceEvent {
         /// group and every replica event carries its id.
         // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
         range: u64,
+    },
+    /// A Raft leader put a fence behind a follower's loss (RAFT.md §1): the follower
+    /// answered with the re-seeded mark, so the store it lost may have voted for a candidate
+    /// that has not taken office yet. The leader appends a no-op at `index` in the same step,
+    /// traced after this, and counts the follower in no majority until that entry is
+    /// committed without it. Once for a leader's term and a follower.
+    // D-212: a re-seeded follower counts behind a fence.
+    RaftFenced {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8).
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// The follower whose loss it is.
+        follower: u64,
+        /// The index of the leader's no-op.
+        index: u64,
+    },
+    /// A replica on a store a re-seed built took its leader's word that its loss is settled
+    /// (RAFT.md §1): the fence behind the loss is committed, so the vote that the lost store
+    /// may have given can elect nobody any more. The word is durable with the replica's
+    /// quarantine mark, and its answers carry the re-seeded mark no more. It stays
+    /// quarantined. Traced once the word is durable, so at most once for a store. A restart
+    /// does not state it again.
+    // D-212: a re-seeded follower counts behind a fence.
+    RaftReseedSettled {
+        /// The server.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8).
+        range: u64,
+        /// The term of the leader that said so.
+        term: u64,
     },
     /// A receiver told a sender to start its snapshot stream over (RAFT.md:203-212),
     /// and **why**.
@@ -1186,6 +1221,25 @@ pub enum TraceEvent {
     RangeReplicaCreated {
         /// The range the placeholder stands for.
         range: u64,
+    },
+    /// A placeholder's rejection of an AppendEntries went back to the transport sender of
+    /// the frame that carried it, because the node holds no route to the leader it
+    /// answers: no address in configuration, and none range 0 registered that the node
+    /// has looked up (SHARD.md §5; D-180). Traced once per such rejection, as it is put in
+    /// the frame that leaves in the same round, and never where a route exists.
+    // D-180
+    PlaceholderRefusalReturned {
+        /// The node whose placeholder rejected the append.
+        server: u64,
+        /// The leader whose append it rejected, as the Raft frame named it. The rejection
+        /// went to the address that frame came from, which `MessageSent` carries.
+        leader: u64,
+        /// The range the placeholder stands for.
+        range: u64,
+        /// The append's term, which the rejection repeats.
+        term: u64,
+        /// The append's previous index, which the rejection repeats.
+        prev_index: u64,
     },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
