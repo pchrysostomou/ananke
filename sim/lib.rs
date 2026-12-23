@@ -54,41 +54,56 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 /// The default number of seeds a sweep runs.
 pub const DEFAULT_SEEDS: u64 = 20;
 
-/// How many seeds a sweep runs: `ANANKE_SEEDS` if set and a number, else
-/// [`DEFAULT_SEEDS`].
+/// The configured `ANANKE_SEEDS` count, or [`DEFAULT_SEEDS`] when unset.
+///
+/// # Panics
+///
+/// Panics if the configured count is not an unsigned 64-bit integer.
 #[must_use]
 pub fn seeds() -> u64 {
-    std::env::var("ANANKE_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SEEDS)
+    configured_seeds("ANANKE_SEEDS").unwrap_or(DEFAULT_SEEDS)
 }
 
 /// How many seeds a sweep of a *released* phase's system runs: `ANANKE_RELEASED_SEEDS`
-/// if set and a number, else [`seeds`]. Phase 1's storage sweeps (`echo`, `wal`, the
+/// when set, otherwise [`seeds`]. Phase 1's storage sweeps (`echo`, `wal`, the
 /// engine sweep and its Phase 1 variants) and Phase 2's one-group Raft sweeps (every
 /// sweep of `sim/tests/raft.rs`) call this instead of [`seeds`]. `scripts/premerge.sh`
 /// sets it to CI's hundred beside `ANANKE_SEEDS=1000`, so the premerge's thousand is
 /// the current phase's, and a released phase's assertion gated `>= 1000` runs in the
 /// nightly alone, which sets nothing and sweeps every test at ten thousand. The gate
 /// and CI set nothing either, so their twenty and hundred are unchanged.
+///
+/// # Panics
+///
+/// Panics if the selected count is not an unsigned 64-bit integer.
 // D-094: the released phases' sweeps at CI's hundred under the premerge.
 #[must_use]
 pub fn released_seeds() -> u64 {
-    std::env::var("ANANKE_RELEASED_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(seeds)
+    configured_seeds("ANANKE_RELEASED_SEEDS").unwrap_or_else(seeds)
 }
 
 /// How many seeds the nightly's deep-levels run sweeps: `ANANKE_DEEP_SEEDS`, 0 when
 /// unset, which skips the run. Set only by the nightly.
+///
+/// # Panics
+///
+/// Panics if the configured count is not an unsigned 64-bit integer.
 #[must_use]
 pub fn deep_seeds() -> u64 {
-    std::env::var("ANANKE_DEEP_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    configured_seeds("ANANKE_DEEP_SEEDS").unwrap_or(0)
+}
+
+fn configured_seeds(name: &str) -> Option<u64> {
+    std::env::var_os(name).map(|value| parse_seed_count(name, &value))
+}
+
+fn parse_seed_count(name: &str, value: &std::ffi::OsStr) -> u64 {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            panic!("invalid {name}={value:?}: expected an unsigned 64-bit seed count")
+        })
 }
 
 /// Writes a moirae trace to `out/<name>.jsonl` under the crate directory, replacing
@@ -114,4 +129,54 @@ pub fn write_trace(name: &str, jsonl: &str) {
             .expect("the trace can be written");
         file.sync().await.expect("the trace can be synced");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seed_count;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn seed_counts_keep_the_full_unsigned_range() {
+        for (text, count) in [
+            ("0", 0),
+            ("+20", 20),
+            ("00100", 100),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_seed_count("ANANKE_SEEDS", OsStr::new(text)), count);
+        }
+    }
+
+    #[test]
+    fn malformed_seed_counts_name_the_setting_instead_of_selecting_another_tier() {
+        for text in [
+            "",
+            "-1",
+            " 20",
+            "20 ",
+            "1_000",
+            "1000x",
+            "18446744073709551616",
+        ] {
+            let panic =
+                std::panic::catch_unwind(|| parse_seed_count("ANANKE_SEEDS", OsStr::new(text)))
+                    .expect_err("an invalid count must stop the sweep");
+            let message = panic
+                .downcast_ref::<String>()
+                .expect("a diagnostic with the setting");
+            assert!(
+                message.contains(&format!("ANANKE_SEEDS={text:?}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "invalid ANANKE_DEEP_SEEDS=")]
+    fn a_non_unicode_seed_count_cannot_disable_the_deep_sweep() {
+        use std::os::unix::ffi::OsStrExt;
+        parse_seed_count("ANANKE_DEEP_SEEDS", OsStr::from_bytes(b"\xff"));
+    }
 }
