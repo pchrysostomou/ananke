@@ -15,8 +15,8 @@
 # BASE is a patch in the same form that is applied first, or empty.
 #
 # Exits 0 only when the outcome is the expected one, 1 when it is another, and 3 when the
-# case shows nothing: a field that is wrong, a patch that does not apply, tests that do not
-# build, no test run.
+# case shows nothing: a field that is wrong, a patch that does not apply, tests that cargo
+# does not build, no test run, an output that was not kept whole.
 #
 # Exit 0 of a case that expects "fail" does not show why its tests failed: `fails` takes any
 # failure of the tests it names, and `says` finds its texts anywhere in the output. What
@@ -42,8 +42,23 @@ apply() { # which patch, its encoded text
     git apply --index "$work/$1.patch" || report 3 "the $1 patch does not apply"
 }
 
-# The numbers that the expression's first group finds in the output, summed.
-total() { sed -nE "s/$1/\1/p" "$work/output" | awk '{n += $1} END {print n + 0}'; }
+# The numbers that the expression's first group finds in the output, summed. The locale is C
+# here and below, because macOS's sed and awk stop at a byte that is not UTF-8.
+total() { LC_ALL=C sed -nE "s/$1/\1/p" "$work/output" | awk '{n += $1} END {print n + 0}'; }
+
+# The tests in libtest's list of failures, for each binary that failed. The list ends the
+# binary's output: only the result follows it, for doctests their time too, and then the line
+# in which cargo names the binary. Two other lists look the same: with --show-output the tests
+# that passed have one, and a test that runs a test binary itself can print that run's.
+failures() {
+    LC_ALL=C awk '
+        /^failures:$/ { list = 1; n = 0; next }
+        list && sub(/^    /, "") { name[n++] = $0; next }
+        /^$/ || /^test result: FAILED/ || /^all doctests ran in / { next }
+        /^error: (doc)?test failed, to rerun pass / { for (i = 0; i < n; i++) print name[i] }
+        { list = n = 0 }
+    ' "$work/output"
+}
 
 main() {
     name=$(field name) expect=$(field expect)
@@ -78,14 +93,16 @@ main() {
     apply case "$(field patch)"
 
     echo "== cargo ${build[*]} --no-run"
-    cargo "${build[@]}" --no-run || report 3 "the tests do not build"
+    cargo "${build[@]}" --no-run || report 3 "cargo did not build the tests"
 
     echo "== ANANKE_SEEDS=${ANANKE_SEEDS-unset} cargo test ${args[*]}"
-    local status=0
-    cargo test "${args[@]}" 2>&1 | tee "$work/output" || status=$?
+    local status=0 kept=0
+    cargo test "${args[@]}" 2>&1 | tee "$work/output" || { status=${PIPESTATUS[0]} kept=${PIPESTATUS[1]}; }
+    [ "$kept" -eq 0 ] || report 3 "the output was not kept whole: tee ended with $kept"
 
-    # libtest's own lines, summed over the binaries that ran. A test that ends its process
-    # leaves no totals, so what started is counted apart.
+    # libtest's own lines, summed over the binaries that ran, and over a run that a test made
+    # itself and printed. A test that ends its process leaves no totals, so what started is
+    # counted apart.
     local started passed failed text
     started=$(total '^running ([0-9]+) tests?$')
     passed=$(total '^.*test result: .* ([0-9]+) passed; .*$')
@@ -100,10 +117,11 @@ main() {
     while IFS= read -r text; do
         [ -z "$text" ] || grep -qF -- "$text" "$work/output" || report 1 "NOT AS EXPECTED: the output does not say: $text"
     done <<<"$says"
-    # The list that ends libtest's output, a name to a line. Another test's output can split
-    # the line `test NAME ... FAILED`, so a text in `says` cannot stand for it.
+    # Another test's output can split the line `test NAME ... FAILED`, so a text in `says`
+    # cannot stand for a name.
+    failures > "$work/failures"
     while IFS= read -r text; do
-        [ -z "$text" ] || grep -qxF -- "    $text" "$work/output" || report 1 "NOT AS EXPECTED: this test did not fail: $text"
+        [ -z "$text" ] || grep -qxF -- "$text" "$work/failures" || report 1 "NOT AS EXPECTED: libtest's list of failures does not have: $text"
     done <<<"$fails"
     report 0 "as expected: exit $status, $passed passed, $failed failed"
 }
