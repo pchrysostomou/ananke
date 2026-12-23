@@ -35758,4 +35758,171 @@ Replay with `cargo test -p ananke-raft --test membership`,
 
 ---
 
+## D-219 — A leader that an answer deposes waits an election timeout before it stands (RAFT.md §1; #353; decided under the owner's delegation)
+
+D-180 recorded a lead that came straight back. The old leader "heard of the new term from an answer,
+before the vote request reached it. Its election timer had run through all of its own term, so it
+campaigned at its next tick, and it won the lead back. It costs an election and no safety." That entry
+changed nothing. This one does.
+
+**The defect.** A leader counts its election timer up like everybody else, and nothing reads it while
+it leads. When a newer term makes it a follower the timer stays, and it has run out long ago. If a
+request for its vote brings the term, and it grants the vote, the timer starts. If an append of the
+new leader brings it, the append starts the timer. An answer to one of its own messages starts
+nothing. The server that sent the answer has just voted for somebody, and that server's first append
+is still on its way. The old leader stands at its next tick. Its log is as good as anybody's, and the
+voter knows no leader yet. So it can win, and the new leader has led for a few milliseconds.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The
+[ruling](https://github.com/pchrysostomou/ananke/issues/349#issuecomment-8007371530) is the one of
+D-213.
+
+### The rule
+
+A leader that a newer term makes a follower counts its election timer from zero, unless the message
+was a request for its vote. It keeps the timeout that it had drawn. A candidate that a newer term puts
+back, and a leader that check quorum removes, stay as they are.
+
+- **What else than a vote request brings a newer term.** The answers to an append, to a chunk of a
+  snapshot and to an old vote request, and an append, a chunk or a `TimeoutNow` of the new leader
+  itself. An append started the timer already.
+- **Why a vote request is different.** If the old leader grants it, the vote starts its timer. If it
+  refuses, its own log is the better one, and the range can need it at once. That is so after one
+  hand-over in eight, because the leader goes on taking writes and the server that it asked is an
+  entry behind.
+- **Why no new timeout is drawn.** The one it has was drawn at random when it last started its timer.
+  A draw would move the random stream of every later choice, and gain nothing.
+
+### Why it is right
+
+It touches no safety: a timer only decides when a server stands. The old leader stands after at most
+one maximum timeout from its step-down, as any follower that has just heard a leader. The timer check
+(D-174) counts from the step-down of a leader and allows two.
+
+No message, no key on disk and no trace event changes.
+
+### What it costs, and what it gives
+
+On D-180's three hand-overs, which have no load, 20 of 7,160 failed before and none of 7,141 does now.
+The sweeps under load, at 1,000 seeds each, with D-213 in both columns
+([51434722916](https://github.com/pchrysostomou/ananke/actions/runs/51434722916)):
+
+| The raft, node and sharded sweeps, and membership on one group and on the node | Before | Now |
+|---|---|---|
+| hand-overs | 15,001 | 14,999 |
+| the server that was asked led for half a second | 10,751 | 10,929 |
+| it led, and lost the lead in that time | 2,223 | 2,088 |
+| the old leader was elected first | 965 | 825 |
+| another server was | 26 | 128 |
+| nobody was, in that time | 1,036 | 1,029 |
+| time without a leader after a hand-over or a newer term | 213.3 s | 203.9 s |
+
+The old leader goes on taking leads back, and it should: in 690 of the 1,001 cases that are left it
+had refused its vote, so its log was the better one. The cases in which an answer had deposed it went
+from 551 to 274.
+
+It is not a gain everywhere. The time is less on the node, 83.8 s for 94.1 and 20.6 for 24.6 with
+moves, and on one group with moves, 9.4 for 9.8. It is more on one group, 36.9 s for 35.3, and on the
+sharded sweep, 53.2 for 49.5. After a hand-over in which an answer ended the old leader's office, a
+range is without a leader for 24.6 ms on average, for 11.5 before: where the server that was asked
+does not win, the old one no longer jumps in. That comes back in leads that last. The stretches after
+a newer term, about 130 ms each, went from 672 to 368. No bound was changed. The longest wait for a
+first write after the heal is 1.17 s on the node sweep, for 1.40 before, of 2 s allowed. On the
+sharded sweep it is 0.80 s, as it was.
+
+### Not chosen
+
+- **The fix that #353 asks for**, which is that of etcd: whoever becomes a follower draws a new
+  timeout and counts from zero, a candidate and a leader without its quorum too. Under load that is
+  the worst of the three: 236.5 s without a leader in the same five sweeps, for 215.2 before and 206.8
+  with this rule. These are the figures of the prototype, which had no D-213
+  ([51358734843](https://github.com/pchrysostomou/ananke/actions/runs/51358734843),
+  [51361365464](https://github.com/pchrysostomou/ananke/actions/runs/51361365464)). It moves 38 pins,
+  and this one 13. A candidate that draws again can also wait for 390 ms, of the 400 that the timer
+  check allows.
+- **A wait after check quorum.** A leader that hears from no majority knows of no newer term, so
+  nobody may be standing at all. The next leader came after 239, 203 and 250 ms on one group, on the
+  node and on the sharded sweep, for 252, 203 and 244 without the wait. That is no gain, for 21 pins
+  more.
+
+### Checked
+
+- **The cores**, in `crates/ananke-raft/tests/membership.rs`.
+  `a_leader_that_an_answer_deposes_waits_an_election_timeout` runs the hand-over with the new leader's
+  messages late. The lead stays where it was handed. With `DeposedLeaderStandsAtOnce` (bit 29), the
+  core as built before, the old leader stands at once and has the lead in the end.
+  `a_leader_whose_log_beats_its_successors_stands_at_its_next_tick` holds the exception, and
+  `only_a_leader_that_a_newer_term_deposes_waits` holds that a candidate and a leader without its
+  quorum stay as they were.
+- **On whole clusters** (`left_out::handed_over`, on one group and on the node). The leader hands
+  over, and for 30 ms hears nothing of its successor but the answers of the third server. On each of
+  1,000 seeds of both the lead stays, and the old leader asks for no vote. With
+  `DeposedLeaderStandsAtOnce` it takes the lead back on every seed of both
+  ([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)).
+- **Each line taken out**
+  ([51435638243](https://github.com/pchrysostomou/ananke/actions/runs/51435638243), at 20 seeds).
+  Without the rule the first test and the runs on whole clusters fail. If a vote request starts the
+  timer too, the second test fails, and if a candidate waits too, or a leader without its quorum, the
+  third.
+- **The system as it was.** With the variant and D-213's two on, all traces and all printed lines are
+  those of the base (D-213).
+
+**What moves.** A run is the old one up to the first step in which an answer deposes a leader. Beside
+D-213 that is 1,064 of the 6,500 runs of all scenarios
+([51433811808](https://github.com/pchrysostomou/ananke/actions/runs/51433811808), against the run with
+D-213 alone):
+
+| Scenario | Runs that change |
+|---|---|
+| the raft sweep; the node sweep; the sharded sweep | 277; 411; 255 of 1,000 each |
+| membership on one group; on the node | 73 of 1,000; 43 of 300 |
+| ranges | 5 of 300 |
+| a move, quorum, re-seed, install and split | none |
+
+So pins move. Ten tests no longer find what they pin. Each passes with the variant on, and where a run
+of it differs, it first differs where the old leader stood at its next tick
+([51438157158](https://github.com/pchrysostomou/ananke/actions/runs/51438157158)):
+
+| Test | Seed | What the seed does now |
+|---|---|---|
+| `raft.rs`: `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | 512 | the variant's longest follower log has 579 entries, and the bound is 768 |
+| `raft.rs`: `seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges` | 680 | under `IgnoreIncarnation` a follower stays uncounted after the last heal, as it did once |
+| `raft.rs`: `seed_687_which_the_premerge_found_stays_green` | 687 | no open drops table 74 |
+| `raft.rs`: `the_seed_42_trace_is_written_for_the_studio` | 42 | another trace, so another hash |
+| `node.rs`: `seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder` | 2388 | node 1 applies the split and is not installed past it |
+| `node.rs`: `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | 2388 | the same: the shape is planted on that run |
+| `node.rs`: `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | 32 | range 3's first write returns 1.34 s after the heal, inside the bound |
+| `node.rs`: `seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse` | 8 | the writes left pending at the end are to `k3` and not to `k2` |
+| `node.rs`: `the_node_names_the_same_tied_read_peak_with_one_worker_and_four` | 3 | six reads at its peak and not five |
+| `node.rs`: `the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival` | 12 | no resend is applied above the split's update |
+
+Three more would, and run their seed as it was found (D-195). With `DeposedLeaderStandsAtOnce` in
+`raft_as_found` they hold:
+`seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it` in
+`node.rs`, and in `shard.rs` `seed_1068_a_leader_refuses_the_reads_it_can_never_confirm` and
+`seed_1248_a_retry_answered_done_is_read_on_the_askers_clock`. The ten wait for the one audit of the
+batch that this decision lands in.
+
+At 1,000 seeds nothing else fails, with D-213 in the tree
+([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)). In the gate at 20
+seeds the ten fail and D-213's one, and nothing else
+([51441038405](https://github.com/pchrysostomou/ananke/actions/runs/51441038405)). Two of its jobs stop
+at the first binary that fails, so both ran once more without that stop. The same eleven fail there, and
+the shard list and the doctests pass
+([51443436174](https://github.com/pchrysostomou/ananke/actions/runs/51443436174)).
+
+Replay with `cargo test -p ananke-raft --test membership -- deposes stands_at_its_next_tick` and
+`cargo test -p ananke-sim --all-features --test left_out`.
+
+### What is left
+
+- **A leader that goes on taking writes while it hands over.** It sends `TimeoutNow` to a server that
+  has its whole log, and then it takes the next write. So the other one asks for its vote with a log
+  that is an entry behind, and is refused, in 1,540 of the 12,665 hand-overs above that ended an
+  office. The thesis has the old leader take no new request meanwhile (§3.10). That is a change of its
+  own.
+
+---
+
 _Next entry: D-219. Add one before implementing anything not covered above._

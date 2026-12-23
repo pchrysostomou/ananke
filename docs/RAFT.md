@@ -409,6 +409,11 @@ which is the re-seed's own cost (D-049). A server whose timer fires while it may
 stand — it knows that it is out (above, D-213), or its store is re-seeded (D-035) —
 draws a new timeout and stays a follower. A server that switches to an installed store
 starts its new incarnation with a freshly drawn timeout, as a restart does (D-039).
+A leader's timer runs on in office, where nothing reads it. When a newer term makes the
+leader a follower, the timer starts from zero, with the timeout that was drawn: the server
+that sent the answer may have voted for another one, and that one gets the time that an
+election takes. A vote request is the exception. If the old leader refuses it, its own log
+is the better one, and the group can need it at once (D-219).
 
 ## 2. The five invariants and how the trace checks each
 
@@ -1026,12 +1031,14 @@ catch either, once in a thousand seeds (D-049).
 change of the voters that a stop cuts short, and one run on each cluster that builds the
 stop on purpose. `LeftOutForgetsItsTail` needs a checkpoint under a log that keeps its
 tail, which those worlds do not have, so a test of the cores catches it (D-213).
+`DeposedLeaderStandsAtOnce` is caught there by a run that hands the lead over and keeps the
+new leader unheard for a moment, on every seed of both clusters (D-219).
 `IgnoreIncarnation`'s test asserts at every tier that the variant was injected and, from
 a hundred seeds, that the sweep reached the state its wedge is built on (D-042). Each
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's twenty-four rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's twenty-five rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1064,6 +1071,7 @@ no known-buggy variant: its crash test,
 | `LeftOutNeverStands` | §1: a server that its configuration leaves out stands until it knows that it is out (D-213); the variant never stands there, which is the core as built before, under D-033 | a leader where one can be elected: a world that the majority rule calls live (SHARD.md §8, D-186) has no leader in ten maximum election timeouts. Caught in 499 of 100 000 worlds, on 406 of 1 000 seeds and on 8 of the first twenty. The directed run, `left_out::unfinished`, catches it on every seed on both clusters: no leader for the three seconds of the hold | a leader that goes away when the last configuration has reached only servers that it leaves out, with a majority up on each side that needs the vote of one of them |
 | `LeftOutCountsItself` | §1: the vote of a server counts only in a set of voters that names it (thesis §4.2.2, D-213); the variant's candidate counts its own on each side of a configuration that leaves it out | election safety: two leaders of one term, in 11 421 of the same worlds, on every seed | a server that is left out and stands, beside a majority that does not need it |
 | `LeftOutForgetsItsTail` | §1: before it is silent, a server that is left out also knows an entry of the last term in its log to be committed (D-213); the variant asks for the entry of its configuration alone | a test of the cores, `a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committed`: nobody leads in twenty maximum election timeouts, with a majority up on each side | a removed server that won a term, and whose entry of that term nobody took. A checkpoint then tells it that its removal is committed, and it keeps the entry. Lost messages and one restart lead there |
+| `DeposedLeaderStandsAtOnce` | §1: a leader that an answer in a newer term deposes counts its timer from zero (D-219); the variant keeps the timer that it had in office, which is the core as built before | the lead stays where it was handed: the old leader stands at its next tick and takes it back, on every seed of `left_out::handed_over`, on both clusters. It breaks no safety and no liveness check of the sweeps | a leader that hands over and hears of the new term from an answer, before the new leader's vote request or its first append |
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
