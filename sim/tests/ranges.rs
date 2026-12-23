@@ -31,12 +31,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
 use ananke_raft::core::Variants;
+use ananke_raft::invariants::no_vote_after_a_loss;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, raft_checks, ranges, seeds, sweep, traced, verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -599,6 +603,16 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
     );
 }
 
+/// What every run of a server that lost its store is asked, to the end of the run: checks 1 to 4
+/// and the commit majority, that no store is told twice that its loss is settled, and that the
+/// server gives no vote and leads nothing afterwards. The node of these runs is alone, so nothing
+/// is committed, and what they can show is a replica that votes or leads.
+// D-212
+fn sound(records: &[TraceRecord]) {
+    raft_checks(records, ranges::NODES, Variants::default()).expect("checks 1 to 4");
+    no_vote_after_a_loss(traced(records)).expect("no vote after the loss");
+}
+
 /// Q15's whole-node refusal and its re-seed, on the node that has real range
 /// membership (SHARD.md §11, storage 8; §12's "A loss in the shared engine").
 ///
@@ -628,6 +642,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
 
     let (records, dirs) =
         ranges::refused_whole_dirs(1, for_, NodeVariants::correct(), RangeVariants::correct());
+    sound(&records);
     let read = ranges::refusal(&records);
 
     // The node is refused once, as a node, and every replica it holds is refused with
@@ -939,6 +954,7 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
 
     let (records, dirs) =
         ranges::refused_whole_restarted(1, for_, NodeVariants::correct(), RangeVariants::correct());
+    sound(&records);
     let read = ranges::refusal(&records);
 
     assert_eq!(
