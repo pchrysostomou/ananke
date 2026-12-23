@@ -79,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, variant_violation,
+    verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -107,7 +107,8 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
+/// absent from the run on the node as it stands ([`moved_by_d195`]). Such a run takes its range
+/// set from [`ranges_as_found`].
 // D-195
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
@@ -120,7 +121,7 @@ fn correct_as_found(seed: u64) -> raft::Report {
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -131,7 +132,7 @@ fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
         seed,
         variants,
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -508,10 +509,11 @@ struct Coverage {
     /// tripped, with the violation, which the sweep's verdict fails.
     right_half_not_restated: Vec<(u64, String)>,
     /// The restatements past a split the clause excused, by a voter that had not applied
-    /// it and whose P an install had put there since its last refusal (`Excused`), and the
-    /// seeds on which one was; then those of them that held no right half at the
-    /// restatement — the shape D-107 found the clause tripping on, where reading R passes
-    /// what §8's reading fails — and their seeds (PROPOSED D-141, review F2).
+    /// it and whose P an install had put there since its last refusal, or that had applied it
+    /// beside a part of the right half (D-214) (`Excused`), and the seeds on which one was;
+    /// then those of them that held no right half at the restatement — the shape D-107 found
+    /// the clause tripping on, where reading R passes what §8's reading fails — and their
+    /// seeds (PROPOSED D-141, review F2).
     right_half_excused: usize,
     right_half_excused_seeds: Vec<u64>,
     right_half_excused_unheld: usize,
@@ -520,6 +522,10 @@ struct Coverage {
     /// before its read-back, and on how many seeds (PROPOSED D-141, review F5).
     crash_cut_installs: usize,
     crash_cut_install_seeds: usize,
+    /// The splits a node applied while it held their right half already, or a part of it, and
+    /// on how many seeds (D-214).
+    splits_beside_right: usize,
+    splits_beside_right_seeds: usize,
     /// The installed voters' waits (PROPOSED D-141), measured and not asserted: ended by
     /// their node's creation of the right half, how long each took; ended by a restatement
     /// holding it, how long each took (round 3); ended by a refusal; still open at the
@@ -657,6 +663,8 @@ impl std::fmt::Debug for Coverage {
             )
             .field("crash_cut_installs", &self.crash_cut_installs)
             .field("crash_cut_install_seeds", &self.crash_cut_install_seeds)
+            .field("splits_beside_right", &self.splits_beside_right)
+            .field("splits_beside_right_seeds", &self.splits_beside_right_seeds)
             .field("installed_waits", &self.installed_waits.len())
             .field("installed_wait_max", &self.installed_waits.iter().max())
             .field("installed_restated", &self.installed_restated.len())
@@ -736,6 +744,10 @@ impl Coverage {
         }
         self.crash_cut_installs += owners.crash_cut_installs();
         self.crash_cut_install_seeds += usize::from(owners.crash_cut_installs() > 0);
+        // D-214
+        let beside = owners.splits_beside_their_right_half();
+        self.splits_beside_right += beside;
+        self.splits_beside_right_seeds += usize::from(beside > 0);
         self.installed_seeds += usize::from(!owners.installed_voters().is_empty());
         if let Some(late) = raft::right_half_late(
             owners.installed_voters(),
@@ -1060,6 +1072,8 @@ impl Coverage {
             right_half_excused_unheld_seeds,
             crash_cut_installs,
             crash_cut_install_seeds,
+            splits_beside_right,
+            splits_beside_right_seeds,
             installed_waits,
             installed_restated,
             installed_refused,
@@ -1206,6 +1220,8 @@ impl Coverage {
         self.right_half_excused_unheld_seeds.sort_unstable();
         self.crash_cut_installs += crash_cut_installs;
         self.crash_cut_install_seeds += crash_cut_install_seeds;
+        self.splits_beside_right += splits_beside_right;
+        self.splits_beside_right_seeds += splits_beside_right_seeds;
         self.installed_waits.extend(installed_waits);
         self.installed_restated.extend(installed_restated);
         self.installed_refused += installed_refused;
@@ -1801,14 +1817,14 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     // a restatement past the split only where no install had put the voter's P there since
     // its last refusal, and from an installed voter's holding R. Printed at every tier:
     // the clause's trips (which the verdict fails), what reading R excused — restatements
-    // by a voter that had not applied the split, where the two readings differ, and of
-    // them those without R, where §8's reading fails and reading R passes — and the
-    // installs read off a restatement. Reading R's excuse is not asserted reached here:
-    // measured on 3 of the correct node's first 1 000 seeds (45, 401, 878) on D-141's own
-    // tree, a thousand seeds would see none about one time in 20 (0.997^1000), and on the
-    // Stage C integration's tree, D-127 having moved the node's schedules, it is reached on
-    // none of the first 1 000; so the sharded sweep, where it is far commoner, asserts it
-    // (D-061; review F2). The installed voters' waits are
+    // by a voter that had not applied the split, or had applied it beside a part of R
+    // (D-214), where the two readings differ, and of them those without R, where §8's
+    // reading fails and reading R passes — and the installs read off a restatement. Reading
+    // R's excuse is not asserted reached here: measured on 3 of the correct node's first
+    // 1 000 seeds (45, 401, 878) on D-141's own tree, a thousand seeds would see none about
+    // one time in 20 (0.997^1000), and on the Stage C integration's tree, D-127 having moved
+    // the node's schedules, it is reached on none of the first 1 000; so the sharded sweep,
+    // where it is far commoner, asserts it (D-061; review F2). The installed voters' waits are
     // printed against the candidate bound `raft::RIGHT_HALF_ARRIVAL` and **not asserted**:
     // the correct system fails that bound on the sharded sweep, and it waits on the owner
     // (D-141's question).
@@ -1830,6 +1846,13 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.right_half_excused_unheld_seeds,
         coverage.crash_cut_installs,
         coverage.crash_cut_install_seeds,
+    );
+    // D-214. Printed and not asserted. It takes a lost store, a parent whose log nobody
+    // compacted, and a right half that reaches the node before its parent does.
+    println!(
+        "node: splits that found their right half, or a part of it, on their node already \
+         (D-214): {} on {}/{seeds} seeds",
+        coverage.splits_beside_right, coverage.splits_beside_right_seeds,
     );
     println!(
         "node: installed voters (PROPOSED D-141), measured and not asserted: {} on {}/{seeds} \
@@ -4758,9 +4781,15 @@ fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_plac
 /// as before D-195), and asserts a creation by a split and then by an install, on any node and
 /// range, absent from the variant's run on the node as it stands, by the clause itself, so that the
 /// day that run reaches it again this says so and the pin is upgraded back to it (CLAUDE.md).
+///
+/// **D-214 took the situation out of the node.** A split leaves a right half that is here, and an
+/// install into a placeholder asks once more, right before its switch, whether its range is here.
+/// So the later of the two finds what the earlier one made, under `SnapshotOverlapsReplica` too.
+/// The run as found has the split as built (`ranges_as_found`), and this pin stays on it.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
 // D-195: run as found; the situation asserted absent from the correct node's run.
+// D-214: the split as built is part of the run as found.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 48u64, 14u64);
@@ -4769,7 +4798,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]),
+        ranges_as_found(RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica])),
     );
     // D-195: the situation, absent from the node as it stands.
     moved_by_d195(

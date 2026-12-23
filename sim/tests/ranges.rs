@@ -27,6 +27,10 @@
 //! (`ranges::placeholder`, SHARD.md §5, D-180), each with a pair that is seen to fail: its
 //! rejection reaches the leader and teaches its node no address, a leader is told by it that
 //! it can confirm no read, and a stream the node cannot answer takes no receive slot.
+//!
+//! So has a split that a node's log brings it after the right half, or a part of it, has come
+//! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
+//! the rule it makes the right half over it, or removes its keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +39,7 @@ use ananke_raft::core::Variants;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
 use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
@@ -1254,4 +1259,124 @@ fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
         placeholder::three_streams(seed, node)?.starved()
     });
     slots("UnanswerableStreamTakesASlot", &caught);
+}
+
+/// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
+/// under `range`, asks `verdict` of each run, and prints what the splits found and left.
+// D-214
+fn beside(
+    seeds: u64,
+    case: Case,
+    range: RangeVariants,
+    verdict: fn(&Beside) -> Result<Found, String>,
+) {
+    let found = each(seeds, |seed| verdict(&held::beside(seed, case, range)?));
+    println!(
+        "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
+         most a seed, the node's range {:?} entries past the split, {:?} of its {} keys on the \
+         node's disk at the end; it followed its leader on {}",
+        spread(&found, |f| f.ahead),
+        spread(&found, |f| f.kept as u64),
+        case.keys().len(),
+        found.iter().filter(|f| f.follows).count(),
+    );
+}
+
+/// A split that a node's log brings it after its right half has (`held::beside`). The node lost
+/// its store, the right half's leader reached it first, and the right half it holds is past the
+/// split. The split's apply changes the parent and leaves that right half as it is: one replica
+/// of it, every key of it on the disk, and it follows its leader. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Voter, correct, Beside::check);
+}
+
+/// The same where the node starts again before the split reaches it, so it holds the right half
+/// from that start. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_its_node_started_with() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Restarted, correct, Beside::check);
+}
+
+/// The same where the parent has split twice. Both right halves reached the node first, and the
+/// parent's log brings both splits, each beside its own. No voter is changed. The first split gives
+/// the parent a descriptor, whose span the second right half lies in. Check 8 names the two on
+/// every seed, from the first split to the second: **asserted open**.
+// D-214
+#[test]
+fn a_split_after_another_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Twice, correct, Beside::check);
+}
+
+/// The same where the right half has split since, and has left the node: what reached the node
+/// first is the right half's own right half, and the right half does not come. The split's apply
+/// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
+/// half from there. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_part_of_its_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Part, correct, Beside::check);
+}
+
+/// The same on a node that was no voter of the parent at the split, whose apply removes the keys
+/// of the right half's span where the node holds none of it. Here it holds the right half, or
+/// a part of it alone. The parent's log then holds a change of its voters below the split, and
+/// that change's apply gives the parent its whole old span beside what is there. Check 8 names
+/// it on every seed, before the split: **asserted open**.
+// D-214
+#[test]
+fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::NonVoter, correct, Beside::check);
+    beside(share(), Case::NonVoterPart, correct, Beside::check);
+}
+
+/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
+/// split makes the right half a second time, under the core that the install gave it. The node
+/// refuses the next entry the right half commits, and applies nothing of it from there. Check
+/// 8's created-twice clause names it. No other fold does, but for the overlap clause where the
+/// parent has split twice, which names what it names on the correct node. Where a part of the right
+/// half is there, the split makes the right half over it, and the overlap clause alone names the
+/// two. On every seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_makes_one_over_it() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// The same pair on a node that was no voter of the parent: the split removes every key that the
+/// node holds of the right half, or of a part of it. Check 8's install clause names it. On every
+/// seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_removes_its_keys() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::NonVoter, Case::NonVoterPart] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// Probe of a review: the first split's right half in the shape with two splits.
+#[test]
+fn a_split_probe_of_the_first_of_two() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for (name, range) in [("correct", RangeVariants::correct()), ("variant", ignores)] {
+        let seen = each(seeds(), |seed| {
+            Ok(held::beside(seed, Case::Twice, range)?.of_the_earlier())
+        });
+        let mut tally = std::collections::BTreeMap::new();
+        for one in &seen {
+            *tally.entry(*one).or_insert(0) += 1;
+        }
+        println!("PROBE twice, {name}: (made since the loss, has the key): seeds {tally:?}");
+    }
 }
