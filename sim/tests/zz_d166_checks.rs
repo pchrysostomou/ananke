@@ -407,3 +407,124 @@ fn shape_a_of_the_move() {
     let seen: Vec<Seen> = all.into_iter().map(|(.., seen)| seen).collect();
     print("shape (a) of the move", &seen);
 }
+
+/// How long a start could find a replica whose creation the trace lacks: from the switch of an
+/// install of a range a node removed (`SpanInstalled`) to its `RangeCreated`, and how many
+/// crashes fell in there.
+#[test]
+fn install_windows_on_the_node() {
+    #[derive(Default)]
+    struct Window {
+        installs: usize,
+        open: Duration,
+        longest: Duration,
+        cut: usize,
+        readded: usize,
+        readded_open: Duration,
+        readded_longest: Duration,
+        readded_cut: usize,
+        crashes: usize,
+        crashes_after_a_removal: usize,
+        run: Duration,
+        verdict: Option<String>,
+    }
+    fn group(key: &[u8]) -> Option<u64> {
+        let (tenant, rest) = key.split_first_chunk::<8>()?;
+        if u64::from_be_bytes(*tenant) != ananke_raft::store::RAFT_TENANT {
+            return None;
+        }
+        let (group, _) = rest.split_first_chunk::<8>()?;
+        Some(u64::from_be_bytes(*group))
+    }
+    let all = sweep(seeds(), |seed| {
+        let report = membership::run_on(Cluster::Node, seed, Variants::correct());
+        let mut seen = Window::default();
+        let mut open: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+        let mut removed: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for record in &report.records {
+            let node = record.node.map(|node| u64::from(node.get()));
+            match &record.event {
+                TraceEvent::SpanInstalled { added, spans, .. } if !added.is_empty() => {
+                    let node = node.expect("a node");
+                    for range in spans.iter().filter_map(|(start, _)| group(start)) {
+                        open.insert((node, range), record.at);
+                    }
+                }
+                TraceEvent::RangeCreated { range, .. } => {
+                    let node = node.expect("a node");
+                    if let Some(at) = open.remove(&(node, *range)) {
+                        let took = record.at.duration_since(at);
+                        seen.installs += 1;
+                        seen.open += took;
+                        seen.longest = seen.longest.max(took);
+                        if removed.remove(&(node, *range)) {
+                            seen.readded += 1;
+                            seen.readded_open += took;
+                            seen.readded_longest = seen.readded_longest.max(took);
+                        }
+                    }
+                }
+                TraceEvent::RaftSnapshot {
+                    range,
+                    taken: false,
+                    ..
+                } => {
+                    // An install over a replica that is there makes none.
+                    if let Some(node) = node {
+                        open.remove(&(node, *range));
+                    }
+                }
+                TraceEvent::RangeRemoved { range, .. } => {
+                    removed.insert((node.expect("a node"), *range));
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    let node = u64::from(node.get());
+                    seen.crashes += 1;
+                    if removed.iter().any(|(of, _)| *of == node) {
+                        seen.crashes_after_a_removal += 1;
+                    }
+                    let cut: Vec<(u64, u64)> =
+                        open.keys().filter(|(of, _)| *of == node).copied().collect();
+                    for key in cut {
+                        open.remove(&key);
+                        seen.cut += 1;
+                        if removed.contains(&key) {
+                            seen.readded_cut += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        seen.run = report.records.last().map_or(Duration::ZERO, |r| {
+            r.at.duration_since(Instant::from_nanos(0))
+        });
+        seen.verdict = report.check().err();
+        seen
+    });
+    let sum = |of: &dyn Fn(&Window) -> usize| all.iter().map(of).sum::<usize>();
+    println!(
+        "WINDOW {} seeds, {} failed; {} crashes, {} of a node that had removed a range; the runs \
+         last {:?} in all",
+        all.len(),
+        all.iter().filter(|seen| seen.verdict.is_some()).count(),
+        sum(&|seen| seen.crashes),
+        sum(&|seen| seen.crashes_after_a_removal),
+        all.iter().map(|seen| seen.run).sum::<Duration>()
+    );
+    println!(
+        "WINDOW installs that create: {}, open {:?} in all, at most {:?}, cut by a crash {}",
+        sum(&|seen| seen.installs),
+        all.iter().map(|seen| seen.open).sum::<Duration>(),
+        all.iter().map(|seen| seen.longest).max(),
+        sum(&|seen| seen.cut)
+    );
+    println!(
+        "WINDOW of a range the node had removed: {}, open {:?} in all, at most {:?}, cut by a \
+         crash {}",
+        sum(&|seen| seen.readded),
+        all.iter().map(|seen| seen.readded_open).sum::<Duration>(),
+        all.iter().map(|seen| seen.readded_longest).max(),
+        sum(&|seen| seen.readded_cut)
+    );
+}
