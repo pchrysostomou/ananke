@@ -130,7 +130,7 @@ clippy.toml            Banned I/O paths (disallowed-methods / disallowed-types)
 
 ```
 scripts/gate.sh          # CI's checks as one local command: 20 seeds, debug (CI on the exact head is the gate)
-scripts/premerge.sh      # the premerge as one local command: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), release; on a PR's head GitHub runs the same tier (nightly.yml, tier=premerge or both, D-154)
+scripts/premerge.sh      # the premerge as one local command: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), in the sweep profile (D-197); on a PR's head GitHub runs the same tier (nightly.yml, tier=premerge or both, D-154)
 git log --format='%an %cn' main..HEAD | sort -u   # before any push: one line, pchrysostomou pchrysostomou
 ```
 

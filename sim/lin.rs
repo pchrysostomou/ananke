@@ -1062,9 +1062,8 @@ mod tests {
         }
     }
 
-    /// What the fixture above cannot tell apart: the tie's order and each bad order here are
-    /// judged the other way under one looser or stricter reading of a rule of D-199's. The
-    /// good orders of `apart` and `closed` are the controls.
+    /// What the fixture above cannot tell apart: each order here is judged the other way
+    /// under one looser or stricter reading of a rule of D-199's.
     #[test]
     fn a_witness_is_held_to_every_returned_operations_interval() {
         let verdict = |ops: &[Op], order: &[usize]| {

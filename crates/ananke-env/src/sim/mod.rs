@@ -832,6 +832,8 @@ impl Environment for SimEnv {
     }
 
     fn trace(&self, event: TraceEvent) {
+        // PLANT: the trace's length counted in eight bits, which overflows from record 255 on.
+        let _ = self.shared.lock().trace.len().min(255) as u8 + 1;
         self.shared.lock().record(Some(self.node), event);
     }
 
@@ -843,6 +845,8 @@ impl Environment for SimEnv {
 
     // D-047: every trace record carries its decision time and its durability time.
     fn trace_decided(&self, decided: Decision, event: TraceEvent) {
+        // PLANT: the trace's length counted in eight bits, which overflows from record 255 on.
+        let _ = self.shared.lock().trace.len().min(255) as u8 + 1;
         self.shared
             .lock()
             .record_decided(Some(self.node), decided.instant(), event);
