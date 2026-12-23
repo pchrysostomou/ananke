@@ -79,6 +79,23 @@ impl Cluster {
         }
     }
 
+    /// Server `id`'s node, and the configuration it starts on.
+    pub(crate) fn node(&self, id: u64) -> (NodeId, ServerConfig) {
+        self.nodes[usize::try_from(id - 1).expect("small")].clone()
+    }
+
+    /// Cuts `node` off from every other server, and from no operator.
+    // D-167
+    pub(crate) fn isolate(&mut self, node: NodeId) {
+        let others: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .map(|(other, _)| *other)
+            .filter(|other| *other != node)
+            .collect();
+        self.sim.partition(&[node], &others);
+    }
+
     /// Puts `count` values at `key` in the first user range, one after another.
     pub(crate) fn write_first_range(&mut self, key: &Bytes, count: u8) {
         for value in 0..count {
