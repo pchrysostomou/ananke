@@ -1033,13 +1033,32 @@ mod tests {
     /// not report it as a violation: a variant's counter would take it for a catch.
     #[test]
     fn a_bad_witness_panics_and_is_never_a_violation() {
-        let history = history(vec![put(1, 0, Some(1), "a"), get(2, 0, 4, Some("a"))]);
-        assert!(check_with(&history, |_| Ok(vec![0, 1]), |_, _, _| {}).is_ok());
-        for order in [vec![], vec![0], vec![1, 0], vec![0, 1, 1], vec![0, 1, 2]] {
-            let verdict = std::panic::catch_unwind(|| {
-                check_with(&history, |_| Ok(order.clone()), |_, _, _| {})
-            });
-            assert!(verdict.is_err(), "{order:?} was reported as {verdict:?}");
+        let history = history(vec![
+            put(1, 0, Some(1), "a"),
+            get(2, 0, 4, Some("a")),
+            put(3, 5, None, "b"),
+        ]);
+        let verdict = |order: &[usize]| {
+            std::panic::catch_unwind(|| check_with(&history, |_| Ok(order.to_vec()), |_, _, _| {}))
+        };
+        for order in [&[0, 1][..], &[0, 1, 2]] {
+            assert!(matches!(verdict(order), Ok(Ok(()))), "{order:?}");
+        }
+        for (order, message) in [
+            (&[][..], "missing completed operation"),
+            (&[0], "missing completed operation"),
+            (&[1, 0], "cannot apply at value"),
+            (&[2, 0, 1], "returned before its position"),
+            (&[0, 1, 1], "duplicate operation"),
+            (&[3], "unknown operation index 3"),
+        ] {
+            match verdict(order) {
+                Ok(reported) => panic!("{order:?} was reported as {reported:?}"),
+                Err(panic) => {
+                    let text = panic.downcast_ref::<String>().expect("a formatted panic");
+                    assert!(text.contains(message), "{order:?}: {text}");
+                }
+            }
         }
     }
 

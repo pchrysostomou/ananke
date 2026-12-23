@@ -31102,8 +31102,7 @@ produced 160 per-key timelines with 2,040 changes.
 **Phase boundary.** SHARD.md §9 and Q35 explicitly leave a cross-range scan out of
 Phase 3: separate ranges can serve reads at different instants. At `b65e193`, RAFT.md
 §4 described the timeline and pointed distributed scans to SPEC §6, Phase 5. There is no
-Phase 3
-multi-key operation to put into the simulated client history.
+Phase 3 multi-key operation to put into the simulated client history.
 
 **Recommendation.** Return the verdict from `check`. Consume each successful order
 inside the checker as a witness: replay it under the register model, check that every
