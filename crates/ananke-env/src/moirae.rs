@@ -15,6 +15,8 @@
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
+//! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
+//! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
 //! | `PollBudgetExceeded`                     | `log` `ananke.task.budget-exceeded`           |
 //! | `FsyncLost` / `WriteTorn`                | `log` `ananke.fs.fsync-lost` / `.write-torn`  |
@@ -228,7 +230,7 @@ fn write<S: Sink>(
 ) -> Result<S, Error> {
     let mut w = Writer::new(sink);
     w.header(&header(run))?;
-    for (node, _, _) in &run.clocks {
+    for (node, _) in &run.clocks {
         w.emit(&Event::Init {
             t: 0,
             node: node.get(),
@@ -271,11 +273,11 @@ fn header(run: &RunHeader) -> Header {
     let clocks = run
         .clocks
         .iter()
-        .map(|(node, skew, drift)| {
+        .map(|(node, clock)| {
             Json::obj(vec![
                 ("node", node_json(*node)),
-                ("skewNs", Json::Int(*skew)),
-                ("driftPpm", Json::Int(*drift)),
+                ("skewNs", Json::Int(clock.skew_nanos)),
+                ("driftPpm", Json::Int(clock.drift_ppm)),
             ])
         })
         .collect();
@@ -1820,6 +1822,18 @@ fn convert(
                 ),
             ])),
         }),
+        TraceEvent::ClockStarted { node } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.clock.started".to_owned(),
+            data: None,
+        }),
+        TraceEvent::FramesHeld { from, to, frames } => {
+            Some(frames_of("ananke.link.held", t, *from, *to, *frames))
+        }
+        TraceEvent::FramesReleased { from, to, frames } => {
+            Some(frames_of("ananke.link.released", t, *from, *to, *frames))
+        }
         TraceEvent::PartitionStarted { groups } => Some(Event::Partition {
             t,
             groups: groups_of(groups),
@@ -1865,6 +1879,20 @@ fn convert(
                 ("to", node_json(*to)),
             ])),
         }),
+    }
+}
+
+/// A line of the sender about the frames that the network holds between two nodes.
+fn frames_of(event: &str, t: u64, from: NodeId, to: NodeId, frames: usize) -> Event {
+    Event::Log {
+        t,
+        node: from.get(),
+        event: event.to_owned(),
+        data: Some(Json::obj(vec![
+            ("from", node_json(from)),
+            ("to", node_json(to)),
+            ("frames", int(u64::try_from(frames).unwrap_or(u64::MAX))),
+        ])),
     }
 }
 
@@ -1992,16 +2020,35 @@ mod tests {
         );
     }
 
-    /// What a scenario did to a node's process and to its disk is on the node's own line.
+    /// What a scenario did to a node's process, its disk or its clock, and to what was under
+    /// way from it, is on the node's own line.
     // D-215
     #[test]
-    fn a_pause_and_a_disk_delay_are_lines_of_their_node() {
+    fn what_a_scenario_does_to_a_node_is_a_line_of_the_node() {
         let mut sim = Sim::new(SimConfig::new(1));
-        let (_, node) = (sim.add_node(), sim.add_node());
+        let (peer, node) = (sim.add_node(), sim.add_node());
         sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(2));
         sim.pause(node);
         sim.run_until(Instant::from_nanos(5));
         sim.resume(node);
+        let env = sim.env(node);
+        env.clone().spawn("sender", async move {
+            let socket = env.net().bind(addr(2)).await.unwrap();
+            socket
+                .send(addr(1), Bytes::from_static(b"m"))
+                .await
+                .unwrap();
+        });
+        let env = sim.env(peer);
+        env.clone().spawn("receiver", async move {
+            let _bound = env.net().bind(addr(1)).await.unwrap();
+            env.clock().sleep(Duration::from_millis(9)).await;
+        });
+        sim.run_for(Duration::from_micros(500));
+        assert_eq!(sim.hold_frames(node, peer), 1);
+        assert_eq!(sim.release_frames(node, peer), 1);
+        sim.crash(node);
+        sim.start_clock(node);
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
         let has = |needle: &str| jsonl.contains(needle);
         assert!(
@@ -2016,6 +2063,16 @@ mod tests {
         );
         assert!(
             has("\"node\":2,\"event\":\"ananke.node.resumed\""),
+            "{jsonl}"
+        );
+        for held in ["ananke.link.held", "ananke.link.released"] {
+            let line = format!(
+                "\"node\":2,\"event\":\"{held}\",\"data\":{{\"from\":2,\"to\":1,\"frames\":1}}"
+            );
+            assert!(has(&line), "{jsonl}");
+        }
+        assert!(
+            has("\"node\":2,\"event\":\"ananke.clock.started\""),
             "{jsonl}"
         );
     }

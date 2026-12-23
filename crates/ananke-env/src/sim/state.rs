@@ -13,6 +13,7 @@ use std::task::{Wake, Waker};
 
 use moirae_sched::{Pcg32, Policy, Scheduler, stream};
 
+use super::clock::NodeClock;
 use super::fs::NodeFs;
 use super::net::Fabric;
 use super::rng::SimRng;
@@ -52,8 +53,7 @@ impl Shared {
 }
 
 pub(super) struct Node {
-    pub(super) skew_nanos: i64,
-    pub(super) drift_ppm: i64,
+    pub(super) clock: NodeClock,
     /// The node's protocol stream, `n{id}/protocol` (D-017).
     pub(super) protocol: SimRng,
     /// The node's scheduling stream, `n{id}/sched`; what `race` draws from (D-017).
@@ -206,20 +206,12 @@ impl State {
 
     /// What `node`'s clock reads when global virtual time is `global`.
     pub(super) fn node_time(&self, node: NodeId, global: Instant) -> Instant {
-        let n = &self.nodes[&node];
-        clock_reads(n.skew_nanos, n.drift_ppm, global)
+        self.nodes[&node].clock.reads(global)
     }
 
     /// The earliest global time at which `node`'s clock reads at least `local`.
     pub(super) fn global_time(&self, node: NodeId, local: Instant) -> Instant {
-        let n = &self.nodes[&node];
-        let t = i128::from(local.as_nanos()) - i128::from(n.skew_nanos);
-        if t <= 0 {
-            return Instant::ZERO;
-        }
-        let den = 1_000_000 + i128::from(n.drift_ppm);
-        let g = (t * 1_000_000 + den - 1) / den;
-        Instant::from_nanos(u64::try_from(g.min(i128::from(u64::MAX))).unwrap_or(u64::MAX))
+        self.nodes[&node].clock.is_read_at(local)
     }
 
     // --- tasks -----------------------------------------------------------------------
@@ -412,14 +404,4 @@ impl TaskControl for SimTask {
         };
         drop(future);
     }
-}
-
-/// What a clock with `skew_nanos` and `drift_ppm` reads when global virtual time is
-/// `global`: [`State::node_time`]'s reading, and [`super::RunHeader::node_time`]'s after the
-/// run.
-// PROPOSED(D-137): shared with the run's header.
-pub(super) fn clock_reads(skew_nanos: i64, drift_ppm: i64, global: Instant) -> Instant {
-    let g = i128::from(global.as_nanos());
-    let t = g + (g * i128::from(drift_ppm)).div_euclid(1_000_000) + i128::from(skew_nanos);
-    Instant::from_nanos(u64::try_from(t.clamp(0, i128::from(u64::MAX))).unwrap_or(u64::MAX))
 }

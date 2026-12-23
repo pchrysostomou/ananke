@@ -1,7 +1,8 @@
 //! What a leader's lease rests on (RAFT.md §1, D-215): a follower that has heard its leader
-//! votes for nobody else for one shortest election timeout. Four shapes in which something can
-//! lift that promise, or cut it short, while the lease still counts on it. They run on one group
-//! or on the node ([`Cluster`]), where they are about its first user range.
+//! votes for nobody else for one shortest election timeout. In the first four shapes something
+//! can lift that promise, or cut it short, while the lease still counts on it. In the last two a
+//! leader gets an answer to an append of an earlier office of its own, which promises it nothing.
+//! They run on one group or on the node ([`Cluster`]), where they are about its first user range.
 //!
 //! 1. **[`hand_over`].** The leader hands over. As soon as the server that it asked stands, it
 //!    is cut off with a client. The new leader answers a write, and then that client reads at
@@ -17,10 +18,19 @@
 //!    ([`Late`]). Meanwhile a heartbeat comes, and waits for it. It goes on and answers, and the
 //!    leader is cut off with a client. Then the first follower goes on, and asks for votes at
 //!    once, since its election is long due. The rest is as above (#367).
+//! 5. **[`earlier_office`].** The leader's process ends while a heartbeat to one follower stays
+//!    under way. It starts again, its clock starts with it, and it is elected again. Its lease
+//!    holds when the heartbeat arrives. The follower answers in the new term, and the leader is
+//!    cut off with a client. The rest is as above (#374).
+//! 6. **[`late_first_append`].** A new group of three with one server down. The first append of
+//!    its leader stays under way until that server has lost its office and has been elected
+//!    again. What it sends first in its new office is lost, and then the old append arrives. The
+//!    group must commit all the same (#374).
 //!
 //! A message takes one to five milliseconds, and none is lost but at a cut. The disks take no
 //! time, but for the slow write of shape 4, so a server that restarts is back long before its
-//! promise has run out. Every clock is within a third of the bound that the lease assumes.
+//! promise has run out. Every clock is within a third of the bound that the lease assumes. But
+//! for shape 5 a clock runs on over a restart, as it does in every other scenario.
 //!
 //! [`promises`] reads any trace for what a lease needs, whether or not somebody read a stale
 //! value: no server votes within its promise, and no vote request has the mark of a hand-over
@@ -41,7 +51,7 @@ use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use bytes::Bytes;
-use moirae_sched::Policy;
+use moirae_sched::{Pcg32, Policy};
 
 use crate::lin::History;
 use crate::raft::{
@@ -72,6 +82,12 @@ const ASKS: (Duration, Duration) = (Duration::from_millis(5), Duration::from_mil
 const DELIVERED: Duration = Duration::from_micros(5_500);
 /// A heartbeat is sent and delivered within this time: one goes out every 20 ms.
 const HEARTBEAT: Duration = Duration::from_micros(25_500);
+/// How long the leader of shape 5 is in office before its heartbeat stays under way. Its first
+/// process must be up for longer than the second one is until the read there.
+const LONG: Duration = Duration::from_secs(2);
+/// How long the group of shape 6 has for a commit. Its leader could lose its office, and be
+/// elected again, ten times.
+const STUCK: Duration = Duration::from_secs(5);
 /// How long the old leader stays cut off after the last read there.
 const CUT: Duration = Duration::from_millis(400);
 /// How long the run goes on after its last fault.
@@ -87,7 +103,7 @@ pub struct Report {
     /// The leader whose lease the shape is about.
     pub old: u64,
     /// The server that asks for votes: the one that the leader asked, or the follower that hears
-    /// the leader no more.
+    /// the leader no more. In shape 6 it is the one that is down.
     pub asker: u64,
     /// The other follower, which votes.
     pub voter: u64,
@@ -144,6 +160,23 @@ impl Report {
         reads
     }
 
+    /// How many answers to an append of an earlier term the voter sent the old leader since the
+    /// shape began.
+    #[must_use]
+    pub fn late_answers(&self) -> usize {
+        let (voter, old) = (server_addr(self.voter), server_addr(self.old));
+        self.shape()
+            .filter_map(|record| match &record.event {
+                TraceEvent::MessageSent {
+                    from, to, payload, ..
+                } if (*from, *to) == (voter, old) => Some(messages_of(payload)),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(range, message)| *range == self.range && message.answers_an_earlier_term())
+            .count()
+    }
+
     /// What the voter said to each pre-vote since the shape began.
     #[must_use]
     pub fn pre_votes(&self) -> Vec<bool> {
@@ -185,7 +218,9 @@ struct Stage {
     cluster: Cluster,
     variants: Variants,
     drifts: Vec<i64>,
+    dice: Pcg32,
     range: u64,
+    /// The servers' parts, once there is a leader ([`Report`]).
     old: u64,
     asker: u64,
     voter: u64,
@@ -200,12 +235,14 @@ struct Stage {
     isolations: Vec<(u64, Instant, Instant)>,
     /// How many calls the clients have made, each as a client of its own.
     calls: u64,
+    /// How many requests the operator has made.
+    asked: u64,
     stats: SharedStats,
 }
 
 impl Stage {
-    /// Three servers that have elected a leader, whose lease holds and whose log everybody has.
-    fn new(cluster: Cluster, seed: u64, variants: Variants) -> Self {
+    /// A new cluster of three, of which those servers start that `up` names.
+    fn begin(cluster: Cluster, seed: u64, variants: Variants, up: impl Fn(u64) -> bool) -> Self {
         let mut config = SimConfig::new(seed);
         config.net.delay_max = Duration::from_millis(5);
         // No task starves, so a shape takes as long as its messages do.
@@ -225,45 +262,58 @@ impl Stage {
             sim.add_node_with_clock(within(50_000_000), drift);
         }
         let [beside, away, operator] = [(); 3].map(|()| sim.add_node());
-        for id in 1..=SERVERS {
-            cluster.spawn(
-                &sim,
-                id,
-                variants,
-                NodeVariants::correct(),
-                RangeVariants::correct(),
-            );
-        }
-        sim.run_for(WARMUP);
-        let range = cluster.ranges()[0];
-        let old = raft::leader_of_range(&sim, range);
-        let mut others: Vec<u64> = (1..=SERVERS).filter(|&id| id != old).collect();
-        if dice.below(2) == 0 {
-            others.reverse();
-        }
-        let next = sim.trace_len();
-        let mut stage = Self {
+        let stage = Self {
             sim,
             cluster,
             variants,
             drifts,
-            range,
-            old,
-            asker: others[0],
-            voter: others[1],
+            dice,
+            range: cluster.ranges()[0],
+            old: 0,
+            asker: 0,
+            voter: 0,
             beside,
             away,
             operator,
-            began: next,
-            next,
+            began: 0,
+            next: 0,
             isolations: Vec::new(),
             calls: 0,
+            asked: 0,
             stats: SharedStats::default(),
         };
-        stage.write(beside, old, "a");
+        for id in (1..=SERVERS).filter(|&id| up(id)) {
+            stage.start(id);
+        }
+        stage
+    }
+
+    /// Three servers that have elected a leader, whose lease holds and whose log everybody has.
+    fn new(cluster: Cluster, seed: u64, variants: Variants) -> Self {
+        let mut stage = Self::begin(cluster, seed, variants, |_| true);
+        stage.sim.run_for(WARMUP);
+        let old = raft::leader_of_range(&stage.sim, stage.range);
+        let mut others: Vec<u64> = (1..=SERVERS).filter(|&id| id != old).collect();
+        if stage.dice.below(2) == 0 {
+            others.reverse();
+        }
+        (stage.old, stage.asker, stage.voter) = (old, others[0], others[1]);
+        stage.next = stage.sim.trace_len();
+        stage.write(stage.beside, old, "a");
         stage.sim.run_for(Duration::from_millis(100));
         stage.began = stage.sim.trace_len();
         stage
+    }
+
+    /// `server`'s process starts on its disk.
+    fn start(&self, server: u64) {
+        self.cluster.spawn(
+            &self.sim,
+            server,
+            self.variants,
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        );
     }
 
     /// A client on `node` makes one call, to `server` first, under the rules of the sweeps'
@@ -315,22 +365,31 @@ impl Stage {
 
     /// The first event from here on that `is` names, for which the run goes on if it must.
     fn until(&mut self, why: &str, is: impl Fn(&TraceEvent) -> bool) -> TraceEvent {
-        let deadline = self.sim.now() + PATIENCE;
+        let found = self.within(PATIENCE, is);
+        found.unwrap_or_else(|| panic!("seed {}: {why}", self.sim.seed()))
+    }
+
+    /// The same, if it comes before `long` has passed.
+    fn within(&mut self, long: Duration, is: impl Fn(&TraceEvent) -> bool) -> Option<TraceEvent> {
+        let deadline = self.sim.now() + long;
         loop {
             let fresh = self.sim.trace_from(self.next);
             if let Some(at) = fresh.iter().position(|record| is(&record.event)) {
                 self.next += at + 1;
-                return fresh[at].event.clone();
+                return Some(fresh[at].event.clone());
             }
             self.next += fresh.len();
-            assert!(self.sim.now() < deadline, "seed {}: {why}", self.sim.seed());
+            if self.sim.now() >= deadline {
+                return None;
+            }
             self.sim.run_for(LOOK);
         }
     }
 
-    /// The operator asks the old leader to hand over to the asker, which stands at once.
-    fn asker_is_asked(&mut self) {
-        let (cluster, range, old, to) = (self.cluster, self.range, self.old, self.asker);
+    /// The operator asks `leader` to hand over to `to`.
+    fn ask_to_hand_over(&mut self, leader: u64, to: u64) {
+        self.asked += 1;
+        let (cluster, range, seq) = (self.cluster, self.range, self.asked);
         let env = self.sim.env(self.operator);
         env.clone().spawn("operator", async move {
             let Ok(socket) = env.net().bind(raft::admin_addr(1)).await else {
@@ -338,12 +397,18 @@ impl Stage {
             };
             let request = Request {
                 client: OPERATOR,
-                seq: 1,
+                seq,
                 command: Command::Transfer { to },
             };
             let request = cluster.encode(range, FIRST_GENERATION, request);
-            let _ = socket.send(server_addr(old), request).await;
+            let _ = socket.send(server_addr(leader), request).await;
         });
+    }
+
+    /// The operator asks the old leader to hand over to the asker, which stands at once.
+    fn asker_is_asked(&mut self) {
+        let (range, to) = (self.range, self.asker);
+        self.ask_to_hand_over(self.old, to);
         self.until("the server that was asked does not stand", |event| {
             matches!(event, TraceEvent::RaftTerm { server, range: of, role: "candidate", .. }
                 if (*server, *of) == (to, range))
@@ -388,13 +453,45 @@ impl Stage {
     /// `server` starts again on its disk.
     fn start_again(&mut self, server: u64) {
         self.sim.restart(node_of_server(server));
-        self.cluster.spawn(
-            &self.sim,
-            server,
-            self.variants,
-            NodeVariants::correct(),
-            RangeVariants::correct(),
-        );
+        self.start(server);
+    }
+
+    /// The old leader sends the voter an append, which stays under way.
+    fn an_append_stays_under_way(&mut self) {
+        let (range, old, voter) = (self.range, self.old, self.voter);
+        self.until("the leader sends the voter no append", |event| {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = event
+            else {
+                return false;
+            };
+            (*from, *to) == (server_addr(old), server_addr(voter))
+                && messages_of(payload).iter().any(|(of, message)| {
+                    *of == range && matches!(message, Message::AppendEntries { .. })
+                })
+        });
+        // By the next look its last byte is written, and it cannot have arrived yet.
+        self.sim.run_for(LOOK);
+        let [old, voter] = [old, voter].map(node_of_server);
+        assert!(self.sim.hold_frames(old, voter) > 0, "it was just sent");
+    }
+
+    /// The old leader is elected again. Whoever is elected before it is asked to hand over to it.
+    fn old_leads_again(&mut self) {
+        let (range, old) = (self.range, self.old);
+        loop {
+            let event = self.until(
+                "nobody is elected",
+                |event| matches!(event, TraceEvent::RaftLeader { range: of, .. } if *of == range),
+            );
+            match event {
+                TraceEvent::RaftLeader { server, .. } if server != old => {
+                    self.ask_to_hand_over(server, old);
+                }
+                _ => return,
+            }
+        }
     }
 
     /// `long` passes, and of what the leader sends to its followers meanwhile, only the voter's
@@ -625,6 +722,80 @@ pub fn late_voter(cluster: Cluster, seed: u64, variants: impl Into<Variants>, wh
     stage.sim.resume(asker);
     stage.behind_its_back(cut);
     stage.end()
+}
+
+/// Shape 5: a read at a leader that has had an answer to an append of its last process, once
+/// another leader has been elected and has answered a write.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+#[must_use]
+pub fn earlier_office(cluster: Cluster, seed: u64, variants: impl Into<Variants>) -> Report {
+    let mut stage = Stage::new(cluster, seed, variants.into());
+    let [old, voter] = [stage.old, stage.voter].map(node_of_server);
+    stage.sim.run_for(LONG);
+    stage.next = stage.sim.trace_len();
+    stage.an_append_stays_under_way();
+    stage.crash(stage.old);
+    stage.sim.start_clock(old);
+    stage.start_again(stage.old);
+    stage.old_leads_again();
+    // Its lease comes to hold again.
+    stage.sim.run_for(WARMUP);
+    stage.sim.release_frames(old, voter);
+    // The answer reaches the leader.
+    stage.sim.run_for(DELIVERED);
+    let cut = stage.cut(stage.old, &[stage.beside]);
+    stage.behind_its_back(cut);
+    stage.end()
+}
+
+/// Shape 6: a new group whose first append comes when its leader leads for the second time. If
+/// it commits something then, the third server starts, and the run is told. `None` if it
+/// commits nothing.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+#[must_use]
+pub fn late_first_append(
+    cluster: Cluster,
+    seed: u64,
+    variants: impl Into<Variants>,
+) -> Option<Report> {
+    let down = 1 + moirae_sched::stream(seed, "down").below(SERVERS);
+    let mut stage = Stage::begin(cluster, seed, variants.into(), |id| id != down);
+    stage.old = stage.next_leader();
+    stage.asker = down;
+    stage.voter = (1..=SERVERS)
+        .find(|id| ![stage.old, down].contains(id))
+        .expect("three servers");
+    let [old, voter] = [stage.old, stage.voter].map(node_of_server);
+    let (leader, range) = (stage.old, stage.range);
+    stage.an_append_stays_under_way();
+    stage.sim.block(old, voter);
+    stage.until("the leader stays in office", |event| {
+        matches!(event, TraceEvent::RaftTerm { server, range: of, role: "follower", .. }
+            if (*server, *of) == (leader, range))
+    });
+    stage.sim.heal();
+    stage.until("it is not elected again", |event| {
+        matches!(event, TraceEvent::RaftLeader { server, range: of, .. }
+            if (*server, *of) == (leader, range))
+    });
+    stage.sim.block(old, voter);
+    stage.sim.run_for(DELIVERED);
+    stage.sim.heal();
+    stage.began = stage.sim.trace_len();
+    stage.next = stage.began;
+    stage.sim.release_frames(old, voter);
+    stage.within(
+        STUCK,
+        |event| matches!(event, TraceEvent::RaftCommit { range: of, .. } if *of == range),
+    )?;
+    stage.start(down);
+    Some(stage.end())
 }
 
 /// How much of what a lease needs a trace had to show.

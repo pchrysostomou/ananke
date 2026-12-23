@@ -241,7 +241,7 @@ impl TraceRecord {
 pub struct RunHeader {
     pub(crate) config: SimConfig,
     pub(crate) policy: Policy,
-    pub(crate) clocks: Vec<(NodeId, i64, i64)>,
+    pub(crate) clocks: Vec<(NodeId, clock::NodeClock)>,
     pub(crate) addrs: Vec<(std::net::SocketAddr, NodeId)>,
 }
 
@@ -253,7 +253,7 @@ impl RunHeader {
             clocks: st
                 .nodes
                 .iter()
-                .map(|(id, n)| (*id, n.skew_nanos, n.drift_ppm))
+                .map(|(id, n)| (*id, n.clock.clone()))
                 .collect(),
             addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
         }
@@ -268,8 +268,8 @@ impl RunHeader {
     pub fn node_time(&self, node: NodeId, global: Instant) -> Option<Instant> {
         self.clocks
             .iter()
-            .find(|(id, _, _)| *id == node)
-            .map(|&(_, skew_nanos, drift_ppm)| state::clock_reads(skew_nanos, drift_ppm, global))
+            .find(|(id, _)| *id == node)
+            .map(|(_, clock)| clock.reads(global))
     }
 }
 
@@ -382,8 +382,11 @@ impl Sim {
         st.nodes.insert(
             id,
             state::Node {
-                skew_nanos,
-                drift_ppm,
+                clock: clock::NodeClock {
+                    skew_nanos,
+                    drift_ppm,
+                    starts: Vec::new(),
+                },
                 protocol,
                 sched,
                 ranges: BTreeMap::new(),
@@ -573,6 +576,63 @@ impl Sim {
         for (from, to) in limited.into_keys() {
             st.record(Some(from), TraceEvent::LinkUnlimited { from, to });
         }
+    }
+
+    /// Keeps every frame that is under way from `from` to `to` where it is, until
+    /// [`release_frames`](Self::release_frames), and says how many there are: a network may
+    /// hold a message for any time, while a later one passes it. What `from` sends from now on
+    /// takes its usual time, and so does a frame that still waits in its sending socket's
+    /// queue. A frame that is held outlives the process that sent it, as any frame under way
+    /// does. This draws nothing. Recorded as `FramesHeld`, if any frame is.
+    // D-215: an answer to an append of an earlier office.
+    pub fn hold_frames(&mut self, from: NodeId, to: NodeId) -> usize {
+        let mut st = self.shared.lock();
+        let now = st.now;
+        let frames = st.fabric.hold(from, to, now);
+        if frames > 0 {
+            st.record(Some(from), TraceEvent::FramesHeld { from, to, frames });
+        }
+        frames
+    }
+
+    /// Lets the frames that [`hold_frames`](Self::hold_frames) keeps between the two nodes
+    /// arrive now, in the order in which they were due, and says how many there are. A blocked
+    /// link or a receiver without a socket loses them, as it does any other frame. Recorded as
+    /// `FramesReleased`, if any frame was held.
+    // D-215: an answer to an append of an earlier office.
+    pub fn release_frames(&mut self, from: NodeId, to: NodeId) -> usize {
+        let mut st = self.shared.lock();
+        let frames = st.release_frames(from, to);
+        if frames > 0 {
+            st.record(Some(from), TraceEvent::FramesReleased { from, to, frames });
+        }
+        frames
+    }
+
+    /// Starts `node`'s clock again from zero, as a process's clock starts with it (D-013): what
+    /// its peers have from the last process is then a time that this one has yet to read.
+    /// Without this call the clock runs on over a crash and a restart. The wall clock runs on
+    /// in any case. Call it between the crash and the first task of the new process. This draws
+    /// nothing. Recorded as `ClockStarted`.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation, or if a task of it is alive, whose timers
+    /// are set by the clock as it runs.
+    // D-215: an answer to an append of an earlier office.
+    pub fn start_clock(&mut self, node: NodeId) {
+        let mut st = self.shared.lock();
+        let alive = st.tasks.values().any(|task| task.node == node);
+        assert!(
+            !alive,
+            "node {node} runs, and its timers are set by its clock"
+        );
+        let now = st.now;
+        let Some(of) = st.nodes.get_mut(&node) else {
+            panic!("unknown node {node}");
+        };
+        of.clock.starts.push(now);
+        st.record(Some(node), TraceEvent::ClockStarted { node });
     }
 
     /// Stops `node`'s process, as a stopped machine or a process that gets no processor does:

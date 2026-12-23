@@ -1,7 +1,7 @@
-//! The four shapes of `sim/lease.rs` in which a hand-over, a restart or a late loop can lift the
-//! promise that a leader's lease rests on, or cut it short (RAFT.md §1, D-215), on one group and
-//! on the node. On each seed the correct system passes every check, and the system without the
-//! rule runs beside it.
+//! The six shapes of `sim/lease.rs`, on one group and on the node. In four of them a hand-over, a
+//! restart or a late loop can lift the promise that a leader's lease rests on, or cut it short.
+//! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). On each
+//! seed the correct system passes every check, and the system without the rule runs beside it.
 
 use ananke_raft::core::Variant;
 use ananke_sim::lease::{self, Late, Report};
@@ -228,4 +228,86 @@ fn a_server_that_stood_still_and_counts_old_ticks_is_caught() {
 #[test]
 fn a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node() {
     read_at_the_leader_of_a_late_follower(Cluster::Node, Late::StoodStill);
+}
+
+/// A leader hears an answer to a heartbeat that its last process sent. It takes nothing from it,
+/// so its lease has ended when another leader is elected (#374). While it counted that answer,
+/// its lease lasted for about as long as its last process had been up. No promise is broken
+/// then: the leader counts on one that nobody made.
+fn read_at_a_leader_that_led_before(cluster: Cluster) {
+    let runs = sweep(seeds(), |seed| {
+        let run = lease::earlier_office(cluster, seed, Variant::Correct);
+        let correct = checked("earlier-office", &run);
+        let (by_the_lease, late) = (run.reads_at_old().0, run.late_answers());
+        let run = lease::earlier_office(cluster, seed, Variant::AnswerToAnEarlierTermCounts);
+        let caught = VariantOutcome::reported(run.checked.check());
+        ((correct, by_the_lease, late), (caught, run.promises()))
+    });
+    let (mut correct, mut caught, mut promises) = (Vec::new(), Vec::new(), Vec::new());
+    for (seed, ((verdict, by_the_lease, late), (stale, kept))) in runs.into_iter().enumerate() {
+        assert!(late > 0, "seed {seed}: the heartbeat gets no late answer");
+        assert_eq!(by_the_lease, 0, "seed {seed}: the lease served the read");
+        correct.push(verdict);
+        caught.push(stale);
+        promises.push(kept);
+    }
+    verdict(&correct).unwrap();
+    verdict(&promises).expect("no promise is broken");
+    let caught = violations(&caught);
+    say(
+        "AnswerToAnEarlierTermCounts",
+        cluster,
+        &caught,
+        correct.len(),
+    );
+    assert!(!caught.is_empty());
+    for why in caught {
+        assert!(why.contains(": linearizability: "), "{why}");
+    }
+}
+
+// D-215
+#[test]
+fn a_leader_that_counts_an_answer_to_an_earlier_office_is_caught() {
+    read_at_a_leader_that_led_before(Cluster::OneGroup);
+}
+
+// D-215
+#[test]
+fn a_leader_that_counts_an_answer_to_an_earlier_office_is_caught_on_the_node() {
+    read_at_a_leader_that_led_before(Cluster::Node);
+}
+
+/// The first append of a new group comes when its leader leads for the second time, and one of
+/// the three servers is down. The group commits all the same (#374). While the leader took the
+/// answer for one to its present office, it waited for a snapshot of a log in which nothing was
+/// committed, and nothing ever was.
+fn group_whose_first_append_comes_late(cluster: Cluster) {
+    let runs = sweep(seeds(), |seed| {
+        let correct = lease::late_first_append(cluster, seed, Variant::Correct).map_or_else(
+            || Err(format!("seed {seed}: the group commits nothing")),
+            |run| checked("late-first-append", &run),
+        );
+        let variant = Variant::AnswerToAnEarlierTermCounts;
+        let commits = lease::late_first_append(cluster, seed, variant).is_some();
+        (correct, commits)
+    });
+    let (correct, commits): (Vec<_>, Vec<bool>) = runs.into_iter().unzip();
+    verdict(&correct).unwrap();
+    let stuck = commits.iter().filter(|commits| !**commits).count();
+    let of = correct.len();
+    println!("AnswerToAnEarlierTermCounts, {cluster:?}: {stuck} of {of} commit nothing");
+    assert!(stuck > 0);
+}
+
+// D-215
+#[test]
+fn a_group_whose_first_append_comes_late_commits() {
+    group_whose_first_append_comes_late(Cluster::OneGroup);
+}
+
+// D-215
+#[test]
+fn a_group_whose_first_append_comes_late_commits_on_the_node() {
+    group_whose_first_append_comes_late(Cluster::Node);
 }

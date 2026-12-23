@@ -1322,6 +1322,179 @@ fn a_crash_ends_a_pause() {
     );
 }
 
+/// A sender with a frame every millisecond for `long`, and a receiver. `got` holds what came,
+/// and when. A frame takes 1 ms and the 8 ns in which its byte is written.
+// D-215
+fn a_frame_every_millisecond(
+    config: SimConfig,
+    long: u8,
+    got: &Log<(u8, Instant)>,
+) -> (Sim, NodeId, NodeId) {
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let env = sim.env(a);
+    env.clone().spawn("sender", async move {
+        let sock = env.net().bind(addr(1)).await.unwrap();
+        for sent in 0..long {
+            env.clock().sleep_until(at_ms(u64::from(sent))).await;
+            sock.send(addr(2), Bytes::from(vec![sent])).await.unwrap();
+        }
+    });
+    let (env, got) = (sim.env(b), got.clone());
+    env.clone().spawn("receiver", async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        loop {
+            let (_, frame) = sock.recv().await.unwrap();
+            got.lock().unwrap().push((frame[0], env.clock().now()));
+        }
+    });
+    (sim, a, b)
+}
+
+/// A frame that is held stays under way until it is released, and what is sent after it passes
+/// it.
+// D-215
+#[test]
+fn a_held_frame_waits_and_what_is_sent_later_passes_it() {
+    let got = log();
+    let (mut sim, a, b) = a_frame_every_millisecond(SimConfig::new(3), 6, &got);
+    sim.run_until(at_ms(2) + Duration::from_micros(500));
+    assert_eq!(sim.hold_frames(b, a), 0, "nothing goes that way");
+    assert_eq!(sim.hold_frames(a, b), 1, "the frame of 2 ms");
+    sim.run_until(at_ms(10));
+    assert_eq!(sim.hold_frames(a, b), 0, "nothing else is under way");
+    assert_eq!(sim.release_frames(b, a), 0);
+    assert_eq!(sim.release_frames(a, b), 1);
+    assert_eq!(sim.release_frames(a, b), 0, "it is released once");
+    sim.run_until(at_ms(20));
+    let usual = |sent: u8| (sent, at_ms_ns(u64::from(sent) + 1, 8));
+    assert_eq!(
+        *got.lock().unwrap(),
+        [
+            usual(0),
+            usual(1),
+            usual(3),
+            usual(4),
+            usual(5),
+            (2, at_ms(10))
+        ]
+    );
+    let (from, to, frames) = (a, b, 1);
+    let mut told = events(&sim);
+    told.retain(|e| {
+        matches!(
+            e,
+            TraceEvent::FramesHeld { .. } | TraceEvent::FramesReleased { .. }
+        )
+    });
+    assert_eq!(
+        told,
+        [
+            TraceEvent::FramesHeld { from, to, frames },
+            TraceEvent::FramesReleased { from, to, frames }
+        ]
+    );
+}
+
+/// What is held is a frame like any other. It outlives the process that sent it, and a blocked
+/// link or a receiver that is gone loses it when it is released.
+// D-215
+#[test]
+fn a_held_frame_fares_as_any_frame_when_it_is_released() {
+    let run = |fault: fn(&mut Sim, NodeId, NodeId)| {
+        let got = log();
+        let (mut sim, a, b) = a_frame_every_millisecond(SimConfig::new(3), 1, &got);
+        sim.run_until(Instant::from_nanos(500_000));
+        assert_eq!(sim.hold_frames(a, b), 1);
+        fault(&mut sim, a, b);
+        assert_eq!(sim.release_frames(a, b), 1);
+        sim.run_until(at_ms(5));
+        let lost = events(&sim).into_iter().find_map(|event| match event {
+            TraceEvent::MessageDropped { reason, .. } => Some(reason),
+            _ => None,
+        });
+        (got.lock().unwrap().len(), lost)
+    };
+    assert_eq!(run(|sim, a, _| sim.crash(a)), (1, None));
+    let partitioned = (0, Some(DropReason::Partitioned));
+    assert_eq!(run(|sim, a, b| sim.block(a, b)), partitioned);
+    let unreachable = (0, Some(DropReason::Unreachable));
+    assert_eq!(run(|sim, _, b| sim.crash(b)), unreachable);
+}
+
+/// Holding a frame draws from no stream: every other frame is lost or takes the time it would
+/// have taken.
+// D-215
+#[test]
+fn a_hold_draws_nothing() {
+    let run = |holds: bool| {
+        let mut config = SimConfig::new(12);
+        config.net.p_drop = 0.3;
+        config.net.delay_max = ms(10);
+        let got = log();
+        let (mut sim, a, b) = a_frame_every_millisecond(config, 40, &got);
+        sim.run_until(at_ms(20));
+        let held = if holds { sim.hold_frames(a, b) } else { 0 };
+        sim.run_until(at_ms(100));
+        (got.lock().unwrap().clone(), held)
+    };
+    let ((all, _), (rest, held)) = (run(false), run(true));
+    assert!(held > 1, "several frames are under way");
+    assert_eq!(rest.len() + held, all.len());
+    assert!(rest.iter().all(|frame| all.contains(frame)));
+}
+
+/// A clock that starts again reads from zero, and what is spawned after that sets its timers by
+/// it. The wall clock and the other nodes' clocks run on, and the run's header says what the
+/// clock read before and after.
+// D-215
+#[test]
+fn a_clock_that_starts_again_reads_from_zero_and_the_wall_clock_runs_on() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node_with_clock(7_000_000, 100_000);
+    let other = sim.add_node();
+    let (env, peer) = (sim.env(node), sim.env(other));
+    sim.run_until(at_ms(100));
+    assert_eq!(env.clock().now(), at_ms(117), "7 ms ahead and a tenth fast");
+    let wall = env.clock().wall();
+    sim.crash(node);
+    sim.start_clock(node);
+    assert_eq!(env.clock().now(), Instant::ZERO);
+    assert_eq!(env.clock().wall(), wall);
+    assert_eq!(peer.clock().now(), at_ms(100));
+    let woke = log();
+    let (clock, seen) = (env.clone(), woke.clone());
+    env.clone().spawn("sleeper", async move {
+        clock.clock().sleep(ms(11)).await;
+        seen.lock().unwrap().push(clock.clock().now());
+    });
+    sim.run_until(at_ms(110));
+    assert_eq!(*woke.lock().unwrap(), [at_ms(11)], "a tenth fast still");
+    sim.run_until(at_ms(150));
+    let read = |global| sim.run_header().node_time(node, at_ms(global));
+    assert_eq!(read(50), Some(at_ms(62)), "before");
+    assert_eq!(read(100), Some(Instant::ZERO));
+    assert_eq!(read(150), Some(at_ms(55)), "after");
+    let started = events(&sim)
+        .iter()
+        .filter(|e| **e == TraceEvent::ClockStarted { node })
+        .count();
+    assert_eq!(started, 1);
+}
+
+// D-215
+#[test]
+#[should_panic(expected = "its timers are set by its clock")]
+fn a_clock_does_not_start_again_under_a_process() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("sleeper", async move {
+        env.clock().sleep(ms(11)).await;
+    });
+    sim.start_clock(node);
+}
+
 #[test]
 fn node_rng_is_seeded_and_independent_of_scheduling() {
     let draw = |seed| {
@@ -1621,7 +1794,7 @@ fn taking_a_range_stream_perturbs_no_other_stream() {
         let clock = {
             let st = sim.shared.lock();
             let node = &st.nodes[&c];
-            (node.skew_nanos, node.drift_ppm)
+            (node.clock.skew_nanos, node.clock.drift_ppm)
         };
         (seen, clock)
     };
