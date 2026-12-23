@@ -57,7 +57,7 @@ pub struct Installed {
 pub struct InstallCounts {
     /// Takes that were read back while the replica stood at the snapshot.
     pub takes: usize,
-    /// Takes that were not: the replica had changed, or a crash came first.
+    /// Takes that were not: the replica had changed, or a crash or the run's end came first.
     pub takes_unread: usize,
     /// Installs that hold what their take held.
     pub compared: usize,
@@ -101,6 +101,10 @@ impl std::fmt::Display for InstallCounts {
 /// and so is every later take. Which of two takes fed the install need not be known: where
 /// they differ, that is a violation by itself.
 ///
+/// **What is a take.** A start states the record of each replica's last take again, as a
+/// `RaftSnapshot` like the take's own (D-118). So what a node traces between its crash and its
+/// `RangesRestated` is no take.
+///
 /// **What a read says.** A state is read a while after the take or the switch it is about,
 /// and the replica can have changed.
 ///
@@ -129,6 +133,8 @@ pub(super) struct InstalledStates {
     takes: BTreeMap<Identity, UserKeys>,
     /// The take each replica has traced and not yet read back.
     taking: BTreeMap<Replica, Identity>,
+    /// The nodes that crashed and have closed no start since.
+    starting: BTreeSet<u64>,
     /// The replicas on which an install is under way.
     installing: BTreeSet<Replica>,
     /// The installs that differ from their take and the violation's words for each, until the
@@ -172,7 +178,7 @@ impl InstalledStates {
                 last_term,
                 taken: true,
                 ..
-            } => {
+            } if !self.starting.contains(&node) => {
                 let identity = (*range, *last_index, *last_term);
                 if self.taking.insert((node, *range), identity).is_some() {
                     // The one before it was not read back.
@@ -222,7 +228,11 @@ impl InstalledStates {
                     self.counts.moved_on += 1;
                 }
             }
+            TraceEvent::RangesRestated { .. } => {
+                self.starting.remove(&node);
+            }
             TraceEvent::NodeCrashed { .. } => {
+                self.starting.insert(node);
                 let before = self.counts();
                 self.taking.retain(|(of, _), _| *of != node);
                 self.installing.retain(|(of, _)| *of != node);

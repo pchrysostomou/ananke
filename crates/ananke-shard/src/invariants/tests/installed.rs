@@ -120,6 +120,21 @@ fn an_install_that_holds_other_than_its_take_is_caught() {
                 .to_owned(),
         ),
         (
+            "it is read back between a take of its replica and that take's read",
+            vec![
+                vec![takes(2, 6, 9), reads(2, 6, 9, 9, (3, 30))],
+                vec![
+                    switches(4, 6),
+                    takes(4, 6, 5),
+                    reads(4, 6, 9, 9, (2, 30)),
+                    reads(4, 6, 5, 9, (2, 30)),
+                ],
+            ],
+            "installed state: node 4 installed range 6's snapshot at index 9 of term 1 and holds \
+             2 user keys, digest 0x1e, where node 2's take of it held 3 user keys, digest 0x1e"
+                .to_owned(),
+        ),
+        (
             "its replica is applied below the snapshot",
             vec![a_take(1, (3, 30)), an_install(4, (3, 30))],
             "installed state: node 4 installed range 6's snapshot at index 5 of term 1 and is \
@@ -190,6 +205,25 @@ fn an_install_with_no_take_in_the_trace_is_counted_and_not_judged() {
             not_read_back,
         ),
         (
+            "and its start states the take's record again, which is no take",
+            vec![
+                takes(1, 6, 5),
+                crashed(1),
+                takes(1, 6, 5),
+                recovered(1, 6, 5),
+                restated(1, &[6]),
+            ],
+            not_read_back,
+        ),
+        (
+            "two takes of one node, and nothing read back of either",
+            vec![takes(1, 6, 5), takes(1, 6, 5)],
+            InstallCounts {
+                takes_unread: 2,
+                ..InstallCounts::default()
+            },
+        ),
+        (
             "node 4's own, before it crashed and lost its store",
             vec![takes(4, 6, 5), crashed(4), refused(4)],
             not_read_back,
@@ -248,7 +282,7 @@ fn a_take_read_beside_an_install_is_no_witness() {
         ),
         (
             "a crash ended the install",
-            vec![switches(1, 6), crashed(1)],
+            vec![switches(1, 6), crashed(1), restated(1, &[6])],
         ),
         (
             "a split's step on a node that is no voter",
@@ -386,7 +420,7 @@ enum Read {
     Stands { right: bool },
     /// While an install was under way, before the applied index had moved.
     BesideAnInstall,
-    /// After an install had moved the applied index.
+    /// After an install that ended beside the take had moved the applied index.
     Moved,
     /// Never: the node crashed.
     Crashed,
@@ -457,16 +491,14 @@ impl Step {
         let records = match self {
             Self::Take { node, at, read } => {
                 let took = takes(node, 6, at);
+                let read_at = |applied| reads(node, 6, at, applied, (1, 200 + at));
+                let install = reads(node, 6, at + 2, at + 2, made(at + 2, true));
                 match read {
                     Read::Stands { right } => vec![took, reads(node, 6, at, at, made(at, right))],
-                    Read::BesideAnInstall => vec![
-                        switches(node, 6),
-                        took,
-                        reads(node, 6, at, at, (1, 200 + at)),
-                        reads(node, 6, at + 2, at + 2, made(at + 2, true)),
-                    ],
-                    Read::Moved => vec![took, reads(node, 6, at, at + 2, (1, 200 + at))],
-                    Read::Crashed => vec![took, crashed(node)],
+                    Read::BesideAnInstall => vec![switches(node, 6), took, read_at(at), install],
+                    Read::Moved => vec![switches(node, 6), took, install, read_at(at + 2)],
+                    // The start states the take's record again.
+                    Read::Crashed => vec![took.clone(), crashed(node), took, restated(node, &[6])],
                 }
             }
             Self::Install { at, right, then } => {
@@ -510,8 +542,9 @@ fn judged_by_hand(history: &[Step]) -> (bool, InstallCounts) {
                     sound &= *first.entry(at).or_insert(right) == right;
                     continue;
                 }
+                // The install beside it is of an index that no take is at.
                 counts.takes_unread += 1;
-                counts.untaken += usize::from(read == Read::BesideAnInstall);
+                counts.untaken += usize::from(read != Read::Crashed);
             }
             Step::Install { at, right, then } => match (then, first.get(&at)) {
                 (Then::Unread, _) => counts.cut += 1,
@@ -562,7 +595,7 @@ fn check_24_fails_exactly_where_an_install_or_a_take_holds_other_than_the_first_
         takes: 36_728,
         takes_unread: 63_372,
         compared: 2_760,
-        untaken: 117_544,
+        untaken: 138_668,
         moved_on: 3_680,
         cut: 11_482,
     };
