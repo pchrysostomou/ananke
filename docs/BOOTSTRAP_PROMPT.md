@@ -101,6 +101,15 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. Check 8 no longer asks a node for a right
+half it removed. No run on main reaches any of this yet. The sharded sweep will
+have non-voters once it draws moves, and removals with #312.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
