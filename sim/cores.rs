@@ -11,7 +11,8 @@
 //! streamed: the scenarios with servers have those.
 //!
 //! A run is asked whether two entries were committed at one index, whether a read missed a
-//! commit that came before it, and what every scenario's trace is asked (`Group::verdict`).
+//! commit that came before it, what every scenario's trace is asked, and whether a joint entry
+//! brought in a server that its leader did not count (`Group::verdict`).
 //!
 //! The directed schedules are this module's tests. [`schedules`] draws schedules from a
 //! number, and `sim/tests/cores.rs` sweeps them.
@@ -112,6 +113,9 @@ struct Group {
     /// was asked.
     asked: Vec<Index>,
     served: Vec<Served>,
+    /// The first joint entry by which a leader brought in a server whose fence was not
+    /// committed.
+    hasty: Option<String>,
     clock: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
@@ -135,6 +139,7 @@ impl Group {
             compared: BTreeMap::new(),
             asked: Vec::new(),
             served: Vec::new(),
+            hasty: None,
             clock: 1_000_000_000,
             numbers,
             crashes: None,
@@ -248,7 +253,10 @@ impl Group {
                     self.compare(id, through);
                     applied.push(through);
                 }
-                Output::Trace(event) => self.events.push(event),
+                Output::Trace(event) => {
+                    self.look_at_a_joint_entry(id, &event);
+                    self.events.push(event);
+                }
                 Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
                 Output::Snapshot(SnapshotAction::Install { .. }) => {
                     panic!("no log here is compacted, so none is streamed")
@@ -307,6 +315,48 @@ impl Group {
         *compared = (*compared).max(through);
     }
 
+    /// The joint entry that a leader appends brings in no server whose fence is not committed:
+    /// from then on that fence would need a majority of the new voters too (RAFT.md §1).
+    fn look_at_a_joint_entry(&mut self, id: u64, event: &TraceEvent) {
+        let TraceEvent::RaftConfig {
+            old,
+            new,
+            joint: true,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let core = self.core(id);
+        if core.role() != Role::Leader || self.hasty.is_some() {
+            return;
+        }
+        let open = |arriving: u64| {
+            self.events.iter().find_map(|event| match event {
+                TraceEvent::RaftFenced {
+                    server,
+                    term,
+                    follower,
+                    index,
+                    ..
+                } if (*server, *term, *follower) == (id, core.term(), arriving)
+                    && *index > core.commit() =>
+                {
+                    Some(format!(
+                        "a hasty joint entry: server {id} brings in server {arriving} in term \
+                         {term}, and its fence at {index} is not committed"
+                    ))
+                }
+                _ => None,
+            })
+        };
+        let hasty = new
+            .iter()
+            .filter(|server| !old.contains(server))
+            .find_map(|&arriving| open(arriving));
+        self.hasty = hasty;
+    }
+
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
         let now = self.clock;
         self.step(
@@ -339,8 +389,9 @@ impl Group {
     }
 
     /// The first thing that is wrong with the run: two entries committed at one index, a read
-    /// served without a commit that came before it, or a violation of a check that every
-    /// scenario's trace is asked.
+    /// served without a commit that came before it, a violation of a check that every
+    /// scenario's trace is asked, or a joint entry that brought in a server behind an open
+    /// fence.
     fn verdict(&self) -> Result<(), String> {
         if let Some(twice) = &self.twice {
             return Err(twice.clone());
@@ -358,7 +409,8 @@ impl Group {
         invariants::all(&self.events)?;
         invariants::commit_majority(&self.events, self.voters)?;
         invariants::settled_once(&self.events)?;
-        invariants::no_vote_after_a_loss(&self.events)
+        invariants::no_vote_after_a_loss(&self.events)?;
+        self.hasty.clone().map_or(Ok(()), Err)
     }
 
     /// How many fences the leaders raised.

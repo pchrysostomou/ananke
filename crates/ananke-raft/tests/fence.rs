@@ -1,8 +1,8 @@
 //! A re-seeded follower counts behind a fence (RAFT.md §1, D-212), on one core and answers
 //! written by hand: which answers carry the re-seeded mark, what a leader does at the first
-//! of them, what counts before the fence is committed and after it, and how the word that the
-//! loss is settled ends the mark. The schedules that need several servers are in
-//! `sim/cores.rs`.
+//! of them, what counts before the fence is committed and after it, how long a change of the
+//! voters waits for it, and how the word that the loss is settled ends the mark. The schedules
+//! that need several servers are in `sim/cores.rs`.
 // D-212: a re-seeded follower counts behind a fence.
 
 use ananke_env::TraceEvent;
@@ -162,6 +162,22 @@ fn propose(core: &mut Raft) -> Vec<Output> {
     core.step(Input::Propose(Bytes::from_static(b"x")))
 }
 
+/// Leader 1 of {1, 2, 3} has committed its first entry with server 2 and takes on a change to
+/// `new`. The change's no-op, the target of its learners' first round, is entry 2.
+fn asked_to_change(new: &[u64], variants: Variants) -> Raft {
+    let mut core = leader(voters(&[1, 2, 3]), variants);
+    answer(&mut core, 2, holds(1));
+    core.step(Input::Applied(1));
+    core.step(Input::Change(new.iter().copied().map(ServerId).collect()));
+    assert_eq!(core.last_index(), 2, "the change was taken on");
+    core
+}
+
+/// Whether the leader has appended the change's joint entry.
+fn joint(core: &Raft) -> bool {
+    core.membership().new_voters.is_some()
+}
+
 /// The fences a step raised: whose loss, and the index.
 fn fences(outputs: &[Output]) -> Vec<(u64, Index)> {
     outputs
@@ -170,6 +186,24 @@ fn fences(outputs: &[Output]) -> Vec<(u64, Index)> {
             Output::Trace(TraceEvent::RaftFenced {
                 follower, index, ..
             }) => Some((*follower, *index)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The catch-up rounds a step ended: whose, from where to where, and whether the learner has
+/// caught up.
+fn rounds(outputs: &[Output]) -> Vec<(u64, Index, Index, bool)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Trace(TraceEvent::RaftLearnerRound {
+                learner,
+                from_index,
+                to_index,
+                caught_up,
+                ..
+            }) => Some((*learner, *from_index, *to_index, *caught_up)),
             _ => None,
         })
         .collect()
@@ -473,6 +507,26 @@ fn the_step_that_commits_a_fence_counts_what_the_follower_holds_above_it() {
     assert_eq!(core.commit(), 4);
 }
 
+/// A commit that passes one fence may bring the commit index past the next one, and each fence
+/// that is passed counts one more follower in the same step. Of five voters 4 and 5 are
+/// re-seeded, and server 3 is away until it answers for the first fence.
+#[test]
+fn a_commit_that_passes_one_fence_goes_on_to_the_next() {
+    let mut core = leader(voters(&[1, 2, 3, 4, 5]), Variants::default());
+    answer(&mut core, 2, holds(1));
+    answer(&mut core, 3, holds(1));
+    assert_eq!(fences(&answer(&mut core, 4, empty(1))), [(4, 2)]);
+    assert_eq!(fences(&answer(&mut core, 5, empty(2))), [(5, 3)]);
+    propose(&mut core);
+    answer(&mut core, 2, holds(4));
+    answer(&mut core, 4, rebuilt(3));
+    answer(&mut core, 5, rebuilt(4));
+    assert_eq!(core.commit(), 1);
+    // Entry 2 with server 3, entry 3 with server 4, entry 4 with server 5.
+    answer(&mut core, 3, holds(2));
+    assert_eq!(core.commit(), 4);
+}
+
 /// Two followers that both lost a store do not settle each other. Of five voters servers 2, 4
 /// and 5 answer, and 4 and 5 are re-seeded: the leader and server 2 are two, and neither fence
 /// is committed until server 3 is back.
@@ -505,6 +559,79 @@ fn a_leader_alone_commits_a_learners_fence_on_the_same_step() {
     assert_eq!(fences(&outputs), [(2, 2)]);
     assert_eq!(core.commit(), 2);
     assert_eq!(appends(&outputs, 2), [(2, true)]);
+}
+
+/// No answer of a learner behind an open fence ends its round. Server 4 comes on a store that a
+/// re-seed built, and it holds the log before its fence is committed. A joint entry would bring
+/// the new voters in force, and the fence would need a majority of them too. So it waits until
+/// the old ones have committed the fence, and the learner's next answer brings it. The leader
+/// before D-212 appends it at the first success.
+#[test]
+fn a_learner_behind_an_open_fence_ends_no_round() {
+    let new = [1, 2, 4];
+    let mut core = asked_to_change(&new, Variants::default());
+    assert_eq!(fences(&answer(&mut core, 4, empty(1))), [(4, 3)]);
+    assert!(rounds(&answer(&mut core, 4, rebuilt(3))).is_empty());
+    answer(&mut core, 3, holds(3));
+    assert_eq!(core.commit(), 3, "servers 1 and 3 have committed the fence");
+    answer(&mut core, 3, holds(3));
+    assert!(!joint(&core), "server 4 has not answered since");
+    assert_eq!(rounds(&answer(&mut core, 4, rebuilt(3))), [(4, 0, 2, true)]);
+    assert!(joint(&core) && core.last_index() == 4);
+
+    let mut before = asked_to_change(&new, Variants::of(&[Variant::ReseededCountsAtOnce]));
+    answer(&mut before, 4, empty(1));
+    answer(&mut before, 4, rebuilt(2));
+    assert!(joint(&before) && before.last_index() == 3);
+}
+
+/// A fence may come after the round. Server 4 is a voter that a change took out and that this
+/// one brings back in the same term. Its loss was settled, and the leader has forgotten that
+/// fence. An answer that server 4 gave before it was told comes late, after server 4 has
+/// caught up, and raises another. The joint entry waits for that one too.
+#[test]
+fn a_learner_that_is_fenced_after_its_round_holds_the_joint_entry() {
+    let mut core = asked_to_change(&[1, 4, 5], Variants::default());
+    let told = Answer {
+        reseeded: false,
+        ..rebuilt(2)
+    };
+    answer(&mut core, 4, told);
+    assert_eq!(fences(&answer(&mut core, 4, rebuilt(1))), [(4, 3)]);
+    answer(&mut core, 5, holds(3));
+    assert!(!joint(&core), "server 4 does not count");
+    answer(&mut core, 2, holds(3));
+    assert_eq!(core.commit(), 3, "the fence is committed");
+    answer(&mut core, 5, holds(3));
+    assert!(joint(&core) && core.last_index() == 4);
+}
+
+/// Where a change brings in two servers, the first may have caught up and lose its store while
+/// the second still copies the log. The leader held it for caught up on the store that is gone,
+/// so its catch-up starts over: at the first loss, which raises a fence, and at the next, which
+/// needs none. The leader before D-212 goes on with a voter that holds nothing.
+#[test]
+fn a_learner_that_loses_the_store_it_had_caught_up_on_starts_over() {
+    let new = [1, 4, 5];
+    let mut core = asked_to_change(&new, Variants::default());
+    answer(&mut core, 4, holds(2));
+    assert_eq!(fences(&answer(&mut core, 4, empty(2))), [(4, 3)]);
+    answer(&mut core, 2, holds(3));
+    assert_eq!(core.commit(), 3, "the fence is committed");
+    answer(&mut core, 4, rebuilt(3));
+    let again = |answer: Answer| Answer { store: 8, ..answer };
+    assert!(fences(&answer(&mut core, 4, again(empty(3)))).is_empty());
+    answer(&mut core, 5, holds(3));
+    assert!(!joint(&core), "server 4 holds nothing");
+    let caught_up = rounds(&answer(&mut core, 4, again(rebuilt(3))));
+    assert_eq!(caught_up, [(4, 0, 3, true)]);
+    assert!(joint(&core) && core.last_index() == 4);
+
+    let mut before = asked_to_change(&new, Variants::of(&[Variant::ReseededCountsAtOnce]));
+    answer(&mut before, 4, holds(2));
+    answer(&mut before, 4, empty(2));
+    answer(&mut before, 5, holds(2));
+    assert!(joint(&before));
 }
 
 /// The leader says the word once the fence is committed, in every append from then on, and to

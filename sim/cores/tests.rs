@@ -357,8 +357,9 @@ fn a_group_of_two_stops_when_one_loses_its_store() {
 }
 
 /// Fifth case: a joint configuration, {1, 2, 3} to {1, 2, 4}, whose arriving server loses its
-/// store while server 2, which stays, is away. The new set then has one server that counts,
-/// and the change waits for server 2, whether the leader appended the joint entry itself or an
+/// store while server 2, which stays, is away. The new set then has one server that counts.
+/// No write commits, the leader leaves office and nobody can take it: the range waits for
+/// server 2, and the change with it, whether the leader appended the joint entry itself or an
 /// older leader did. No lost vote can elect anybody without the old set, so a finer rule could
 /// go on (D-212 says why it was not taken).
 #[test]
@@ -386,24 +387,29 @@ fn a_joint_change_waits_for_an_absent_voter_when_the_arriving_one_loses_its_stor
             .any(|&id| group.has_changed_to(id, &[1, 2, 4]))
     };
 
-    let mut own = joint(Variants::default());
-    own.lose(4);
-    own.pass(&[1, 3, 4], 30 * WINDOW);
-    assert!(!done(&own), "{}", own.show());
-    own.pass(&[1, 2, 3, 4], 30 * WINDOW);
-    assert!(done(&own), "{}", own.show());
-    own.verdict().unwrap();
+    let waits = |mut group: Group| {
+        group.lose(4);
+        let known = group.committed.len();
+        group.propose(1, "c");
+        group.pass(&[1, 3, 4], 30 * WINDOW);
+        assert_eq!(group.committed.len(), known, "{}", group.show());
+        assert!(
+            !done(&group) && [1, 3, 4].iter().all(|&id| !group.leads(id)),
+            "{}",
+            group.show()
+        );
+        group.pass(&[1, 2, 3, 4], 30 * WINDOW);
+        assert!(done(&group), "{}", group.show());
+        group.verdict().unwrap();
+    };
+
+    waits(joint(Variants::default()));
 
     // Leader 1 restarts, so the joint entry is an older leader's by the time of the loss.
     let mut older = joint(Variants::default());
     older.restart(1);
     older.elect_by_votes_alone(1, &[3, 4]);
-    older.lose(4);
-    older.pass(&[1, 3, 4], 30 * WINDOW);
-    assert!(!done(&older), "{}", older.show());
-    older.pass(&[1, 2, 3, 4], 30 * WINDOW);
-    assert!(done(&older), "{}", older.show());
-    older.verdict().unwrap();
+    waits(older);
 
     let mut built = joint(before());
     built.lose(4);
@@ -412,9 +418,9 @@ fn a_joint_change_waits_for_an_absent_voter_when_the_arriving_one_loses_its_stor
     assert_eq!(built.twice, None);
 }
 
-/// A server that loses its store while it is still a learner is settled by the voters it is
-/// going to join, before the joint entry is in the log. The same change then goes on with
-/// server 2 away.
+/// Where the arriving server loses its store as a learner still, the voters in force settle
+/// the loss, and only then is the joint entry in the log. The same change goes on with server 2
+/// away.
 #[test]
 fn a_learners_loss_is_settled_before_it_is_a_voter() {
     let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
@@ -425,6 +431,48 @@ fn a_learners_loss_is_settled_before_it_is_a_voter() {
     group.lose(4);
     group.pass(&[1, 3, 4], 10 * WINDOW);
     assert_eq!((group.fences(), group.words()), (1, 1), "{}", group.show());
+    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// The learner may be quicker than its fence. Server 4 comes on a store that a re-seed built,
+/// server 2 is away, and server 4 holds the whole log before server 3 has answered for the
+/// fence. The joint entry waits for that answer. If it went in first, the fence would wait for
+/// server 2, and the range with it, as in the fifth case.
+#[test]
+fn the_joint_entry_waits_for_a_learners_fence() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(4);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.drop_all_of(2);
+    group.settle(&[1, 4]);
+    group.drop_all_of(2);
+    assert_eq!(group.fences(), 1);
+    assert_eq!(group.core(4).log(), group.core(1).log());
+    assert!(
+        group.core(1).membership().new_voters.is_none(),
+        "{}",
+        group.show()
+    );
+    group.pass(&[1, 3, 4], 10 * WINDOW);
+    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// The same where server 2, which stays, is up and has lost its store as well. Servers 1 and 3
+/// settle both losses while the voters are the old ones. If the joint entry went in first,
+/// leader 1 alone would count of {1, 2, 4}, and the range would stand still for good with every
+/// server up.
+#[test]
+fn a_change_settles_the_losses_of_a_voter_and_a_learner_among_the_old_voters() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(2);
+    group.lose(4);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle(&[1, 2, 4]);
+    assert_eq!(group.fences(), 2);
+    assert_eq!(group.core(4).log(), group.core(1).log());
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
     assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
     group.verdict().unwrap();
 }
