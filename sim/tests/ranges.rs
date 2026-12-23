@@ -22,6 +22,15 @@
 //! (`the_ranges_of_one_node_draw_their_own_election_timeouts`): one node alone, whose
 //! four cores each campaign on an election timer of their own, which is what D-057's
 //! per-range protocol stream is for.
+//!
+//! A placeholder whose node holds no route to its leader has its runs here too
+//! (`ranges::placeholder`, SHARD.md §5, D-180), each with a pair that is seen to fail: its
+//! rejection reaches the leader and teaches its node no address, a leader is told by it that
+//! it can confirm no read, and a stream the node cannot answer takes no receive slot.
+//!
+//! So has a split that a node's log brings it after the right half has (`ranges::held`,
+//! SHARD.md §5, D-214): the split leaves that right half as it is, and without the rule it
+//! makes the right half a second time, or removes its keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +39,8 @@ use ananke_raft::core::Variants;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::ranges::held::{self, Beside, Case, Found};
+use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
 use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
@@ -1082,4 +1093,244 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
          outstanding-reads bound, which is not what this pair is for",
         caught - named
     );
+}
+
+/// The seeds a run whose verdict holds on every seed runs beside the one it is paired with:
+/// a tenth of the tier and never fewer than twenty, as `sim/tests/node.rs`'s
+/// `high_rate_share` (D-061). Each was measured over a thousand first.
+// D-180
+fn share() -> u64 {
+    (seeds() / 10).max(seeds().min(20))
+}
+
+/// What `run` made of each of `seeds` seeds, every one of which must hold.
+// D-180
+fn each<T: Send>(seeds: u64, run: impl Fn(u64) -> Result<T, String> + Sync + Send) -> Vec<T> {
+    let (held, failed): (Vec<_>, Vec<_>) = sweep(seeds, run).into_iter().partition(Result::is_ok);
+    let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    held.into_iter().filter_map(Result::ok).collect()
+}
+
+/// The least and the most of one figure over the seeds.
+// D-180
+fn spread<T>(seeds: &[T], figure: impl Fn(&T) -> u64) -> (u64, u64) {
+    let figures = || seeds.iter().map(&figure);
+    (figures().min().unwrap_or(0), figures().max().unwrap_or(0))
+}
+
+/// Runs node 5's cut from range 0 under `arm` and prints what passed between it and its
+/// leader.
+// D-180
+fn cut_off(seeds: u64, arm: Arm) {
+    let traffic = each(seeds, |seed| placeholder::cut(seed, arm)?.check());
+    let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
+    println!(
+        "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
+         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?}; of the \
+         replica it held, appends {:?} and answers {:?}; lookups {:?}",
+        of(|t| t.appends),
+        of(|t| t.rejections),
+        of(|t| t.received),
+        of(|t| t.streams),
+        of(|t| t.chunks),
+        of(|t| t.held_appends),
+        of(|t| t.held_answers),
+        of(|t| t.lookups),
+    );
+}
+
+/// A node cut off from every replica of range 0, with no address for the leader that takes
+/// it into a range (`placeholder::cut`): its placeholder's rejections reach that leader,
+/// each answering one append, and draw a snapshot stream inside the cut. Nothing else of the
+/// node's goes there: no answer to a chunk, and no acknowledgement by the replica it holds of
+/// another range the same leader leads. The snapshot installs only after range 0 has
+/// answered: the node learned the address from nobody else. On every seed.
+// D-180
+#[test]
+fn a_placeholder_without_a_route_is_heard_and_its_node_learns_none() {
+    cut_off(seeds(), Arm::Correct);
+}
+
+/// The same cut with the leader's address in the node's configuration, the control: every
+/// answer has a route, so nothing goes back to a sender, the replica acknowledges, and the
+/// range is fed inside the cut. Without it the test above could not tell a node that learns
+/// nothing from a cut too short to feed any node.
+// D-180
+#[test]
+fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
+    cut_off(share(), Arm::Configured);
+}
+
+/// The pair, `PlaceholderRefusalDropped`, the node before D-180, in the same cut: the
+/// leader's appends reach it, it sends its leader nothing, and no stream is opened. On every
+/// seed.
+// D-180
+#[test]
+fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
+    cut_off(share(), Arm::Dropped);
+}
+
+/// Prints what the leader of a voter lost in an outage of range 0 did with its clients'
+/// reads.
+// D-180
+fn reads(what: &str, reads: &[placeholder::Reads]) {
+    println!(
+        "ranges: a voter lost while range 0 has no leader, {what}, on {} seeds, least and \
+         most a seed: heard after {:?} ms, {:?} reads dropped and {:?} refused, at most {:?} \
+         registered at once",
+        reads.len(),
+        spread(reads, |r| r.heard_after.as_millis() as u64),
+        spread(reads, |r| r.dropped),
+        spread(reads, |r| r.refused as u64),
+        spread(reads, |r| r.outstanding),
+    );
+}
+
+/// A voter that loses its store while range 0 has no leader, its range led by a node that
+/// joined (`placeholder::lost_voter`). The placeholder's first frame of rejections tells the
+/// leader what no silence could. At the instant it arrives the leader forgets the store it
+/// knew (D-042), traces `RaftReadsConfirmable { confirmable: false }` (D-129) and drops the
+/// reads that wait. It refuses every later one, and goes on committing. The node sends its
+/// leader nothing but such rejections. On every seed.
+// D-180
+#[test]
+fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
+    let held = each(seeds(), |seed| {
+        placeholder::lost_voter(seed, NodeVariants::correct())?.check()
+    });
+    reads("the correct node", &held);
+}
+
+/// The pair, `PlaceholderRefusalDropped`: the leader hears nothing from the voter, counts it
+/// able, registers every read, and its node stops on `READS_OUTSTANDING`'s 38. That is seed
+/// 833 of the ordinary sharded sweep, built on every seed.
+// D-180
+#[test]
+fn a_lost_voters_leader_that_is_told_nothing_keeps_every_read() {
+    let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+    let caught = each(share(), |seed| {
+        placeholder::lost_voter(seed, node)?.caught()
+    });
+    reads("PlaceholderRefusalDropped", &caught);
+}
+
+/// Prints what a node with two receive slots did with two streams it cannot answer and one
+/// it can.
+// D-180
+fn slots(what: &str, slots: &[placeholder::Slots]) {
+    println!(
+        "ranges: two streams no answer leaves for and one with a route, at two receive slots, \
+         {what}, on {} seeds, least and most a seed: {:?} chunks unanswered, {:?} waits, fed \
+         after {:?} ms",
+        slots.len(),
+        spread(slots, |s| s.unanswerable as u64),
+        spread(slots, |s| s.waits as u64),
+        spread(slots, |s| s
+            .fed_after
+            .map_or(0, |after| after.as_millis() as u64)),
+    );
+}
+
+/// A node at a receive cap of two with two streams it has no route to answer, and then one
+/// it has (`placeholder::three_streams`): the third is fed whole and never told to wait for
+/// a slot, since the first two take none. On every seed.
+// D-180
+#[test]
+fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+    let held = each(seeds(), |seed| {
+        placeholder::three_streams(seed, NodeVariants::correct())?.check()
+    });
+    slots("the correct node", &held);
+}
+
+/// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
+/// for as long as the run lasts. On every seed.
+// D-180
+#[test]
+fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
+    let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
+    let caught = each(share(), |seed| {
+        placeholder::three_streams(seed, node)?.starved()
+    });
+    slots("UnanswerableStreamTakesASlot", &caught);
+}
+
+/// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
+/// under `range`, asks `verdict` of each run, and prints what the splits found and left.
+// D-214
+fn beside(
+    seeds: u64,
+    case: Case,
+    range: RangeVariants,
+    verdict: fn(&Beside) -> Result<Found, String>,
+) {
+    let found = each(seeds, |seed| verdict(&held::beside(seed, case, range)?));
+    println!(
+        "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
+         most a seed, the right half {:?} entries past the split, {:?} of its {} keys on the \
+         node's disk at the end; it followed its leader on {}",
+        spread(&found, |f| f.ahead),
+        spread(&found, |f| f.kept as u64),
+        held::KEYS.len(),
+        found.iter().filter(|f| f.follows).count(),
+    );
+}
+
+/// A split that a node's log brings it after its right half has (`held::beside`). The node lost
+/// its store, the right half's leader reached it first, and the right half it holds is past the
+/// split. The split's apply changes the parent and leaves that right half as it is: one replica
+/// of it, every key of it on the disk, and it follows its leader. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Voter, correct, Beside::check);
+}
+
+/// The same where the node starts again before the split reaches it, so it holds the right half
+/// from that start. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_its_node_started_with() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Restarted, correct, Beside::check);
+}
+
+/// The same on a node that was no voter of the parent at the split, whose apply removes the keys
+/// of the right half's span where the node has none. The parent's log then holds a change of its
+/// voters below the split, and that change's apply gives the parent its whole old span beside
+/// the right half. Check 8 names it on every seed, before the split: **asserted open**.
+// D-214
+#[test]
+fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::NonVoter, correct, Beside::check);
+}
+
+/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent: the
+/// split makes the right half a second time, under the core that the install gave it. The node
+/// refuses the next entry the right half commits, and applies nothing of it from there. Check
+/// 8's created-twice clause names it, and no other fold does. On every seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_makes_it_a_second_time() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::Voter, Case::Restarted] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// The same pair on a node that was no voter of the parent: the split removes every key of the
+/// right half that the node holds. Check 8's install clause names it. On every seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_removes_its_keys() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    beside(share(), Case::NonVoter, ignores, Beside::caught);
 }
