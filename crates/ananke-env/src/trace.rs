@@ -764,6 +764,22 @@ pub enum TraceEvent {
         /// The pending unconfirmed reads this answer dropped.
         dropped: u64,
     },
+    /// A leader heard, for the first time in its term, that a follower's store is one a
+    /// re-seed rebuilt, and appended an entry at `index`: the follower's fence. Until that
+    /// entry is committed the follower is in no majority the leader counts (RAFT.md §1).
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    RaftFenced {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of.
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// The follower whose store was lost.
+        follower: u64,
+        /// The entry the leader appended when it heard of it.
+        index: u64,
+    },
     /// A leader refused a read no round can ever confirm: no lease held, and it and the
     /// followers able to confirm form no majority of some voter set in force (RAFT.md §1).
     // D-129: a leader refuses a read it can never confirm.

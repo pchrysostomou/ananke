@@ -37,6 +37,7 @@
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
+//! | `RaftFenced`                             | `log` `ananke.raft.fenced`                    |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
@@ -1087,6 +1088,23 @@ fn convert(
                 ("confirmable", Json::Bool(*confirmable)),
                 ("follower", int(*follower)),
                 ("dropped", int(*dropped)),
+            ])),
+        ),
+        // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+        TraceEvent::RaftFenced {
+            server,
+            range,
+            term,
+            follower,
+            index,
+        } => log(
+            "ananke.raft.fenced",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("index", int(*index)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.

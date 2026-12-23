@@ -660,6 +660,17 @@ pub async fn is_marked_lost<E: Environment>(env: &E, engine_dir: &Path) -> io::R
     Ok(matches!(marker(env, engine_dir).await?, Marker::Lost(_)))
 }
 
+/// Whether `engine_dir`'s marker says that the store there is whole ([`mark_store`]). A
+/// directory with no marker says neither this nor that it is lost.
+///
+/// # Errors
+///
+/// The filesystem's.
+// Issue 99: a start opens a re-seed's directory only once every mark in it is durable.
+pub async fn is_marked_whole<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<bool> {
+    Ok(marker(env, engine_dir).await? == Marker::Whole)
+}
+
 /// Writes the marker's content in place, truncating what was there, synced, with
 /// the directory synced after. A crash part way leaves a marker that is neither
 /// form, which reads as a lost store.
@@ -718,6 +729,16 @@ pub struct Recovered {
     /// no pre-vote and no lease promise on it, ever (RAFT.md §3).
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether the quarantine key also says that the loss is settled.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    pub settled: bool,
+}
+
+/// The quarantine key's value: a server that reads only whether the key is there reads the
+/// same quarantine from both.
+// Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+pub(crate) fn quarantine_value(settled: bool) -> Bytes {
+    Bytes::from_static(if settled { &[2] } else { &[1] })
 }
 
 pub(crate) fn encode_snapshot_record(record: &SnapshotRecord) -> Bytes {
@@ -874,7 +895,9 @@ impl<E: Environment> RaftStore<E> {
             None => None,
             Some(bytes) => Some(decode_snapshot_record(bytes)?),
         };
-        let quarantined = engine.get(&prefix.quarantine_key()).await?.is_some();
+        let quarantine = engine.get(&prefix.quarantine_key()).await?;
+        let quarantined = quarantine.is_some();
+        let settled = quarantine.is_some_and(|value| value == quarantine_value(true));
         // The incarnation number: a fresh store starts at the first and writes
         // it here, synced, so every store carries the key explicitly; an
         // installed store carries the one its repair wrote.
@@ -951,6 +974,7 @@ impl<E: Environment> RaftStore<E> {
                 log,
                 snapshot: record,
                 quarantined,
+                settled,
             },
         ))
     }
@@ -1282,6 +1306,9 @@ impl<E: Environment> RaftStore<E> {
         }
         if let Some((index, config)) = &persist.config {
             batch.put(self.prefix.config_key(), encode_config(*index, config));
+        }
+        if persist.settled {
+            batch.put(self.prefix.quarantine_key(), quarantine_value(true));
         }
         if batch.is_empty() {
             return Ok(());
