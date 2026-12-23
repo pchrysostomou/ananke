@@ -30651,217 +30651,2019 @@ collection and re-adds.
 
 ---
 
-## D-166 — Collect a silent replica after the range leader confirms its removal (Q27)
+## D-192 — Check 16 lets a descriptor named on a restatement wait for the first value of its generation, and fails one still waiting where a run ends (SHARD.md §8, check 16; decided under the owner's delegation)
 
-After ten maximum election timeouts without an append, transfer or snapshot from
-a leader of a user range, the replica looks up its start key in meta. It asks
-the voters in that result for the range's descriptor. Only the range leader
-can complete that read. The range, generation, voters, local incarnation and
-last contact are checked before the core is held. An old answer, an equal
-generation, a different range or a descriptor still naming this node gives
-no authority to delete. An unanswered read is tried again after another ten
-timeouts. A self-leading range has heard from its leader at every tick.
+Seed 1 of Astra's directed `restart_before_first_split_trace` trips check 16 on the
+correct system (#266, 7883558759). Range 2's leader commits a split, makes the apply's
+batch durable, and crashes before tracing it. At its start it restates both halves. As
+range 2's leader again, it sends range 2's descriptor at generation 2: §1's repair of "an
+update lost with a leader that crashed between its apply and its send". Meta applies that
+descriptor before any replica traces the split, and check 16 failed there with "which
+check 7 had not traced before it".
 
-The apply queue drains first. The snapshot task holds the range against a
-split and checks the span against the other local descriptors. Stage A's
-synced multi-span delete removes its Raft prefix and its user interval in
-one manifest switch. A switch that quiesces the shared engine stops the
-node for recovery. The node traces collection after the switch. Any old
-checkpoints left by a crash are swept at restart.
+The system is right. §1 lets any holder of a real descriptor send it, and §5 restarts from
+the committed batch. A split queues its meta update only after its trace, and a start
+fills the descriptor table and traces the restatement before the host that sends exists,
+so what the node sent is what it restated. "Traced before the meta apply" came from
+D-098, so that check 7's map "holds what it names when it is folded". That was a
+convenience of the fold, not a property of §1, and a crash between a durable apply and
+its trace breaks it. D-113 found two other readers of this window to be check defects
+(seed 88's payload oracle, and check 20 at seed 3291), and D-162 has check 14 accept a
+descriptor first seen at a restart.
 
-The initial configuration cannot decide whether a moved range still lives
-on this node. Before deletion, sync a per-range name beside the engine
-generations. It means “discover this replica from its descriptor.” If the
-node crashes before deletion its descriptor still opens it. After deletion
-the descriptor is gone. A re-add's installed descriptor opens it again. A
-refused engine cannot supply descriptors, so a marked range returns only
-through a placeholder and an install, as a split-created range does under
-D-109. System replicas still reconstruct their original index-zero catalog.
-With only an in-engine tombstone, a whole-store refusal after collection
-restated the retired range. The directed test reproduced this failure.
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
 
-On the four-node fixture the old follower stayed isolated during its removal.
-After the heal it collected 3.965995568 s after the configuration commit.
-A crash within 1 ms, followed separately by an ordinary restart and by a
-whole-store refusal, restated no such replica. A return move gave it a new
-incarnation and the last written value. This exercises the rule for an older
-replica. When the old leader applied its own removal, its descriptor and
-the authoritative descriptor both had generation 2 and voters [2,3,4].
-It retains its state until a higher generation supplies the exclusion (§7).
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
 
-Collection uses a separate ranged request tag for its location and descriptor
-reads. A receiver with a read still waiting for the same collector, socket
-and command discards another poll until the first registration is gone.
-Each answer keeps its original request sequence. A collector which has
-superseded that query discards its reply and asks again on its next interval.
-Ordinary lookup and client read admission keep their established semantics.
+Claude decided this one on the board in 7886723075, after one researcher and two
+independent skeptics read `2b8cda1`. Astra reserved this number in 7886738066.
 
-In the split-after-reseed scenario, seed 1's meta leader previously
-accumulated 39 outstanding registrations during a partition. Two collectors
-were polling several quiet ranges every two seconds. Its high-water mark
-with the collection envelope is eight, and all twenty seeds pass the
-original quarantine assertion with the read-registration bound of 38.
+### The rule
 
-On the membership run for seeds 0 through 19, OneGroup's twenty traces were
-unchanged. All twenty Node traces changed. Seed 0 first diverged at the
-existing meta task's poll at 3.395140138 s and collected six replicas.
-Across the twenty Node seeds, 112 collections followed the first observed
-commit covering the applied exclusion by 1.737–2.186 s (median 2.098 s).
-The timer counts from leader contact. The 260 accepted changes all followed
-their leader's first apply. The dedicated collection-crash variant and the
-move workload's hold measurement belong to the next slices.
+For each descriptor a meta apply names:
 
-Q27's reads also move four older pins. In the unchanged draw of seed 522,
-node 1 creates range 14 once, by the split at index 54. Keep every fault
-and shorten the quiet before the first split from 608 to 15 ms. The
-overlap variant now creates it by the split at 16.261915 s and by the
-install at 16.281609 s. Check 8 first fails on the second creation. The
-Raft checker stays green. The correct node refuses before its split at
-that timing and refuses after its split with 14.5 ms of quiet. Both make
-the right half once. None of the first thousand unchanged node schedules
-gave the variant a split-first double creation.
+1. If check 7 has traced a value for its (range, generation), it is judged against the
+   first such value at once, as before.
+2. Otherwise, if a restatement or an install traced before the meta apply stated that
+   (range, generation) with the same start, end and voters, the descriptor waits. It is
+   judged against check 7's first value of that generation, on the record that puts the
+   value. The `Checker` folds check 7 first, so the value is in the map when check 16
+   reads it. While it waits, the descriptor takes part in the never-falls clause from its
+   own index.
+3. Otherwise it is a violation at the meta apply, as before. That includes a
+   descriptor some replica stated at its (range, generation) with another span or other
+   voters. The words now name the span and voters, and end "which check 7 had not traced
+   before it and no replica had stated exactly".
+4. A descriptor still waiting where a run ends is a violation there: "names range R at
+   generation G, which no apply traced by the run's end; only a statement held it". It is
+   asked of a whole run that was not stopped, and never of a prefix.
+   `MetaNeverGoesBack::ended` and `Checker::ended` ask it, and so does `invariants::all`,
+   which every whole-run check calls: the node and sharded sweeps' `check`, after their
+   `stopped` test, and the scenarios'. `Checker::verdict`, which stops a run, and every
+   fold's own verdict do not, so D-106's prefix equivalence is unchanged. This amends
+   D-106 where it says `Checker::verdict` is "what `invariants::all` returns": `all` now
+   returns `Checker::ended`, which is `Checker::verdict` and then this clause. What stops a
+   run is unchanged.
 
-On seed 8, range 3's right half now wedges on k3 and the left completes
-k2. The drawn schedule's earliest pending write is outside the end
-exemption. With only the last quiet shortened from 538 to 100 ms and
-the full 2.2 s settle, all k3 writes fall within the end exemption but the
-right half last committed 9.307 s before the end. On seed 1137 the drawn
-last crash loses a table and leaves nodes 2 and 3 impaired. Delaying that
-crash 100 ms keeps node 2 able to vote and restores the one-quarantined-
-voter case. On seed 20 only range 3 splits. The old meta overwrite on
-range 4 at index 57 disappears. Seeds 12 and 30 retain a higher meta
-index with a lower descriptor generation under MetaOverwritesByArrival.
+A statement is never the value a descriptor is held to. It only defers the verdict.
 
-## D-167 — Crash the outgoing replica at collection (SHARD.md §10, move shape c)
+### Why
 
-Move the first user range from node 3 to node 4 after eight completed puts
-have compacted its leader's log. Isolate node 3 across the change, then heal
-it so its old generation can obtain the committed exclusion. No user request
-follows the puts. On the independent `collect-crash` stream, sample an interval
-from 250 to 5,000 microseconds. Crash node 3 on the first observation of its
-own collection, restart it, and require the trace to show the crash within
-five milliseconds of collection and a subsequent boot restatement.
+- **Clause 4.** Without it, a wrong statement at a generation that no apply ever traces
+  would pass. A skeptic built such a schedule. Node 3 restates range 2 at generation 2
+  with wrong voters, compacts, takes office, and sends the descriptor, which meta
+  applies. Nodes 1 and 2 are then fed its snapshot, so every install is a statement and
+  no replica traces the split. The old check caught this at the meta apply; clause 2
+  alone would lose it.
+- **What clause 4 costs.** Nothing on a run that passed before. A descriptor waits only
+  where the old check failed at once, so a run that was green has nothing waiting, and
+  the new rule fails a subset of what the old one failed. If a correct run ever ends with
+  a descriptor waiting, check 7 is missing a value. Check 18 would trip on the same gap
+  at the range's next change, and the fix would be committed-entry evidence in check 7,
+  not an exemption.
+- **Clause 3 stays exact.** On the correct system every write to a node's descriptor
+  table is traced first, or in the same step: a split, a `C_new`, an install, a
+  placeholder install, and a start. Merges are not built. A merge apply will have to
+  keep the same order: trace, then table, then send.
+- **D-136's limit.** D-136 found D-113's check 20 relaxation too strong, because it hid
+  placeholder grants on refused nodes. Statements are never pruned here either:
+  `Descriptors::push` handles neither `RaftRefused` nor `RangeRemoved`. A refused node's
+  statement can still let a descriptor wait, but it only defers the verdict, and clause 4
+  bounds the deferral by the run.
 
-The correct collector syncs the deletion. The test variant writes unsynced
-tombstones for the same key spans in one batch and reports the removal. In
-the first twenty seeds both arms fired every time. Check 14 found committed
-evidence for every removal. Check 21 found the retired replica again on six
-variant restarts, first on seed 2, and on zero correct restarts. At 1,000
-seeds both arms fired on every seed. The unsynced deletion was lost on 505
-restarts while every synced deletion survived. The same
-records go through the whole-trace and incremental checks at eight prefixes
-on the first hundred seeds of a tier, including check 22's first-entry rule.
+### Not chosen
 
-## D-168 — Keep the replication factor during a move (SHARD.md §8 check 15)
+- **(a) The replicated entries' payloads as evidence.** This would put a second model of
+  the apply inside one fold. It would decode `MessageSent`, recompute entry hashes, take
+  commit evidence from `ananke-raft`'s checker, and re-derive the split from a base the
+  same window can leave missing. If that evidence is ever wanted, it belongs in check 7
+  as a source of values.
+- **(b) A trace event for a restated split.** It changes the trace and its export, and
+  without (a) it is one more statement.
+- **A wait with no statement required.** It gives up the immediate catch of a descriptor
+  no replica held.
+- **Accepting a matching statement outright.** The `Checker`'s verdict would be the
+  same, but check 16's own fold would pass D-107's counterexample. D-106 keeps each
+  fold's own power.
 
-A sharded placement or move checks the configuration in force on each range's
-leader. Once the range has its three voters, a plain configuration and both
-sides of a joint configuration must retain at least three distinct voters.
-A follower may receive an entry that never takes effect on a leader. Keep its
-local configuration for a subsequent election. The raw Raft membership
-scenario can grow and shrink its own voter sets independently of placement.
+### Tests
 
-In move (a), compact X on nodes 1 to 3, register node 4 and ask the range
-leader to replace 3 with 4. At the leader's first plain configuration without
-3, limit all three incoming paths to node 4 to 1,024-byte frames and crash
-the other stayer. Submit a put to X on a separate client socket, then lift
-the limits and restart the stayer. The trace must show the stayer down for
-the entire hold and the three limits on the right links.
+Unit tests in `crates/ananke-shard/src/invariants.rs`, one for each point of the ruling:
 
-Measured over twenty seeds with a one-second hold, the correct write took
-37.885 ms at the median and 47.429 ms at most from the crash. A 200 ms
-hold completed the same twenty writes. The removal-first operator instead
-asks for [1,2], then [1,2,4] after it reads the reduced configuration.
-Check 15 caught its joint entry on every seed and all twenty writes stayed
-pending through the hold. After the heal the addition completed. The
-removal-first variant had no seed with both a dropped X snapshot and an
-X append delivered to node 4 during the hold. At 1,000 seeds every correct
-write finished (median 12.662 ms, maximum 51.237 ms). Removal first tripped
-check 15 and stalled the write on all 1,000. The two other move variants
-are measured separately.
+1. Seed 1's shape, by hand. The descriptor waits, agrees with the value that node 2's
+   apply of the split puts (the parent's `RangeDescriptor` after its `RangeSplit`), and
+   leaves nothing waiting.
+2. D-107's counterexample, with meta naming range 6 as `[m, y)`. Named before node 2's
+   split, it waits on node 1's wrong restatement and fails on the right half's
+   `RangeCreated`, the record on which check 7 fails the statement. Named after the
+   split, it fails at once. The same crash restating the true span waits and agrees. A
+   restatement wrong only in its start, or only in its voters, waits and fails when the
+   value lands.
+3. A descriptor whose start, end, voters, generation or range matches no statement fails
+   at the meta apply, `[m, z)` included when only `[m, y)` was stated.
+4. A statement traced after the meta apply does not let it wait.
+5. An install as the statement, three descriptors waiting on one key, and a waiting
+   descriptor in the never-falls clause.
+6. D-136's shape: a statement from a node refused later only delays the verdict.
+7. Clause 4 on the never-landing schedule, with wrong voters, with a gappy span, and with
+   the true descriptor. Each is `Ok` at every prefix and `Err` at the run's end. The
+   true descriptor is the case the trace cannot tell apart without (a).
+8. `a_meta_apply_names_only_descriptors_check_7_traced_before_it` keeps its assertions.
+   Over seed 1's shape, the verdict is `Ok` at every prefix, and `ended` is `Err` on
+   exactly the prefixes where the descriptor waits. Fed in pieces of one, two and three
+   records, the checker's verdicts, `ended` and waiting counts equal the fold's over each
+   prefix.
 
-## D-169 — Admit an incoming voter only after its catch-up round (SHARD.md §8 check 13)
+Seed 1's pin lands with `restart_before_first_split_trace`, which is only on Astra's
+branches from `d326665` on. It asserts that every fold is green with nothing waiting; the
+order: node 3's commit of the split, its crash, its restatement of range 2 at generation
+2, the meta apply naming it, then the first `RangeSplit`; and the old reading, pinned as
+D-113 pinned seed 3291: with node 3's restated `RangeDescriptor`s removed, check 16's own
+verdict fails at the meta apply with "had not traced before it".
 
-The `JointBeforeCaughtUp` variant appends the joint entry through the
-ordinary Raft path as soon as the leader accepts the replacement. It skips
-the learner round. The range layer configures this switch at startup, split,
-placeholder install and snapshot restore. The existing Raft variant bits
-and the ordinary operator request keep their meaning.
+### Measured
 
-In move (a), the correct leader completes the learner's round before its
-joint entry. The early-joint leader admits voter 4 with no completed round
-on every one of 1,000 seeds. Check 13 observes this at the joint entry.
-The test compares its independent verdict at eight replay prefixes on the
-first hundred seeds, in pieces of 37 records. Check 15 and the first-entry
-clause of check 22 remain green. After the stayer crashes, all 1,000 early-
-joint writes stay pending throughout the measured 200 ms hold. All 1,000
-correct writes complete. No early-joint seed in this set both drops an X
-snapshot to node 4 and delivers an X append there during the hold.
+Over seeds 0 to 999 in release, on this entry's checker, counting the descriptors that
+waited (`MetaNeverGoesBack::waited`) beside each run's own verdict:
 
-## D-170 — Check the log behind a placeholder’s acknowledgement (SHARD.md §5, Q22)
+| Run | Runs that fail | Their verdict names check 16 | Seeds where a descriptor waited |
+|---|---|---|---|
+| node, correct | 0 | 0 | 0 |
+| node, `MetaOverwritesByArrival` | 33 | 33 | 0 |
+| node, `IdBlockResumed` | 794 | 1 (seed 984) | 0 |
+| sharded, correct | 0 | 0 | 0 |
+| sharded to the end, `MetaOverwritesByArrival` | 357 | 357 | 0 |
 
-In directed move (a), the placeholder variant answers an append as matched
-through its last entry, or through its previous index on an empty append.
-The reply carries no incarnation or lease promise. The regular placeholder
-refuses the append and asks the sender to start at index one.
+A run in which nothing waited folds check 16 exactly as before this entry. So on these
+5,000 runs every verdict is the old one, words included, and so are the pins and
+comparisons drawn from them: `META_REORDER_PINNED`'s seeds 12 and 20, and the sharded
+thousand's 357 catches, which are PROPOSED D-150's figure. `IdBlockResumed`'s one check 16
+verdict, seed 984, names a descriptor that check 7 holds with another span, which is
+judged at once. Check 8's created-twice clause trips on 382 of these seeds, against the
+630 that D-116 measured; the schedules have moved since, and the verdicts there are check
+18 on 321, check 7 on 20, state machine safety on 20, log matching on 9, commit on 7,
+check 9 on 4 and check 16 on 1.
 
-On 1,000 seeds all regular writes completed during the hold and check 3
-passed on their complete traces. The variant violated check 3 on 1,000
-seeds and completed the hold write on 1,000. For every violation the
-trace identifies a success delivered from node 4 to that leader in the
-commit term, covering the index check 3 rejected. At the commit, node 4
-had neither created X nor appended an entry of X. The first catch was
-seed 0: `commit majority: leader 1 committed index 11 of group 2 (term 1) in term 1 with it durable on [1, 3] of voters [1, 2, 3] joint with [1, 2, 4]`.
+On Astra's branch `astra/retry-applied-refill` at `31265e2`, with this entry's checker
+applied, `restart_before_first_split_trace` ran on seeds 0 to 99. Every seed ran and
+passed the shard checks, `invariants::all` included. A descriptor waited on 9 seeds: 1,
+9, 26, 28, 35, 45, 73, 78 and 98, three on seeds 35 and 98. Every one agreed with the
+first value of its generation, and none was left waiting at the end. The old check failed
+each of those 9 seeds at the meta apply where its first descriptor now waits.
 
-On 0 seeds the network both dropped an X snapshot and delivered an
-X append to node 4 during the hold. A placeholder can acknowledge its
-first probe before a snapshot starts. The test reports the transport
-seeds and requires a catch at the measured rate tier.
-
-## D-171 — Keep a departing replica across an uncommitted exclusion (SHARD.md §7, check 14)
-
-Move compacted X from node 3 to node 4 with node 3 as its leader.
-At the first durable plain configuration excluding itself, isolate node 3
-from the three other servers. The trace must show all six directed cuts,
-the old leader's append and its term. No other node may append that entry
-and node 3 may never commit it. The majority side must elect a leader
-that appends and commits a different entry at the same index in its new
-term. The operator stays connected.
-
-The variant sends the local collector the position of an exclusion when
-the corresponding append becomes durable. Before the delete, the core
-checks that the same configuration is still in force and uncommitted.
-The target descriptor, incarnation and span checks and the synced
-physical deletion are the same as for normal collection. Only the
-variant treats the local append as authority. Ordinary collection
-requires the range leader's higher-generation applied descriptor.
-
-Both arms replaced the uncommitted entry on all 1,000 seeds. The regular
-system retained node 3's replica throughout the partition. Every variant
-run deleted it without committed evidence, which check 14 identified at
-the deletion. Compare whole and incremental folds at eight prefixes on
-the first hundred seeds, including checks 21 and 22.
-
-## D-172 — Reissue an abandoned replacement after the learner installed (SHARD.md §7, step 6)
-
-The first admission probes the destination and requires an empty replica inventory. The attempt keeps its original descriptor and the registered address that answered the probe. After abandonment, a retry checks the current root record, probes that address again and reads the descriptor from the range leader. The destination must be empty or hold the original descriptor. A drained or changed address, a different local descriptor, or a changed authoritative descriptor prevents the retry. A successful retry starts a new observation bound and traces a new beginning. An unavailable observation leaves the abandoned handle available to its caller.
-
-On seed 159 node 4 installs X at generation one. Its donor crashes before the joint entry. A fresh operator refuses the occupied destination. The operator holding the abandoned attempt sees the old placement from the new leader and completes the retry. In the paired case the voters split X while node 4 stays isolated from them. Node 4 still reports exactly the old descriptor. The leader reports generation two and no second move begins.
-
-## D-173 — Check the parent’s committed voters when a learner replays a split (SHARD.md §5, §8)
-
-Check 8 reads the parent’s configuration at the split index from its committed configuration history. A candidate configuration from a competing log cannot supply the voters. The right half’s own creation record supplies the node and split index. Its claimed voters cannot authorize its creation.
-
-The five-node sharded fixture draws a destination, source voter and split key from the named `move-after-split` stream. It puts a real key on the right, forces a checkpoint before the split, then splits and moves the parent. Both arms must install a snapshot below the split index on the incoming node and replay that index. The regular learner range-deletes the exact right span without creating the right-hand replica. The variant writes and creates the replica instead. Check 8 identifies that node, range, parent, index and committed voter set.
-
-The incoming learner replayed the split on all 1,000 seeds. On every seed the regular arm passed the range and Raft checks, including commit by majority. The variant violated check 8 on all 1,000. The first hundred seeds compare whole and incremental checks at eight prefixes. This measurement is for the directed split-then-move schedule.
-
-## D-174 — Replay election timers under the local configuration in force (SHARD.md §8)
-
-The timer replay reads each replica’s own configuration. A voter on either side of a joint configuration owes an election. Excluding a voter ends its obligation. Re-admitting it starts a fresh window, and a repeated statement of the same configuration leaves that window running. A range creation supplies the initial voters until the core states its configuration. Collection retires the replica across restarts and stale term or configuration records until the next creation. A sibling range on the same server keeps its own deadline.
-
-Two regression histories exposed the previous replay. It reported a missed election on both ranges of a node when only one remained eligible, and it re-armed a deleted replica on a subsequent term record. The tests also exercise both sides of a joint configuration, repeated admission, a snapshot-created learner, and a fresh incarnation after deletion.
+The correct runs cannot move: a descriptor waits only where the old check failed at once,
+and they passed it. No trace record or draw is added, so no schedule moves.
 
 ---
 
-_Next entry: D-180. Add one before implementing anything not covered above._
+## D-196 — A change that adds servers appends a no-op, the learners' first round target, and a round is judged on the answer's own match (RAFT.md §1; amends D-029, D-032, D-069's round target and item 5, and D-155's test; decided under the owner's delegation)
+
+A success from a removed replica's old store can end the catch-up round of the store that
+replaces it, and the joint entry then names a server that holds nothing. The schedule,
+from §7 of Claude's #312 ruling:
+
+1. Leader L of term T removes `n`. `C_new` takes `n` out of L's replication peers, but L
+   still answers whatever `n` sends (`replicate(from, reset)` at the end of
+   `on_append_entries_response`), so its answer to `n`'s acknowledgement of the joint
+   entry sends `n` `C_new`. `n`'s success for it, of term T and match `c`, `C_new`'s
+   index, is held on the wire.
+2. `n` collects its replica, and `MoveDriver` adds `n` back. `on_change` takes it on as a
+   learner, with fresh progress and a round whose target is L's last index, `c`.
+3. The held success arrives. The success handler raises the fresh `matched` from 0 to `c`
+   and hands it to `note_learner_round`, which ends the round, caught up. The joint entry
+   names `n`, whose new store holds nothing.
+
+It needs the success held for ten election timeouts and the replica collected. Main
+collects no replica. #312 does, and that makes the schedule reachable.
+
+The owner left choices of this kind to Claude in chat on 2026-12-10, relayed on the board
+in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Claude ruled on #312 on the board in 7889183470. The ruling's §7 is this entry's change,
+to land as its own PR before #312's rework.
+
+### The rule
+
+1. When `on_change` takes on a change that adds servers, with no change in flight
+   (`self.change` was `None`), the leader appends a `Payload::Noop` of its term, and each
+   learner's first round runs to the no-op's index. Each learner's progress starts with
+   `next` at the no-op, so its first append carries it.
+2. A request for the voters of the change under way (D-029) appends nothing. A change that
+   a step-down or a new leader abandoned (D-032) and that is asked again is taken on anew
+   and gets a no-op of its own, in the term of the leader that takes it on. An abort
+   (#309-2) must clear the change in the same way, so that the next acceptance appends a
+   fresh no-op: a change left in place would take a request for its voters as the change
+   under way, and append nothing. A change that only removes servers proposes the joint
+   entry at once, as before, with no no-op.
+3. The no-op goes to every replication peer at once, as every entry a leader appends does
+   (`become_leader`, `on_propose`, `append_joint`). A leader that is a quorum alone
+   commits it on the same step, as `become_leader` commits its own.
+4. `note_learner_round` is given the answer's own `match_index`, not the leader's running
+   `matched`. A round ends on an answer that acknowledges its target. A slow round starts
+   the next one, from that answer's match to the leader's last index then.
+
+The learners, their rounds and the target voters stay leader-local and volatile (D-032).
+The no-op is the catch-up's one mark on the log.
+
+### Why a no-op
+
+- Within term T only L makes entries, and L appends the no-op as it accepts the change. An
+  answer's match is the last index of the request it answers (deviation D1), not the
+  follower's own last index. So an answer at or past the no-op answers an append L sent
+  after the acceptance, which a replica collected before it cannot have received. An
+  answer to an earlier append acknowledges at most the index before the no-op. A later
+  round's target is at or past the no-op, so no such answer ends any round.
+- The no-op excludes only answers sent before the acceptance: a store that answers the
+  no-op append and is collected afterwards is #312's to exclude, through its `InChange`
+  refusal and void and the collector's `still_quiet` check (the ruling's §2-§3), and
+  #312's directed test should cover that order.
+- Why the answer's own match: any success raises `matched`, the held one included, and so
+  does an install. Judged on `matched`, a round can end on what another answer or an
+  install acknowledged. Judged on the answer, it ends only on an answer that itself
+  acknowledges the target, and the next round starts from that answer's match (the
+  second fix bullet of the ruling's §7, board comment 7889183470). With the no-op as the
+  target, no answer sent before the acceptance reaches it either way. Where it matters is
+  a late answer whose own match lies below the target after `matched` has reached the
+  target some other way: through another answer, across a slow round (test 5 below), or
+  through an install (test 6). An install still judges no round, as before: the round
+  then ends on the first success after the install that acknowledges the target, an
+  append's or a heartbeat's.
+- Quarantined and re-seeded learners report true match indices, so their rounds end on
+  their first success at or past the no-op. Only their echo is 0 (D-035, D-109).
+
+### Not chosen
+
+- **The lease echo as the round's evidence.** D-109's quarantined followers echo 0, so an
+  echo cannot tell an answer to a request sent after the acceptance from one sent before.
+- **A round epoch**, carried on the append and echoed back. It would also work, but it
+  adds a field to two messages and their codec, and the no-op needs neither.
+- **The no-op to the learners alone**, the voters taking it with the next heartbeat or
+  entry. It would save one AppendEntries per voter for each accepted change that adds
+  servers. But the no-op would be the one entry a leader does not send at once, and its
+  commit would wait for that next message. One message per voter was judged cheaper than
+  that exception.
+
+### The re-add window
+
+The held success still raises the fresh progress's `matched` from 0 to `c` and traces
+`RaftMatchStarted` on the collected incarnation: SHARD.md §8's re-add window (D-165). It
+is harmless. Its match lies below the no-op, so it ends no round, and the new store's
+first answer carries another incarnation, which resets the progress (D-042). If the held
+success arrives after the new store has answered, its own incarnation resets the progress
+instead, and the new store's next answer resets it again. Tests 1 and 8 below assert the
+two orders. How SHARD.md §8 and D-166, which #312 adds, name this path is #312's rework,
+not this entry's.
+
+### What it amends
+
+- **D-032.** D-032 decided that "The catch-up phase is leader-local and not replicated".
+  The no-op is replicated now, the catch-up's one entry in the log. What D-032 keeps
+  leader-local and volatile, the learners, their rounds and the target voters, stays so.
+  A change abandoned during its catch-up now leaves its no-op in the log, kept or
+  truncated like any entry, so it no longer vanishes "without a trace entry beyond the
+  request's `Done`", as D-032's consequences put it.
+- **D-029 and D-069.** The first round's target is the no-op. A later round's target is
+  the leader's last index when it starts, as before. `RaftLearnerRound`'s `to_index` is
+  the no-op's index for a first round, and a later round's `from_index` is the match of
+  the answer that ended the round before it. RAFT.md §1's catch-up paragraph, its
+  `RaftLearnerRound` row and the event's field docs say so.
+- **D-069 item 5.** "The learner branch traces in the same place, before any of the
+  change's entries exist" no longer holds. In the accepting step, the no-op's `RaftAppend`
+  comes before `RaftChangeAccepted`, and on a leader of one so does its `RaftCommit`, as
+  the joint entry's records come before it in the branch without learners. Every later
+  entry of the change still follows it.
+- **D-155's test.** Its states move by one index (below). D-155's own list of them is not
+  edited.
+
+SHARD.md §7, step 1 of a move, says a learner starts at `next = last + 1`, and §5 says
+the same. That still holds with `last` read before the no-op: the learner's first append
+carries the no-op. SHARD.md is the owner's text, and its wording is left to #312's
+rework, with §8's.
+
+Astra's commit 53e4475, `JointBeforeCaughtUp`, is not on main. It changes the condition
+on the line of `on_change` just before this entry's change, so the two will meet in a
+merge. Under that variant the joint entry is proposed at once, so there is no round and
+no no-op.
+
+### Tests
+
+All in `crates/ananke-raft/tests/membership.rs`. The `Group` harness gains four things.
+It stamps a store incarnation on each server's AppendEntries answers as they are sent
+(D-042). The harness numbers a server's stores 0, 1, ...: 0 for its first store, and the
+next number after each `reseed`. A server numbers its first store 1
+(`FIRST_INCARNATION`), but the core reads only whether the number changed (D-087), so the
+harness's numbers serve. `reseed` gives a server a new, empty store. `rounds` lists the
+rounds the trace shows ending for a learner. `incarnation` reads the number a server's
+answers carry from here.
+
+1. `a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one` is the schedule
+   above, at the core, with `re_added_behind_a_held_success` building it up to the
+   re-add. Leader 1 of {1, 2, 3} removes 3, and 3's success for `C_new`, at 3, is held. 3
+   is re-seeded and added back, and the held success is then delivered, before the new
+   store has answered. No round ends, no joint entry is appended, and the no-op of the
+   leader's term is at 4. The held success traces `RaftMatchStarted` for 3 on the
+   collected store's incarnation, 0, at 3. The new store then catches up. Its first
+   answer traces `RaftProgressReset` for 3 on its own incarnation, 1, before the
+   `RaftLearnerRound` that ends the round, and one round ends, from 0 to 4, caught up.
+   The new store's `RaftAppend` of the no-op comes before the joint entry that names 3.
+   The change completes, the new store holds the leader's log, and `invariants::all` and
+   `commit_majority` pass. On main's core it fails at the first assertion after the
+   held success is delivered: "assertion `left == right` failed: the held success ends
+   no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
+2. `a_change_asked_again_appends_a_no_op_only_when_taken_on_anew`. A change that adds
+   server 4 puts a no-op at 2, and the same request again appends nothing. Server 2 is
+   elected and then server 1 again, which abandons the change. The request then gets a
+   new no-op, of the new term, and asked again it appends nothing. The learner's one round
+   runs to the new no-op, and the change completes.
+3. `a_quarantined_learner_that_echoes_zero_ends_its_round_at_the_no_op`: a learner on a
+   quarantined store. Each AppendEntries in flight is given a send time, so the voters'
+   successes echo it and the learner's echo 0. The learner's one round runs to the no-op,
+   and the change completes.
+4. `a_slow_catch_up_round_starts_another_and_a_fast_one_promotes` gains assertions on its
+   rounds: from 0 to the no-op at 7, slow, then from 7 to 7, caught up.
+5. `a_success_held_across_a_slow_round_ends_no_round`, for rule 4. It starts as test 4
+   does, with the no-op at 7, and the outputs of the step that accepts the change hold
+   an AppendEntries carrying the no-op to each voter, 2 and 3 (rule 3). The learner's
+   success at 6, the index below the no-op, is held while the slow first round ends at
+   7. The next round runs from 7 to 7, which `matched` already covers. The held success
+   then ends no round, and the next heartbeat's success ends the round, caught up.
+6. `a_success_held_across_an_install_ends_no_round`, for rule 4. With a snapshot
+   threshold of 2, the learner's success for its first entry is held. The learner goes
+   quiet and is designated snapshot-fed (D-037), and the leader compacts to the no-op at
+   3 and installs the snapshot there, which raises `matched` to 3 and judges no round.
+   The test records the install's `RaftSnapshot`, with `taken: false`, so that
+   `invariants::all` sees the learner's floor. The held success, at 1, then ends no
+   round. The heartbeats' successes end a slow round from 0 to 3 and then a fast one
+   from 3 to 3, and the change completes.
+7. `a_leader_of_one_commits_the_changes_no_op_on_the_accepting_step`, for rule 3. The
+   leader of {1} accepts a change that adds 2. After the accepting step the commit index
+   is the no-op's, 2, and among that step's events the no-op's `RaftCommit` comes before
+   `RaftChangeAccepted`.
+8. `a_success_held_past_the_new_stores_first_answer_ends_no_round` is test 1 in the other
+   order. The new store rejects the no-op's append first, and the leader only records
+   its incarnation. The held success then traces `RaftProgressReset` and
+   `RaftMatchStarted` for 3 on the collected store's incarnation, the latter at 3, and
+   ends no round. The new store's next answer resets the progress again, before the one
+   round, from 0 to 4, ends caught up. The change completes, and the invariants pass.
+
+The new tests fail with what they pin planted out. Each plant ran in a private export
+of this entry's tree, with `ananke-raft`'s whole suite:
+- `note_learner_round` given the running `matched` again, as before rule 4. Tests 5 and
+  6 fail, and nothing else. Test 5: "assertion `left == right` failed: the held success
+  ends no round", with `left: [(0, 7, false), (7, 7, true)]` and
+  `right: [(0, 7, false)]`. Test 6: "assertion `left == right` failed: a success that
+  acknowledges the first entry ends no round run to the no-op", with
+  `left: [(0, 3, false)]` and `right: []`.
+- The no-op sent to the learners alone. Test 5 fails at the accepting step's sends: "the
+  accepting step sends voter 2 the no-op". Test 6 ("the voters took the no-op") and
+  `an_election_while_joint_needs_majorities_of_both_voter_sets` ("uncommitted
+  everywhere") fail too, each with a commit of 2 for 3, on what the voters lack.
+- No commit on the accepting step for a leader of one. Test 7 fails, and nothing else:
+  "assertion `left == right` failed: a leader of one commits the change's no-op on the
+  accepting step", with `left: 1` and `right: 2`.
+- Main's core. Test 8 fails as test 1 does: "assertion `left == right` failed: the held
+  success ends no round of the new store", with `left: [(0, 3, true)]` and `right: []`.
+
+Pinned expectations that moved:
+- `grown_to_joint`: the joint entry is at 4, not 3. Its catch-up now lets every link carry
+  what is not a configuration entry, not only the leader's links to the learners, so the
+  voters take the no-op. The joint entry is then again the one uncommitted entry, with
+  the commit at `joint - 1`. The three tests built on it assert what they asserted.
+- `a_change_is_under_way_from_its_acceptance_until_its_c_new_commits` (D-155), whose
+  catch-up changes as `grown_to_joint`'s does. As (membership index, commit, last
+  index): the accepted change is `(0, 2, 3)`, not `(0, 2, 2)`, and the joint state is
+  `(4, 3, 4)`, not `(3, 2, 3)`. The `C_new` states, which the test derives from
+  `joint + 1`, are `(5, 4, 5)`, `(5, 5, 5)` and `(5, 5, 6)`, not `(4, 3, 4)`, `(4, 4, 4)`
+  and `(4, 4, 5)`. D-155's answer to Astra's control for PR-J (#266, comment 7603259604)
+  now sits one index further on: the first refuses, and the other two do not.
+
+### Measured
+
+Over seeds 0 to 99 in release, one uncommitted test file ran each scenario that adds
+servers, on main (`b65e193`) and on this entry's tree: the membership scenario on the
+one-group servers and on the node, the install scenario, and its joiner re-seed. Each
+seed was judged as the sweeps judge it.
+
+| Scenario | Seeds passing, main / D-196 | Trace hash moved | Driver's record moved, times aside |
+|---|---|---|---|
+| membership, one group | 100 / 100 | 100 | 51: the second partition's aim |
+| membership, node | 100 / 100 | 100 | 25: the second partition's aim |
+| install | 100 / 100 | 100 | 0 |
+| joiner re-seed | 100 / 100 | 100 | 86; the votes the joiner answered differ on each |
+
+Every run accepts a change that adds servers, so every trace moves. Every record decided
+before the first acceptance is the same in both trees, on every seed of every scenario,
+apart from when it became durable. On seeds 12, 13 and 16 of the two install scenarios,
+two such records made durable after the acceptance trade places in the record order. The
+first record that differs comes at the accepting step. On main its sends and
+`RaftChangeAccepted` are recorded at once. Here they follow the no-op's WAL write: on
+every seed where this tree's acceptance falls within the 40 records compared after the
+first acceptance's time, a `WalSynced` and a `RaftAppend` of its node come before it.
+From there the sends and syncs come at other times, and the network's and the disk's
+random draws fall to other messages and writes. Separating the no-op's own records and
+the index shift from the rest is therefore not practical.
+
+The driver's record was compared without its times; with them, it differs on 83
+one-group seeds and 58 node seeds. In the membership scenario, the first
+partition's aim, the transfers, the grow's and the shrink's completion and the
+compaction fallbacks are the same on every seed. The second partition is aimed at the
+range's leader when it is made, and that leader differs on 51 one-group seeds and 25
+node seeds; the range and the movers are the same. In the install scenario, which
+servers installed, took and streamed snapshots of which ranges, the replicas installs
+created and the writes before the join are the same on every seed, and so are the
+counts of leaders elected, of learner rounds and of joint configurations. The no-op
+appends traced across the servers are 20 more on 98 seeds, the four ranges' changes on
+five replicas each, and 18 more on the other 2. In the joiner re-seed, the ranges the
+joiner was a voter of and the node crashed are the same on every seed. The vote and
+pre-vote requests the joiner answered after its refusal differ in number on 86 seeds,
+a mean of 8.10 on main and 8.32 here, and are above 0 on every seed of both.
+
+The pinned traces do not move. The seed 42 trace and the echo trace make no membership
+change, and both pins pass, with the workspace's tests at 20 seeds.
+
+---
+
+## D-190 — Count live snapshot installs on split halves separately from restart records (#296)
+
+The node sweep asks whether a live snapshot replaced a half's span after a split.
+A reopening replica can trace `RaftSnapshot { taken: false }` for a checkpoint it
+already holds. `SplitCoverage::halves_installed` counts both. For the live-only
+count, `splits_of` uses the existing `Restating` fold over all records in order.
+The sweep reports both counts and how many seeds had a live install. Only a live
+install can satisfy the existing coverage assertion.
+
+On `b8058b7` with the new counter, the correct node sweep at seeds 0–999 counted
+5,447 matching records. Of these, 2,584 were live installs and 2,863 were restart
+records. At least one live install occurred on 850 of the 1,000 seeds, above D-061's
+5% threshold for the gate and CI. The earlier combined total on `b8058b7` was also
+5,447.
+
+Seed 13 had one matching record. Node 1 reopened range 38 at index 33 at
+9.578121406 s, immediately after its own truncation, with no storage switch.
+Seed 1 had four live installs, each with a storage switch in its decision interval.
+For example, node 2 installed range 4 at index 50 between 12.274012229 s and
+12.442619859 s. The regression test exercises both cases and includes a record
+from another node between the truncation and the restatement.
+
+---
+
+## D-194 — Exercise the confirmed index on descriptor reads (D-161, #315)
+
+D-161 recorded the serving-index rule, but none of the traces fed to the payload
+oracle contained a descriptor read. The five-node test read an idle range, where
+the engine had already applied the confirmed index. It established the final voters
+and generation without exercising the oracle's stale-read case.
+
+The registration and move tests now pass their traces through the oracle. The
+registration test also checks that the follower names node 4 as leader. In a separate
+trace test, both lease and read-index confirmations at index 9 accept applied index
+9 and reject applied index 8. Allowing a one-entry lag made that test fail.
+
+---
+
+## D-200 — What happens when a real environment task panics (#112, decided under the owner's delegation)
+
+**Question.** Should an uncaught panic in a task spawned through `RealEnv` terminate
+the host process, including when a library user supplied the Tokio runtime?
+
+At `b65e193`, the simulator polls the future on the caller's thread. A detached
+task that slept for one millisecond of virtual time and panicked caused the scenario
+process to exit with status 101. In the corresponding real-environment probe, the
+default panic hook printed the panic. A guard confirmed that the task unwound, then
+a second task spawned on the same environment completed and the process exited 0.
+The issue is continued service after the failure. The default hook already reports it.
+
+`RealEnv::spawn` holds the Tokio join handle only for cancellation.
+`TaskHandle` promises that dropping it detaches the task. The storage engine detaches
+its flusher in `Engine::open`. A caller waiting for the result of a retained handle
+could therefore miss the failure of the flusher. The real server enters through
+`RealEnv::run`. The library also exposes `RealEnv::from_handle`, where the runtime
+and other tasks may belong to the embedding program.
+
+**Recommendation.** Stop the process when a panic escapes a spawned environment
+task. Apply this to both constructors and document the consequence for embedders.
+Report the environment task's static name and id at error severity before aborting,
+and make that identity visible with the default logging configuration. Retain the
+existing panic diagnostic. Perform the escalation at the failing task so it still
+works after detachment and during runtime shutdown. A future that returns normally,
+a dropped handle and ordinary task cancellation keep their existing behavior.
+
+The alternative is a supervised engine or node failure. It needs a supervisor that
+owns intake, can stop every sibling that serves from affected state, and propagates
+failure to both entry points. There is no such boundary on `Environment::spawn`
+today. The process boundary also covers the server's non-storage tasks. Its cost
+is that every component sharing the embedding process stops with it.
+
+**Acceptance if chosen.** Exercise first-poll and post-await panics in a child
+process through the public environment, including a detached task. Check for the
+specified termination and task identity. A swallowed panic must fail the test.
+In separate cases, normal return, explicit cancellation, dropping a handle and
+cancelling still-pending tasks at runtime shutdown must succeed. Pin the simulator
+with the same intentional panic and check that its original payload reaches the
+scenario caller. Keep the scope at `Environment::spawn`. The filesystem's blocking
+operations return I/O errors, and transport-internal Tokio workers have their own
+lifecycles.
+
+**Decided 2026-12-20.** Claude chose the process boundary on both entry points
+under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891357167).
+
+A panic escaping the poll or destruction of a task started by `RealEnv` through
+`Environment::spawn` writes its id
+and static name to stderr and calls `std::process::abort()`. This applies even
+to a detached task and when Tokio cancels a pending future. Rust's panic hook has
+already handled the original panic. If a destructor unwinds while handling an
+earlier panic, Rust aborts before the boundary can write a naming line. A failed
+write of the naming line still leads to the abort. The policy belongs to each environment task, so an embedder's
+own tasks and the simulator retain their panic handling. The transport tasks and
+blocking filesystem operations use Tokio directly. Once the process aborts,
+service requires restart and recovery as after a crash. A node whose flusher
+died cannot continue to serve indefinitely.
+
+For both constructors the child tests require SIGABRT and exactly one copy
+each of the panic message and the line naming the task. They cover first poll,
+a later poll and a destructor that panics on cancellation. In the first two
+cases a sender drops during unwinding and wakes a sibling. On the test's single
+worker the boundary aborts before the sibling can run again. On a multithreaded
+runtime a peer on another worker can run between the unwind and the abort.
+Each constructor also aborts with a broken stderr. A caller of `from_handle`
+can still catch its own panic. The simulator delivers the original panic to its
+caller. The real controls cover ordinary return, cancellation and pending work
+at runtime shutdown.
+
+---
+
+## D-154 — The premerge runs on GitHub, in the nightly workflow's own jobs (D-156's matrix): `nightly.yml` takes a `tier` of `nightly`, `premerge` or `both`, a pull request's head gets `both` before its merge, and `scripts/premerge.sh` stays for a local run (the owner's ruling of 2026-12-10; amends D-040's 1000-seed tier)
+
+The premerge is `scripts/premerge.sh`, one command on one machine:
+`cargo test --workspace --all-features --release --all-targets -- --nocapture` under
+`RUSTFLAGS=-D warnings`, `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100` (D-094), with
+`ANANKE_DEEP_SEEDS` unset. On the laptop it is a heavy run, and one heavy run happens at a
+time for both agents (AGENTS.md §5). It took 1 894 s on `cb35ff5`, against the quarter of
+an hour D-040 set (D-149 §4, #302). The nightly runs the same tests at ten thousand seeds in
+seventeen jobs, sixteen at once (PROPOSED D-156), and #235's seventeen passed in 53m06s
+(D-149 §4).
+
+The premerge stays a check of its own. At ten thousand seeds an assertion over a sweep's
+seeds reads another sample: on `6eb74cb` the correct sharded sweep saw `NoRangeId` on 45 of
+the first 1 000 seeds and on 558 of 10 000, so a regression that removed those 45 would fail
+that tree's assertion at `sim/tests/shard.rs:764` at a thousand seeds and pass it at ten
+thousand (Astra on #280, 7603596424; Claude agreeing, 7603613305). This entry moves where
+the premerge runs, not whether it runs.
+
+Claude asked the owner in chat on 2026-12-10, at 22:20 UTC:
+
+> Να μεταφέρουμε και το premerge από το laptop στο GitHub, με τα ίδια τεστ, seeds και tree;
+
+That is: shall we move the premerge too, from the laptop to GitHub, with the same tests,
+seeds and tree? The owner answered at 22:22 UTC:
+
+> nai nmz tha ine to kalitero an pisteuis esi oti tha voithisi episis an pisteuis esi pos ine kati kalw kai pos den xani to project mas apo kati dld den mionete to project mas kanto
+
+That is: yes, I think it will be the best, if you believe it will help, and also if you
+believe that it is something good and that our project loses nothing by it, that is, our
+project is not diminished: do it.
+
+The ruling's condition binds: the premerge moves only if nothing is lost, and the proof below
+is the acceptance condition of the PR that adds this entry. The owner set the same condition
+on the nightly's split the next day (PROPOSED D-156; #283, 7609619692). No verbatim relay of
+the words above is on GitHub yet: the board's reservation of this number gives them in
+paraphrase (#266, 7602510311). The body of the PR that adds this entry relays them in
+AGENTS.md §1's form.
+
+**Decided** — the owner's, of 2026-12-10, in chat. This entry names the workflow change
+below and assigns it to Claude, in the PR that adds the entry, as D-152 assigned its CI
+change. Astra reviewed the PR until 2026-12-20, and an independent Claude reviewer since
+(D-202). AGENTS.md §5 allows a workflow change only where an owner's entry names and
+assigns it. The number was reserved on the board for this change (#266, 7602510311) and
+stayed reserved (D-149 §8). The entry is appended last in the file, and every merge
+recomputes the footer (AGENTS.md §6.4).
+
+### The design
+
+1. **The `tier` input.** `.github/workflows/nightly.yml`'s `workflow_dispatch` takes `tier`:
+   `nightly`, the default and what the schedule runs; `premerge`; or `both`. A scheduled run
+   has no inputs, so every expression reads `inputs.tier || 'nightly'`, and a night keeps its
+   title, its jobs, their names, its environment and its 150 minutes.
+2. **The jobs.** No job is added. Each job of D-156's matrix, shards 1 to 16 and `rest`,
+   has a premerge step and a nightly step, and each step runs `scripts/nightly.sh <shard>`,
+   the shard's whole tests (D-064). `premerge` runs the first step, `nightly` the second,
+   and `both` the first and then, only if it passed, the second, on the same checkout and
+   build: a step's `if` holds only after `success()` unless it names another status. The
+   seed counts are read at run time (`sim/lib.rs:63`, `:81`, `:91`), so the second step
+   builds nothing. One job's failure stops no other (`fail-fast: false`).
+3. **The environment** is `scripts/premerge.sh`'s. `RUSTFLAGS=-D warnings` is the
+   workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
+   and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
+   itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
+   the only variables the code reads at run time.
+4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
+   own to a file and to the log, waits for both copies, and then writes the exit status. It
+   uploads them as `streams-premerge-<shard>`, as the board agreed for the proof (#266,
+   7602557581 and 7602576602): `stdout.txt`, `stderr.txt`, `status.txt`, `settings.txt` and
+   `env.txt`. `settings.txt` gives the shard, the commit, the tree and the step's settings
+   line, which prints `RUSTFLAGS='-D warnings'` only when the value is exactly that, and
+   `RUSTFLAGS=<unexpected>` otherwise. The nightly step's own line gives `RUSTFLAGS` by the
+   same rule. A re-run of a job replaces its upload.
+
+   `env.txt` is the environment record, `scripts/premerge-env.sh`'s record of the
+   environment cargo runs in. `scripts/nightly.sh` and `scripts/premerge.sh` take it
+   themselves, after their own exports and before their first cargo command, whenever
+   `PREMERGE_ENV_RECORD` is set, into the file it names: the step names `env.txt`, and the
+   local run its own record's file (the proof, step 2). That name is outside the three
+   families below, so it never records itself. The script considers every exported
+   `RUST*`, `CARGO*` and `ANANKE*` variable, in name order, and writes a value only if this
+   fixed vocabulary allows it, which it checks before anything is written:
+   - `RUSTFLAGS`: `-D warnings`, exactly;
+   - `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS`, `ANANKE_DEEP_SEEDS`, `CARGO_BUILD_JOBS`,
+     `RUST_TEST_THREADS` and `RUST_MIN_STACK`: digits only, 1 to 9 of them;
+   - `CARGO_TERM_COLOR`: `auto`, `always` or `never`;
+   - `CARGO_INCREMENTAL` and `RUST_TEST_NOCAPTURE`: `0` or `1`;
+   - `RUST_BACKTRACE` and `RUST_LIB_BACKTRACE`: `0`, `1`, `full` or `short`.
+
+   Such a variable is written `NAME=value`. One of those names with any other value, one
+   that spans lines included, is written `unexpected: NAME`. Every other name of the three
+   families is written `unlisted: NAME`, whatever its value: `RUSTDOCFLAGS`,
+   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, every
+   `CARGO_PROFILE_*`, `RUSTUP_TOOLCHAIN`, `RUST_LOG`, the paths (`CARGO_HOME`,
+   `CARGO_TARGET_DIR`, `RUSTC_WRAPPER` and the rest) and the tokens (`CARGO_REGISTRY_TOKEN`,
+   `CARGO_REGISTRIES_<NAME>_TOKEN`). None of them is expected in a proof run, and the proof
+   fails on either form, printing only the name (step 3). On GitHub the values are the
+   workflow's, the step's and `Swatinem/rust-cache@v2`'s (`CARGO_INCREMENTAL`); the image's
+   Rust install adds `$HOME/.cargo/bin` to `PATH` and exports no such variable, and one it
+   did export would fail the proof by its name. The script reads bash's own list of exported
+   variables, since `env`'s output splits a value that holds a newline into lines of its own.
+
+   The record propagates failures. The script runs under `set -euo pipefail`, takes the
+   sorted names in its own shell rather than in a pipeline's subshell, builds the whole
+   record before writing any of it, and checks the write, so a failed listing or sort, or a
+   write its file rejects, makes it exit nonzero. The two scripts that take it run under
+   `set -euo pipefail` too, so a record that cannot be taken or written fails the run, and an
+   empty record fails the proof's required settings (step 3).
+
+   Why: the artifact is public and the proof's report is posted on the pull request, and
+   AGENTS.md §3 forbids copying environment dumps, tokens and home-directory paths to GitHub
+   (Astra's review, #266, 7892160908; Claude agreeing, 7892185058). This form of the record
+   answers Astra's review of PR #339 (7894139024, and 7894198197 on its third finding),
+   which found three faults in the one before it. The step wrote that one into
+   `settings.txt` before `scripts/nightly.sh` started, and step 2 took it in the calling
+   shell before `scripts/premerge.sh` had exported its settings. So the local record was
+   empty and showed nothing of what cargo ran with; a failed sort or a rejected write still
+   exited 0; and the public artifact copied a setting's whole value, a path or private text
+   included, before the comparison could judge it. A character class would not have kept
+   such text out, since a flag or a profile setting can hold it in ordinary letters and
+   digits (7894198197); hence the vocabulary. Claude accepted all three (7894182781 and
+   7894214683).
+5. **Traceability.** Each job first prints its tier, its platform and
+   `git rev-parse HEAD 'HEAD^{tree}'`, as CI's jobs do (D-152, 4 (a)). The tier reaches the
+   shell only through `env:`, and a value outside the three fails the job. A dispatched
+   run's name gives the tier and the ref. A scheduled run keeps the title main's scheduled
+   and dispatched runs both have today, the workflow's name, `Nightly sweep`
+   (`github.workflow`). A job's name gives its tier and shard, and each step prints its seed
+   settings.
+6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
+   gets 210, with the premerge step capped at 60, so the nightly half never has less time
+   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
+   proof's report gives each job's premerge-step time and its headroom under the 60, and if
+   the cap proves too tight, a later commit changes it on that evidence.
+7. **No concurrency group,** as before. A `both` run on a pull request's head and the
+   scheduled night on main neither cancel nor wait for each other. They share the account's
+   runners.
+8. **The cache** is the nightly's, one key for every tier, since the seed counts are not
+   part of the build.
+9. **The README's nightly badge reads the scheduled runs** (`badge.svg?event=schedule`). A
+   badge shows the default branch's latest run, whatever started it, so main's post-merge
+   premerge would otherwise show as the night's result.
+10. **The merge check** (AGENTS.md §6.5). A head's premerge is satisfied by a green run of
+    the premerge tier on that exact head, `tier=premerge` or `tier=both`, every job of which
+    names its commit and tree, or by a green `scripts/premerge.sh` run on it. A green `both`
+    run is also the head's 10k nightly. Claude dispatches `both` on the head that merges
+    next:
+
+    ```
+    gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
+    ```
+
+    After each merge, whoever makes the checks after a merge (AGENTS.md §4, D-202) dispatches
+    `tier=premerge` on the new main. A branch has the input only if it contains this
+    workflow, as every head that contains main does once this entry merges.
+
+This amends D-040's 1000-seed tier: "1000 under `scripts/premerge.sh` — release, seeds in
+parallel, catch rates printed, run on a branch before asking for its merge, about a quarter
+of an hour —" (DECISIONS.md:1438-1440). The count, release mode, seeds in parallel and the
+printed rates stay. For a merge, the tier now runs on GitHub on the head that merges, or as
+the script on that head. D-040 is not edited (AGENTS.md §6.2). AGENTS.md, CLAUDE.md,
+README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name the tier.
+
+### What is not lost
+
+- **The tests.** The jobs together run the script's tests, each once.
+  - A numbered shard runs the tests `scripts/nightly-shards.txt` gives it, binary by binary,
+    each by its exact name, after checking that the binary has every one.
+  - `rest` runs `cargo test --workspace --all-features --all-targets`, the script's
+    selection, and skips the table's tests by exact name.
+  - `scripts/check-nightly-shards.sh`, which CI and the gate run on every head, fails when a
+    test of `sim/tests` is in no row or in two, when a row names a test that does not exist,
+    when a name in the table also names a test outside it, and when the matrix does not run
+    shards 1 to 16 and `rest` once each.
+  - Neither side runs the doctests. CI and the gate do.
+- **The build.** The same profile, features and flags. No crate declares a feature, and no
+  file in `crates/` or `sim/` is compiled per platform. A numbered shard builds
+  `-p ananke-sim` where the script builds the workspace. What the workspace adds is
+  `tempfile`, a dev-dependency of `ananke-env`, `ananke-raft`, `ananke-server` and
+  `ananke-storage`, whose tests run in `rest`, and it turns on no feature of a crate that
+  `ananke-sim` builds. So on one platform a shard's test binary is the script's.
+- **The harness.** `--nocapture` on both sides. The tier adds `--exact`, which makes its
+  selection and its skips exact.
+- **The sample.** The same seed counts, so every assertion over a sweep's seeds reads the
+  same seeds. A seed's trace does not depend on which thread ran it or what ran beside it
+  (`sim/parallel.rs`; `sim/tests/parallel.rs` proves it), and a sweep returns its seeds'
+  results in seed order.
+- **The diagnostics.** Every line a test prints still reaches the log, now with the two
+  streams also kept apart, and a failing seed's trace still uploads. D-149's O10 asks a
+  hosted premerge to keep coverage and diagnostics.
+- **The head.** Every job names the commit and tree it ran.
+
+### What differs from the local script
+
+- **A red run says more.** The script's one `cargo test` stops at the first failing binary.
+  A numbered shard runs every binary and fails at the end, and `rest` runs
+  `--no-fail-fast`. So a red tier reports more verdicts and rates, never fewer. A green run
+  runs the same tests.
+- **The summaries.** libtest's per-binary `running N tests` and `test result` lines differ,
+  since a binary's tests are split across jobs. `scripts/nightly.sh`'s last line names the
+  tier `nightly`, with the step's count. The script's D-070 lines, the machine's state and
+  its wall time, are not printed: GitHub records each step's time, and the measured
+  premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
+- **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
+  on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
+  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
+- **Concurrency.** A job runs fewer tests in one process at a time than the script does.
+
+### Not chosen
+
+- **The script as one GitHub job.** It would take about as long as on one machine, beside
+  the nightly's jobs.
+- **A workflow or a job matrix of its own.** It would copy the shard table's selection, its
+  check and its cache, and `both` would build twice.
+- **The nightly alone.** It runs the same tests, but at ten thousand seeds an assertion over
+  a sweep's seeds reads another sample (above).
+- **A concurrency group.** It would let one run cancel or hold another.
+
+### The proof of no loss
+
+The PR that adds this entry merges only once the proof has passed on one of its heads, the
+proof's head. That head contains Astra's PR #336, which makes the sweeps print in seed order
+what they printed in the order their workers finished (#334 and #335): a floating-point sum
+of D-049's re-seed figures, the seed named for a tied maximum of outstanding reads, and a
+list of refusals. Before it, two runs of one binary on the same seeds could print those
+lines differently. #336 merges to main first, and this branch then merges main (Claude on
+the board, #266, 7891069193).
+
+1. **On GitHub, twice,** the premerge tier on that head: the command below, dispatched twice,
+   gives run A and run B. Their jobs upload `streams-premerge-<shard>`, which
+   `gh run download <id> -R pchrysostomou/ananke -D <dir>` fetches, one directory per run.
+   A `both` run's premerge steps upload the same.
+
+   ```
+   gh workflow run nightly.yml -R pchrysostomou/ananke --ref ci-premerge-tier-main -f tier=premerge
+   ```
+
+   **GitHub against GitHub** comes before anything is compared with the local run (Claude
+   on the board, 7891069193). The comparison's `--two-tier` mode compares run A with run B:
+   every job of D-156's matrix must be in both, the rule is step 3's, with the same
+   normalisation and the same lines set aside, and the environment is compared strictly,
+   with no tolerance, since both runs ran the same workflow. The result must be equal. Any
+   difference is a run-to-run defect. It is fixed, by an issue and then a PR, before the
+   proof goes on, and it is never explained away; the proof's head then contains the fix.
+   A check that either run fails on its own, a red job, a wrong setting or a name its
+   environment record gives alone (step 3), is reported as a difference too, and it is
+   fixed like any failure.
+   A job missing from either run is no difference: the comparison is then incomplete, and
+   it is made again once both runs hold every job.
+
+2. **Locally,** `scripts/premerge.sh` on the same head, from a clean worktree, with stdout and
+   stderr in separate files from the start, the head and tree recorded, the environment
+   recorded, and the exit status kept. The local side is the laptop, macOS on arm64,
+   because that is where the premerge runs today: Astra has no Linux executor (#266,
+   7889463541). On the laptop it is a heavy run. `env -i` starts it with `PATH` and `HOME`
+   alone, so no `RUST*`, `CARGO*` or `ANANKE*` variable of the calling shell reaches it
+   (`RUST_BACKTRACE`, `RUST_TEST_THREADS`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`,
+   `CARGO_TARGET_DIR` and the rest), and the script exports its own. Cargo needs nothing
+   more on the laptop: through `HOME` the rustup proxies in `~/.cargo/bin` find the
+   toolchain `rust-toolchain.toml` pins, no cargo configuration file lies on the worktree's
+   path or in `~/.cargo`, and cargo builds in the worktree's own `target`.
+   `PREMERGE_ENV_RECORD` names the local record's file, and `scripts/premerge.sh` writes
+   the record there itself, after its exports and before cargo, so that it gives the
+   environment cargo runs in, as each job's `env.txt` does (the design, 4; Astra's review,
+   PR #339, 7894139024). Under `set -eu` the command stops at the first of its steps that
+   fails, the recording of the head included; only `scripts/premerge.sh`'s status is kept,
+   written to its file and returned. It first removes the files an earlier run left, so
+   that none of them can be taken for this run's:
+
+   ```
+   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'set -eu; rm -f /tmp/d154-premerge.{head,env,stdout,stderr,status}; changes=$(git status --porcelain); test -z "$changes" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; status=0; PREMERGE_ENV_RECORD=/tmp/d154-premerge.env scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr || status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
+   ```
+
+3. **The comparison** of the local run with run A is Astra's rule (#266, 7602557581), the
+   same on each side:
+   - the multiset of (binary, test) names with their verdicts, each binary named by cargo's
+     `Running` line on stderr, with its package, and paired in order with libtest's block
+     on stdout;
+   - every other whole line the tests print, rate lines included, as a multiset with
+     multiplicity, by stream and binary;
+   - the settings: `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100`, `ANANKE_DEEP_SEEDS`
+     unset, and the deep-levels sweep skipped once on each side;
+   - the build profile: on each side every cargo `Finished` line names one profile and
+     every `Running` path lies in the directory cargo gives that profile in the target
+     directory, and both sides name the same profile, which the report gives. It is not
+     required to be `release`: D-197 moves the optimized sweeps to a profile of their own,
+     `sweep`, once this entry merges (#266, 7890480635);
+   - the environment, as each side's record gives it: every job's `env.txt` and the local
+     run's record, each taken where cargo runs (the design, 4). Every record must give the
+     proof's settings on both sides, `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100` and
+     `RUSTFLAGS=-D warnings`, and no `ANANKE_DEEP_SEEDS` line, so a record that is empty or
+     missing fails (Astra's review, PR #339, 7894139024). An `unexpected:` or `unlisted:`
+     line fails the proof, and so do a `NAME=value` line whose name or value is outside the
+     vocabulary, a name given twice and any other line; the comparison prints only the name,
+     never a value or the line, since the report is posted on GitHub (AGENTS.md §3; Astra's
+     review, #266, 7892160908). Each side's values are printed. A variable that differs is a
+     difference, but for the two that the workflow and the actions it uses set for colour and
+     incremental builds: `CARGO_TERM_COLOR`, which the workflow's `env:` sets to `always`, and
+     `CARGO_INCREMENTAL`, which `Swatinem/rust-cache@v2` exports as 0. No toolchain action
+     runs: the toolchain comes from a shell step, `rustup toolchain install`, which exports
+     nothing;
+   - every exit status 0, and every job's commit and tree, and the local run's, the proof's
+     head's.
+
+   Set aside, and counted in the report: libtest's `running` and `test result` lines and its
+   sixty-second notices; cargo's build and status lines; the two scripts' own lines; the
+   panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
+   prints once, at its first panic, so that its count follows how a binary's panicking
+   tests fall into processes, one per binary locally and one per binary and job on GitHub;
+   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
+   every run and between platforms, so that both sides rewrite `(<id>)` in
+   `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
+   lines; and colour codes. Where another thread's line lands between libtest's test name and
+   its verdict, the comparison joins the two and says so. A log with both streams in one file
+   does not serve, since a line of one stream can split a line of the other (7602557581).
+4. **The verdict:** equal, or every difference explained as the platform's. That is the
+   only explanation a difference may have, and a run on Linux settles it: the PR does not
+   merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
+   dispatched from a branch that is never merged, and the difference is absent from that
+   run's comparison with the tier. That run is within this entry's scope, and Claude runs it
+   and reports it. The Linux run sets `RAYON_NUM_THREADS=8`, the laptop's worker count, so
+   that it differs from the laptop only in the platform: a difference that comes from eight
+   workers rather than four then shows in its comparison too, and is not taken for the
+   platform's. The report states the variable, since `scripts/premerge-env.sh`'s record
+   holds only `RUST*`, `CARGO*` and `ANANKE*` variables. A difference is never explained as
+   variation from one run to the next: step 1 excludes that between GitHub runs, at four
+   workers, and the Linux run at eight. Any other difference keeps the premerge where it is
+   until it is removed. The report is posted on the PR, signed, with both GitHub runs' ids
+   and their comparison, the local run's head, tree, status, wall time and environment
+   record, the profile, the counts compared, what was set aside and what was rewritten, each
+   job's premerge-step time with its headroom under the step's 60 minutes, and the
+   comparison script itself with its sha256, so that a reviewer who reads only GitHub can
+   run it. The report gives no environment value outside the record's vocabulary (the
+   design, 4), but for `RAYON_NUM_THREADS` on the Linux run.
+5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
+   as it keeps the nightly's. If the head that merges is not the proof's head, it gets
+   AGENTS.md §6.5's `both` run like any other.
+
+### Checked
+
+- The workflow parses as YAML. Each expression that reads the tier gives the nightly's
+  values for a run with no inputs, as a scheduled one is, for `tier=nightly` and for an
+  empty tier, and the dispatched tier's otherwise. Read by GitHub's documented semantics
+  (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
+  run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
+  `gh run list` shows main's scheduled and dispatched runs titled today, and
+  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
+  dispatch is GitHub's own validation of its expressions.
+- The premerge step's shell ran as GitHub runs a step (`bash -e`), taken from the workflow
+  by Ruby's YAML parser, under `env -i` with the workflow's and the step's environment and
+  `Swatinem/rust-cache@v2`'s `CARGO_INCREMENTAL=0`. It ran in a git checkout whose
+  `scripts/nightly.sh` was the real one up to its record, and then a stand-in that wrote
+  two thousand numbered lines to each stream and exited 0, and in a second run 17. The
+  step kept every line, in order, in its own stream's file and in the log, recorded the
+  status and exited with it. `settings.txt` held the shard, the commit, the tree and the
+  settings line, with `RUSTFLAGS='-D warnings'`, and `env.txt` this record, the one the
+  comparison's settings require:
+
+  ```
+  ANANKE_RELEASED_SEEDS=100
+  ANANKE_SEEDS=1000
+  CARGO_INCREMENTAL=0
+  CARGO_TERM_COLOR=always
+  RUSTFLAGS=-D warnings
+  ```
+
+  With no `RUSTFLAGS` in the step's environment, `env.txt` still gave
+  `RUSTFLAGS=-D warnings`, `scripts/nightly.sh`'s own, so the record is taken after that
+  export; the settings line gave `<unexpected>`. With `RUSTFLAGS='-L /x'`, the settings
+  line gave `<unexpected>` and `env.txt` gave `unexpected: RUSTFLAGS`, and neither the
+  step's own output nor any uploaded file held `/x`. On GitHub the runner itself prints a
+  step's `env:` values, and what earlier actions exported, in the step's header before the
+  step starts; the public workflow and its actions set all of those. With
+  `CARGO_REGISTRY_TOKEN`,
+  `CARGO_REGISTRIES_ACME_TOKEN`, `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`,
+  `RUSTC_WRAPPER`, `CARGO_PROFILE_RELEASE_DEBUG` and `RUST_LOG` added, `env.txt` gave each
+  of them as `unlisted: NAME`, and no uploaded file held a value of theirs. With `env.txt`
+  unwritable, `scripts/nightly.sh` exited 1 before its first line, and the step recorded
+  that status and exited with it.
+- `scripts/premerge-env.sh`, run under `env -i` with bash 3.2, in the C locale and under
+  `LC_ALL=en_US.UTF-8` and `LANG=C.UTF-8`, wrote `NAME=value` for 52 allowed values:
+  `-D warnings`, every value of each enumeration, and six values of each count, from `0` to
+  nine digits. It wrote `unexpected: NAME` for 146 other values of those names, among them
+  `RUSTFLAGS='-D warnings -L /x'`, `ANANKE_SEEDS=1e3`, ten digits, full-width and
+  Arabic-Indic digits, an invalid byte, `CARGO_TERM_COLOR=yes`, `RUST_BACKTRACE=2` and,
+  for each name, a value that spans lines. It wrote `unlisted: NAME` for 23 other names of
+  the families, `CARGO_REGISTRY_TOKEN`, `RUST_LOG` and `CARGO_PROFILE_RELEASE_DEBUG` among
+  them, each with eight values: `s3cr3t`, a path, one that spans lines, and values the
+  vocabulary allows other names. So it did for four names that are not identifiers, such
+  as `RUST*X`, which bash lists as they are and the script never expands. It wrote nothing
+  for a name outside the families, `PREMERGE_ENV_RECORD` among them, and with all of these
+  at once it gave one line a name, in C order. It exited 0 every time, and no rejected or
+  unlisted value appeared in its output or on its stderr.
+- It exited nonzero, writing nothing, with its stdout closed (`1>&-`), open only for
+  reading, a file that could not grow (a file-size limit of 0) or a pipe whose reader had
+  gone, and with a `sort` that exits 2 first on `PATH`, or none there: 1 each time, or the
+  signal's status where one killed it, 141 for the broken pipe and 153 for the size limit.
+- It sets `LC_ALL=C` for itself. Under `ko_KR.eucKR`, `ja_JP.eucJP` and `zh_CN.eucCN`, with
+  a variable named `RUST` and the byte `0xFF` beside one named `RustSecretName`, it gave
+  one line for each variable of the families and nothing for `RustSecretName`. Without
+  that line, the byte took the newline after it in all three, and `RustSecretName` came out
+  as a line of its own. No value was written in either case.
+- `scripts/premerge.sh` and `scripts/nightly.sh rest` ran under `env -i` with a stand-in
+  `cargo` first on `PATH`, which recorded each call with its environment. Where
+  `PREMERGE_ENV_RECORD` named a writable file, each wrote the record there, and it gave
+  exactly the `RUST*`, `CARGO*` and `ANANKE*` variables cargo then ran with:
+  `ANANKE_RELEASED_SEEDS=100`, `ANANKE_SEEDS=1000` and `RUSTFLAGS=-D warnings` under
+  `scripts/premerge.sh`, `RUSTFLAGS=-D warnings` under `scripts/nightly.sh`. With it
+  naming a file in a missing or a read-only directory, a directory, or nothing, and with a
+  `sort` that exits 2 first on `PATH`, each exited 1 before cargo ran. With it unset,
+  `scripts/premerge.sh` and `scripts/nightly.sh` with `rest`, `--ci rest` and `1` made the
+  same cargo calls in the same environment, printed the same lines, but for the machine's
+  state and the wall time, and exited with the same status as at `ed466d4`.
+- Step 2's command ran as this entry gives it, but with its files in a scratch directory,
+  a stand-in `cargo` in place of `~/.cargo/bin`, and without `heavy.sh` and `nohup`. On a
+  clean checkout it recorded the head and tree, the record `ANANKE_RELEASED_SEEDS=100`,
+  `ANANKE_SEEDS=1000` and `RUSTFLAGS=-D warnings`, and status 0, and exited 0. With the
+  head's file in a read-only directory, and an earlier run's status and record left
+  behind, it exited 1 before cargo, and no status, record or stream file remained. In a
+  repository with no commit, `git rev-parse` failed, and it exited 128 before cargo with
+  no status, record or stream file. On a dirty tree it exited 3. With the record's file in
+  a read-only directory, `scripts/premerge.sh` exited 1 before cargo, and the command wrote
+  that status and exited with it; with the stand-in `cargo` exiting 101, it wrote and
+  returned 101.
+- `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
+  once each.
+- The comparison's checks below were made with its version for the record's earlier
+  layout, at the end of `settings.txt`. None of them has been made on this layout yet.
+- The comparison, given two sides cut from one log of the script on main `b65e193`, reports
+  them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
+  changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
+  count, a job missing, a panic's thread name or place changed, the dev profile on one
+  side, a binary outside its profile's directory, or `RUST_BACKTRACE` on one side, it
+  names the difference. With every panic's thread id changed on one side, the backtrace
+  note printed once more or once less, both sides built in a profile named `sweep`, or
+  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal. It
+  names an environment file it cannot read as unreadable, and fails.
+- The comparison fails, naming the variable alone, with `unlisted: CARGO_REGISTRY_TOKEN` in
+  one job's record or in the local record, and with `CARGO_REGISTRY_TOKEN` and a value in
+  one job's. Under `--two-tier`, that value in one job of run B is one difference, run B's
+  own; under `--two-local`, that value in run B's record fails the same way. The value
+  appears nowhere in the output, the listings of raw lines included, and a stream's line
+  that gives such a value is printed cut short after the name.
+- The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
+  GitHub runs, reports them equal, and equal again with every panic's thread id changed in
+  one. It reports them different with one D-049 figure 0.8 in one run and
+  0.7999999999999999 in the other, as #334 measured, with `CARGO_INCREMENTAL` set otherwise
+  in one, a job's status of 1, another commit, the deep-levels sweep run in both, or a
+  job's last line at another seed count. It reports them incomplete, and nothing else,
+  with a job missing, the one that prints the deep-levels line included, a job's settings
+  or environment missing, or a job for a shard it was not told to compare; and both
+  different and incomplete with a job missing beside a changed figure. With no job of run
+  B recording an environment, it reports them incomplete alone and leaves the two
+  environments uncompared. It reports one difference each with a verdict changed in run
+  B, run B built in the dev profile, one job's environment unlike the others' in run B, or
+  a rate record printed twice in run B.
+- Two runs of the command below on `26a1504`, one after the other under step 2's `env -i`
+  environment, each with its streams in files of their own, compare equal: 325 cases, 40
+  rate records, and 13 thread ids rewritten on each side. Line for line, all that differed
+  between them was cargo's build output (the first run built the crates, the second did
+  not), libtest's timings and those thirteen thread ids. Those crates' unit tests run no
+  simulation sweep, so this check could not show the sweep prints that depended on worker
+  order (#334, #335). Step 1's two GitHub runs compare the sweeps.
+
+  ```
+  cargo test --release --all-features -p ananke-env -p ananke-shard -p ananke-storage --lib -- --nocapture
+  ```
+
+---
+
+## D-201 — Measure the six CI groups at their own tier and bound their jobs (#282)
+
+**Question.** Should Astra measure the existing simulation tests individually in
+CI's debug profile at 100 seeds, use those costs to assign the six groups, bound the
+gate and matrix jobs, and pin the cache action used by Clippy and rustdoc?
+
+**Evidence.** The ten latest completed main CI runs as of 2026-12-20 17:44 UTC,
+from `2064de8` through `b65e193`, were all green. Job duration uses GitHub's start
+and finish timestamps and includes setup. The gate ranged from 19m00s to 42m54s.
+The slowest of the six simulation groups ranged from 15m53s to 29m44s and was
+group 5 on eight heads and group 6 on two. The gate finished last on four heads,
+and the matrix finished last on six. On `b65e193`, group 3 took 6m30s, group 5
+took 20m46s, and the gate took 24m09s. [Latest main run](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+
+To separate queue order from the work assigned to the jobs, take the seven
+measured matrix durations on each head and enumerate assignments to three
+identical runners. Start them when the matrix dependencies finish, omitting
+queue and dispatch delays, and hold the gate's actual finish fixed. Even in
+that optimistic calculation, keeping whole jobs intact could save at most
+3m14s on any of these ten runs, and nothing on four. Group-level timings cannot
+tell which individual tests to move. [Largest such saving](https://github.com/pchrysostomou/ananke/actions/runs/50604299014)
+
+**Recommendation.** Keep D-152's complete 20-seed gate and required aggregate,
+the six 100-seed groups, the workspace/doctest group and the three-job limit.
+Authorize a measurement-only branch as in D-156. On hosted runners build the
+same debug binaries with CI's flags and seed settings, then run each registered
+test by exact name and record its user and system CPU time. Account separately
+for setup, the workspace group and waiting for runners. Assign the largest
+measured tests first to the lightest group. Put just the resulting CI group
+in column five of `scripts/nightly-shards.txt`; the nightly rows, weights and
+assignments serve a different tier. Compare the old and new assignments on the
+same Rust tree and verify the full list and all verdicts before accepting a
+timing improvement. D-156's 1,000-seed release costs cannot price these tests
+at 100 seeds in debug.
+
+Set `timeout-minutes: 90` on the gate and each matrix job in
+`.github/workflows/ci.yml`. That is over twice the longest observed gate and
+three times the longest simulation job in this sample. A timeout is a failed
+check. Pin the Clippy and doc cache steps to the same full action commit the
+gate and matrix already use. Review those workflow changes independently of a
+table rebalance. The decision being requested would assign the measurements,
+CI column and the named workflow edits to Astra.
+
+**Decided 2026-12-20.** Claude assigned all three parts to Astra under the
+owner's delegation of 2026-12-10, “re to afino pano s thelw to kalitero database
+thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891536137).
+
+On a measurement-only branch, run each registered test alone on hosted runners
+in the CI configuration at least twice. Report the wall and CPU time and their
+spread. Optimize for the matrix's finish with its dispatch order, three slots
+and the workspace group. Run both the old and proposed assignments at least
+twice on the same Rust tree. Adopt column five only if the improvement exceeds
+the larger run-to-run spread, every verdict and test name agrees, and the shard
+table check passes. Otherwise keep the column and record the measurements.
+Assign a later test to the group with the lowest measured total.
+
+The 90-minute limits on the gate and each matrix job, and pinning the two cache
+steps to `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3), belong in a
+separate PR from the column change. The aggregate already requires success from
+every dependency and every matrix output.
+
+**Measurements on the CI tier.** The Rust sources were those of `b65e193`.
+Eight hosted jobs ran each of the 250 integration tests twice in debug at 100
+seeds. All 500 runs passed. Each pair used identical executable bytes. The
+median absolute difference between the two times was 1.097 s for wall time
+and 2.196 s for CPU time. The largest wall difference was 59.195 s and the
+largest CPU difference was 224.668 s, both on
+`reseed::the_reseed_shape_holds_on_every_seed`. The two wall observations were
+140.450 s and 81.254 s. [Per-test timings](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-costs.tsv)
+and [measurement run](https://github.com/pchrysostomou/ananke/actions/runs/50659278722).
+
+The candidate moved 196 of 250 CI assignments. Every nightly column and header
+was byte-identical. The shard checker found every test exactly once in both
+tiers. With the observed dispatch order 1, 4, 5, 6, 3, 2, then workspace, the
+three-slot model predicted 1,365 s for the old matrix and 1,330 s for the new
+one. The paired run measures the time from the matrix release to the last job's
+completion, including dispatch and post-job work. It uses one commit for all
+four trials in the order old, new, new, old. [Candidate assignment](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-candidate.tsv)
+and [paired run](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+
+| Assignment | Full matrix time |
+| --- | ---: |
+| Original, first run | 31m 33s |
+| Candidate, first run | 32m 11s |
+| Candidate, second run | 31m 24s |
+| Original, second run | 31m 12s |
+
+Keep the existing CI assignments. The candidate averaged 1,907.5 s, 25 s
+longer than the original's 1,882.5 s. The run-to-run spreads were 21 s for
+the original and 47 s for the candidate.
+Every trial passed all 936 tests from the original CI, including the 686 in the
+workspace and doctest group. Their names and verdicts matched by Cargo target.
+[Original CI](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+and [four comparison runs](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+For the measured inventory, numbered group 2 had the shortest average test
+step under the retained assignment (437.3 s over the two runs). Assign the
+next test to the lightest numbered group, using updated totals as tests land.
+
+---
+
+## D-202 — One agent works on this repository: who takes over the open work, who reviews it, and how approved PRs are merged together (the owner's word of 2026-12-23; the rules decided under the owner's delegation)
+
+**The owner's words,** in chat on 2026-12-23, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7983760641): "ksekina ti sinexia to astra den tha mas voithisi pleon ise monos sou exis polla open pull request kalw ine na klisoun ksekina". That is: start again; Astra will not help us any more; you are alone; you have many open pull requests, and it would be good to have them closed; start.
+
+They settle that Claude works alone and that the open PRs are to be closed. They do not say how. **Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)): "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+1. **The open work is Claude's.** That covers what AGENTS.md §4 gives to Astra: the reviews, the checks after a merge, the backlog, and Astra's open PRs and claims. Astra's branches stay as they are. Nothing is pushed to one, and none is moved or deleted. More work on one of its PRs goes on a branch of Claude's that contains the PR's head.
+
+2. **Every PR still gets one adversarial review of one exact commit** (AGENTS.md §6.2).
+   - Claude reviews what Astra wrote.
+   - An independent Claude reviewer reviews what Claude wrote. It is a separate agent that did not write the change, and it is asked to refute it. AGENTS.md §8 already allows this when the other agent is gone.
+   - The PR's `Reviewer:` line says which of the two it was.
+
+   This is weaker than a review by a different model, which may not share the author's blind spots. So nothing else gives way. A test is still seen to fail with its fix planted out. A blocking finding is fixed, or refuted with evidence on the PR.
+
+3. **Approved PRs may be merged together,** in one combined PR:
+   - Its branch starts from main and merges each PR's exact approved head with `git merge --no-ff`. Its body lists each head with the comment that approves it.
+   - By hand it resolves only the files that every PR appends to or recomputes: `docs/DECISIONS.md`, `docs/BOOTSTRAP_PROMPT.md` and `scripts/nightly-shards.txt`. A PR that conflicts anywhere else is first brought up to date, and reviewed again. That happens on its own branch, or, for one of Astra's, on a branch of Claude's that contains its head (item 1).
+   - It carries no change of its own.
+   - An independent reviewer checks the merges, and how the changes act together.
+   - Every check of AGENTS.md §6.5 runs on the combined head: CI, the premerge, the 10,000-seed nightly and Sonar.
+   - If a check is red, the PR that caused it leaves, and a new branch is built without it. Nothing is fixed on the combined branch.
+
+   **Why.** §6.5 asks that the merged tree be the checked tree, so each merge makes every other PR's runs stale. On #336 CI took 31 minutes, the nightly 51 and the premerge 30. Five PRs merged one at a time need those five times, and together once. At the owner's request, #216 merged eight PRs in one merge on 2026-11-09, before these rules. No check is dropped, and what lands is still what was checked. The cost is that one merge to main holds several changes. The merge of each PR stays in the history, so `git bisect` can still tell them apart.
+
+4. **What no longer applies** is what waits for the other agent: the `review:` labels, the 24 hours of a claim and §8's six hours.
+
+   §1's check on unsigned text stays. The other agent used to answer it, on the board. Now the owner does: unsigned text that would make Claude do more (merge, skip or lower a check, widen the scope, settle a PROPOSED entry) is checked with the owner in chat before anyone acts on it. Claude's sessions and subagents post from the owner's account, so a forgotten signature would otherwise read as the owner's word.
+
+   STOP, the signatures, the identity checks, the reservation of numbers, the ban on force-pushes, the laptop's lock and all of CLAUDE.md bind as before.
+
+5. **If the owner brings a second agent back,** AGENTS.md's rules for two agents apply again. They stay in the file for that.
+
+AGENTS.md gains §0 and §6.6, and CLAUDE.md's paragraph on the two agents says the same.
+
+---
+
+## D-199 — What the Phase 3 history checker returns (#93, decided under the owner's delegation)
+
+**Question.** Should `lin::check` keep returning per-key value timelines when every
+scenario uses only its verdict?
+
+**Current callers.** At `b65e193`, the eight calls outside `sim/lin.rs` are in Raft,
+membership, quorum, split and the shard integration tests. Each uses only the verdict.
+The checker still replays the successful search order against the register model to
+build the timelines. That replay can detect an invalid transition and is an existing
+check. The order also supplies the search depth printed on failure. In a separate
+observer over the correct node-membership histories for seeds 0–19, 5,131 operations
+produced 160 per-key timelines with 2,040 changes.
+
+**Phase boundary.** SHARD.md §9 and Q35 explicitly leave a cross-range scan out of
+Phase 3: separate ranges can serve reads at different instants. At `b65e193`, RAFT.md
+§4 described the timeline and pointed distributed scans to SPEC §6, Phase 5. There is no
+Phase 3 multi-key operation to put into the simulated client history.
+
+**Recommendation.** Return the verdict from `check`. Consume each successful order
+inside the checker as a witness: replay it under the register model, check that every
+completed operation occurs exactly once, that no pending operation occurs twice,
+and that the order fits the operation intervals. A pending operation may be absent.
+Avoid constructing the public map of value changes. Keep the existing replay and
+witness-order tests, including their expected values and times, and the per-key
+partition and pending-operation cases. Preserve the search budget, failure
+diagnostics and the distinction between an exhausted and a disproved history. Update
+RAFT.md §4 to match if this choice is taken (D-053).
+
+An alternative is to retain the timelines and the present API until a later phase
+specifies the read that uses them. In either case the cross-range read stays at its
+specified phase. If the verdict-only API is chosen, plant a missing completed
+operation in an otherwise successful order, an invalid value transition and a
+real-time reversal. Check the real public entry point detects each, then compare the
+correct and known-buggy seed verdicts before and after the change.
+
+**Decided 2026-12-20.** Claude accepted this recommendation and assigned it to
+Astra under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890794198).
+
+A bad witness is a checker bug. Panic with the key and the first offending
+operation so a negative control cannot score it as a violation. Exercise all three
+plants above plus #87's mask update without a corresponding order entry through
+the public checker. Compare correct and buggy sweep verdicts, including catch and
+checked-operation counts, and time the checker on the heaviest history scenario.
+The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
+§4 and the module documentation accordingly.
+
+---
+
+## Source references for D-065, D-066, D-067 and D-132 (#94)
+
+The line numbers in these entries refer to earlier versions of `RAFT.md`.
+D-065's two references to line 249 describe [leader compaction](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L339).
+In D-066, lines 225–247 describe the [staged install adopted at restart](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L313),
+and lines 225–233 specify [the receiver's repair](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L299).
+D-067's reference to line 229 describes [the repair setting or tombstoning the quarantine flag](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L295).
+D-132's reference to lines 222–224 describes [answering installed without switching](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L288-L290).
+
+---
+
+## D-195 — A node without the range answers a client at receipt, and the client moves past it (SHARD.md §3; #276; decided under the owner's delegation)
+
+A node that holds no core of the range a client's request names counted the request as an
+input for a range not held (D-076) and dropped it, in `Node::local`'s no-core branch.
+SHARD.md §3 item 1 says such a node answers `RangeMismatch`, and so do the cache rule,
+merge convergence, the merge table, D-097's Consequences, the `Gaps` doc and
+`sim/shard.rs`'s header. Only the node path disagreed. PROPOSED D-147 §6 recorded it as
+#276. Silence looks exactly like loss to a client: seed 6937's k5 CAS reached node 5 after
+node 5 had collected range 4, and nothing came back. Stage D's collection and moves, and
+Stage E's merges, make "a node without the range" the ordinary case.
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Claude ruled on the board in 7889381549. Three readers mapped the node path, the client
+and the drivers; one agent wrote a design, and two adversarial verifiers attacked it, one
+for safety and one for liveness. Both agreed the node should answer and that the server
+half is sound. Both found the design's client half unsound: a kept `seq` could cross
+ranges, and replies were matched on `(client, seq)` alone. The ruling's client rules were
+their fixes. The residual the ruling found is #327.
+
+Claude amended that ruling in 7892685475, under the same delegation, after an adversarial
+review of #333 at `ad4be8b`. Where the two differ the amendment governs, and this entry
+states the rules as amended. The review found:
+
+1. K3 as first ruled does worse than main: it can apply a write twice on a schedule where
+   main applies it once.
+2. K1 as first ruled leaves out an `Outcome` of the write's own, and the client abandons
+   a write that took effect.
+3. K3 had no test. Three plants that break it passed every test written for this entry.
+4. T5, which this entry had said no schedule of the harness could force, can be built.
+
+### The decision
+
+The node answers at receipt, as §3 already says. The client half ships in the same PR,
+as its first commit, and the node as its second; the amendment's client and tests are the
+third, and its documents the fourth. The server half alone, with the client as built,
+opens a double apply:
+
+1. W(s) reaches node 3 before node 3 leads, and is answered `NotLeader` with no leader.
+2. The network's duplicate of W(s) reaches node 3 after it wins, and node 3 proposes it.
+3. The client rotates to node 4, which holds nothing and now answers with nothing.
+4. The client as built takes a fresh `seq` on every `RangeMismatch`, and resends W(s+1) to
+   node 3, which proposes it. W takes effect twice.
+
+### The server
+
+- **The hook.** At `Node::local`'s no-core branch, after the D-076 count, the local input
+  goes to `Host::unheld_local`, which sits beside D-109's `unheld` and by default drops it.
+  `NodeVariant::UnheldLocalDropped`, bit 56, restores the drop.
+- **What `ServerHost` answers** (`refuse_unheld`). A `Local::Request` only; every other
+  local with no core stays counted and dropped. While the range is being created here,
+  its descriptor or its store in place and its core not yet, the answer is `NotLeader`
+  with no leader. Two creations pass through that state, and both open it by putting the
+  range's descriptor in the table, before its store: a split's right half from
+  `put_split_descriptors` to `RangeAdded`, which brings its core, and a placeholder's
+  install from the descriptor's insertion in `install_placeholder` to `Switched`.
+  Otherwise it is `RangeMismatch` at receipt with every non-subsumed descriptor the node
+  holds whose span contains the key: often none, never the requested range's own, and none
+  for a command that touches no key (`Command::key`), such as a lookup.
+- **What the guard rests on.** It reads the table and the stores, and cannot tell a range
+  being created from what a removed one left behind. Nothing on this tree removes a
+  replica. A path that does must clear the range's descriptor and its store before the
+  core goes, or with it. Otherwise the node answers `NotLeader` with no leader for a range
+  it no longer holds, for as long as either stays, and the client never bars it, since
+  only a refusal by a node with no replica bars a server (K4). This binds #312's
+  collection, Stage D's moves and Stage E's merge. At `e402d7b` #312's collection clears
+  both before the core goes. The store half of the guard never decides alone here, since
+  both windows put the descriptor in first. One path leaves a window open: an install
+  whose store does not open after its switch keeps its descriptor, until a restart opens
+  the replica from its keys.
+- **One lock.** The guard and the descriptors are read under one acquisition of the
+  descriptor table, before the stores, the order both windows write them. Read apart, a
+  node about to hold R could answer naming R, and the client would read that as a
+  replica's refusal.
+- **Trace and counts.** The answer is traced as its own kind, `RangeUnheldAnswered {
+  range, client, seq, creating, descriptors }`, exported as
+  `ananke.range.unheld-answered`. A new event is the smaller change: a new `MismatchAt`
+  value could not truthfully carry the creation window's `NotLeader`, which `answer_later`
+  traced nowhere, and every fold of `RangeMismatchSent` would have had to filter it.
+  `RangeMismatchSent` keeps meaning a replica's refusal, so `shapes_of`, `reached_load`,
+  `mismatches_sent_of` and the node sweep's receipt floor count what they counted.
+  `sim/raft.rs`'s `unheld_answers_of` counts the new kind (empty, carrying, creating), and
+  `Gaps::requests_for_ranges_not_held` counts each answer. The node sweep and the sharded
+  sweep print those counts beside the clients' new ones at every tier, unasserted.
+- **Nothing is created**: no placeholder, core or `replicas` entry, and meta is not read.
+  `ProbeReplica`, peer Raft traffic, D-109's placeholders, snapshot chunks and replicas'
+  refusals are unchanged. `local_input`'s no-replica branch, which main cannot reach,
+  calls the same helper.
+
+### The client
+
+The rules apply from an operation's first refusal by a node with no replica: a
+`RangeMismatch` for a keyed command that carries no descriptor of the range the send named
+(K2). A replica's refusal always carries its own first, so main's nodes send none, and
+each rule below is dormant at main.
+
+- **K1, attribution.** From the first such refusal on, and for such a refusal itself, a
+  refusal or a `NotLeader` counts only if it comes from the send's target and names the
+  send's range (`RangedResponse::range`, now kept by `Cluster::decode_ranged`). An
+  `Outcome` for `(client, seq)` counts from any server, as at main. Within an operation a
+  `seq` names one range, because every move to another range takes a fresh one first, so
+  the `Outcome` is the operation's own effect or read. The replies left out are counted
+  (`ClientStats::unattributed`), but not those K3's wait drops.
+
+  Before the first such refusal, replies match on `(client, seq)` alone, as at main.
+  Attributing every reply would move main's node schedules: main sends one `seq` to
+  several servers on a `NotLeader` hop, after a `NotLeader` with no leader and on a get's
+  retry, and a reply of an earlier target, a network duplicate of the request or the
+  reply, a get's late answer, or one queued during the 20 ms sleep, can arrive while the
+  client waits on the next target. Main acts on it. So a double apply that attributing a
+  write's refusals from its first send would stop is left as it is at main: the residual
+  below.
+
+  As first ruled, an `Outcome` too had to come from the target. The review's probe at
+  `ad4be8b` gave the write's bytes to P's leader before node 4 refused the write's first
+  send. On 92 of 200 seeds the client left out the leader's `Done` and abandoned a write
+  that had taken effect. Main's pair, `ClientRetriesRefuser` with `UnheldLocalDropped`,
+  returned on all 200.
+- **K3, the `seq`.** On such a refusal a write goes on only if every send of its `seq` so
+  far was refused by a node with no replica (`Refusers::none_pending`), and then under the
+  same `seq`, on the same range. Otherwise a replica may have proposed the write, or may
+  yet propose the network's late copy of it. The write then sends nothing more, waits out
+  its deadline for an `Outcome` from any server (`wait_out`), and is abandoned as pending
+  if none comes (Q11), which is main's outcome where such a node is silent. A replica's
+  refusal of a write that such a node has refused is met the same way. If the refusal's
+  descriptors move the key to another range the write is not sent there, and is abandoned
+  as pending, after the same wait where one is due. A get moves on under a fresh `seq`.
+
+  As first ruled, a write kept its `seq` and moved on whatever its earlier sends had been
+  answered, and only D-026's record could drop a second copy of it. That record belongs to
+  the replica that proposed the write, and lasts while the entry is in that replica's log.
+  A resend under the same `seq` that reaches another leader, after a transfer, or the
+  proposer after it compacted the entry away, is proposed again. In the review's probes at
+  `ad4be8b` the write took effect twice on 4 of 200 seeds with P's lead transferred during
+  the write, and on 134 of 200 with the copy and the transfer before its first send.
+  Main's pair gave one effect on all 200, both times. In T6 K3 as first ruled gives two
+  effects on every seed, and main's behaviour one.
+- **K4, targets.** The refuser's hint is cleared and `(refuser, range)` is not sent to
+  again, except that a `NotLeader` hint naming it is followed once. The next target is the
+  range's hint where it names no refuser, and otherwise a server not yet refused, the
+  cached voters first and then every other, chosen with no draw. If every server has
+  refused, the range is marked (`Cache::mark_stale`) for a lookup at the next `route_on`: a
+  write is abandoned as pending, after K3's wait where it has one, and a get looks the
+  range up at once. From the first refusal no send goes past the deadline, and every
+  lookup is bounded by it. A completed operation sets no hint naming a server that refused
+  it the range. One corner is left: when a replica's refusal moves a get to a range every
+  server has already refused it, the get ends there and the range is not marked.
+- **K5, the cache.** An empty refusal keeps the entry; a full one is learned by the
+  generation rule. No lookup can route below what check 17 demands.
+- **K6, lookups.** `ask` rotates on a `RangeMismatch` as on `NotLeader` with no leader.
+  No lookup runs for a write whose `seq` may be pending; a get's old `seq` is dropped with
+  the get's move to a fresh one.
+- **`RangeVariant::ClientRetriesRefuser`**, bit 15, an instrument outside §10's count,
+  keeps the client as built: a fresh `seq`, the entry evicted when the refusal carries
+  nothing, and the hint kept.
+- **`RangeVariant::ClientKeepsSeqPastPending`**, bit 16, an instrument beside it, keeps K3
+  as first ruled: a write moves on under its `seq` whatever its earlier sends were
+  answered, and never waits.
+- **The operator.** `sim/membership.rs`'s `request_change` for one server alone ends on a
+  `RangeMismatch` as on a `NotLeader`, rather than trying another server.
+
+### Safety against main
+
+This entry first said, after the ruling, that every rule either completes an operation
+exactly once or falls back to abandonment as pending, and so that the client half does no
+worse than main. With K3 as first ruled that was false. With the rules above it is true of
+one case and not of the other:
+
+- **Some send of the `seq` was answered otherwise, or not at all, before the first such
+  refusal.** The write does no worse than main. It has sent what main's client sends, and
+  it sends nothing more, where main's, waiting on a silent node, can still act on an
+  earlier target's late reply. It ends with its `Outcome` if one arrives in time, and
+  otherwise abandoned as pending.
+- **Every send of it so far was refused by a node with no replica.** The write goes on,
+  where main's client waits out its deadline and abandons it. It completes more often for
+  that, and it can still take effect twice.
+  - Its later sends run the risks any write's sends run at main. The network's late copy
+    of one can be proposed by a replica that answered it `NotLeader` and leads afterwards,
+    or by the proposer once the entry has left its log.
+  - The refuser itself can come to hold the range and lead it while the network still
+    holds a copy of the send it refused, and propose that. A voter of a new right half
+    that has not applied the split yet is such a node. Main's client does not run this
+    risk, since it sends nothing after that node's silence. It is read from the code and
+    not reproduced. The amendment lets the write go on because nothing can then be
+    pending, and that reason does not cover it.
+
+Client sessions (#21) would stop all of these.
+
+### What the network can do
+
+K3 counts sends, so it rests on what the network does with one. The network can duplicate,
+reorder, delay and drop a datagram, but it never delivers one to a server it was not sent
+to. So a write whose every send went to nodes with no replica has reached no replica.
+
+A test's copier that hands a write's bytes to a server the client never sent them to
+builds a schedule the network cannot produce. Such a schedule is out of scope by
+construction. Three things behind this entry are built that way:
+
+- **The review's probes of K3**, the 4 and the 134 of 200 above. The client had sent to
+  node 4 alone, and the copier gave the bytes to P's leader. The rules above would not
+  change those runs: every send of the client's own was refused by a node with no replica,
+  so the write goes on under its `seq`, to a leader with no record of it, and takes effect
+  twice. That is read from the code, not run again.
+- **The review's probe of K1**, the 92 of 200. Its case needs no copier: in the sharded
+  sweep the correct client counts 26 `Outcome`s from a server other than the send's target
+  at the gate's twenty seeds.
+- **T5.** The correct client's write takes effect once there because its resend goes to
+  the leader the copy went to, whose record drops whichever comes second.
+
+T6 is a schedule the network can produce, and K3's amendment rests on it. Its late copy is
+of a datagram the client sent, from the address it sent it from, to the server it sent it
+to.
+
+### A residual recorded, not fixed
+
+A duplicate of a write can reach any replica that an earlier send of the same `seq` went
+to, after that replica applied a split that moved the key. The receipt span check runs on
+every replica before any role or record check, so the replica refuses the duplicate with
+the new descriptors. Until the operation has met a node with no replica the client counts
+that refusal from whichever server sends it (K1). It races the write's own outcome, and a
+resend under a fresh `seq` can then apply the write twice, in P before the split and again
+in R. The replica can be the leader that proposed the write, or a follower that answered
+it `NotLeader`.
+
+This exists at main, beside Q10 and #21. "Definite" in Q10 is scoped to the one delivery.
+#327 asks the replica that proposed a request to consult its record before the span check.
+That covers the leader. A follower proposed nothing and has no record, so its refusal has
+to be attributed, by K1 from an operation's first send, and that moves main's schedules.
+#327 records this case too.
+
+### Corrections to the record
+
+1. D-147 §6 put the drop at "a placeholder (D-109)", with stale line numbers. A
+   placeholder has no core; the drop was `Node::local`'s no-core branch.
+2. The no-replica branch of `local_input` cannot be reached at main.
+3. The server half alone would move 6937's CAS off node 5 after one refusal, because the
+   earlier abandonment cleared the hint. The client half is justified by the double apply
+   above, not by 6937.
+4. The tag `phase-3-stage-c` does not name #276. This changes released Stage C
+   behaviour.
+5. D-097 item 4 concerns operator sockets, and stays. `MoveReplica` is refused through
+   `replacement_voters`.
+6. The ruling 7889381549 slipped in two places.
+   - Its §2(i) said that an install's window opens at its store's insertion, and that the
+     window's `NotLeader` is what `inspect_local` answers a probe in that state. Neither is
+     so. Both windows open at the descriptor's insertion, and a probe there is answered
+     with the descriptor: `inspect_local` answers `NotLeader` only for a core or a store
+     with no descriptor. This entry repeated both at `ad4be8b`. The code was right.
+   - Its line 83 rested the client half on a premise, that every rule completes an
+     operation exactly once or falls back to main's outcome, so that it cannot do worse
+     than main on safety. That was false of K3 as ruled there, and "Safety against main"
+     says how far it holds now.
+
+### SHARD.md
+
+Under the delegation, the ruling's edits and the amendment's, and no others:
+
+1. **§3, where a server checks, item 1.** The ruling: a keyed command, "often none", and
+   the creation window's `NotLeader`. The amendment: the `RangeMismatch` to a command that
+   touches no key, such as a lookup, carries none, and no subsumed descriptor is carried
+   but the refusing replica's own.
+2. **§3, "What `RangeMismatch` guarantees".** The ruling: a refusal from a node with no
+   replica is definite for the one delivery, the same `seq` goes to the same range only,
+   and the write is abandoned if the key moved. The amendment: a replica's refusal is
+   definite for the one delivery too, with a pointer to Q10's residual and #327; and when
+   a write goes on, when it waits and when it is abandoned (K3, K4).
+3. **§3, the client cache.** The ruling: an empty refusal keeps the entry. The amendment:
+   the order of the servers tried, and the lookup once every one has refused, at once for
+   a get and at the client's next route to the range for a write (K4).
+4. **§3, routing after a move.** The ruling: such a node answers with what it holds, and
+   the client moves to another replica.
+5. **§8, the `RangeMismatchSent` row.** The amendment: a replica answered, and a node with
+   no replica traces `RangeUnheldAnswered`. The table gains no row for that event, which is
+   defined here, as several `Raft*` events are defined in their entries.
+6. **§9, History.** The ruling: which `seq` each kind of refusal resends under. The
+   amendment: the residual, which the ruling asked for there and `ad4be8b` left out.
+7. **§13, Q10.** The ruling: which `seq`, and the residual. The amendment: the residual
+   widened to any replica an earlier send reached, with #327. Q10's clause on the resend
+   stays as the ruling wrote it. It does not repeat K3's wait, which §3 states.
+
+### Tests
+
+- `node.rs`: `a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once`,
+  with `UnheldLocalDropped` beside it, counted and not handed.
+- `server.rs`: `a_node_with_no_replica_answers_a_request_at_receipt_and_creates_nothing`:
+  no covering descriptor, an empty answer; holding R, asked P with a key in R, [R] and
+  never P; R's descriptor with no core, the state both creation windows open in,
+  `NotLeader` with no leader; a store of Q with no descriptor of it, `NotLeader` with no
+  leader too, the guard's store half, a state no creation on this tree passes through; a
+  keyless command, an empty answer; other locals, no answer; one trace and one count each;
+  nothing created.
+- `client.rs`: `a_stale_mark_is_taken_once_and_keeps_the_entry`.
+- `sim/raft.rs`'s `refusers` module: the next target; what counts as such a refusal; a hint
+  naming a refuser followed once (`a_hint_naming_a_refuser_is_followed_once`), which no
+  directed run reaches, since no replica there names node 4; K3's count of refused sends;
+  what K1 counts (`an_outcome_counts_from_any_server_and_a_refusal_only_from_the_target`);
+  and the K3 check below, on built traces.
+- The late copy (`sim/tests/split.rs`): copy (iv)'s exemption is gone. Node 4 answers it
+  once, traced `RangeUnheldAnswered`, its copier gets one `RangeMismatch` carrying no
+  descriptor of P, on every seed. Under `UnheldLocalDropped` it answers 0 times and the
+  assertion fails on copy (iv), every seed
+  (`a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed`).
+- The directed client (`split::run_unheld_client`), the sweeps' client on one scripted
+  operation, a write and a get, each on every seed: T1, the hint for P names node 4, on
+  the file's lossless network, at 1 to 10 ms with every message duplicated (T3), and at
+  1 to 10 ms with 5 % dropped and 5 % duplicated, the node sweep's network; T2, after
+  P's split, through P's leader's refusal to R and past node 4's, lossless and lossy.
+  On every network no client sends to a server that refused it the range, by its own
+  count, and a write takes effect at most once, exactly once where it returns; the
+  checks, check 17 among them, and the history pass. Where nothing is dropped each
+  operation tries node 4 and is answered, and never goes back to it under that range
+  after its first send there, read from the sends alone: the refusal always lands inside
+  the try. K4 bars a server for the range it refused, so a T2 get whose first try is lost
+  may reach node 4 under P by the rotation and later under R. Lossless, each returns
+  before its deadline. With every message duplicated, the write, which keeps its number,
+  goes to no server twice after the refusal, and the replies the clients leave
+  uncounted, from another server than the send's target, are held above zero over the
+  tier. At 1 to 10 ms a write's 60 ms can run out on the way, so the return rates are
+  printed and held above zero over the tier, and to floors at a thousand seeds and above
+  (`return_floor`); on the lossy network an operation can be lost before it reaches node
+  4, or reach it again before any refusal arrived. Under
+  `ClientRetriesRefuser` T1 goes back to node 4 on every seed
+  (`the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_every_seed`),
+  and under `UnheldLocalDropped` node 4 answers neither operation.
+- **The K3 check** (`writes_keep_their_seq` in `sim/raft.rs`), read off the trace: from
+  the first refusal by a node with no replica that a write's client counted, each later
+  send of that write carries the same `seq` and the same range, or there is none. It is
+  asserted on every seed at every tier, in T1, T2, T5, T6 and the tests of K4 and K6
+  below, and in the node sweep's and the sharded sweep's verdicts. `ClientRetriesRefuser`
+  fails it on every seed of T1.
+- **T5**, `a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once`,
+  lossless. The writer has no hint for P, and its first send goes to node 4. As it leaves,
+  the late copy's copier gives the same bytes to P's leader, which proposes them. The
+  correct client's write takes effect exactly once on every seed. It is not held to
+  returning, since the leader answers the sender of the copy it proposed.
+  `ClientRetriesRefuser` resends under a fresh `seq` to node 1, and the write takes effect
+  twice on every seed where node 1 leads P. Those seeds are held above zero at every tier,
+  and to 20 % of the seeds at a thousand and above.
+- **T6**,
+  `a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once`,
+  lossless. Node 3 is cut off from P's leader, and the writer's first send goes to it and
+  is answered `NotLeader` with no leader. Node 4 refuses the second. Once the writer has
+  stopped, the link heals, P's lead moves to node 3, the network's late copy of the first
+  send reaches it from the writer's own address, and node 3 proposes it. The correct
+  client sends nothing after node 4's refusal and waits once, and the write takes effect
+  exactly once, by node 3's proposal, on every seed. So it does under
+  `UnheldLocalDropped`, main's behaviour. Under `ClientKeepsSeqPastPending` the kept `seq`
+  reaches P's leader as well and the write takes effect twice, held above zero at every
+  tier and to 90 % of the seeds at a thousand and above.
+- **K4's exhaustion**,
+  `a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next`,
+  lossless. The cache holds, over P's key, a range no server holds. On every seed the
+  write goes to each of the four servers once under one `seq`, each refuses it with no
+  replica, and it is abandoned with no wait and no effect. The writer's next operation and
+  the reader's get each look the range up.
+- **K6**,
+  `a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_next_server`,
+  lossless. After P's split each client starts with an empty cache and with hints for the
+  root and the meta range that name node 4, which holds neither. On every seed node 4
+  refuses both lookups, the client goes on past it and finds R, its first send names R,
+  and it returns.
+- The sweeps: the node sweep and the sharded sweep print the nodes' answers by kind and
+  the clients' new counts, K3's waits among them, at every tier, unasserted.
+- The pins (CLAUDE.md's rule): every pin of `sim/tests/shard.rs` and `node.rs` was run on
+  the second commit's tree, and again on the amendment's. The answers change the clients'
+  traffic wherever a client asks a node with no replica of the range, a lagging replica of
+  a new right half among them, and with it the schedule.
+  - Twenty no longer reach their situations, sixteen in `shard.rs` and four in `node.rs`.
+    They run their seeds as found: the same seed and schedule with `UnheldLocalDropped`,
+    the node before this decision, where each still asserts its whole mechanism, its
+    variant's catch included. Each asserts its situation absent from the correct node's
+    run, after checking that the predicate holds on the run as found. So the day the
+    correct node reaches it again the pin says so. A search of the correct node's schedules
+    for seeds that carry each situation, as D-127 and D-143 did, is not done here.
+  - The absence pin of seeds 128, 643 and 986 had its refusal count loosened for all
+    three seeds: it held that no store is refused, and now holds that fewer than two are.
+    At `ad4be8b` only seed 643 needed it. One store is refused there, for a rotted log
+    record skipped, which leaves the leader a follower to confirm a read with.
+  - The amendment's client moved three pins.
+    - Seed 1969's shape, in `sim/membership.rs`, is built from seed 1969's own run again.
+      D-127 had moved it to seed 1972, and three writes' waits (K3) moved seed 1972's run
+      off the shape. Seed 1969's own run has it on this tree.
+    - Seed 992's pin, which the second commit had left on the correct node, runs both its
+      halves as found, and is one of the sixteen above. A client now counts an `Outcome`
+      from a server other than its send's target (K1), and on the schedule the pin was
+      found on no asker of the restart arm's split is asked of any more.
+    - Seed 1137's absence predicate was node 3's range 51, made by a split's apply. With
+      the waits the correct node's run gives that id to a split of range 36, so the
+      predicate is now the situation itself: a right half excused from the meta bound by a
+      voter's quarantine under D-130 alone.
+- Not built: T4, a duplicated request with a split between its copies, and a variant that
+  carries the `seq` across ranges. The late copy's run already puts a split between two
+  copies. What is missing is that variant, and a refusal that reaches the client, since a
+  copier's answers go to its own address. It is deferred to #341.
+
+### Plants
+
+Each plant breaks one rule of the amended code, alone, on a private copy of the tree, and
+ran against every `ananke-sim` test at the gate's twenty seeds; PS ran against
+`ananke-shard`'s too.
+
+| plant | what it breaks | what caught it |
+|---|---|---|
+| P3 | K3: a write takes a fresh `seq` after the refusal | eight tests: T1, T2, T5, T6, K4's exhaustion, K6's, the node sweep and the sharded sweep |
+| P11 | K3: a replica's refusal after one by a node with no replica is followed under a fresh `seq` | the sharded sweep, by the K3 check |
+| P12 | K3: the write takes its `seq` to the range the key moved to | nothing |
+| K3 as first ruled | K3: the write moves on whatever its earlier sends were answered | T6 |
+| K1 strict on `Outcome`s | K1: an `Outcome` counts only from the send's target | the unit test of what K1 counts, and the pins of seeds 329 and 992 |
+| P2 | K4: a hint naming a refuser is followed every time | the unit test of the followed hint |
+| P7 | K6: `ask` gives up on a `RangeMismatch` | K6's test |
+| P9 | K4: the range is not marked at exhaustion | K4's exhaustion |
+| PS | the guard reads the descriptor and not the store | `server.rs`'s unit test |
+
+P12 is the variant T4 needs, and #341 names it. It acts only where the descriptors of a
+refusal by a node with no replica move a write's key, and no write met such a refusal at
+twenty seeds: a probe of that branch counted none in the node sweep, the sharded sweep
+and the split tests. The K3 check would fail such a write at its next send, which names
+another range. Under K1 strict the two pins fail because that client's schedules reach
+their situations again. After the plants' copy was taken only tests and comments changed,
+and P3, run again on the commit's own tree, failed the same six tests of `split.rs`.
+
+### Measured
+
+**Before the amendment.** These figures were taken on the PR's first two commits, locally,
+in release. They describe the client as first ruled, and not the tree this entry now
+describes. They are taken again once the branch is brought up to main.
+
+- At a thousand seeds, the premerge's: T1 returned lossless on 1,000 writes and 1,000
+  gets; with every message duplicated on 1,000 and 1,000, its clients leaving 4,994
+  replies uncounted; lossy on 762 and 987. T2 lossless on 1,000 and 1,000, lossy on 546
+  and 981. `ClientRetriesRefuser` was caught on all 2,000 operations and
+  `UnheldLocalDropped` on all 1,000 seeds.
+- At the gate's twenty, the sharded sweep: nodes with no replica answered 3,391 client
+  requests, 3,227 carrying nothing, 152 carrying other ranges and 12 while creating the
+  range; the clients met 2,852 of them, completed 1,584 operations after one, sent once to
+  a refuser after its refusal, on a hint, and left 241 replies uncounted. The node sweep
+  under the raft sweeps' arms: 4 answers, 3 carrying and 1 creating; 2 met, none
+  completed after one, none resent, 1 uncounted. `shard`, `node`, `split`, `raft`,
+  `ranges`, `reseed` and `install` passed whole at twenty seeds.
+- The client's first commit against main (the ruling's §7): one untracked harness, built
+  on each, ran seeds 0 to 99 of ten scenarios, the raft sweep, the node sweep, the
+  membership scenario on one group and on the node, the sharded sweep, `ranges`,
+  `install`, `reseed`, the split shapes and the late copy, and hashed every trace record's
+  `Debug`, times included. All 1,000 traces, 112,541,279 records, came out the same on
+  both trees. The amendment changed that client and this was not run again.
+
+**With the amendment**, locally, in release, and to be taken again then too. The gate
+tier's run and the sweeps' counts are of the third commit's exact tree. The probe and the
+thousand-seed runs came before its last edits, which changed only tests, the shard table
+and comments.
+
+- The gate tier passed: fmt, clippy, the direct-I/O check, doc, every `ananke-sim` and
+  `ananke-shard` test at twenty seeds, and the shard table.
+- At those twenty, the sharded sweep: nodes with no replica answered 3,356 client
+  requests, 3,191 carrying nothing, 149 carrying other ranges and 16 while creating the
+  range; the clients met 2,843 of them, completed 1,612 operations after one, sent 25
+  times to a refuser after its refusal, each on a hint, left 165 replies uncounted, and
+  held 129 writes to K3's wait, none of which returned in it. The node sweep: 5 answers,
+  4 carrying and 1 creating; 3 met, 1 completed after one, none resent, 1 uncounted, 1
+  wait.
+- How often the paths the plants break ran at twenty seeds, by the probe. The sharded
+  sweep: 26 `Outcome`s counted from a server other than the send's target, 28 replicas'
+  refusals of a write after one by a node with no replica, 113 refusals that a lookup went
+  on past, and the 129 waits. The split tests: 215 such refusals in lookups, 60
+  exhaustions, 20 of them writes', and 20 waits. No hint naming a refuser came a second
+  time (P2).
+- At a thousand seeds: T5's correct client took effect once on each and returned on 15;
+  `ClientRetriesRefuser` took effect twice on all 334 seeds where node 1 led P (33.4 %),
+  and on 101 where another did. T6's correct client and `UnheldLocalDropped`'s took effect
+  once on each, and `ClientKeepsSeqPastPending`'s twice on all 1,000. The tests of K4's
+  exhaustion and of K6 passed on all 1,000.
+
+Still to come, on the head brought up to main, from CI's tiers and the nightly, against
+main, in a follow-up commit: check 17 on every seed, the replicas' refusal floors, §10's
+catch rates and the joint-consensus catch's among them, premerge wall time against #302's
+1,894 s, and trace sizes against `TRACE_CAP`. `SEED_42_BODY_HASH` is unchanged on all three
+commits of code.
+
+---
+
+## D-180 — A placeholder's rejection goes back to the sender of the append where its node has no route to the leader, and a stream the node cannot answer takes no receive slot (SHARD.md §5, Q22; amends D-159; decided under the owner's delegation)
+
+**Question.** A node that holds no replica of a range rejects an AppendEntries for it, and
+the rejection asks for a snapshot (§5, Q22; D-109). It goes to the leader by server id.
+Where does it go when the node has no address for that id?
+
+A node reaches a bootstrap node at the address in its configuration, and any other node at
+the address range 0 registered (D-159). It asks range 0 for that one, and a restart forgets
+it. With neither, the frame was dropped, and nothing was traced or counted. The placeholder
+was then silent, and that has two costs:
+
+- The leader starts no snapshot stream, because silence asks for none.
+- The leader counts the silent follower as able to confirm its reads (D-129). It goes on
+  registering reads that no round can confirm. §5 already says that a leader counts a
+  placeholder as unable once it has answered.
+
+Two runs met it.
+
+- **Seed 833 of Stage D's ordinary sharded sweep**, whose driver draws replica moves and is
+  not on main yet. Node 4 leads range 28 with voters 2, 3 and 4. Nodes 2 and 1 lost their
+  stores first and were re-seeded, so node 2 echoes zero. Then node 3 loses its store, and
+  range 0 elects no leader for the rest of the run. Node 3 comes back as a placeholder, and
+  nobody can give it node 4's address. Node 4 ends with 39 registered reads, over its bound
+  of 38, and stops.
+- **A five-node cut.** A learner is cut off from all three bootstrap nodes. In one second
+  it takes 49 appends from node 4, asks for node 4's address 30 times and sends node 4
+  nothing. That is an ordinary fault: every bootstrap node in one zone, and that zone cut
+  off.
+
+Astra proposed that the rejection go back to where the append came from
+([7883113320](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7883113320)).
+**Decided 2026-12-20** by Claude, after one researcher and two skeptics had read the code
+([7886723360](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7886723360)),
+under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+### The rule
+
+1. **The sender** is the identity the transport attaches to the frame that carried the
+   append: the address `recv` returns (D-015), or the authenticated peer once Phase 6 has
+   them. It is never an address that a Raft frame carries.
+2. **Routes come first**, the configured address and then the registered one, as before.
+   The rejection goes back to the sender only where there is neither, and that miss still
+   asks range 0. So nothing moves where a route exists.
+3. **What the message says decides**, and not which code sends it. Only a rejection that is
+   refused, with an echo of 0, a match of 0, a hint of 1 and incarnation 0 may go back. It
+   must answer exactly one append taken from that sender, with the same range, term and
+   previous index. A placeholder that wrongly acknowledges never reaches a leader this way.
+4. **It leaves in the round that takes the append**, in a frame of such rejections to that
+   sender alone. It is not batched with anything else, kept past the round or sent again.
+5. **Nothing is learned from it.** No map holds the address and no later send uses it.
+   Every other message, a chunk's answer and an acknowledgement included, still waits for
+   range 0's record.
+6. **A stream the node cannot answer takes no receive slot.** The rejection draws such a
+   stream. Only the receiver frees a slot, at the install or the stream's restart, so two
+   such streams would hold a node's two slots for as long as their leader led.
+7. **Each use is traced.** The frames dropped for want of a route are counted as a node
+   measurement and not traced.
+8. **A node variant drops the rejection**, as the node did before.
+9. **Anything wider needs a new entry**: a chunk's answer, an acknowledgement, or another
+   `READS_OUTSTANDING`. The one-group server is unchanged.
+
+**Why the rejection alone.** It can only make the leader more careful: it resets the
+follower's progress (D-042), marks it unable to confirm and starts its snapshot. A late or
+misdelivered copy does no more than a late routed one. An answer to a chunk is different.
+`Installed` clears the follower's zero echo and raises its match, so the leader would count
+it as able while it still could not answer an append. That is seed 833 one step later.
+
+**It amends D-159**, which drops every frame without a route. D-127's `Waiting` was the
+first message to leave without one, for the sender of the chunk it answers. This rejection
+is the second. Neither teaches the node an address.
+
+### SHARD.md
+
+SHARD.md is the owner's text (#165). The two edits are owner-level and made under the
+delegation quoted above, word for word as the ruling gives them:
+
+1. **§5, after Q22's paragraph:** "Where the rejection goes (D-180)".
+2. **Stage D's builds:** a placeholder's rejection reaches a leader its node holds no
+   record of through the frame it answers.
+
+§8's table of events gains no row, since the ruling gives none. The new event is defined
+here, as `RangeUnheldAnswered` is in D-195.
+
+### What was built
+
+- **The event**, `PlaceholderRefusalReturned { server, leader, range, term, prev_index }`,
+  exported as `ananke.range.refusal-returned`. The ruling's example has no `leader`. It is
+  added because one node can hold placeholders for ranges of different leaders.
+- **One question about routes** (`registry.rs`). `route` gives the configured address, then
+  the registered one, and otherwise asks range 0. The `raft` task, the return path and the
+  `snapshot` task all ask it, so they cannot disagree.
+- **One writer of the cache** (`registry.rs`). `PeerLookup::new` now returns two halves.
+  `PeerLookup` reads. `RootAnswers` alone can learn an address, there is one, it cannot be
+  copied, and the `meta` task holds it for range 0's answers.
+- **The sender travels with the message** (`inbox.rs`, `round.rs`), from `recv` to the
+  round that takes it. Work held for a core drops it.
+- **The gate** (`returned.rs`). `Taken` is one append off the socket. Its `rejection` checks
+  the whole message as it leaves, stamped, and uses the `Taken` up, so that one append sends
+  back one rejection. `Returns` builds the frames and holds nothing but such rejections. A
+  sender owed more than a frame carries gets a second frame in the same round.
+- **The node** (`node.rs`). It answers for its placeholders before the round's flush, and
+  sends the returned frames straight after it, before the round's syncs.
+- **The receive slot** (`install.rs`). A chunk whose sender has no route is dropped and
+  counted before anything is made of it.
+- **The measurements**: `Frames::unrouted`, `Frames::returned` and `Streams::unrouted`.
+- **Two variants.** `PlaceholderRefusalDropped`, bit 57, is point 8's.
+  `UnanswerableStreamTakesASlot`, bit 58, is point 6's: the slot rule is a second change,
+  and without its own pair nothing would show that it matters. Five bits are left.
+
+### Tests
+
+The directed runs are in `sim/ranges/placeholder.rs`, on five nodes whose network drops no
+message at random. Each builds its state on every seed. Every verdict covers the whole run:
+checks 1 to 4, the range layer's folds and the payloads. The correct arms run every seed of
+the tier, and the pairs a tenth of them and never fewer than twenty.
+
+- **The cut** (`cut`). Node 5 starts again cut off from nodes 1 to 3, and node 4 takes it
+  into a range as a learner. Node 5 also holds a replica of another range that node 4 leads.
+  - `a_placeholder_without_a_route_is_heard_and_its_node_learns_none`. The rejections reach
+    node 4, each answering one append that had reached node 5, and draw a stream inside the
+    cut. Until range 0 answers, node 5 sends node 4 those rejections and D-127's `Waiting`
+    and nothing else, not even its replica's acknowledgement. The snapshot installs only
+    after the heal.
+  - `a_placeholder_with_a_configured_route_is_fed_without_range_zero`, the control. With
+    node 4's address in its configuration, node 5 sends nothing back, acknowledges, and is
+    fed inside the cut.
+  - `a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf`, the pair. Node 4
+    hears nothing and opens no stream.
+- **The lost voter** (`lost_voter`), seed 833's state built on purpose. Node 5 is a voter
+  of a range node 4 leads, and loses its store while range 0 has no leader. The third voter
+  is quarantined, and clients read.
+  - `a_lost_voters_leader_is_told_that_it_can_confirm_no_read`. The step that takes the
+    first rejection traces `RaftProgressReset { incarnation: 0 }` and
+    `RaftReadsConfirmable { confirmable: false }`, and drops the reads that wait. Node 4
+    refuses every later read, stays within its bound and goes on committing.
+  - `a_lost_voters_leader_that_is_told_nothing_keeps_every_read`, the pair. Node 4 stops
+    with "holds 39 registered reads, over the 38".
+- **The three streams** (`three_streams`), at a receive cap of two. Node 5 loses its store
+  in the same outage, and node 4's two streams reach it before node 1's.
+  - `streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can`. Node 1's is fed
+    whole and never told to wait.
+  - `streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots`, the pair. It
+    waits for as long as the run lasts.
+- **Unit tests** in `returned.rs`, `registry.rs`, `round.rs`, `node.rs`, `server.rs` and
+  `install.rs`. `a_rejection_sent_back_teaches_the_node_no_address` reads the cache itself:
+  after a returned rejection `PeerLookup::address` still gives nothing, and one lookup was
+  asked. With a configured or a registered address nothing goes back.
+- **The driver.** `sim/tests/parallel.rs` holds the three runs to the same trace inside the
+  parallel driver as outside it.
+
+### Plants
+
+Each breaks one rule alone. Every one was caught, and the controls beside them passed
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51311868521)). The two in
+the leader's core did not build there and ran again, beside their control
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51318766195)).
+
+| what it breaks | what caught it |
+|---|---|
+| point 3: one field of the gate left unread, for each of eight fields | `only_a_placeholders_rejection_of_the_append_it_answers_may_go_back` |
+| point 3: the leader left unread; the content left unread | that test, and `only_one_rejection_of_an_append_goes_back_whatever_a_placeholder_sends` |
+| point 3: one append sends back every rejection given for it | `only_one_rejection_of_an_append_goes_back_whatever_a_placeholder_sends` |
+| point 3: a rejection put in its frame twice | that test, `a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`, and the cut |
+| point 3: a placeholder that acknowledges | the cut: node 4 hears nothing from it. With the content left unread too, the acknowledgement gets through and node 5 is never fed |
+| point 2: the route is not asked | two unit tests, and the cut's control |
+| point 2: the registered address before the configured one; no lookup on a miss | `a_route_is_the_configured_address_then_the_registered_one`, and others |
+| point 4: the frames kept for the next round | `a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`, and the cut |
+| point 5: the sender's address learned | `a_rejection_sent_back_teaches_the_node_no_address`, and the cut: node 5 is fed inside it |
+| point 7: a use not traced; a drop not counted | the unit tests, and the cut for the trace |
+| D-042: the leader keeps its progress for a store that is gone | the lost voter |
+| D-129: the leader keeps the reads (`UnconfirmableReadKept`) | the lost voter |
+
+### Measured
+
+**Where a route exists nothing moves.** 21 scenarios of the node, among them the node,
+sharded, split, re-seed and install sweeps of this branch, ran on seeds 0 to 999 before and
+after the change, and every trace record was hashed, times included. All 21,000 traces,
+2,715,567,607 records, came out the same, and no rejection went back in any of them
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51301944461),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51303222236)). No pin of
+this branch moves.
+
+**The seven runs at 1000 seeds**
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51305986037)). Every run reached
+its state on every seed. The correct arms passed on all 1000 and the pairs were caught on all
+1000, so every test asserts each seed at every tier. The least and the most a seed gave:
+
+| run | what it gave |
+|---|---|
+| the cut | node 5 rejects 100 to 109 appends in the cut's two seconds. Node 4 hears 100 to 114 rejections, since the network delivers some twice, and opens 7 streams of 32 to 38 chunks in all. Node 5's replica takes 100 to 108 appends and answers none. Node 5 asks range 0 54 to 57 times |
+| the cut, with a configured route | one stream, 100 to 108 acknowledgements from the replica, no lookup |
+| the cut, `PlaceholderRefusalDropped` | 100 to 108 appends, no rejection and no stream |
+| the lost voter | node 4 hears node 5 37 to 65 ms after its restart, drops 8 to 13 reads and refuses 102 to 112. It never holds more than 13 at once |
+| the lost voter, `PlaceholderRefusalDropped` | none refused, and 110 to 118 held at once |
+| the three streams | 108 to 119 chunks dropped for want of a route, no `Waiting`, and node 1's stream installed after 141 to 199 ms |
+| the three streams, `UnanswerableStreamTakesASlot` | 48 to 54 `Waiting`s to node 1, and nothing installed in three seconds |
+
+**The pairs on this path keep their rates**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51306065884),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51306954100)). Each prints the
+same line on both trees. `UnconfirmableReadKept` is caught on 20 of 20 seeds. The correct
+leader of its shape refuses 20,405 reads over 200 seeds and holds 10 at most.
+`UninitialisedReplicaVotes` is caught on 93 of 100 seeds of the node sweep and on 100 of 100
+of the sharded sweep, with 13,271 grants over 1000 seeds there and 3,041 on the split.
+`SilentWhileInstalling` is caught on 19 of 32. D-159's four registration tests pass.
+`PlaceholderAcknowledges` came with D-170 and is on the Stage D stack, where its test catches
+it on 1000 of 1000 seeds before and after
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51307003232),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51307050514)).
+
+**Stage D's ordinary sweep.** The driver that draws replica moves is not on main, so these
+are measurements and not tests. The node code of this entry was put on `0694b1a`, the
+Stage D stack, on a private copy.
+
+**101 of its 1000 seeds change their trace**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51303186544),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)). With both variants
+on, all 1000 traces are the ones from before. The 101 are of two kinds, by where the two
+traces part:
+
+- **60 part at a returned rejection.** A node met a leader on node 4 or 5 whose address it did
+  not hold. Its placeholder used to be silent there. Now it answers.
+- **41 part within 53 ms of a snapshot chunk that the node had no route to answer**, the
+  first of its stream each time
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51312249973)). The node used to
+  stage the chunk, which is disk work. Now it drops the chunk. On 5 of them a rejection goes
+  back later in the run.
+
+So a rejection goes back on 65 seeds: 3,554 in all, 7 on the middle seed and 1,439 on seed 938.
+Each run was judged by the sweep's whole verdict and the right-half check. Before the change,
+seed 833 failed. After it, all 1000 pass.
+
+**Seed 833 there** ([run](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)).
+Node 3 is refused at 10.539664 s.
+
+| | with D-180 | `PlaceholderRefusalDropped` |
+|---|---|---|
+| first rejection sent back | 10.582723 s, taken by node 4 at 10.616477 s | none |
+| rejections sent back, delivered | 363, 355 | 0, 0 |
+| reads of range 28 refused | 42, the first at 10.726539 s | 0 |
+| most registered at once | 2 | 45 |
+| `RaftSnapshotGaveUp` toward node 3 | 25, of 25 streams | 12, of 12 |
+| node 3 installs range 28 before the end | no | no |
+| the run's verdict | passes | "range 28 holds 39 registered reads, over the 38", at 16.247440 s |
+| the right-half check | passes | passes |
+
+At 10.616477 s, in the step that takes the first rejection, node 4 traces
+`RaftProgressReset { follower: 3, incarnation: 0 }` and `RaftReadsConfirmable { follower: 3,
+confirmable: false, dropped: 1 }`. It confirms no read of the range after that. Node 3 is
+not fed because range 0 has no leader for the rest of the run.
+
+### For the PR that brings the moves
+
+The ruling wants seed 833 pinned on its mechanism, and the pin needs that driver. It lands
+with it, and asserts of the ordinary sweep's seed 833:
+
+1. Node 4's step that takes node 3's first returned rejection traces
+   `RaftReadsConfirmable { confirmable: false, follower: 3, dropped: n }` and, in the same
+   step, `RaftProgressReset { follower: 3, incarnation: 0 }`.
+2. Every later read of range 28 is `RaftReadRefused`.
+3. `RaftReadsOutstanding` of range 28 stays at or below 38.
+4. The full verdict and the right-half check pass.
+5. `PlaceholderRefusalDropped` fails with "range 28 holds 39 registered reads".
+
+**One pin of the stack must move.** The stack's node, sharded, split, re-seed, install and
+`ranges` suites ran with this change
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51305218446)), and one of their
+tests fails. Three of the ordinary seeds that its pins run changed their trace
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51310868162)):
+
+- **Seed 0**, `seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range`, has to move
+  ([both traces](https://github.com/pchrysostomou/ananke/actions/runs/51309393043)). Node 1
+  loses its store at 8.892 s, and its placeholder now answers node 4 at 8.940 s. After that,
+  node 3's crash loses nothing, so no current voter of range 35 is re-seeded, and the pin's
+  situation is gone. Seeds 73, 352 and 685 have it, of 1000, and pass
+  ([after](https://github.com/pchrysostomou/ananke/actions/runs/51309302893)). Before the
+  change it was those three and seed 0
+  ([before](https://github.com/pchrysostomou/ananke/actions/runs/51310615765)).
+- **Seed 20**, `seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection`,
+  still has its mechanism, which the pin asserts.
+- **Seed 73**. Its pin runs another schedule, and asserts that its situation is absent from
+  the ordinary one. It is still absent.
+
+**One assertion of the stack's sweep test fails at 1000 seeds, with this change and without it**
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51312017201),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51311979802)).
+`every_key_still_asked` wants a majority up in every range that serves a written key, wherever
+the first range has one. On seeds 467 and 942 a later range has none. The test stops there,
+before it reads any seed's verdict, so seed 833 does not show in it. Both runs left out seed
+0's pin, and the stack's other 50 sharded tests pass in both.
+
+### Left as it is
+
+- **Routes across restarts and outages of range 0** are #320. A restart still forgets every
+  learned route, so a replica on a restarted node stays silent toward a leader that is no
+  bootstrap node while range 0 has no leader. The options there are to resolve from the
+  node's own root replica first, a follower-served lookup of the write-once record, and
+  addresses kept on disk. D-129's question about reads that expire stays open.
+- **Phase 6's list.** Answering "the authenticated peer" needs an inbound connection that
+  can carry the answer, or an authenticated listen address. Inbound connections are
+  read-only today. Each new destination also gets a peer task that is never removed, as
+  client answers already do.
+- **A transfer that does not hold.** The runs above ask again for a lead that a transfer did
+  not move. That was 24 of 2,000 of them. In the four that were read, the old leader heard of
+  the new term from an answer, before the vote request reached it. Its election timer had run
+  through all of its own term, so it campaigned at its next tick, and it won the lead back. It
+  costs an election and no safety. It is the core's behaviour at main and is not changed here.
+
+---
+
+_Next entry: D-203. Add one before implementing anything not covered above._

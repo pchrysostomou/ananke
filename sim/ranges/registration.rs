@@ -1,8 +1,7 @@
 //! Q8 operator requests through the node's normal socket and Raft apply paths.
 
+use super::fixture::{Cluster, add, config, start};
 use super::*;
-
-use super::fixture::{Cluster, MoveResult, add, config, start, start_move};
 
 impl Cluster {
     fn restart(&mut self) {
@@ -63,6 +62,7 @@ fn the_root_retains_a_draining_nodes_address_across_restart() {
     );
     assert_eq!(cluster.call(ROOT_RANGE, add(4, addr)), active);
     let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     for (node, _) in &cluster.nodes {
         let events: Vec<_> = trace
             .iter()
@@ -166,7 +166,9 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     cluster.sim.run_for(Duration::from_secs(2));
     assert!(matches!(
         cluster.call_at(FIRST_RANGE, Command::DescribeRange, last_address),
-        Reply::NotLeader { .. }
+        Reply::NotLeader {
+            leader: Some(ServerId(4))
+        }
     ));
     let start = cluster.sim.trace().len();
     assert_eq!(
@@ -174,6 +176,7 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
         Reply::Outcome(Outcome::Value(Some(descriptor.encode())))
     );
     let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
     assert!(
         trace[start..].iter().any(|r| matches!(&r.event,
         TraceEvent::RangeDescriptorRead { server: 4, range: FIRST_RANGE, index, applied,
@@ -187,6 +190,72 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
             ..
         }
     )));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveResult {
+    Finished(ananke_env::RebalancePhase),
+    Ineligible,
+}
+
+/// Run the operator on a normal socket. A completed poll is idempotent.
+fn start_move(
+    cluster: &mut Cluster,
+    initial: ananke_shard::descriptor::RangeDescriptor,
+    from: u64,
+    to: u64,
+) -> Arc<Mutex<Option<MoveResult>>> {
+    use ananke_env::RebalancePhase;
+    use ananke_shard::movement::{MoveDriver, MoveStart};
+    cluster.seq += 1;
+    let seq = cluster.seq;
+    let env = cluster.sim.env(cluster.operator);
+    let observed = Arc::new(Mutex::new(None));
+    let finished = observed.clone();
+    env.clone().spawn("operator move", async move {
+        let roots = (1..=NODES)
+            .map(|id| (ServerId(id), server_addr(id)))
+            .collect();
+        let mut driver = MoveDriver::bind(
+            env.clone(),
+            raft::admin_addr(seq),
+            800 + seq,
+            roots,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let mut attempt = match driver
+            .begin(
+                &initial,
+                ServerId(from),
+                ServerId(to),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+        {
+            MoveStart::Started(attempt) => attempt,
+            MoveStart::Ineligible => {
+                *finished.lock().unwrap() = Some(MoveResult::Ineligible);
+                return;
+            }
+            MoveStart::Unavailable => {
+                panic!("the operator could not reach the range or destination")
+            }
+        };
+        for _ in 0..100 {
+            let phase = driver.poll(&mut attempt).await.unwrap();
+            if phase != RebalancePhase::Began {
+                assert_eq!(driver.poll(&mut attempt).await.unwrap(), phase);
+                *finished.lock().unwrap() = Some(MoveResult::Finished(phase));
+                return;
+            }
+            env.clock().sleep(Duration::from_millis(40)).await;
+        }
+        panic!("no terminal observation for the move");
+    });
+    observed
 }
 
 #[test]
@@ -288,7 +357,9 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     let readd = start_move(&mut cluster, final_descriptor, 4, leader);
     cluster.sim.run_for(Duration::from_millis(250));
     assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
-    let records = cluster.sim.trace_from(start_record);
+    let trace = cluster.sim.trace();
+    raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
+    let records = &trace[start_record..];
     let phases: Vec<_> = records
         .iter()
         .filter_map(|r| match r.event {
@@ -341,19 +412,11 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     checker.verdict().unwrap();
 }
 
+/// Seed 159. The first install creates the joining learner. The second updates
+/// an existing voter that missed the change. Each restored core must state
+/// the voters it will actually use before reporting its installed floor.
 #[test]
-fn a_silent_replica_collects_on_a_leader_read_and_rejoins_only_after_durable_removal() {
-    collect_and_restart(false);
-}
-
-#[test]
-fn a_whole_store_refusal_after_collection_cannot_recover_the_retired_replica() {
-    collect_and_restart(true);
-}
-
-fn collect_and_restart(lose_store: bool) {
-    use ananke_env::{RangeRemovedCause, RebalancePhase};
-    use ananke_shard::descriptor::RangeDescriptor;
+fn the_joining_and_retained_replicas_state_their_membership_after_install() {
     let mut cluster = Cluster::new((1..=4).map(|id| {
         let mut cfg = config(id);
         cfg.raft.snapshot_threshold = 4;
@@ -363,136 +426,117 @@ fn collect_and_restart(lose_store: bool) {
         cluster.call(ROOT_RANGE, add(4, server_addr(4))),
         value(server_addr(4))
     );
-    let key = Bytes::from_static(b"k0");
-    cluster.write_first_range(&key, 8);
-    let locate = Command::Lookup { key: key.clone() };
-    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate.clone())
-    else {
-        panic!("no placement")
-    };
-    let initial = RangeDescriptor::decode(bytes).unwrap();
-    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
-    let departing = (1..=3).find(|n| *n != leader).unwrap();
-    let mut commit_to_collection = None;
-    let (victim, cfg) = cluster.nodes[departing as usize - 1].clone();
-    cluster.isolate(victim);
-    let attempt = start_move(&mut cluster, initial.clone(), departing, 4);
-    cluster.sim.run_for(Duration::from_secs(3));
-    assert_eq!(
-        *attempt.lock().unwrap(),
-        Some(MoveResult::Finished(RebalancePhase::Done))
-    );
-    let removed = |r: &ananke_env::sim::TraceRecord| {
-        r.node == Some(victim)
-            && matches!(
-                r.event,
-                TraceEvent::RangeRemoved {
-                    range: FIRST_RANGE,
-                    cause: RangeRemovedCause::Collected,
-                    ..
-                }
-            )
-    };
-    assert!(!cluster.sim.trace().iter().any(removed));
-    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate) else {
-        panic!("no new placement")
-    };
-    let current = RangeDescriptor::decode(bytes).unwrap();
-    assert_eq!(current.generation, initial.generation + 1);
-    let trace = cluster.sim.trace();
-    let index = trace
-        .iter()
-        .find_map(|r| match &r.event {
-            TraceEvent::RangeDescriptor {
-                range: FIRST_RANGE,
-                index,
-                generation,
-                voters,
-                ..
-            } if *generation == current.generation && !voters.contains(&departing) => Some(*index),
-            _ => None,
-        })
-        .expect("the final configuration applied");
-    let committed = trace.iter().find(|r| matches!(r.event,
-        TraceEvent::RaftCommit { range: FIRST_RANGE, index: through, .. } if through >= index
-    )).expect("the final configuration committed").at;
-    cluster.sim.heal();
-    let mut cursor = cluster.sim.trace_len();
-    let mut collected = None;
-    for _ in 0..6000 {
-        cluster.sim.run_for(Duration::from_millis(1));
-        let events = cluster.sim.trace_from(cursor);
-        cursor += events.len();
-        if let Some(record) = events.iter().find(|r| removed(r)) {
-            let TraceEvent::RangeRemoved {
-                generation,
-                incarnation,
-                ..
-            } = record.event
-            else {
-                unreachable!()
-            };
-            assert_eq!(generation, initial.generation);
-            assert!(cluster.sim.now().duration_since(record.at) <= Duration::from_millis(1));
-            commit_to_collection = Some(record.at.duration_since(committed));
-            collected = Some(incarnation);
-            break;
+    let write = |cluster: &mut Cluster, n: u8| {
+        for i in 0..n {
+            assert_eq!(
+                cluster.call(
+                    FIRST_RANGE,
+                    Command::Put {
+                        key: Bytes::from_static(b"k0"),
+                        value: Bytes::from(vec![i]),
+                    }
+                ),
+                Reply::Outcome(Outcome::Done)
+            );
         }
-    }
-    let old_incarnation = collected.expect("the stale replica received the new leader's exclusion");
-    eprintln!(
-        "collection after configuration commit: {:?}, whole-store loss {lose_store}",
-        commit_to_collection.unwrap()
-    );
-    cluster.sim.crash(victim);
-    cluster.sim.restart(victim);
-    if lose_store {
-        let env = cluster.sim.env(victim);
-        env.clone().spawn("restart-after-loss", async move {
-            ananke_raft::store::mark_store_lost(&env, &cfg.engine.dir, "lost after collection")
-                .await
-                .unwrap();
-            ananke_shard::server::run(env, cfg).await.unwrap();
-        });
-    } else {
-        start(&cluster.sim, victim, cfg);
-    }
-    cluster.sim.run_for(Duration::from_secs(1));
-    if lose_store {
-        assert!(cluster.sim.trace_from(cursor).iter().any(|r| matches!(
-            r.event, TraceEvent::RaftRefused { server, .. } if server == departing
-        )));
-    }
-    assert!(
-        !cluster
-            .sim
-            .trace_from(cursor)
-            .iter()
-            .any(|r| matches!(r.event,
-        TraceEvent::RaftRecovered{server,range:FIRST_RANGE,..} if server==departing))
-    );
+    };
+    write(&mut cluster, 8);
+    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    let retained = leader % 3 + 1;
+    let lagging = cluster.nodes[retained as usize - 1].0;
+    let others: Vec<_> = cluster
+        .nodes
+        .iter()
+        .map(|(node, _)| *node)
+        .filter(|n| *n != lagging)
+        .collect();
+    cluster.sim.partition(&[lagging], &others);
+    let from = cluster.sim.trace_len();
+    let mut final_voters = vec![leader, retained, 4];
+    final_voters.sort_unstable();
     assert_eq!(
-        cluster.call_at(FIRST_RANGE, Command::ProbeReplica, server_addr(departing)),
-        Reply::Outcome(Outcome::Value(None))
+        cluster.call(
+            FIRST_RANGE,
+            Command::Change {
+                voters: final_voters.clone()
+            }
+        ),
+        Reply::Outcome(Outcome::Done)
     );
-    let back = start_move(&mut cluster, current, 4, departing);
     cluster.sim.run_for(Duration::from_secs(3));
-    assert_eq!(
-        *back.lock().unwrap(),
-        Some(MoveResult::Finished(RebalancePhase::Done))
-    );
+    write(&mut cluster, 12);
+    cluster.sim.heal();
+    cluster.sim.run_for(Duration::from_secs(2));
+
     let records = cluster.sim.trace();
-    assert!(records[cursor..].iter().any(|r| r.node==Some(victim) && matches!(r.event,TraceEvent::RangeCreated {range:FIRST_RANGE,incarnation,..} if incarnation!=old_incarnation)));
-    let checker = ananke_shard::invariants::folded(&records);
-    checker
-        .verdict_of(ananke_shard::invariants::Fold::RemovalProof)
-        .unwrap();
-    checker
-        .verdict_of(ananke_shard::invariants::Fold::RemovalDurability)
-        .unwrap();
-    checker.readd_window().verdict().unwrap();
-    assert_eq!(
-        cluster.call(FIRST_RANGE, Command::Get { key }),
-        Reply::Outcome(Outcome::Value(Some(Bytes::from_static(&[7]))))
+    for (server, voters) in [(4, vec![1, 2, 3]), (retained, final_voters)] {
+        let (switch, floor) = records
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(i, r)| match r.event {
+                TraceEvent::RaftSnapshot {
+                    server: who,
+                    range: FIRST_RANGE,
+                    taken: false,
+                    last_index,
+                    ..
+                } if who == server => Some((i, last_index)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no live install on server {server}"));
+        if server == 4 {
+            assert!(
+                records[from..switch].iter().any(|r| {
+                    r.node.is_some_and(|node| u64::from(node.get()) == server)
+                        && matches!(r.event, TraceEvent::RangeCreated {
+                        range: FIRST_RANGE, cause: ananke_env::RangeCause::Snapshot, floor_index, ..
+                    } if floor_index == floor)
+                }),
+                "the joining server's install did not create its replica at {floor}"
+            );
+        } else {
+            let previous = records[..switch].iter().rev().find_map(|r| match &r.event {
+                TraceEvent::RaftConfig {
+                    server: who,
+                    range: FIRST_RANGE,
+                    old,
+                    joint,
+                    new,
+                    ..
+                } if *who == server => Some((old.as_slice(), *joint, new.as_slice())),
+                _ => None,
+            });
+            assert_eq!(
+                previous,
+                Some((&[1, 2, 3][..], false, &[][..])),
+                "the retained voter must still be using the original configuration before its install"
+            );
+        }
+        let recovery = records[switch + 1..]
+            .iter()
+            .position(|r| {
+                matches!(r.event,
+                    TraceEvent::RaftRecovered { server: who, range: FIRST_RANGE, applied, .. }
+                        if who == server && applied == floor
+                )
+            })
+            .expect("the replica recovered at the installed floor")
+            + switch
+            + 1;
+        assert!(
+            matches!(&records[recovery - 1].event,
+                TraceEvent::RaftConfig { server: who, range: FIRST_RANGE, index, old, joint: false, new, .. }
+                    if *who == server && *index >= floor && old == &voters && new.is_empty()
+            ),
+            "server {server} recovered at {floor} without stating voters {voters:?}"
+        );
+    }
+    raft::payload_is_well_formed(&records, &raft::Cluster::Node.hosted()).unwrap();
+    let mut checker = ananke_raft::invariants::Checker::for_membership(
+        NODES as usize,
+        config(1).raft.election_ticks.0,
     );
+    checker.extend(crate::traced(&records));
+    checker.verdict().unwrap();
 }

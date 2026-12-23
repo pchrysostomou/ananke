@@ -17,9 +17,8 @@ use bytes::Bytes;
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
-use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
-use crate::system::{META_RANGE, ROOT_RANGE};
+use crate::system::ROOT_RANGE;
 
 /// The result of checking eligibility and sending the change.
 #[derive(Debug)]
@@ -35,12 +34,11 @@ pub enum MoveStart {
 /// The operator's record of a single attempted move.
 #[derive(Debug)]
 pub struct MoveAttempt {
-    initial: Box<RangeDescriptor>,
-    admitted_address: SocketAddr,
+    range: RangeId,
+    generation: u64,
     from: ServerId,
     to: ServerId,
     voters: Vec<ServerId>,
-    awaiting_add: bool,
     endpoints: BTreeSet<SocketAddr>,
     deadline: Instant,
     phase: RebalancePhase,
@@ -50,7 +48,7 @@ impl MoveAttempt {
     fn record<E: Environment>(&mut self, env: &E, phase: RebalancePhase) {
         self.phase = phase;
         env.trace(TraceEvent::RebalanceMove {
-            range: self.initial.range.get(),
+            range: self.range.get(),
             from: self.from.0,
             to: self.to.0,
             phase,
@@ -67,7 +65,6 @@ pub struct MoveDriver<E: Environment> {
     client: u64,
     seq: u64,
     timeout: Duration,
-    variants: RangeVariants,
 }
 
 impl<E: Environment> MoveDriver<E> {
@@ -97,15 +94,7 @@ impl<E: Environment> MoveDriver<E> {
             client,
             seq: 0,
             timeout,
-            variants: RangeVariants::correct(),
         })
-    }
-
-    /// Select the rebalancer's known-buggy behavior for a fault-model run.
-    #[must_use]
-    pub fn with_variants(mut self, variants: RangeVariants) -> Self {
-        self.variants = variants;
-        self
     }
 
     fn deadline(&self, duration: Duration) -> io::Result<Instant> {
@@ -175,57 +164,6 @@ impl<E: Environment> MoveDriver<E> {
         Ok(None)
     }
 
-    /// Submit an explicit node registration to the fixed root voters (Q8).
-    /// A successful reply confirms the address and clears draining according to
-    /// the semantics of `AddNode`.
-    ///
-    /// # Errors
-    ///
-    /// A socket error, malformed stored record, or exhausted request sequence.
-    pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
-        let roots = self.roots.values().copied().collect();
-        let reply = self
-            .read(
-                &roots,
-                ROOT_RANGE,
-                FIRST_GENERATION,
-                Command::AddNode {
-                    node: id.0,
-                    address: Bytes::from(address.to_string()),
-                },
-            )
-            .await?;
-        let Some((_, Some(value))) = reply else {
-            return Ok(false);
-        };
-        let observed = NodeRecord::decode(&value)?;
-        Ok(observed.address == address && !observed.draining)
-    }
-
-    /// Look up the user range covering a raw key through the fixed meta voters.
-    /// The caller can present the result to [`Self::begin`] for confirmation.
-    ///
-    /// # Errors
-    ///
-    /// A socket error, malformed stored descriptor, or exhausted request sequence.
-    pub async fn range_for_key(&mut self, key: Bytes) -> io::Result<Option<RangeDescriptor>> {
-        let roots = self.roots.values().copied().collect();
-        let encoded = ananke_raft::apply::user_key(&key);
-        let reply = self
-            .read(
-                &roots,
-                META_RANGE,
-                FIRST_GENERATION,
-                Command::Lookup { key },
-            )
-            .await?;
-        let Some((_, Some(value))) = reply else {
-            return Ok(None);
-        };
-        let descriptor = RangeDescriptor::decode(value)?;
-        Ok(descriptor.contains(&encoded).then_some(descriptor))
-    }
-
     async fn lookup(&mut self, id: ServerId) -> io::Result<Option<NodeRecord>> {
         let roots = self.roots.values().copied().collect();
         let reply = self
@@ -258,25 +196,6 @@ impl<E: Environment> MoveDriver<E> {
         Ok((observed.range == range).then_some((sender, observed)))
     }
 
-    /// Ask the server that just answered an operator command for the
-    /// range's committed descriptor. A server that has lost leadership
-    /// cannot confirm the read.
-    ///
-    /// # Errors
-    ///
-    /// A socket error, malformed descriptor or exhausted request sequence.
-    pub async fn describe_on(
-        &mut self,
-        server: SocketAddr,
-        range: RangeId,
-        generation: u64,
-    ) -> io::Result<Option<RangeDescriptor>> {
-        Ok(self
-            .descriptor(&BTreeSet::from([server]), range, generation)
-            .await?
-            .map(|(_, descriptor)| descriptor))
-    }
-
     /// Check the descriptor supplied by meta against the range leader and the
     /// destination's own inventory. Send one replacement to the confirming leader.
     /// The caller supplies the observation bound for this workload (Q39).
@@ -291,48 +210,6 @@ impl<E: Environment> MoveDriver<E> {
         to: ServerId,
         bound: Duration,
     ) -> io::Result<MoveStart> {
-        self.start(initial, from, to, bound, None).await
-    }
-
-    /// Reissue an abandoned replacement using its original observation of an
-    /// empty destination. An already installed learner must hold the original
-    /// descriptor at the same address, and the range leader must still confirm
-    /// that descriptor. A fresh move checks for an empty destination.
-    ///
-    /// Returns true if the replacement was sent again and `attempt` is active.
-    /// A failed eligibility check or an unavailable peer leaves the handle intact.
-    ///
-    /// # Errors
-    ///
-    /// A socket error, malformed stored record, or exhausted request sequence.
-    pub async fn retry(&mut self, attempt: &mut MoveAttempt, bound: Duration) -> io::Result<bool> {
-        if attempt.phase != RebalancePhase::Abandoned {
-            return Ok(false);
-        }
-        let restart = self
-            .start(
-                &attempt.initial,
-                attempt.from,
-                attempt.to,
-                bound,
-                Some(attempt.admitted_address),
-            )
-            .await?;
-        if let MoveStart::Started(next) = restart {
-            *attempt = next;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    async fn start(
-        &mut self,
-        initial: &RangeDescriptor,
-        from: ServerId,
-        to: ServerId,
-        bound: Duration,
-        admitted_address: Option<SocketAddr>,
-    ) -> io::Result<MoveStart> {
         let Some(voters) = initial.moved_voters(from, to) else {
             return Ok(MoveStart::Ineligible);
         };
@@ -341,7 +218,7 @@ impl<E: Environment> MoveDriver<E> {
         let Some(target) = self.lookup(to).await? else {
             return Ok(MoveStart::Unavailable);
         };
-        if target.draining || admitted_address.is_some_and(|address| address != target.address) {
+        if target.draining {
             return Ok(MoveStart::Ineligible);
         }
         match self
@@ -354,11 +231,7 @@ impl<E: Environment> MoveDriver<E> {
             .await?
         {
             Some((_, None)) => {}
-            Some((_, Some(bytes))) => {
-                if admitted_address.is_none() || RangeDescriptor::decode(bytes)? != *initial {
-                    return Ok(MoveStart::Ineligible);
-                }
-            }
+            Some((_, Some(_))) => return Ok(MoveStart::Ineligible),
             None => return Ok(MoveStart::Unavailable),
         }
         let mut endpoints = BTreeSet::new();
@@ -379,33 +252,24 @@ impl<E: Environment> MoveDriver<E> {
             return Ok(MoveStart::Ineligible);
         }
         let deadline = self.deadline(bound)?;
-        let awaiting_add = self.variants.contains(RangeVariant::RemoveBeforeCaughtUp);
-        let command = if awaiting_add {
-            Command::Change {
-                voters: initial
-                    .voters
-                    .iter()
-                    .filter(|id| **id != from)
-                    .map(|id| id.0)
-                    .collect(),
-            }
-        } else {
+        self.send(
+            &BTreeSet::from([leader]),
+            range,
+            generation,
             Command::MoveReplica {
                 generation,
                 from: from.0,
                 to: to.0,
-            }
-        };
-        self.send(&BTreeSet::from([leader]), range, generation, command)
-            .await?;
+            },
+        )
+        .await?;
         endpoints.insert(target.address);
         let mut attempt = MoveAttempt {
-            initial: Box::new(initial.clone()),
-            admitted_address: target.address,
+            range,
+            generation,
             from,
             to,
             voters,
-            awaiting_add,
             endpoints,
             deadline,
             phase: RebalancePhase::Began,
@@ -422,39 +286,14 @@ impl<E: Environment> MoveDriver<E> {
     /// A socket error, malformed descriptor, or exhausted request sequence.
     pub async fn poll(&mut self, attempt: &mut MoveAttempt) -> io::Result<RebalancePhase> {
         if attempt.phase == RebalancePhase::Began
-            && let Some((leader, observed)) = self
-                .descriptor(
-                    &attempt.endpoints,
-                    attempt.initial.range,
-                    attempt.initial.generation,
-                )
+            && let Some((_, observed)) = self
+                .descriptor(&attempt.endpoints, attempt.range, attempt.generation)
                 .await?
         {
-            if observed.generation > attempt.initial.generation && observed.voters == attempt.voters
-            {
+            if observed.generation > attempt.generation && observed.voters == attempt.voters {
                 attempt.record(&self.env, RebalancePhase::Done);
-            } else if attempt.awaiting_add
-                && attempt.initial.generation.checked_add(1) == Some(observed.generation)
-                && observed
-                    .voters
-                    .iter()
-                    .eq(attempt.voters.iter().filter(|id| **id != attempt.to))
-            {
-                let add = Command::Change {
-                    voters: attempt.voters.iter().map(|id| id.0).collect(),
-                };
-                self.send(
-                    &BTreeSet::from([leader]),
-                    attempt.initial.range,
-                    observed.generation,
-                    add,
-                )
-                .await?;
-                attempt.awaiting_add = false;
-            } else if observed.generation >= attempt.initial.generation
+            } else if observed.generation >= attempt.generation
                 && self.env.clock().now() >= attempt.deadline
-                && !(self.variants.contains(RangeVariant::MoveNeverRetried)
-                    && observed == *attempt.initial)
             {
                 attempt.record(&self.env, RebalancePhase::Abandoned);
             }

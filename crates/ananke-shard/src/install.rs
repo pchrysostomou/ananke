@@ -82,10 +82,6 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
-    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
-    SweepRetired(RangeId),
-    /// Delete this incarnation after its Raft core is held and earlier applies finish.
-    Collect(crate::collection::Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -731,18 +727,15 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
-    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
-        lock(&self.state).held.insert(range).then(|| Inside {
-            owner: Some(self.clone()),
-            range,
-        })
-    }
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if let Some(inside) = self.try_enter(range) {
-                return inside;
+            if lock(&self.state).held.insert(range) {
+                return Inside {
+                    owner: Some(self.clone()),
+                    range,
+                };
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
@@ -843,12 +836,10 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
-    pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
     engine_dir: PathBuf,
-    pub(crate) base_dir: PathBuf,
     /// The host's descriptors: a switched range's span is read here (SHARD.md §3;
     /// D-100, where the node's ranges stopped being configuration's).
     descriptors: Arc<std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
@@ -951,11 +942,9 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
-            quiet: None,
             stores,
             config,
             variants,
-            base_dir: engine_dir.clone(),
             engine_dir,
             descriptors,
             applied,
@@ -1024,17 +1013,6 @@ impl<E: Environment> Task<E> {
     /// One job.
     async fn job(&mut self, job: SnapJob) {
         match job {
-            SnapJob::SweepRetired(range) => {
-                if !lock(&self.stores).contains_key(&range) {
-                    self.sweep_versions(range, &BTreeSet::new()).await;
-                }
-            }
-            SnapJob::Collect(order) => {
-                let range = order.descriptor().range;
-                let result = self.collect(order).await;
-                self.local
-                    .push(crate::server::Local::CollectionFinished { range, result });
-            }
             SnapJob::Stream {
                 range,
                 to,
@@ -1060,121 +1038,6 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range } => self.sweep(range).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
-    }
-
-    /// The apply queue drained before this job and the Raft core remains held.
-    /// Serialize the switch with split applies and with this task's installs.
-    async fn collect(&mut self, order: crate::collection::Collection) -> io::Result<bool> {
-        use crate::collection::Collection;
-        let descriptor = order.descriptor();
-        let range = descriptor.range;
-        let Some(_hold) = self.switching.try_enter(range) else {
-            return Ok(false);
-        };
-        let incarnation = match &order {
-            Collection::Verified(proof) => proof.candidate.incarnation,
-            Collection::Uncommitted { incarnation, .. } => *incarnation,
-        };
-        let may_delete = || {
-            let authorized = match &order {
-                Collection::Verified(proof) => {
-                    self.id == proof.candidate.node
-                        && proof.excluded_at > descriptor.generation
-                        && self
-                            .quiet
-                            .as_ref()
-                            .is_some_and(|q| lock(q).still_quiet(&proof.candidate))
-                }
-                Collection::Uncommitted { .. } => self
-                    .range_variants
-                    .contains(RangeVariant::GcBeforeRemovalCommitted),
-            };
-            authorized && self.can_delete_span(descriptor)
-        };
-        let Some(store) = lock(&self.stores).get(&range).cloned() else {
-            return Ok(false);
-        };
-        if store.incarnation() != incarnation || !may_delete() {
-            return Ok(false);
-        }
-        if crate::collection::mark_dynamic(&self.env, &self.base_dir, range)
-            .await
-            .is_err()
-            || !may_delete()
-        {
-            return Ok(false);
-        }
-        let spans = vec![
-            store.prefix().span(),
-            descriptor.start.clone()..descriptor.end.clone(),
-        ];
-        let engine = store.engine();
-        let removed = TraceEvent::RangeRemoved {
-            range: range.get(),
-            generation: descriptor.generation,
-            incarnation,
-            cause: ananke_env::RangeRemovedCause::Collected,
-        };
-        let deleted = if self
-            .range_variants
-            .contains(RangeVariant::RemovalNotDurable)
-        {
-            // The bug acknowledges one atomic batch of tombstones after the WAL write.
-            // A later sync can save it. A crash first can bring back the old replica.
-            let snapshot = engine.snapshot();
-            let mut deletes = ananke_storage::WriteBatch::new();
-            for span in spans {
-                for (key, _) in engine
-                    .scan(&span.start[..]..&span.end[..], &snapshot)
-                    .await?
-                {
-                    deletes.delete(key);
-                }
-            }
-            engine
-                .write(deletes, false)
-                .await
-                .map(|_| self.env.trace(removed))
-        } else {
-            engine
-                .delete_ranges_traced(spans, removed)
-                .await
-                .map(|_| ())
-        };
-        if let Err(error) = deleted {
-            if store.engine().quiesced() {
-                return Err(error);
-            }
-            return Ok(false);
-        }
-        lock(&self.stores).remove(&range);
-        lock(&self.descriptors).remove(&range);
-        lock(&self.applied).remove(&range);
-        lock(&self.placeholders).remove(&range);
-        self.as_placeholder.remove(&range);
-        let staged: Vec<_> = self
-            .receiving
-            .keys()
-            .filter(|(r, _)| *r == range)
-            .map(|&(_, peer)| self.plan.staging(range, peer))
-            .collect();
-        self.plan.forget(range);
-        self.sending.retain(|&(r, _), _| r != range);
-        self.receiving.retain(|&(r, _), _| r != range);
-        self.overlapped.retain(|&(r, _), _| r != range);
-        for dir in staged {
-            self.clear(&dir).await;
-        }
-        self.sweep_versions(range, &BTreeSet::new()).await;
-        Ok(true)
-    }
-
-    fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
-        let inventory = lock(&self.descriptors);
-        inventory.get(&local.range) == Some(local)
-            && !inventory.values().any(|other| {
-                other.range != local.range && other.start < local.end && local.start < other.end
-            })
     }
 
     /// Every stream whose chunk is past its deadline: resent from where its receiver
@@ -2511,10 +2374,6 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
-        self.sweep_versions(range, &keep).await;
-    }
-
-    async fn sweep_versions(&self, range: RangeId, keep: &BTreeSet<(Index, u64)>) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
             return;
         };
@@ -2522,7 +2381,7 @@ impl<E: Environment> Task<E> {
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
-        for name in self.plan.sweep(&names, range, keep) {
+        for name in self.plan.sweep(&names, range, &keep) {
             self.clear(&self.engine_dir.join(&name)).await;
         }
     }

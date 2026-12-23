@@ -18,26 +18,20 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-four**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Fourteen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Eight are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
 //!   [`RangeVariant::MetaOverwritesByArrival`] (the meta range, D-098),
 //!   [`RangeVariant::IdBlockResumed`] (range ids, D-099),
 //!   [`RangeVariant::UninitialisedReplicaVotes`] (placeholders, D-109) and
-//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110), and
-//!   [`RangeVariant::RemovalNotDurable`] (collection, D-167) and
-//!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168) and
-//!   [`RangeVariant::JointBeforeCaughtUp`] (learner rounds, D-169) and
-//!   [`RangeVariant::PlaceholderAcknowledges`] (placeholder appends, D-170) and
-//!   [`RangeVariant::GcBeforeRemovalCommitted`] (collection on append, D-171) and
-//!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (split on a learner, D-173). The
+//!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110). The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
-//!   §8 has something that trips it where no protocol mistake of §10 does. Seven are
-//!   built. Two were moved here from the node's set by PROPOSED D-108 because each
-//!   breaks a rule of the range layer's and not of the node's:
+//!   §8 or a directed test has something that trips it where no protocol mistake of
+//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
+//!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
 //!   (D-096), and [`RangeVariant::IncarnationPerRangeStream`] draws a
@@ -52,9 +46,16 @@
 //!   check 19's instrument under the per-fold equivalence test, as the owner ruled on
 //!   D-093 (PROPOSED D-140).
 //!   [`RangeVariant::RestartDropsRightHalves`] is check 8's right half's clause's,
-//!   under the owner's reading R of D-107 (PROPOSED D-141). Stage D's
-//!   [`RangeVariant::IncarnationFromRangeStream`] restarts the same draw at each
-//!   creation and trips the re-add window assertion (D-149, D-165).
+//!   under the owner's reading R of D-107 (PROPOSED D-141).
+//!   [`RangeVariant::IncarnationFromRangeStream`] repeats a collected incarnation
+//!   (D-165), and [`RangeVariant::ClientRetriesRefuser`] keeps the client as built for
+//!   a refusal from a node with no replica of the range, the instrument of D-195's
+//!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
+//!   write's number past such a refusal whatever its earlier sends were answered, the
+//!   instrument of D-195's T6. One more is proposed and not
+//!   built: Stage D's variant for the re-add window assertion (§12, Stage D's question
+//!   1), which needs a stream derived anew at each creation and so is not
+//!   `IncarnationPerRangeStream` read at one more site (PROPOSED D-108).
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -71,6 +72,7 @@
 // PROPOSED(D-108): the two range-layer instruments the node's set held.
 // PROPOSED(D-140): `SplitLeavesGap`, check 19's instrument (the owner's ruling on D-093).
 // PROPOSED(D-141): check 8's right half's clause's instrument.
+// D-195: the client as built, for a refusal from a node with no replica.
 
 use std::fmt;
 
@@ -232,23 +234,23 @@ pub enum RangeVariant {
     /// At each creation, derive this node and range's protocol stream anew.
     /// Re-creating a replica then repeats its collected incarnation (Q26).
     IncarnationFromRangeStream,
-    /// The range deletion becomes visible before its WAL record is synced (Q27).
-    RemovalNotDurable,
-    /// Replace a voter through a removal followed by a separate addition (§7).
-    RemoveBeforeCaughtUp,
-    /// Append the joint configuration before the incoming learner completes its round.
-    JointBeforeCaughtUp,
-    /// A placeholder acknowledges a log match without storing the entries (Q22).
-    PlaceholderAcknowledges,
-    /// Collect on a locally appended final configuration excluding this node.
-    GcBeforeRemovalCommitted,
-    /// Create a split right half while replaying the parent on a non-voter.
-    SplitCreatesRightOnNonVoter,
-    /// Keep a move in flight after a new leader confirms its original placement past the deadline.
-    MoveNeverRetried,
-    /// A voter persists the parent's applied index before it writes either
-    /// descriptor or the right replica's Raft state (SHARD.md §10).
-    SplitNotAtomicWithDescriptor,
+    /// The client as built, for a refusal from a node that holds no replica of the
+    /// range a send named (SHARD.md §3): it takes a fresh sequence number, evicts the
+    /// entry when the refusal carries nothing, and keeps the range's leader hint, so it
+    /// can send to the refuser again and can take a write to a fresh number while the
+    /// old one is pending. A test instrument outside §10's count, which has no client
+    /// variant for this refusal: D-195's directed client tests catch it.
+    // D-195
+    ClientRetriesRefuser,
+    /// K3 as D-195 first ruled it, on the correct client otherwise: after a refusal from a
+    /// node with no replica of the range, a write keeps its sequence number and moves on
+    /// whatever its earlier sends of that number were answered, and never waits out its
+    /// deadline. A send a replica answered `NotLeader` can be pending then: the network
+    /// can bring that replica a copy of the request once it leads, which it proposes
+    /// beside the kept number's proposal elsewhere. A test instrument outside §10's
+    /// count: D-195's T6 catches it.
+    // D-195
+    ClientKeepsSeqPastPending,
 }
 
 impl RangeVariant {
@@ -269,14 +271,8 @@ impl RangeVariant {
         RangeVariant::SplitLeavesGap,
         RangeVariant::RestartDropsRightHalves,
         RangeVariant::IncarnationFromRangeStream,
-        RangeVariant::RemovalNotDurable,
-        RangeVariant::RemoveBeforeCaughtUp,
-        RangeVariant::JointBeforeCaughtUp,
-        RangeVariant::PlaceholderAcknowledges,
-        RangeVariant::GcBeforeRemovalCommitted,
-        RangeVariant::SplitCreatesRightOnNonVoter,
-        RangeVariant::MoveNeverRetried,
-        RangeVariant::SplitNotAtomicWithDescriptor,
+        RangeVariant::ClientRetriesRefuser,
+        RangeVariant::ClientKeepsSeqPastPending,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -315,14 +311,11 @@ impl RangeVariant {
             // D-140's at 12, and was renumbered at the Stage C integration.
             RangeVariant::RestartDropsRightHalves => 1 << 13,
             RangeVariant::IncarnationFromRangeStream => 1 << 14,
-            RangeVariant::RemovalNotDurable => 1 << 15,
-            RangeVariant::RemoveBeforeCaughtUp => 1 << 16,
-            RangeVariant::JointBeforeCaughtUp => 1 << 17,
-            RangeVariant::PlaceholderAcknowledges => 1 << 18,
-            RangeVariant::GcBeforeRemovalCommitted => 1 << 19,
-            RangeVariant::SplitCreatesRightOnNonVoter => 1 << 20,
-            RangeVariant::MoveNeverRetried => 1 << 21,
-            RangeVariant::SplitNotAtomicWithDescriptor => 1 << 22,
+            // D-195: the client as built, for a refusal from a node with no replica.
+            RangeVariant::ClientRetriesRefuser => 1 << 15,
+            // D-195: K3 as first ruled, a write's number kept past a send that may be
+            // pending.
+            RangeVariant::ClientKeepsSeqPastPending => 1 << 16,
         }
     }
 
@@ -339,22 +332,16 @@ impl RangeVariant {
             | RangeVariant::MetaOverwritesByArrival
             | RangeVariant::IdBlockResumed
             | RangeVariant::UninitialisedReplicaVotes
-            | RangeVariant::SnapshotOverlapsReplica
-            | RangeVariant::RemovalNotDurable
-            | RangeVariant::RemoveBeforeCaughtUp
-            | RangeVariant::JointBeforeCaughtUp
-            | RangeVariant::PlaceholderAcknowledges
-            | RangeVariant::GcBeforeRemovalCommitted
-            | RangeVariant::SplitCreatesRightOnNonVoter
-            | RangeVariant::MoveNeverRetried
-            | RangeVariant::SplitNotAtomicWithDescriptor => true,
+            | RangeVariant::SnapshotOverlapsReplica => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
             | RangeVariant::RefusedAfterRefill
             | RangeVariant::SplitLeavesGap
             | RangeVariant::RestartDropsRightHalves
-            | RangeVariant::IncarnationFromRangeStream => false,
+            | RangeVariant::IncarnationFromRangeStream
+            | RangeVariant::ClientRetriesRefuser
+            | RangeVariant::ClientKeepsSeqPastPending => false,
         }
     }
 
@@ -377,14 +364,8 @@ impl RangeVariant {
             RangeVariant::SplitLeavesGap => "SplitLeavesGap",
             RangeVariant::RestartDropsRightHalves => "RestartDropsRightHalves",
             RangeVariant::IncarnationFromRangeStream => "IncarnationFromRangeStream",
-            RangeVariant::RemovalNotDurable => "RemovalNotDurable",
-            RangeVariant::RemoveBeforeCaughtUp => "RemoveBeforeCaughtUp",
-            RangeVariant::JointBeforeCaughtUp => "JointBeforeCaughtUp",
-            RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
-            RangeVariant::GcBeforeRemovalCommitted => "GcBeforeRemovalCommitted",
-            RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
-            RangeVariant::MoveNeverRetried => "MoveNeverRetried",
-            RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
+            RangeVariant::ClientRetriesRefuser => "ClientRetriesRefuser",
+            RangeVariant::ClientKeepsSeqPastPending => "ClientKeepsSeqPastPending",
         }
     }
 }
@@ -517,9 +498,10 @@ mod tests {
         // overlap rule and D-131's one for the read check, all of them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set,
         // D-113's one for D-092's refill, PROPOSED D-137's one for its retry, PROPOSED
-        // D-140's one for check 19 and PROPOSED D-141's one for check 8's right half,
-        // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 23);
+        // D-140's one for check 19, PROPOSED D-141's one for check 8's right half,
+        // D-165's one for a repeated incarnation and D-195's two, for the client as
+        // built and for K3 as first ruled, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 17);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -532,12 +514,13 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 16, "§10's sixteen built so far");
+        assert_eq!(counted, 8, "§10's eight built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
-        // (the right halves a restart drops), and D-165's repeated incarnation.
+        // (the right halves a restart drops), D-165's repeated incarnation, and D-195's
+        // client as built and K3 as first ruled.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -552,7 +535,9 @@ mod tests {
                 "RefusedAfterRefill",
                 "SplitLeavesGap",
                 "RestartDropsRightHalves",
-                "IncarnationFromRangeStream"
+                "IncarnationFromRangeStream",
+                "ClientRetriesRefuser",
+                "ClientKeepsSeqPastPending"
             ],
             "the range layer's instruments outside §10's count"
         );

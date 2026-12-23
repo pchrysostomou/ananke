@@ -374,18 +374,6 @@ impl Cores {
         self.slots.keys().copied()
     }
 
-    /// Retire the held core after the storage switch. Its outstanding inputs
-    /// and applied watermark belong to the old incarnation.
-    pub(crate) fn remove(&mut self, range: RangeId) {
-        if let Some(slot) = self.slots.remove(&range) {
-            debug_assert!(slot.installing && !slot.persisting);
-            self.held_bytes = self
-                .held_bytes
-                .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
-        }
-        self.applied.remove(&range);
-    }
-
     /// How many cores the node holds.
     #[must_use]
     pub fn len(&self) -> usize {

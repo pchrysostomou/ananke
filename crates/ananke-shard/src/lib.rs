@@ -69,7 +69,6 @@
 //! Descriptors, split, merge and the rebalancer are each a later slice's.
 
 pub mod client;
-pub mod collection;
 pub mod descriptor;
 pub mod frame;
 pub mod ids;

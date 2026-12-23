@@ -63,9 +63,6 @@ pub type Boxed<'h, T> = Pin<Box<dyn Future<Output = T> + Send + 'h>>;
 /// futures it hands back are held side by side while the round's persists share one
 /// group commit.
 pub trait Host {
-    /// The existing Raft ticker also advances replica collection.
-    fn ticked(&self, _cores: &Cores) {}
-
     /// What the node's own tasks and its clients hand the `raft` task besides the
     /// peer messages on its inbox: a client's request (a range is on every client
     /// message, SHARD.md §4), an index the `apply` task made durable. A host with no
@@ -218,6 +215,18 @@ pub trait Host {
         let _ = (range, from, message);
         Vec::new()
     }
+
+    /// A node-local input for a range this node holds no core of, already counted as
+    /// an input for a range not held (D-076): the host answers what of it is owed an
+    /// answer, a client's request, which a node with no replica of the range answers at
+    /// receipt (SHARD.md §3; D-195), and drops the rest. It sits beside
+    /// [`Host::unheld`], which takes a peer's Raft message for such a range. Nothing is
+    /// created for it: no core, no placeholder. The default, a host with nothing to
+    /// answer, drops every one.
+    // D-195: a node without the range answers a client.
+    fn unheld_local(&self, local: Self::Local) {
+        let _ = local;
+    }
     /// `range` was added beside its parent, whose replica here leads if `led`.
     fn range_added(&self, range: RangeId, parent: RangeId, led: bool) {
         let _ = (range, parent, led);
@@ -235,10 +244,6 @@ pub trait Host {
 /// bookkeeping inside the Raft core, which knows nothing about a node's engine.
 // PROPOSED(D-083): a live install holds one range and replaces its replica.
 pub enum CoreWork {
-    /// A storage switch left the shared engine quiesced. Recovery must reopen it.
-    Failed(io::Error),
-    /// A proved collection completed its durable switch. Retire this incarnation.
-    Remove,
     /// An ordinary local input: step it into the core ([`Host::local_input`]).
     Step,
     /// Hold the range: its messages and its node-local inputs queue where a persisting
@@ -274,8 +279,6 @@ pub trait Applier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyWork {
-    /// After earlier entries and takes finish, hand collection to the snapshot task.
-    Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
@@ -480,10 +483,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             };
             let round = match event {
                 // A round is a tick's steps, ...
-                Event::Tick => {
-                    self.host.ticked(&self.cores);
-                    self.cores.tick(&self.env)
-                }
+                Event::Tick => self.cores.tick(&self.env),
                 // ... or the messages drained since the last round: the one that woke
                 // the task and everything queued behind it now.
                 Event::Messages(first) => {
@@ -627,15 +627,6 @@ impl<E: Environment, H: Host> Node<E, H> {
             None => CoreWork::Step,
         };
         match work {
-            CoreWork::Failed(error) => {
-                self.host.failed(error.to_string());
-                return Err(error);
-            }
-            CoreWork::Remove => {
-                self.cores.remove(range);
-                self.deferred.remove(&range);
-                return Ok(());
-            }
             CoreWork::Restore(core) => return self.restore(range, Some(*core), persists).await,
             CoreWork::Release => return self.restore(range, None, persists).await,
             CoreWork::Hold => {
@@ -674,6 +665,15 @@ impl<E: Environment, H: Host> Node<E, H> {
                 return Ok(());
             }
             self.cores.count_input_for_a_range_not_held();
+            // D-195: counted, then handed to the host to answer. `UnheldLocalDropped`
+            // keeps the node as built, which dropped it unanswered.
+            if !self
+                .config
+                .variants
+                .contains(NodeVariant::UnheldLocalDropped)
+            {
+                self.host.unheld_local(mine);
+            }
             return Ok(());
         }
         let Some(core) = self.cores.core(range) else {
@@ -1399,6 +1399,9 @@ mod tests {
         Abandoned(RangeId),
         /// The host handed back the replica a switch built.
         Restored(RangeId),
+        /// A node-local input for a range with no core here was handed to the host to
+        /// answer, and which one it was (D-195).
+        Unheld(RangeId, u64),
         /// A frame went back to a transport sender, carrying these ranges' messages
         /// (D-180).
         Returned(SocketAddr, Vec<RangeId>),
@@ -1436,7 +1439,6 @@ mod tests {
     /// What one [`Note::Applied`] carries.
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Job {
-        Collect,
         /// The indices of the entries, in the order the job carries them.
         Entries(Vec<Index>),
         /// A checkpoint, between two applies.
@@ -1449,7 +1451,6 @@ mod tests {
     impl Job {
         fn of(work: &ApplyWork) -> Self {
             match work {
-                ApplyWork::Collect(_) => Job::Collect,
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
@@ -1590,6 +1591,10 @@ mod tests {
                     )))
                 }
             }
+        }
+
+        fn unheld_local(&self, mine: Self::Local) {
+            self.note(Note::Unheld(mine.range, mine.n));
         }
 
         fn unheld(&self, _range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
@@ -2398,6 +2403,90 @@ mod tests {
         );
         // A duplicate append can be acknowledged without applying the entry again.
         assert_eq!(run.sent, [(R1, "append-response"); 3]);
+    }
+
+    /// A request for a range the node holds no core of is counted as an input for a range
+    /// not held, once, and handed to the host's `unheld_local` once, which answers it
+    /// (SHARD.md §3; D-195); no core is created for it, and an input for a range the node
+    /// holds is stepped as before. The pair: under `UnheldLocalDropped` the path is reached
+    /// as often and counted as often, and nothing is handed on, which is the node as built.
+    // D-195
+    #[test]
+    fn a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once() {
+        const R3: RangeId = RangeId(3);
+        let delays: [(RangeId, Duration); 0] = [];
+        let locals = [
+            (
+                Duration::from_millis(1),
+                Mine {
+                    range: R3,
+                    n: 1,
+                    work: Work::Step,
+                },
+            ),
+            (
+                Duration::from_millis(2),
+                Mine {
+                    range: R2,
+                    n: 2,
+                    work: Work::Step,
+                },
+            ),
+        ];
+        let setup = |variants| Setup {
+            locals: &locals,
+            ..Setup::new(variants, &delays)
+        };
+        let handed = |run: &Run| {
+            run.log
+                .iter()
+                .filter(|note| matches!(note, Note::Unheld(..)))
+                .cloned()
+                .collect::<Vec<Note>>()
+        };
+        let correct = run_with(setup(NodeVariants::correct()));
+        assert_eq!(
+            correct.meters.messages_for_ranges_not_held, 1,
+            "the input for r3 is counted once: {:?}",
+            correct.log
+        );
+        assert_eq!(
+            handed(&correct),
+            [Note::Unheld(R3, 1)],
+            "the input for r3 is handed to the host once: {:?}",
+            correct.log
+        );
+        assert!(
+            !correct.log.contains(&Note::Local(R3, 1)),
+            "an input for a range with no core reached a core: {:?}",
+            correct.log
+        );
+        assert!(
+            correct.log.contains(&Note::Local(R2, 2)),
+            "the input for r2, which the node holds, was not stepped: {:?}",
+            correct.log
+        );
+        assert!(
+            !correct.terms.contains_key(&R3),
+            "a core was created for r3: {:?}",
+            correct.terms
+        );
+
+        // The pair: the node as built, which counts the input and drops it.
+        let buggy = run_with(setup(
+            NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
+        ));
+        assert_eq!(
+            buggy.meters.messages_for_ranges_not_held, 1,
+            "the variant reaches the path"
+        );
+        assert_eq!(
+            handed(&buggy),
+            Vec::<Note>::new(),
+            "the variant handed the host an input for a range with no core: {:?}",
+            buggy.log
+        );
+        assert!(!buggy.terms.contains_key(&R3));
     }
 
     #[test]
