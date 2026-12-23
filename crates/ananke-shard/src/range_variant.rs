@@ -57,7 +57,7 @@
 //!   write's number past such a refusal whatever its earlier sends were answered, the
 //!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep.
 //!   [`RangeVariant::SplitIgnoresHeldRightHalf`] keeps a split's apply as it was built, on a
-//!   node that holds the right half already (D-214).
+//!   node that holds the right half, or a part of it, already (D-214).
 //!
 //! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
@@ -75,7 +75,7 @@
 // PROPOSED(D-140): `SplitLeavesGap`, check 19's instrument (the owner's ruling on D-093).
 // PROPOSED(D-141): check 8's right half's clause's instrument.
 // D-195: the client as built, for a refusal from a node with no replica.
-// D-214: a split's apply as built, on a node that holds the right half.
+// D-214: a split's apply as built, on a node that holds the right half or a part of it.
 
 use std::fmt;
 
@@ -278,15 +278,17 @@ pub enum RangeVariant {
     /// (SHARD.md §8, §10). The answer still carries no lease promise and no incarnation.
     // D-170
     PlaceholderAcknowledges,
-    /// A split's apply does not ask whether its node holds the right half already. This is the
-    /// apply as it was built. On a voter it makes the right half a second time: it writes a new
-    /// one's term, vote, floor and applied index over those of the replica that is there. That
-    /// replica's core stays, ahead of its store, so the node refuses the next entry the right
-    /// half commits. On a node that was no voter at the split it deletes that replica's keys.
-    /// The install of a right half into its placeholder then does not keep the split's apply out
-    /// of its switch either. D-214 has the apply leave such a right half as it is. A test
-    /// instrument outside §10's count: check 8's created-twice clause sees the second creation,
-    /// its install clause the keys deleted, and D-214's directed tests both harms.
+    /// A split's apply does not ask whether its node holds the right half already, or a range
+    /// that the right half has split into since. This is the apply as it was built. On a voter
+    /// it makes the right half whatever is there. Over the same range it writes a new one's
+    /// term, vote, floor and applied index. The core of the replica that was there stays, ahead
+    /// of its store, so the node refuses the next entry the right half commits. Over a part of
+    /// it, the node then holds two ranges in one span. On a node that was no voter at the split
+    /// it deletes the keys of whatever is there. An install into a placeholder then does not
+    /// keep the split's apply out of its switch either. D-214 has the apply leave what is there
+    /// as it is. A test instrument outside §10's count: check 8's created-twice clause sees the
+    /// second creation, its overlap clause the two ranges, its install clause the keys deleted,
+    /// and D-214's directed tests each harm.
     // D-214
     SplitIgnoresHeldRightHalf,
 }
