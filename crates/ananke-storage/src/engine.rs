@@ -1762,7 +1762,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: WriteBatch,
     ) -> SpanInstall {
-        self.begin_install(spans, source, repair.ops, false)
+        self.begin_install(spans, source, repair.ops, false, None)
     }
 
     /// Deletes every key in `range` with one manifest switch, and no tombstone: an
@@ -1781,7 +1781,14 @@ impl<E: Environment> Engine<E> {
     /// [`install_spans`](Self::install_spans)'s rule for the spans (D-068).
     // PROPOSED(D-068): the range delete over several spans, in one manifest switch.
     pub fn delete_ranges(&self, spans: Vec<Range<Bytes>>) -> SpanInstall {
-        self.begin_install(spans, SpanSource::empty(), Vec::new(), true)
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, None)
+    }
+
+    /// Deletes the spans as [`delete_ranges`](Self::delete_ranges) does, emitting
+    /// `event` when their manifest switch is durable. A refusal or a failed switch
+    /// emits nothing. Cleanup of obsolete files happens after the event.
+    pub fn delete_ranges_traced(&self, spans: Vec<Range<Bytes>>, event: TraceEvent) -> SpanInstall {
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, Some(event))
     }
 
     /// An install or a range delete, numbered now; see
@@ -1792,6 +1799,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: Vec<(Bytes, Value)>,
         delete: bool,
+        switched_event: Option<TraceEvent>,
     ) -> SpanInstall {
         let refused = |why: InstallRefused| SpanInstall {
             seq: None,
@@ -1863,6 +1871,7 @@ impl<E: Environment> Engine<E> {
             source,
             repair,
             delete,
+            switched_event,
         };
         // PROPOSED(D-054): the install runs in a task of its own, so a caller that
         // drops its future or leaves it unpolled cannot stop it half-way, with a
@@ -2235,6 +2244,7 @@ impl<E: Environment> Shared<E> {
             source,
             repair,
             delete,
+            switched_event,
         } = plan;
         let _turn = self.turnstile.acquire().await;
         if self.quiesced.load(Ordering::SeqCst) {
@@ -2329,7 +2339,7 @@ impl<E: Environment> Shared<E> {
                 .finish_install(
                     seq,
                     repair_seq,
-                    top,
+                    switched_event,
                     &removed,
                     skip_memtables,
                     (rewrites, added, keys),
@@ -2447,7 +2457,14 @@ impl<E: Environment> Shared<E> {
             }
         }
         Ok(self
-            .finish_install(seq, repair_seq, top, &removed, skip_memtables, counts)
+            .finish_install(
+                seq,
+                repair_seq,
+                switched_event,
+                &removed,
+                skip_memtables,
+                counts,
+            )
             .await)
     }
 
@@ -2584,18 +2601,22 @@ impl<E: Environment> Shared<E> {
     }
 
     /// After an install's switch: the tables it took out deleted, and the log
-    /// segments at or below `top`, its last record; an error in either traced and
+    /// segments at or below its last record; an error in either traced and
     /// the install resolved as made.
     // PROPOSED(D-054): an error after the switch does not undo the install.
     async fn finish_install(
         &self,
         seq: Seq,
         repair_seq: Option<Seq>,
-        top: Seq,
+        switched_event: Option<TraceEvent>,
         removed: &[u64],
         skip_memtables: bool,
         (rewritten, added, keys): (usize, usize, u64),
     ) -> InstallInfo {
+        if let Some(event) = switched_event {
+            self.env.trace(event);
+        }
+        let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
         // resolves as made whatever the deletions do; what they leave is removed as
@@ -2711,6 +2732,8 @@ struct InstallPlan<E: Environment> {
     repair: Vec<(Bytes, Value)>,
     /// Whether it is a range delete.
     delete: bool,
+    /// A caller's record to emit at the durable switch, before cleanup can yield.
+    switched_event: Option<TraceEvent>,
 }
 
 /// Whether `key` lies in one of `spans`.

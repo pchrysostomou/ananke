@@ -1337,17 +1337,9 @@ when its consequence lands.
 16. **The meta range never goes back and names only real descriptors.** Fold
     `MetaApplied` with check 7's map, from the bootstrap's `MetaApplied { index: 0 }`.
     Every descriptor a meta apply names — range, start, end, generation and voters —
-    equals the first value check 7 traces for its range at its generation. One whose
-    value was traced before the meta apply is judged there. One whose value was not, but
-    which a restatement or an install had stated exactly — start, end and voters, at
-    that generation, traced before the meta apply — waits, and is judged on the record
-    that puts the value: a node that crashed between a durable apply and its trace
-    restates what it applied, and may send it (§1, §5). A statement only defers the
-    verdict and is never the value. One still waiting where a run ends is a violation
-    there, asked of a whole run that was not stopped and never of a prefix. Any other is
-    a violation at the meta apply. And per key, the generation meta names never falls
-    from one meta index to the next, a waiting descriptor's from its own index.
-    Incremental: an interval map.
+    equals the value check 7 holds for its range at its generation, first traced before
+    the meta apply; and per key, the generation meta names never falls from one meta
+    index to the next. Incremental: an interval map.
 17. **A client refreshes on a mismatch** (a rule fold). Fold `ClientInvoke`, for each
     operation's key, `ClientMismatch` and `ClientSend`. A `ClientSend` for an operation,
     after a `ClientMismatch` for it that named a descriptor of generation G whose span
