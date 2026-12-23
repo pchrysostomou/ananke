@@ -905,6 +905,13 @@ pub struct Task<E: Environment> {
     #[cfg(test)]
     after_the_switch:
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    /// What a directed test lands in a sweep of a range's versions, between its listing of the
+    /// directories and its read of the record: where the `apply` task can start the range's
+    /// next take.
+    // D-217
+    #[cfg(test)]
+    between_the_reads:
+        std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
 }
 
 impl<E: Environment> Task<E> {
@@ -967,6 +974,8 @@ impl<E: Environment> Task<E> {
             at_the_numbering: std::sync::Mutex::new(None),
             #[cfg(test)]
             after_the_switch: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            between_the_reads: std::sync::Mutex::new(None),
         }
     }
 
@@ -1243,8 +1252,8 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        match self.plan.route(range, to, &encoded) {
-            Ok(Route::OwnFrame(frame)) => self.ship(to, frame).await,
+        let frame = match self.plan.route(range, to, &encoded) {
+            Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
                 // no outbox handle here, so what the variant costs is measured where it
@@ -1253,8 +1262,7 @@ impl<E: Environment> Task<E> {
                 // stream still runs and the check reads a count, not a hang.
                 let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
                 builder.push(range, &encoded);
-                let frame = builder.finish();
-                self.ship(to, frame).await;
+                builder.finish()
             }
             Err(_) => {
                 // A chunk that does not fit a frame at all: nothing splits a message
@@ -1264,6 +1272,9 @@ impl<E: Environment> Task<E> {
                 self.plan.sent(range, to);
                 return self.give_up(range, to);
             }
+        };
+        if !self.ship(to, frame).await {
+            self.plan.count_unrouted();
         }
         let timeout = self.chunk_timeout();
         if let Some(out) = self.sending.get_mut(&(range, to)) {
@@ -1309,6 +1320,24 @@ impl<E: Environment> Task<E> {
         let incarnation = || store.as_ref().map_or(0, |store| store.incarnation());
         if term < held_term() {
             // A stale leader's stream: let it time out.
+            return;
+        }
+        if !self
+            .variants
+            .contains(NodeVariant::UnanswerableStreamTakesASlot)
+            && self.route(from).is_none()
+        {
+            // A stream this node has no route to answer (SHARD.md §5, D-180). The
+            // rejection a placeholder sent back starts one, and its leader hears no answer
+            // to it until range 0's record names that leader here. It takes no slot,
+            // because nothing would free the slot while its leader led: the receiver alone
+            // ends an assembly, at the stream's install or its restart, and has no clock
+            // to end one by. Two such streams would keep every routable stream to this
+            // node out of a receive cap of two. The sender gives the stream up as it does
+            // toward a crashed receiver, and what it sends once the lookup is answered is
+            // taken as any stream is.
+            // D-180
+            self.plan.count_unrouted();
             return;
         }
         if store
@@ -2327,14 +2356,50 @@ impl<E: Environment> Task<E> {
     /// A take of `range` completed: its versions are swept, and only its own. A sweep
     /// that took every unpinned version, as the one-group's does against a single
     /// snapshot record, would delete every *other* range's checkpoints (D-075).
+    ///
+    /// **The directories are listed before the record is read**, as
+    /// `ananke_raft::snapshot::sweep_versions` lists them. The `apply` task can start the
+    /// range's next take while this runs. A take writes its record before it creates its
+    /// directory (D-036). So once the listing has seen a take's directory, the record names
+    /// that take or what came after it, and a version that the record does not name is an old
+    /// one. The other way round a take can fall between the two reads. The listing sees its
+    /// directory, the record that was read does not name it, and the sweep empties it under the
+    /// take. The take then writes the rest, and the version reads complete with a table missing
+    /// (#363, [`NodeVariant::SweepReadsTheRecordFirst`]).
+    ///
+    /// A record that cannot be read names no version, neither the newest one nor one in
+    /// flight. So nothing goes, and the next take's sweep finds what this one left.
+    // D-217: the directories first, then the record.
     async fn sweep(&mut self, range: RangeId) {
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
             return;
         };
+        let (names, record) = if self
+            .variants
+            .contains(NodeVariant::SweepReadsTheRecordFirst)
+        {
+            // The variant: the record first, and one that cannot be read names nothing to keep.
+            let record = store.snapshot_record().await.unwrap_or_default();
+            #[cfg(test)]
+            self.land_between_the_reads().await;
+            (self.env.fs().read_dir(&self.engine_dir).await, Ok(record))
+        } else {
+            let names = self.env.fs().read_dir(&self.engine_dir).await;
+            #[cfg(test)]
+            self.land_between_the_reads().await;
+            (names, store.snapshot_record().await)
+        };
+        let (Ok(names), Ok(record)) = (names, record) else {
+            return;
+        };
         let mut keep: BTreeSet<(Index, u64)> = BTreeSet::new();
-        if let Ok(Some(record)) = store.snapshot_record().await {
+        if let Some(record) = record {
             keep.insert((record.last_index, record.take));
         }
+        // What this task's streams read, and below what its waits will read. Both are the
+        // task's own and a sweep is one job of the task, so no stream opens and no wait begins
+        // while it runs: none is missed, wherever in the sweep they are read.
+        //
         // A version a stream is reading is pinned for that stream's whole life (D-043).
         for (key, out) in &self.sending {
             if key.0 == range {
@@ -2354,15 +2419,22 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
-        let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
-            return;
-        };
         let names: Vec<String> = names
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         for name in self.plan.sweep(&names, range, &keep) {
             self.clear(&self.engine_dir.join(&name)).await;
+        }
+    }
+
+    /// Lets what a directed test put between a sweep's two reads happen there.
+    // D-217
+    #[cfg(test)]
+    async fn land_between_the_reads(&self) {
+        let landing = lock(&self.between_the_reads).take();
+        if let Some(landing) = landing {
+            landing.await;
         }
     }
 
@@ -2605,19 +2677,27 @@ impl<E: Environment> Task<E> {
             return;
         }
         builder.push(range, &encoded);
+        // An answer always has a route: `chunk` drops a chunk with none before anything is
+        // made of it (D-180), and a node forgets no address while it runs.
         self.ship(to, builder.finish()).await;
     }
 
-    /// Puts one frame on this task's handle of the node's socket.
-    async fn ship(&self, to: ServerId, frame: Bytes) {
-        let addr = self.addrs.get(&to).copied().or_else(|| {
-            self.peer_lookup
-                .as_ref()?
-                .address(to, self.env.clock().now())
-        });
-        if let Some(addr) = addr {
-            let _ = self.sock.send(addr, frame).await;
-        }
+    /// The address this task's frames to `to` go to, and a lookup asked for where the
+    /// node has none ([`crate::registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
+    /// Puts one frame on this task's handle of the node's socket. `false` is a frame
+    /// dropped for want of a route, as [`crate::node::Host::ship`] drops one.
+    async fn ship(&self, to: ServerId, frame: Bytes) -> bool {
+        let Some(addr) = self.route(to) else {
+            return false;
+        };
+        let _ = self.sock.send(addr, frame).await;
+        true
     }
 
     /// Gives a stream up without asking for a fresh take.
@@ -3907,6 +3987,91 @@ mod tests {
         );
     }
 
+    /// A chunk whose sender this node holds no route to takes no slot under the receive
+    /// cap (SHARD.md §5; D-180), whatever the node has of the range it names. At a cap of
+    /// two, the first chunks of two such streams leave both slots free: neither is staged,
+    /// both are counted, and range 0 is asked for each leader's address. The stream that has
+    /// a route is then taken and answered.
+    ///
+    /// The two are streams to placeholders, which this node's own rejections draw, and then
+    /// streams to replicas it holds, as after a restart: it kept them and forgot its routes.
+    ///
+    /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
+    /// it has no route to answer by, and tells the stream it could answer to wait for a
+    /// slot nothing here frees.
+    // D-180
+    #[test]
+    fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
+        /// The two streams this node cannot answer: the range of each, and its leader.
+        const UNROUTED: [(RangeId, ServerId); 2] =
+            [(RangeId(8), ServerId(4)), (RangeId(9), ServerId(5))];
+        /// The slots the two unanswerable streams hold, the slots once the routable one
+        /// has asked, what it was answered, the chunks dropped, and the lookups made.
+        type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
+        let run = |variants: NodeVariants, replicas: bool| -> Seen {
+            let (seen, _) = on_a_node(move |env| async move {
+                let (mut task, store, _local, follower) = task_on(&env, R2, &[]).await;
+                let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
+                task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
+                task.plan.host(R2, spans);
+                task.variants = variants;
+                let lookups = Queue::new();
+                let (lookup, _answers) =
+                    crate::registry::PeerLookup::new(lookups.clone(), Duration::from_secs(1));
+                task.peer_lookup = Some(lookup);
+                let first_chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset: 0,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                for (range, leader) in UNROUTED {
+                    if replicas {
+                        let prefix = KeyPrefix::group(range.get());
+                        let (replica, _) = store
+                            .open_sibling(prefix.clone())
+                            .await
+                            .expect("the replica's store opens");
+                        lock(&task.stores).insert(range, Arc::new(replica));
+                        task.plan.host(range, vec![prefix.span()]);
+                    } else {
+                        lock(&task.placeholders).insert(range);
+                    }
+                    task.chunk(range, leader, first_chunk.clone()).await;
+                }
+                let held = task.plan.meters().receiving;
+                task.chunk(R2, FOLLOWER, first_chunk).await;
+                let reply = answered(&env, &follower).await;
+                let meters = task.plan.meters();
+                let asked = lookups.count(|job| {
+                    matches!(job, crate::server::MetaJob::LookupNode(node)
+                        if UNROUTED.iter().any(|(_, leader)| leader == node))
+                });
+                (held, meters.receiving, reply, meters.unrouted, asked)
+            });
+            seen
+        };
+        for replicas in [false, true] {
+            assert_eq!(
+                run(NodeVariants::correct(), replicas),
+                (0, 1, Some(SnapshotStatus::More), 2, 2),
+                "streams to replicas the node holds: {replicas}"
+            );
+            assert_eq!(
+                run(
+                    NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]),
+                    replicas
+                ),
+                (2, 2, Some(SnapshotStatus::Waiting), 0, 2),
+                "the pair, streams to replicas the node holds: {replicas}"
+            );
+        }
+    }
+
     /// The bound's reading (#120's third finding): a stream whose answer has reached the
     /// node and waits in the task's queue is not unanswered. `due` neither resends nor
     /// counts it and lets it fall due a chunk timeout on; the same stream with nothing
@@ -4073,6 +4238,195 @@ mod tests {
             traced,
             [true, false, true],
             "each wait's end is traced as told"
+        );
+    }
+
+    /// The versions that [`task_with_versions`] puts beside R2's store, in order: one that
+    /// nobody reads, one that a stream reads, one that an overlap refusal's wait will read, and
+    /// one of another range.
+    // D-217
+    const VERSIONS: [&str; 4] = [
+        "snap-r2-10-1",
+        "snap-r2-20-1",
+        "snap-r2-30-1",
+        "snap-r9-10-1",
+    ];
+
+    /// The `snapshot` task of a node that holds R2, under `node`, with [`VERSIONS`] beside its
+    /// store.
+    // D-217
+    async fn task_with_versions<E: Environment>(
+        env: &E,
+        node: NodeVariants,
+    ) -> (Task<E>, Arc<RaftStore<E>>) {
+        let held = described(R2, "k0", "k2", 1);
+        let (mut task, store, _local, _follower) =
+            task_on(env, R2, std::slice::from_ref(&held)).await;
+        task.variants = node;
+        let dir = |name: &str| PathBuf::from("/n1").join(name);
+        for name in VERSIONS {
+            checkpoint_of(env, R2, 20, Some(&held), &dir(name)).await;
+            ananke_raft::format::write_checkpoint_record(env, &dir(name))
+                .await
+                .expect("the version's format record");
+        }
+        task.open(R2, FOLLOWER, 20, 2).await;
+        assert!(
+            task.sending.contains_key(&(R2, FOLLOWER)),
+            "the stream opens"
+        );
+        task.overlapped.insert(
+            (R2, ServerId(4)),
+            Overlapped {
+                due: env.clock().now() + Duration::from_secs(60),
+                version: dir(VERSIONS[2]),
+            },
+        );
+        (task, store)
+    }
+
+    /// Which of `names` under `/n1` the engine opens as a snapshot to install: the version is
+    /// there with every table that it names.
+    // D-217
+    async fn whole<E: Environment>(store: &RaftStore<E>, names: &[&'static str]) -> Vec<bool> {
+        let mut whole = Vec::new();
+        for name in names {
+            let dir = Path::new("/n1").join(name);
+            whole.push(store.engine().open_span_source(&dir).await.is_ok());
+        }
+        whole
+    }
+
+    /// The range's next take meets the clean-up of its old versions (#363, D-217). The `apply`
+    /// task's real take ([`take_made`](crate::server::take_made)) ends a version at 40 and asks
+    /// for the clean-up. The next take, at 50, starts before the clean-up or between its two
+    /// reads. It has written its record, its directory and its table, and nothing after that,
+    /// when the clean-up goes on.
+    ///
+    /// The version at 50 is whole once its take has ended, whenever that take started. So is
+    /// what the stream reads, what the wait will read, and the other range's. The version at 10,
+    /// which nobody reads, is gone, and so is the one at 40, which the record no longer names.
+    ///
+    /// **`SweepReadsTheRecordFirst` fails it where the take starts between the reads.** Its
+    /// record names 40, and its listing has 50. It takes the table away under the take. The
+    /// version at 50 then reads complete, which is all that a stream asks of it, and the engine
+    /// of the follower would refuse it: a table is missing. Where the take starts before the
+    /// clean-up, the record names 50 at either read, and the variant does what the node does.
+    // D-217
+    #[test]
+    fn a_take_that_starts_inside_a_clean_up_keeps_its_version_whole() {
+        const OF_THE_FIRST_TAKE: &str = "snap-r2-40-1";
+        const OF_THE_NEXT_TAKE: &str = "snap-r2-50-2";
+        // What is whole of `VERSIONS`, and of the versions at 40 and 50, and whether the one at
+        // 50 reads complete.
+        let run = |node: NodeVariants, between: bool| {
+            let (left, _) = on_a_node_with_a_disk(move |env| async move {
+                let (mut task, store) = task_with_versions(&env, node).await;
+                let ended: Arc<std::sync::Mutex<bool>> = Arc::default();
+                let take = |index| {
+                    crate::server::take_made(
+                        env.clone(),
+                        store.clone(),
+                        task.sock.clone(),
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        (R2, index),
+                    )
+                };
+                take(40).await;
+                let next = {
+                    let (env, take, ended) = (env.clone(), take(50), ended.clone());
+                    async move {
+                        env.clone().spawn("take", {
+                            let ended = ended.clone();
+                            async move {
+                                take.await;
+                                *lock(&ended) = true;
+                            }
+                        });
+                        let dir = Path::new("/n1").join(OF_THE_NEXT_TAKE);
+                        let table = ananke_storage::manifest::sst_path(&dir, 1);
+                        while env
+                            .fs()
+                            .open(&table, OpenOptions::new().read(true))
+                            .await
+                            .is_err()
+                        {
+                            env.clock().sleep(Duration::from_micros(100)).await;
+                        }
+                        assert!(!*lock(&ended), "the take is still writing");
+                    }
+                };
+                if between {
+                    *lock(&task.between_the_reads) = Some(Box::pin(next));
+                } else {
+                    next.await;
+                }
+                let job = task
+                    .snaps
+                    .pop()
+                    .await
+                    .expect("the take asks for a clean-up");
+                task.job(job).await;
+                while !*lock(&ended) {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                let next = Path::new("/n1").join(OF_THE_NEXT_TAKE);
+                let complete = ananke_raft::snapshot::checkpoint_complete(&env, &next)
+                    .await
+                    .expect("a read");
+                (
+                    whole(&store, &VERSIONS).await,
+                    whole(&store, &[OF_THE_FIRST_TAKE, OF_THE_NEXT_TAKE]).await,
+                    complete,
+                )
+            });
+            left
+        };
+        let kept = (vec![false, true, true, true], vec![false, true], true);
+        for between in [false, true] {
+            assert_eq!(
+                run(NodeVariants::correct(), between),
+                kept,
+                "the next take starts between the reads: {between}"
+            );
+        }
+        let variant = NodeVariants::of(&[NodeVariant::SweepReadsTheRecordFirst]);
+        assert_eq!(run(variant, false), kept, "the variant, a take before it");
+        assert_eq!(
+            run(variant, true),
+            (vec![false, true, true, true], vec![true, false], true),
+            "the variant, a take between its reads: the version that the take wrote reads \
+             complete, with its table gone"
+        );
+    }
+
+    /// A clean-up that cannot read the record empties nothing (D-217). The record alone says
+    /// which version is the newest and whether one is in flight, so without it every version
+    /// may be one of them. The node before D-217 took such a record for none, and emptied every
+    /// version that no stream and no wait reads.
+    // D-217
+    #[test]
+    fn a_clean_up_that_cannot_read_the_record_empties_nothing() {
+        let run = |node: NodeVariants| {
+            let (left, _) = on_a_node(move |env| async move {
+                let (mut task, store) = task_with_versions(&env, node).await;
+                let key = store
+                    .prefix()
+                    .key(ananke_raft::store::PURPOSE_SNAPSHOT, b"snapshot");
+                let mut batch = ananke_storage::WriteBatch::new();
+                batch.put(key, Bytes::from_static(b"no record"));
+                store.engine().write(batch, true).await.expect("a write");
+                assert!(store.snapshot_record().await.is_err(), "no record reads");
+                task.job(SnapJob::Taken { range: R2 }).await;
+                whole(&store, &VERSIONS).await
+            });
+            left
+        };
+        assert_eq!(run(NodeVariants::correct()), [true; 4]);
+        assert_eq!(
+            run(NodeVariants::of(&[NodeVariant::SweepReadsTheRecordFirst])),
+            [false, true, true, true]
         );
     }
 

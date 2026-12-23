@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	node	a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start	1000	100
+1	2	N	node	seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	node	a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start	1000	100
+2	2	N	node	seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it	1000	100
