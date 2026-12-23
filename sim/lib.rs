@@ -31,8 +31,10 @@ pub mod echo;
 pub mod engine;
 pub mod folds;
 pub mod install;
+pub mod lease;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
