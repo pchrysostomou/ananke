@@ -33505,10 +33505,10 @@ outside this decision, so `sim/lin.rs` stays as it is.
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322484036)). 35 of them
   pass with an undecided run. None of the 35 claims an absence, and none is a pin of a
   seed.
-- *Each of the claims, on an undecided run.* With a budget of 1 thirteen of the twenty-two
-  fail in `assert_decided`. Eight do not get that far. In three every run
-  at 20 seeds is caught before the search, and in two the floor fails first. So a plant
-  read every violation of an even seed as undecided
+- *Each of the claims, on an undecided run.* With a budget of 1 thirteen of the first
+  twenty-one fail in `assert_decided`. Eight do not get that far. In three every run at 20
+  seeds is caught before the search, and in two the floor fails first. So a plant read every
+  violation of an even seed as undecided
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
   and name those seeds. In the pins of seeds 57, 5620 and 9535 the run that must pass is
   undecided first. So a plant left one search of a test undecided, each in its turn
@@ -33586,8 +33586,8 @@ entry does not rest on it.
    The seed count is 1 to 1000, with no leading zero. With 0 a test can pass and have run
    nothing, as `a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice`
    would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
-   alone (CLAUDE.md). A count too large to parse would stop every test (D-198), and the case
-   would fail for that and not for its plant.
+   alone (CLAUDE.md). A count too large to parse would stop every test that reads it (D-198),
+   and the case would fail for that and not for its plant.
 
    The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
    `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
