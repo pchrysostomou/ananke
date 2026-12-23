@@ -176,17 +176,10 @@ committed or not. A leader that is not in C_new steps down once `C_new` is commi
 and does not count itself for the majorities that commit it. Servers being added first
 catch up as non-voting learners (thesis §4.2.1): they receive entries and snapshots but
 count for nothing until a round of replication to them takes less than an election
-timeout, at which point the leader proposes the joint entry. On accepting a change that
-adds servers the leader appends a no-op of its term, and the learners' first round runs
-to it: only an answer to an append sent after the acceptance acknowledges it, so an
-answer sent before, such as one a removed server's old store sent and the wire held
-until the server was added back on a new store, ends no round; a later round runs to
-the leader's last index when it starts (D-196). Each round is judged on the match index
-of the answer itself. The no-op is the catch-up's one mark on the log, and the catch-up
-is otherwise the leader's alone and volatile (D-032): the learners, their rounds and the
-target voters live in the core of the leader that accepted the change and reach neither
-the log nor the store, and a leader that steps down, or a new one taking office, starts
-with none.
+timeout, at which point the leader proposes the joint entry. The catch-up is the
+leader's alone and volatile (D-032): the learners, their rounds and the target voters
+live in the core of the leader that accepted the change and reach neither the log nor
+the store, and a leader that steps down, or a new one taking office, starts with none.
 A leadership change before the joint entry exists therefore abandons the change, and
 the operator asks again, which a request for the same voters makes harmless (D-029);
 from the joint entry on, the change is in the log and drives itself on whichever
@@ -439,7 +432,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftSnapshotReused` | a take answered with the recorded version (D-043) | `last_index`, `take` |
 | `RaftSnapshotDeleted` | a checkpoint version nothing reads was deleted (D-043) | `last_index`, `take` |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the incarnation the follower's answer carried (D-042, D-069) | `follower`, `incarnation`, `matched` |
-| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up`: the first round runs from 0 to the no-op the leader appended on accepting the change, a later one from the match the answer ending the round before it acknowledged to the leader's last index when it started (D-196) |
+| `RaftLearnerRound` | a leader ended a catch-up round for a learner (D-029, D-069) | `learner`, `from_index`, `to_index`, `ticks`, `caught_up` |
 | `RaftChangeAccepted` | a leader accepted a `Change`, holding none in flight (D-029, D-069) | `voters`, `applied`, `term` |
 | `ClientInvoke` | a client operation starts | `client`, `seq`, `op` |
 | `ClientReturn` | it returns | `client`, `seq`, `result` |
@@ -964,21 +957,19 @@ independent registers, so the history partitions by key: a history is linearizab
 each key's sub-history is. Which range served an operation is not part of the
 operation, so a key's register is one register whichever range served it and no
 boundary moves the partition (SHARD.md §9). Each partition is checked on its own,
-so the search is small even over long runs. The checker verifies each successful
-order against the register model. Every completed operation occurs once, each pending
-operation at most once, and each placement fits the operation's invocation and return
-times. An invalid witness is the checker's own bug: it panics, naming the key and the
-operation, and is never reported as a violation (D-199). Phase 3 callers receive the
-verdict. The witness API returns with its first caller, the distributed scan in SPEC §6,
-Phase 5 (SHARD.md Q35, D-053).
+so the search is small
+even over long runs, and each per-key search returns the linearization it found as a
+timeline of (time, value). There is no scan and no scan check: scans are multi-key
+reads, and the distributed scans that read across ranges are SPEC §6's, in Phase 5
+(D-053).
 
 **Search.** For one partition, sort operations by invocation time; state is (the set
 of linearized operations as a bitmask, the register's value); depth-first search
-takes any operation whose invocation is at or before every unlinearized operation's
-return, applies it to the model, and recurses; a state seen before is not searched
-twice. The model is a register with the four single-key operations. Pending operations
-may be skipped at the end. A violation reports the shortest prefix that cannot be
-linearized and the operations in it, which the studio shows as the clients' lanes.
+takes any operation whose invocation is before every unlinearized operation's return,
+applies it to the model, and recurses; a state seen before is not searched twice. The
+model is a register with the four single-key operations. Pending operations may be
+skipped at the end. A violation reports the shortest prefix that cannot be linearized
+and the operations in it, which the studio shows as the clients' lanes.
 
 **What is asserted.** Every partition linearizable, for the correct variant on every
 seed (D-053); `Variant::ApplyBeforeCommit` and `Variant::LeaseTrustsTheClock` are the

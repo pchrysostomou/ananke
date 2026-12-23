@@ -101,28 +101,42 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
-snapshot installs on split halves separately from checkpoint records emitted at
-restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
+**2026-12-20, Stage D. Crash during cleanup of a collected replica.** The node records a collected replica when its deletion manifest becomes durable. The directed collection crash checks the switch of that replica's Raft and user spans at the recorded removal time. Obsolete-file cleanup can finish after that observation.
 
-**2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
-configuration of the core restored by a snapshot install before reporting recovery.
-The membership workload distinguishes that statement from a completed change.
-On seeds 0–15, 48, 292, 374 and 519 the trace changed by 161 installed
-configuration records: eight joiner installs on every seed, and one retained voter
-on seed 374, whose voters had not changed. So the four historical #235 seeds no
-longer reach a retained voter's stale membership on main. All other timed records
-and driver draws matched main.
+**2026-12-20, Stage D. Retrying a lost range ID grant.** A node without a root replica can repeat an applied refill and obtain a fresh disjoint block under Q17. The directed test drops the first grant after the root commits it and retries through the same leader with the original sequence number. The retry's paired refusal now runs on shaped seed 1248. A separate three-node run keeps a split durable through a crash before any node has traced it, then observes the recovered right half grant a pre-vote.
 
-**2026-12-20, system range IDs (#212).** The server and simulator use
-`RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
-fixture names the root and meta ranges explicitly because it expects those two to
-recover from the log.
+**2026-12-20, Stage D. A collected split child across restarts.** Replaying a parent's applied split after a restart preserves an earlier collection of the right-hand replica. A trace regression covers two restarts and checks that a deletion at a different node or of a different range leaves the obligation in force.
 
-**2026-12-20, real environment task panics (D-200, #112).** Both constructors
-abort the process if a spawned task panics. The child-process tests check SIGABRT,
-the original panic and the task identity for an initial poll, a later poll and
-a panic during cancellation. The simulator still propagates the panic to its caller.
+**2026-12-20, Stage D. Snapshot installation and membership replay (#235).** After a live snapshot install, the receiver records the membership of its restored Raft core at its effective log index. A directed move checks the joining replica and a retained voter, each at its actual install floor. The membership workload distinguishes a recovery restatement from completion of a requested change.
+
+**2026-12-19, Stage D, membership and election timers (D-174).** A replica owes an election only while its configuration in force permits it to vote. The replay starts a fresh window on readmission or recreation. A sibling range’s clock remains independent.
+
+**2026-12-19, Stage D, split replay on a learner (D-173).** In 1,000 seeded moves following a split, the incoming learner replayed the split and removed the right span. Check 8 used the parent’s committed voters to identify the erroneous right-hand creation on every variant seed.
+
+**2026-12-19, Stage D, retry after learner install (D-172).** An abandoned move can reuse its original destination admission after its donor crashes. The paired split test keeps the learner at its original descriptor and verifies that the leader’s new generation fences the retry.
+
+**2026-12-19, Stage D, uncommitted exclusion (D-171).** In all 1,000 moves, a new leader replaced the outgoing leader’s uncommitted final entry. Check 14 caught collection on append on every seed.
+
+**2026-12-19, Stage D, placeholder acknowledgements (D-170).** Check 3 caught 1,000 false matches in 1,000 seeded moves. Each was traced to an acknowledgement covering the rejected index while node 4 still had no X replica.
+
+**2026-12-19, Stage D, early joint entry (D-169).** Check 13 caught every
+admission before the learner round in the 1,000-seed directed move. All
+correct writes completed during the hold and all early-joint writes stalled.
+
+**2026-12-19, Stage D, replication factor (D-168).** The sharded sweep
+checks both sides of a leader's joint configuration. In move (a) the
+correct replacement kept writing with one stayer down. Removal before
+addition lost the write window and violated check 15 on all 1,000 seeds.
+
+**2026-12-19, Stage D, crash at collection (D-167).** The directed move
+crashes the outgoing voter within five milliseconds of collection. All 1,000
+correct restarts kept the deletion. The unsynced variant recovered the
+retired replica on 505 of the same seeds.
+
+**2026-12-19, Stage D, replica collection (D-166).** A silent replica asks the
+leader located through meta for a strictly newer exclusion. Its synced delete
+survives a restart and a later refusal of the shared store. The four-node
+test then moves the range back and checks the incarnation and the data.
 
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
@@ -147,7 +161,7 @@ after restart. Both are included in the incremental and whole-trace verdicts.
 **2026-12-19, Stage D, Q31 (D-161).** The operator can read a moved range's
 applied descriptor from its leader after the bootstrap nodes go down. The
 five-node registration scenario checks the final voters, generation and
-follower’s leader hint. This read supplies evidence for the move and collection.
+serving index. This read supplies evidence for the move and collection.
 
 **2026-12-19, Stage D, Q6 (D-160).** A user range's final configuration
 advances its stored descriptor and sends its new voters and generation to

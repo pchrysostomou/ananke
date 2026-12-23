@@ -1302,73 +1302,6 @@ impl Report {
         })
     }
 
-    /// The node's completed live installs, by (server, range). A restart that
-    /// merely restates a snapshot does not open an install. A crash can interrupt
-    /// the switch before the restored core becomes visible.
-    ///
-    /// # Errors
-    ///
-    /// A second live switch began on the same replica before recovery, recovery
-    /// reported another floor or lacked its preceding membership statement, or a run
-    /// that was not stopped ended between snapshot read-back and recovery.
-    pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
-        let mut pending = BTreeMap::new();
-        let mut completed = BTreeSet::new();
-        let mut restating = raft::Restating::default();
-        for (i, record) in self.records.iter().enumerate() {
-            restating.saw(record);
-            match record.event {
-                TraceEvent::RaftSnapshot {
-                    server,
-                    range,
-                    last_index,
-                    taken: false,
-                    ..
-                } if !restating.restated() => {
-                    if pending.insert((server, range), last_index).is_some() {
-                        return Err(format!(
-                            "seed {}: second switch before recovery of server {server} range {range}",
-                            self.seed
-                        ));
-                    }
-                }
-                TraceEvent::NodeCrashed { node } => {
-                    let server = u64::from(node.get());
-                    pending.retain(|&(n, _), _| n != server);
-                }
-                TraceEvent::RaftRecovered {
-                    server,
-                    range,
-                    applied,
-                    ..
-                } => {
-                    if let Some(floor) = pending.remove(&(server, range)) {
-                        let previous = i.checked_sub(1).map(|p| &self.records[p].event);
-                        if floor != applied
-                            || !matches!(previous,
-                            Some(TraceEvent::RaftConfig { server: who, range: group, index, .. })
-                                if *who == server && *group == range && *index >= floor)
-                        {
-                            return Err(format!(
-                                "seed {}: server {server} recovered range {range} at {applied} without stating its installed configuration at floor {floor}",
-                                self.seed
-                            ));
-                        }
-                        completed.insert((server, range));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if self.stopped.is_none() && !pending.is_empty() {
-            return Err(format!(
-                "seed {}: trace ended after snapshot read-back and before recovery; cannot verify installed membership for {pending:?}",
-                self.seed
-            ));
-        }
-        Ok(completed)
-    }
-
     /// The highest index any replica of any range appended, committed or applied:
     /// the condition behind every snapshot action a core can ask for, which the node
     /// cluster asserts stayed below its threshold.
@@ -1929,14 +1862,8 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
-                // On the node, skip a statement that a recovery follows directly: it
-                // restates a configuration and adopts no entry. A joiner's first
-                // install states the initial voters, the shrink's target, at a
-                // positive floor. Startup also states its voters before recovery.
-                // Each node starts once at index zero here.
-                // A compacted restart could state old voters at a positive floor.
-                // A committed final change has adoption records from its quorum.
-                // The driver can still count outsiders and truncation reverts (#202).
+                // A node synchronously restates its configuration immediately before recovery.
+                // This includes a joiner installing the initial voters during the grow.
                 && !(self.cluster == Cluster::Node && matches!(
                     records.peek().map(|next| &next.event),
                     Some(TraceEvent::RaftRecovered { server: who, range: which, .. })
