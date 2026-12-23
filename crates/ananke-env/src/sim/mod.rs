@@ -113,6 +113,7 @@ pub struct FsFaults {
     /// complete at the instant it was issued and draws nothing. With a range, an
     /// operation in flight when the node crashes never reaches the disk, and the
     /// time between a write and its sync is a real window for a crash to land in.
+    /// [`Sim::set_disk_delay`] gives one node another range while a run goes on.
     pub latency_max: Duration,
 }
 
@@ -574,6 +575,60 @@ impl Sim {
         }
     }
 
+    /// Stops `node`'s process, as a stopped machine or a process that gets no processor does:
+    /// none of its tasks runs until [`resume`](Self::resume), or until a
+    /// [`crash`](Self::crash) ends the process.
+    ///
+    /// Everything outside the process goes on. The node's clock runs, so its timers fall due.
+    /// What its peers send is delivered and waits at its sockets, and what it sent before is
+    /// delivered to them. A disk operation that is under way reaches the disk when the process
+    /// runs again, or never if the node crashes first.
+    ///
+    /// A pause draws nothing, so the draws of a run do not move with it. Recorded as
+    /// `NodePaused`. A node that stands still already is left as it is.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation.
+    // D-215: a server whose process stood still.
+    pub fn pause(&mut self, node: NodeId) {
+        let mut st = self.shared.lock();
+        assert!(st.nodes.contains_key(&node), "unknown node {node}");
+        if st.pause(node) {
+            st.record(Some(node), TraceEvent::NodePaused { node });
+        }
+    }
+
+    /// Lets `node`'s process run again after a [`pause`](Self::pause). Every task whose timer
+    /// fell due or whose message came meanwhile is runnable now, and the scheduling policy
+    /// says which of them runs first, as it does for any others. Recorded as `NodeResumed`. A
+    /// node that does not stand still is left as it is.
+    // D-215: a server whose process stood still.
+    pub fn resume(&mut self, node: NodeId) {
+        let mut st = self.shared.lock();
+        if st.resume(node) {
+            st.record(Some(node), TraceEvent::NodeResumed { node });
+        }
+    }
+
+    /// Makes every filesystem operation that `node` issues from now on take between `min` and
+    /// `max`, in place of [`FsFaults::latency_min`] and [`FsFaults::latency_max`]: a disk that
+    /// is slow for a while. It holds until the next call for the node, also over a crash. The
+    /// delay is drawn as the configuration's is, and a `max` of zero draws nothing. An
+    /// operation that is under way keeps the time it has. Recorded as `DiskDelaySet`.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation, or if `min` is more than `max`.
+    // D-215: a server that waits for a slow write.
+    pub fn set_disk_delay(&mut self, node: NodeId, min: Duration, max: Duration) {
+        assert!(min <= max, "the least delay must not exceed the most");
+        let mut st = self.shared.lock();
+        assert!(st.nodes.contains_key(&node), "unknown node {node}");
+        st.node_fs(node).delay = Some((min, max));
+        st.record(Some(node), TraceEvent::DiskDelaySet { node, min, max });
+    }
+
     /// Marks `node` as starting again after a crash: records `NodeRestarted`. Spawning
     /// the node's tasks on `sim.env(node)` afterwards is the restart itself; what the
     /// tasks find on disk is what survived the crash.
@@ -585,6 +640,7 @@ impl Sim {
 
     /// Kills every task on `node`, unbinds its sockets, and applies the §1.3 crash
     /// model to its disk. Call [`restart`](Self::restart) and spawn again to bring it back.
+    /// A [`pause`](Self::pause) of the node ends with the process.
     pub fn crash(&mut self, node: NodeId) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
@@ -598,6 +654,7 @@ impl Sim {
                 .into_iter()
                 .filter_map(|id| st.remove_task(id))
                 .collect();
+            st.resume(node);
             st.fabric.remove_node_sockets(node);
             st.apply_crash_faults(node);
             st.record(Some(node), TraceEvent::NodeCrashed { node });

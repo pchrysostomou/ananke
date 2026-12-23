@@ -1,9 +1,10 @@
-//! The three shapes of `sim/lease.rs` in which a hand-over or a restart can lift the promise that
-//! a leader's lease rests on (RAFT.md §1, D-215), on one group and on the node. On each seed the
-//! correct system passes every check, and the system without the rule runs beside it.
+//! The four shapes of `sim/lease.rs` in which a hand-over, a restart or a late loop can lift the
+//! promise that a leader's lease rests on, or cut it short (RAFT.md §1, D-215), on one group and
+//! on the node. On each seed the correct system passes every check, and the system without the
+//! rule runs beside it.
 
 use ananke_raft::core::Variant;
-use ananke_sim::lease::{self, Report};
+use ananke_sim::lease::{self, Late, Report};
 use ananke_sim::raft::Cluster;
 use ananke_sim::{VariantOutcome, assert_decided, seeds, sweep, verdict, violations, write_trace};
 
@@ -28,6 +29,30 @@ fn say(what: &str, cluster: Cluster, caught: &[String], runs: usize) {
         caught.len(),
         caught.first()
     );
+}
+
+/// A server without one of the rules breaks a promise on some of these seeds, and on some of
+/// them the lease that counts on the promise serves a stale read. No other check of the raft
+/// sweep fails.
+fn breaks_promises(
+    variant: &str,
+    cluster: Cluster,
+    checks: &[VariantOutcome],
+    promises: &[VariantOutcome],
+) {
+    let (stale, broken) = (violations(checks), violations(promises));
+    let of = checks.len();
+    say(&format!("{variant}, a stale read"), cluster, &stale, of);
+    say(
+        &format!("{variant}, a broken promise"),
+        cluster,
+        &broken,
+        of,
+    );
+    assert!(!stale.is_empty() && !broken.is_empty());
+    for why in stale {
+        assert!(why.contains(": linearizability: "), "{why}");
+    }
 }
 
 /// A client reads at a leader that handed over, once its successor has answered a write. The
@@ -85,7 +110,6 @@ fn read_at_the_leader_of_a_follower_that_restarted(cluster: Cluster) {
         let broken = VariantOutcome::reported(run.promises());
         ((correct, refused, by_the_lease), (caught, broken))
     });
-    let seeds = runs.len();
     let (mut correct, mut caught, mut broken) = (Vec::new(), Vec::new(), Vec::new());
     let mut leased = 0;
     for (seed, ((verdict, refused, by_the_lease), (stale, vote))) in runs.into_iter().enumerate() {
@@ -98,23 +122,7 @@ fn read_at_the_leader_of_a_follower_that_restarted(cluster: Cluster) {
     verdict(&correct).unwrap();
     println!("{cluster:?}: the old leader's lease serves a read after the restart on {leased}");
     assert!(leased > 0, "the leader does not hear of the restart");
-    let (caught, broken) = (violations(&caught), violations(&broken));
-    say(
-        "PromiseForgottenAtStart, a stale read",
-        cluster,
-        &caught,
-        seeds,
-    );
-    say(
-        "PromiseForgottenAtStart, a broken promise",
-        cluster,
-        &broken,
-        seeds,
-    );
-    assert!(!caught.is_empty() && !broken.is_empty());
-    for why in caught {
-        assert!(why.contains(": linearizability: "), "{why}");
-    }
+    breaks_promises("PromiseForgottenAtStart", cluster, &caught, &broken);
 }
 
 // D-215
@@ -176,4 +184,48 @@ fn a_server_that_keeps_the_mark_of_a_lost_hand_over_is_caught() {
 #[test]
 fn a_server_that_keeps_the_mark_of_a_lost_hand_over_is_caught_on_the_node() {
     election_after_a_lost_hand_over(Cluster::Node);
+}
+
+/// A follower's loop is late, and heartbeats wait for it. It steps the ticks that were due before
+/// them first. So its promise is as long as the leader takes it to be, and the lease has ended
+/// when another leader is elected (#367). While the lot said which came first, those ticks could
+/// be counted against the promise, and it ended while the lease ran.
+fn read_at_the_leader_of_a_late_follower(cluster: Cluster, why: Late) {
+    let runs = sweep(seeds(), |seed| {
+        let run = lease::late_voter(cluster, seed, Variant::Correct, why);
+        let correct = checked(&format!("late-{why:?}"), &run);
+        let by_the_lease = run.reads_at_old().0;
+        let run = lease::late_voter(cluster, seed, Variant::LateTicksAfterMessages, why);
+        let caught = VariantOutcome::reported(run.checked.check());
+        let broken = VariantOutcome::reported(run.promises());
+        (correct, by_the_lease, caught, broken)
+    });
+    let (mut correct, mut caught, mut broken) = (Vec::new(), Vec::new(), Vec::new());
+    for (seed, (verdict, by_the_lease, stale, vote)) in runs.into_iter().enumerate() {
+        assert_eq!(by_the_lease, 0, "seed {seed}: the lease served the read");
+        correct.push(verdict);
+        caught.push(stale);
+        broken.push(vote);
+    }
+    verdict(&correct).unwrap();
+    let name = format!("LateTicksAfterMessages, {why:?}");
+    breaks_promises(&name, cluster, &caught, &broken);
+}
+
+// D-215
+#[test]
+fn a_server_that_was_slow_to_write_and_counts_old_ticks_is_caught() {
+    read_at_the_leader_of_a_late_follower(Cluster::OneGroup, Late::SlowWrite);
+}
+
+// D-215
+#[test]
+fn a_server_that_stood_still_and_counts_old_ticks_is_caught() {
+    read_at_the_leader_of_a_late_follower(Cluster::OneGroup, Late::StoodStill);
+}
+
+// D-215
+#[test]
+fn a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node() {
+    read_at_the_leader_of_a_late_follower(Cluster::Node, Late::StoodStill);
 }

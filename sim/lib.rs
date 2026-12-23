@@ -76,6 +76,7 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::HandOverMarkKept,
     Variant::PromiseForgottenAtStart,
     Variant::PromiseForgottenAtAnswer,
+    Variant::LateTicksAfterMessages,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as

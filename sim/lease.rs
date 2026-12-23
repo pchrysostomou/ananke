@@ -1,7 +1,7 @@
 //! What a leader's lease rests on (RAFT.md §1, D-215): a follower that has heard its leader
-//! votes for nobody else for one shortest election timeout. Three shapes in which something can
-//! lift that promise while the lease still counts on it. They run on one group or on the node
-//! ([`Cluster`]), where they are about its first user range.
+//! votes for nobody else for one shortest election timeout. Four shapes in which something can
+//! lift that promise, or cut it short, while the lease still counts on it. They run on one group
+//! or on the node ([`Cluster`]), where they are about its first user range.
 //!
 //! 1. **[`hand_over`].** The leader hands over. As soon as the server that it asked stands, it
 //!    is cut off with a client. The new leader answers a write, and then that client reads at
@@ -12,10 +12,15 @@
 //! 3. **[`lost_hand_over`].** The leader hands over, and the server that it asked is cut off as
 //!    soon as it stands, so its election is lost. The leader goes on, and crashes. Then the
 //!    server that lost may stand again, and nobody has asked it to (#361).
+//! 4. **[`late_voter`].** One follower hears the leader no more, and its process stands still. Then
+//!    the other one's loop is late: its process stands still too, or it waits for a slow write
+//!    ([`Late`]). Meanwhile a heartbeat comes, and waits for it. It goes on and answers, and the
+//!    leader is cut off with a client. Then the first follower goes on, and asks for votes at
+//!    once, since its election is long due. The rest is as above (#367).
 //!
 //! A message takes one to five milliseconds, and none is lost but at a cut. The disks take no
-//! time, so a server that restarts is back long before its promise has run out. Every clock is
-//! within a third of the bound that the lease assumes.
+//! time, but for the slow write of shape 4, so a server that restarts is back long before its
+//! promise has run out. Every clock is within a third of the bound that the lease assumes.
 //!
 //! [`promises`] reads any trace for what a lease needs, whether or not somebody read a stale
 //! value: no server votes within its promise, and no vote request has the mark of a hand-over
@@ -54,6 +59,19 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WARMUP: Duration = Duration::from_millis(1500);
 /// How long the server whose election is lost stays cut off: longer than any election timeout.
 const LOST: Duration = Duration::from_millis(300);
+/// How long the voter of shape 4 is late: less than the shortest election timeout, so that it
+/// does not ask for votes itself, and the leader does not miss its answers.
+const LATE: (Duration, Duration) = (Duration::from_millis(80), Duration::from_millis(90));
+/// How long the asker of shape 4 stands still before the voter is late. With the voter's time
+/// that is longer than any election timeout.
+const STILL: Duration = Duration::from_millis(150);
+/// How long after the cut the asker of shape 4 goes on. The lease that counts on what the voter
+/// has just answered runs for 45 ms more at least.
+const ASKS: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(25));
+/// Longer than any message takes.
+const DELIVERED: Duration = Duration::from_micros(5_500);
+/// A heartbeat is sent and delivered within this time: one goes out every 20 ms.
+const HEARTBEAT: Duration = Duration::from_micros(25_500);
 /// How long the old leader stays cut off after the last read there.
 const CUT: Duration = Duration::from_millis(400);
 /// How long the run goes on after its last fault.
@@ -379,6 +397,79 @@ impl Stage {
         );
     }
 
+    /// `long` passes, and of what the leader sends to its followers meanwhile, only the voter's
+    /// last heartbeat comes through. From then on it hears the leader no more either.
+    fn one_heartbeat_comes(&mut self, long: Duration) {
+        let [old, asker, voter] = [self.old, self.asker, self.voter].map(node_of_server);
+        self.sim.block(old, voter);
+        self.sim.run_for(long - HEARTBEAT);
+        self.sim.heal();
+        self.sim.block(old, asker);
+        self.sim.run_for(HEARTBEAT);
+        self.sim.block(old, voter);
+    }
+
+    /// The voter's process stands still for `long`, and then goes on.
+    fn voter_stands_still(&mut self, long: Duration) {
+        let voter = node_of_server(self.voter);
+        self.sim.pause(voter);
+        self.one_heartbeat_comes(long);
+        self.sim.resume(voter);
+    }
+
+    /// The voter writes an entry, and its disk takes `long` for that.
+    fn voter_writes_slowly(&mut self, long: Duration) {
+        let voter = node_of_server(self.voter);
+        let (range, id, to) = (self.range, self.voter, server_addr(self.voter));
+        let op = ClientOp::Put {
+            key: Bytes::from_static(KEY),
+            value: Bytes::from_static(b"slow"),
+        };
+        self.call(self.beside, self.old, op);
+        self.until("no entry goes to the voter", |event| {
+            let TraceEvent::MessageSent {
+                to: at, payload, ..
+            } = event
+            else {
+                return false;
+            };
+            *at == to
+                && messages_of(payload).iter().any(|(of, message)| {
+                    *of == range
+                        && matches!(message, Message::AppendEntries { entries, .. }
+                            if !entries.is_empty())
+                })
+        });
+        // The write is asked for as the entry arrives, and what follows it takes no time again.
+        self.sim.set_disk_delay(voter, long, long);
+        self.sim.run_for(DELIVERED);
+        self.sim
+            .set_disk_delay(voter, Duration::ZERO, Duration::ZERO);
+        self.one_heartbeat_comes(long - DELIVERED);
+        self.until("the voter does not write the entry", |event| {
+            matches!(event, TraceEvent::RaftAppend { server, range: of, .. }
+                if (*server, *of) == (id, range))
+        });
+    }
+
+    /// The voter answers the next thing that the leader sends it.
+    fn voter_answers(&mut self) {
+        let (range, voter, old) = (self.range, server_addr(self.voter), server_addr(self.old));
+        self.next = self.sim.trace_len();
+        self.until("the voter does not answer", |event| {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = event
+            else {
+                return false;
+            };
+            (*from, *to) == (voter, old)
+                && messages_of(payload).iter().any(|(of, message)| {
+                    *of == range && matches!(message, Message::AppendEntriesResponse { .. })
+                })
+        });
+    }
+
     /// The others have a leader behind the old one's back, which answers a write, and the old
     /// one is asked for a read. A while later the cut ends.
     fn behind_its_back(&mut self, cut: (u64, Instant)) {
@@ -488,6 +579,51 @@ pub fn lost_hand_over(cluster: Cluster, seed: u64, variants: impl Into<Variants>
     let new = stage.next_leader();
     stage.write(stage.away, new, "b");
     stage.start_again(stage.old);
+    stage.end()
+}
+
+/// Why the voter's loop is late in shape 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Late {
+    /// Its process stands still ([`Sim::pause`]).
+    StoodStill,
+    /// It waits for a write that its disk takes long for ([`Sim::set_disk_delay`]). Only the
+    /// one-group server's loop waits for its disk. The node's goes on with other cores, and
+    /// holds what comes for the one that writes in the order in which it came (SHARD.md §4).
+    SlowWrite,
+}
+
+/// Shape 4: a read at a leader one of whose followers was late, once the other one has been
+/// elected and has answered a write.
+///
+/// # Panics
+///
+/// If a step of the shape does not happen. The message names the seed.
+#[must_use]
+pub fn late_voter(cluster: Cluster, seed: u64, variants: impl Into<Variants>, why: Late) -> Report {
+    let mut stage = Stage::new(cluster, seed, variants.into());
+    let mut dice = moirae_sched::stream(seed, "late");
+    let mut within = |(least, most): (Duration, Duration)| {
+        let span = u64::try_from((most - least).as_nanos()).expect("small");
+        least + Duration::from_nanos(dice.below(span))
+    };
+    let (long, asks) = (within(LATE), within(ASKS));
+    let [old, asker] = [stage.old, stage.asker].map(node_of_server);
+    stage.sim.block(old, asker);
+    stage.sim.pause(asker);
+    stage.sim.run_for(STILL);
+    stage.voter_answers();
+    match why {
+        Late::StoodStill => stage.voter_stands_still(long),
+        Late::SlowWrite => stage.voter_writes_slowly(long),
+    }
+    // Its answer reaches the leader.
+    stage.sim.run_for(DELIVERED);
+    stage.sim.heal();
+    let cut = stage.cut(stage.old, &[stage.beside]);
+    stage.sim.run_for(asks);
+    stage.sim.resume(asker);
+    stage.behind_its_back(cut);
     stage.end()
 }
 

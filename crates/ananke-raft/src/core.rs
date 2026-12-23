@@ -26,7 +26,8 @@ use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 /// rule; the sweep must catch each and pass the correct one. The core enforces the
 /// rules of the protocol; the server (`node.rs`) enforces the two disciplines that
 /// are about I/O order, [`Variant::SendBeforePersist`] and
-/// [`Variant::ApplyBeforeCommit`], and the core ignores those.
+/// [`Variant::ApplyBeforeCommit`], and the one about the order of ticks and messages,
+/// [`Variant::LateTicksAfterMessages`], and the core ignores those.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Variant {
     /// Figure 2 with pre-vote, as RAFT.md §1 says.
@@ -210,6 +211,16 @@ pub enum Variant {
     /// leader and votes for anyone, while the leader's lease still counts on it.
     // D-215: no answer lifts a promise.
     PromiseForgottenAtAnswer,
+    /// A loop that is late draws by lot, as a loop on time does, whether an append that waited
+    /// goes before the ticks that are due: both servers as built before D-215. A loop is late
+    /// after a slow write, or when its process has not run for a while. The ticks from before
+    /// the append came are then counted against the promise that it makes, and the promise ends
+    /// too early by as much. So the follower can vote for another server while its leader's
+    /// lease still counts on it (#367). The loops are the servers' business ([`crate::ticker`],
+    /// for `node.rs` here and for `ananke-shard`'s node, which reads its cores' variants for
+    /// it), and the core ignores this variant.
+    // D-215: an append waits for the ticks of a late loop.
+    LateTicksAfterMessages,
 }
 
 impl Variant {
@@ -242,6 +253,7 @@ impl Variant {
         Variant::HandOverMarkKept,
         Variant::PromiseForgottenAtStart,
         Variant::PromiseForgottenAtAnswer,
+        Variant::LateTicksAfterMessages,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -276,6 +288,8 @@ impl Variant {
             Variant::HandOverMarkKept => 1 << 23,
             Variant::PromiseForgottenAtStart => 1 << 24,
             Variant::PromiseForgottenAtAnswer => 1 << 25,
+            // Bits 26 to 30 are D-213's and D-219's.
+            Variant::LateTicksAfterMessages => 1 << 31,
         }
     }
 }
@@ -434,8 +448,11 @@ pub struct RaftConfig {
     /// How long the guard observes a follower's offset before comparing it, in
     /// nanoseconds: the window over which the fastest response is taken.
     pub guard_window_nanos: u64,
-    /// Taken off every lease, in nanoseconds, beyond the drift bound: the timer's
-    /// tick granularity at the follower.
+    /// Taken off every lease, in nanoseconds, beyond the drift bound. It has to be at
+    /// least a tick: a follower's loop can owe one tick when it takes the message that
+    /// makes its promise, and that tick is counted against the promise
+    /// ([`crate::ticker`]).
+    // D-215: what the margin is spent on.
     pub lease_margin_nanos: u64,
     /// A leader takes a snapshot when its log holds more than this many entries
     /// past the last snapshot it took (RAFT.md §1).
@@ -488,7 +505,9 @@ impl Default for RaftConfig {
 impl RaftConfig {
     /// How long a follower's promise holds from the moment the acknowledged request
     /// was sent, by the leader's clock (RAFT.md §1): the minimum election timeout
-    /// less one tick, scaled down by the drift bound, less the margin.
+    /// less one tick, scaled down by the drift bound, less the margin. The tick is the one
+    /// that can fall due right after the follower has taken the request. The margin is the
+    /// one that can have been due before, and [`crate::ticker`] has the sum.
     #[must_use]
     pub fn lease_span_nanos(&self) -> u64 {
         let ticks = self.election_ticks.0.saturating_sub(1);
