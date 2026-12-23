@@ -2969,8 +2969,12 @@ impl<E: Environment> ServerApplier<E> {
             // PROPOSED(D-083): what a take took is read back and traced.
             self.state_of(range, state.index, state.term, store).await;
             // The versions nothing reads any more can go, and only this range's
-            // (D-043, D-075).
-            self.snaps.push(SnapJob::Taken { range });
+            // (D-043, D-075). They are what is older than this one: the core is told of it
+            // below, and its streams open there (D-217).
+            self.snaps.push(SnapJob::Taken {
+                range,
+                version: (state.index, take),
+            });
         }
         // No `RaftSnapshot` for a record: that event says a snapshot was taken or
         // installed, and a compaction point is neither. Tracing it moved the one-group
@@ -5135,6 +5139,53 @@ pub(crate) async fn split_applied<E: Environment>(
             .expect("the split's apply"),
         Some((ApplyEffect::Took, _))
     )
+}
+
+/// A take of `range` at `index` as the `apply` task makes it, for `install.rs`'s directed test
+/// of a take that meets the clean-up of the range's old versions: the real
+/// [`ServerApplier::take`] over `store`, the host's `table` and the `snapshot` task's `sock` and
+/// `snaps`, under the correct node's variants.
+// D-217
+#[cfg(test)]
+pub(crate) async fn take_made<E: Environment>(
+    env: E,
+    store: Arc<RaftStore<E>>,
+    sock: Arc<<E::Net as Network>::Socket>,
+    table: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
+    snaps: Queue<SnapJob>,
+    (range, index): (RangeId, Index),
+) {
+    let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    let applier = ServerApplier {
+        env,
+        id: ServerId(1),
+        sock,
+        stores: Arc::default(),
+        replicas: Arc::default(),
+        local: Queue::new(),
+        snaps,
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+        cores: Variants::default(),
+        descriptors: table,
+        applied: Arc::new(Mutex::new(
+            [(
+                range,
+                Applied {
+                    index,
+                    term: 1,
+                    config,
+                },
+            )]
+            .into(),
+        )),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: Arc::default(),
+        configured: Arc::default(),
+    };
+    applier.take(range, &store, true).await;
 }
 
 #[cfg(test)]

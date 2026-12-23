@@ -80,8 +80,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, node_as_found, seeds, sweep, tally, variant_violation, verdict,
+    violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -108,10 +108,11 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
-// D-195
+/// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions changed
+/// of the node is off as well ([`node_as_found`]).
+// D-195, D-217
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`correct`] as its seed was found ([`as_found`]).
@@ -7673,11 +7674,21 @@ fn seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_hal
 /// The test asserts what is: the takes and their one directory, the stream that the crash cut, and
 /// an install that holds what the take at 30 held. With the one record out of the trace that says
 /// what node 3 holds, the run passes every check.
+///
+/// The seed was found before D-217, which changes what a clean-up of old versions empties and when
+/// it reads the record. So the pin runs the node as it was then ([`node_as_found`]).
 // D-216
+// D-217: run as found.
 #[test]
 fn seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it() {
     const SEED: u64 = 3478;
-    let mut report = buggy(SEED, Variant::SharedSnapshotDir);
+    // Not [`buggy_as_found`]: the seed was found with D-195's answers on.
+    let mut report = raft::run_on_the_node(
+        SEED,
+        Variant::SharedSnapshotDir,
+        node_as_found(NodeVariants::correct()),
+        RangeVariants::correct(),
+    );
     // The index of the snapshot of range 2 that a record says `node` read back, the user keys it
     // held, and their digest.
     let read_back = |record: &TraceRecord, node: u64| match record.event {
