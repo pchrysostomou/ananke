@@ -35407,20 +35407,19 @@ verdict that the suite gives has changed.
 replica that its node removed (D-174, D-187), and only traces written by hand held either. Now the membership
 scenario on the node asks both of every seed, and so does every shape of `sim/collection.rs` on the correct
 node (`sim/raft/judged.rs`). A run in which nothing was there to judge would pass too. So each prints what
-there was. At 1,000 seeds of the one
-([51449355573](https://github.com/pchrysostomou/ananke/actions/runs/51449355573)), and 1,000 runs of each of
-the 26 shapes ([51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725)):
+there was. At 1,000 seeds of the one, and 1,000 runs of each of the 27 shapes
+([51454947539](https://github.com/pchrysostomou/ananke/actions/runs/51454947539)):
 
 | | membership | the shapes |
 |---|---|---|
-| replicas removed | 8,694 | 20,165 |
-| holds, and let go with nothing deleted | 8,696 and 2 | 20,197 and 0 |
+| replicas removed | 8,694 | 22,165 |
+| holds, and let go with nothing deleted | 8,696 and 2 | 22,197 and 0 |
 | the longest hold | 193 ms | 83 ms |
-| runs that the timer check judged | 500 | 13,000 |
-| removed replicas there that owed an election until then | 763 | 2,880 |
-| of those, silent past the bound afterwards | 737 | 531 |
-| replicas that it skipped, since they have no vote | 4,000 | 17,659 |
-| ranges that the majority rule judged | 6,000 | 159,000 |
+| runs that the timer check judged | 500 | 13,500 |
+| removed replicas there that owed an election until then | 763 | 3,066 |
+| of those, silent past the bound afterwards | 737 | 608 |
+| replicas that it skipped, since they have no vote | 4,000 | 18,159 |
+| ranges that the majority rule judged | 6,000 | 165,000 |
 | of those, with servers that state different voters | 316 | 1,617 |
 | at a dead end (#349) | 0 | 0 |
 
@@ -35436,7 +35435,7 @@ The test that runs a seed of each scenario inside the driver asks that no packet
 ### The directed runs
 
 `sim/collection.rs` runs the collector's schedules one by one on four nodes. The seed draws which node is which
-and every delay, and the network loses only what the driver cuts. Seventeen shapes are this entry's, and nine
+and every delay, and the network loses only what the driver cuts. Seventeen shapes are this entry's, and ten
 are D-211's. Each cell holds on 1,000 of 1,000 seeds, unless it says otherwise (the run above):
 
 | Schedule | The correct node |
@@ -35700,14 +35699,15 @@ hundred seeds and has 27.9. Five tests whose runs this entry changes were weighe
 shard: the driver's test of a node's seed, the arm of check 16 under `MetaOverwritesByArrival` at 52.5, seed
 522's pin and that of seeds 204 and 8 at 2.4 each, and seed 1137's at 0.7.
 
-Every correct run of `collection` and of membership on the node is asked two checks more now. So the 25 rows of
+Every correct run of `collection` and of membership on the node is asked two checks more now. So the 26 rows of
 `collection`, the membership sweep and the driver's test were weighed again, on two machines
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51449394655)). In CPU seconds at 10,000 seeds the 25 are
-2,096.3 together, where they were 1,727.6, from 32.4 to 215.9. One of them doubles, from 71.1 to 143.0:
-`a_learner_restarted_behind_its_log_collects_when_its_leader_answers` has had a second half since D-211, and was
-not weighed again then. The membership sweep is 3,371.9, where it was 2,462.3, and the driver's test 56.6, where
-it was 52.9. The table has 308 rows in 24 shards with 146,999.0 s, from 5,879.5 to 7,818.6. The most is still
-shard 1, which is one test.
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51449394655), and
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51454127084) for the last shape of D-211 and the driver's
+test). In CPU seconds at 10,000 seeds the 26 are 2,273.2 together, where they were 1,889.7, from 32.4 to 215.9. One
+of them doubles, from 71.1 to 143.0: `a_learner_restarted_behind_its_log_collects_when_its_leader_answers` has had a
+second half since D-211, and was not weighed again then. The membership sweep is 3,371.9, where it was 2,462.3, and
+the driver's test 59.6, where it was 54.2. No row changes its shard. The table has 311 rows in 24 shards with
+147,391.6 s, from 5,896.7 to 7,818.6. The most is still shard 1, which is one test.
 
 ### Beside the checks that a move needs
 
@@ -35759,12 +35759,17 @@ tree before it and of the one after it have the same records, with the two new e
 sweep, the node's, membership on the node, one group and its membership, `ranges`, split, re-seed, install and the
 move, and of each of the 26 shapes of a collection; 100 of each shape with the variant; 300 of quorum; and 200 of
 each of 26 directed runs of the split, re-seed, sharded and `ranges` scenarios. The later tree has 32,481 holds in
-them, and lets 4 go.
+them, and lets 4 go. D-211's review came in after that. The runs that it brought were compared in the same way, and
+membership on the node once more: 6,500 runs, and the same records
+([51454271528](https://github.com/pchrysostomou/ananke/actions/runs/51454271528) against
+[51454249807](https://github.com/pchrysostomou/ananke/actions/runs/51454249807)).
 
-**The correct server** passes at 1,000 seeds: one group with its membership, the node, membership on the node, the
-sharded sweep, `ranges`, both sweeps of split, re-seed at its own cap, and install
-([51449355573](https://github.com/pchrysostomou/ananke/actions/runs/51449355573)), and all of `collection`
-([51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725)).
+**The correct server** passes at 1,000 seeds, before D-211's review came in and after it: one group with its
+membership, the node, membership on the node, the sharded sweep, `ranges`, both sweeps of split, re-seed at its own
+cap, install, and all of `collection` with 1,000 runs of each shape
+([51449355573](https://github.com/pchrysostomou/ananke/actions/runs/51449355573) and
+[51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), and then
+[51454947539](https://github.com/pchrysostomou/ananke/actions/runs/51454947539)).
 
 **Plants.** Each line of the rule was taken out alone, beside a control that passed, and a test failed each time.
 The commits that brought the lines say which. The first half has the refusal and its two causes, the void, the
