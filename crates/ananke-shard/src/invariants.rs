@@ -5990,6 +5990,28 @@ mod tests {
         }
     }
 
+    /// A cut start that states range 2 below the split does not hide the next one, which
+    /// closes past it without the right half.
+    // D-107
+    #[test]
+    fn a_cut_start_below_a_split_hides_no_later_statement_past_it() {
+        let mut records = a_split_node_3_lags();
+        records.extend([
+            crashed(3),
+            recovered(3, 2, 5),
+            stated(3, 2, 5, b"a", b"z", 1),
+            crashed(3),
+            recovered(3, 2, 12),
+            stated(3, 2, 12, b"a", b"m", 2),
+            restated(3, &[2]),
+        ]);
+        let why = right_half_verdict_of(&records).unwrap_err();
+        assert!(
+            why.contains("its replica of range 2 has applied it"),
+            "{why}"
+        );
+    }
+
     /// A step of one voter of range 2's split at 9 into 6, or of another voter.
     // D-107
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6260,6 +6282,65 @@ mod tests {
                     .collect();
                 assert_eq!(seen, waits, "installed at {at}, part way: {part_way}");
             }
+        }
+    }
+
+    /// The split at 20 is traced first, and node 3, installed past both, is given its right
+    /// half 8 and crashes. The split at 9 becomes known only then: node 3 waits for 6 from its
+    /// install, and not for 8 again.
+    // D-141
+    #[test]
+    fn an_earlier_split_known_late_opens_no_second_wait_for_a_later_ones_right_half() {
+        for part_way in [false, true] {
+            let mut records = three_voters();
+            records.extend([1, 2, 3].map(|node| restated(node, &[2])));
+            // A crash cuts node 1's apply of the split at 9 from the trace, not its right half.
+            records.extend([
+                at_ms(50, crashed(1)),
+                at_ms(60, recovered(1, 2, 9)),
+                at_ms(60, stated(1, 2, 9, b"a", b"m", 2)),
+                at_ms(60, recovered(1, 6, 9)),
+                at_ms(60, stated(1, 6, 9, b"m", b"z", 2)),
+                at_ms(60, restated(1, &[2, 6])),
+                at_ms(100, switched(3, vec![raft_span(2), keys(b"a", b"g")])),
+                at_ms(101, snapshot_installed(3, 2, 24)),
+                at_ms(101, stated(3, 2, 24, b"a", b"g", 3)),
+            ]);
+            let second = split_records(1, 2, 20, 3, b"g", b"a", b"m", 2, 8);
+            records.extend(second.into_iter().map(|record| at_ms(150, record)));
+            records.extend([
+                at_ms(200, installed_as_created(3, 8, 22, b"g", b"m", 3)),
+                at_ms(300, crashed(3)),
+            ]);
+            let mut start = vec![
+                at_ms(400, recovered(3, 2, 24)),
+                at_ms(400, stated(3, 2, 24, b"a", b"g", 3)),
+                at_ms(400, recovered(3, 8, 22)),
+                at_ms(400, stated(3, 8, 22, b"g", b"m", 3)),
+                at_ms(400, restated(3, &[2, 8])),
+            ];
+            if part_way {
+                records.extend(start.drain(..2));
+            }
+            records.extend(
+                a_split_on(2, true)
+                    .into_iter()
+                    .map(|record| at_ms(350, record)),
+            );
+            records.extend(start);
+            let owners = folded_owners(&records);
+            assert_eq!(owners.right_half_verdict(), Ok(()));
+            let seen: Vec<_> = owners
+                .installed_voters()
+                .iter()
+                .map(|wait| (wait.right, wait.ended))
+                .collect();
+            let created = (Instant::from_nanos(200_000_000), WaitEnded::Created);
+            assert_eq!(
+                seen,
+                [(8, Some(created)), (6, None)],
+                "part way: {part_way}"
+            );
         }
     }
 
