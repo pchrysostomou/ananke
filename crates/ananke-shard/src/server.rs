@@ -68,7 +68,8 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
-    Candidate as RemovalCandidate, Observed, Queries, QuietRanges, RemovalProof, refusal,
+    Candidate as RemovalCandidate, Mark, Marks, Observed, Queries, QuietRanges, RemovalProof,
+    refusal,
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
@@ -2721,6 +2722,10 @@ struct ServerApplier<E: Environment> {
     /// each other (PROPOSED D-133), and so do a right half's install into its placeholder and
     /// its parent's split (D-214).
     switching: Arc<install::SwitchOrSplit>,
+    /// What this node keeps of the ranges that it has left, which the `snapshot` task raises
+    /// and a split asks before it makes a right half (SHARD.md §7).
+    // D-211
+    marks: Marks,
     /// The descriptor each range configuration names starts with on a bootstrap node, its
     /// index-0 state's (SHARD.md §2, [`bootstrap_descriptor`]); empty on a node that joins,
     /// which holds no such replica (D-109). A split's apply reads it on a replica
@@ -2815,6 +2820,19 @@ impl<E: Environment> ServerApplier<E> {
     /// (D-035), so its leader, on another node, answers the client and tells the meta range of
     /// both halves, and R's leader told it of R when it took office (`took_office`).
     ///
+    /// **A right half that this node has left is not made again** (SHARD.md §7, D-211). Only
+    /// where the node holds no R does the apply ask R's mark, under the same hold, which a
+    /// collection of R keeps to its end. A mark above the split's generation says that the node
+    /// held a later R and was told that it is out, so this is a replay on a node that lost its
+    /// store. An R made here would stand at the split again, with the configuration of the
+    /// split, and vote in it. The batch then holds the parent's half alone as well.
+    ///
+    /// The right span's keys stay there, though the node has no R. They are what the parent's
+    /// replay wrote, and they are in no replica's span until an install that takes the span
+    /// replaces them. Removing the span, as below, would not be safe: R can have split since,
+    /// and the node can hold its right half, which came by a stream while the parent had no
+    /// descriptor.
+    ///
     /// `None` is the entry left to an install: a non-voter's removal waited for the
     /// engine while P's own live install switched P past `index`, which then carries
     /// the entry's effect, and nothing was written here (D-107); or the apply
@@ -2834,6 +2852,7 @@ impl<E: Environment> ServerApplier<E> {
     /// `SplitAppliesInsideTheSwitch` does not hold P.
     // PROPOSED(D-133)
     // D-214: the right half that is here already.
+    // D-211: the right half that this node has left.
     async fn split(
         &self,
         range: RangeId,
@@ -2930,6 +2949,12 @@ impl<E: Environment> ServerApplier<E> {
         };
         let right_is_here = looks && lock(&self.descriptors).contains_key(&right_id);
         let generation = parent.generation + 1;
+        // Whether this node has left R at a later generation than the one the split gives it.
+        // Asked under the same hold, after the table: a collection that was in flight has
+        // raised R's mark by now.
+        // D-211
+        let right_was_left =
+            !right_is_here && self.marks.refuse(right_id, generation, self.range_variants);
         let left = RangeDescriptor {
             range,
             start: parent.start.clone(),
@@ -2956,7 +2981,7 @@ impl<E: Environment> ServerApplier<E> {
             voters: config.voters.clone(),
             state: RangeState::Live,
         };
-        let makes = !right_is_here && config.voters.contains(&self.id);
+        let makes = !right_is_here && !right_was_left && config.voters.contains(&self.id);
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -2971,8 +2996,9 @@ impl<E: Environment> ServerApplier<E> {
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
-        if right_is_here {
-            // P's half alone. R's state and keys are its own (D-214).
+        if right_is_here || right_was_left {
+            // P's half alone. R's state and keys are its own where it is here (D-214). Where
+            // the node has left it, its span can hold another replica's keys (D-211).
             store.apply(index, batch).await?;
         } else if makes {
             batch.put(right_prefix.descriptor_key(), created.encode());
@@ -4435,10 +4461,29 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-066: the node opens the newest directory not marked lost. Before its first
     // refusal that is the directory configuration named; after one it is the directory
     // the re-seed built, and the refused one is stepped over for the rest of the run.
+    //
+    // D-211: what the node keeps of every range that it has left is read from the same listing,
+    // before a replica of any range is made. Configuration places none of those here. A mark
+    // that cannot be read stops the start: the node would not know what it promised.
     let base_dir = engine.dir.clone();
-    let (present, dynamic) = generations(&env, &base_dir).await?;
+    let read = match generations(&env, &base_dir).await {
+        Ok((present, marked)) => Marks::settle(&env, &base_dir, marked)
+            .await
+            .map(|marks| (present, marks)),
+        Err(error) => Err(error),
+    };
+    let (present, marks) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            env.trace(TraceEvent::RaftServerFailed {
+                server,
+                reason: error.to_string(),
+            });
+            return Err(error);
+        }
+    };
     let bootstrap_ranges = hosted.clone();
-    hosted.retain(|range| !dynamic.contains(&range.id));
+    hosted.retain(|range| marks.of(range.id).is_none());
     let mut engine = EngineConfig {
         dir: newest_not_lost(&present, node_variants)
             .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
@@ -4547,7 +4592,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         }
     }
 
-    for range in dynamic {
+    // What a crash in a collection left of a range's streams and versions goes, where the
+    // replica went before it.
+    for (range, _) in marks.departed() {
+        let range = RangeId(range);
         if !hosted.iter().any(|r| r.id == range) {
             snaps.push(SnapJob::SweepRetired(range));
         }
@@ -4720,14 +4768,17 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // §8: `RangesRestated` closes the node's restatement, naming every initialised
     // replica it restated; check 8 reads the node's spans as complete here. It states the
     // run's nonce too, so check 18 can hold a split's right half to a block of the run
-    // that led it.
+    // that led it. And it states every range that the node has left, by the marks this start
+    // read, whether or not the node holds the range again.
     // D-107
     // PROPOSED(D-137): the run stated at the node's start.
+    // D-211: the ranges it has left.
     restated.sort_unstable();
     let run = lock(&ids).run();
     env.trace(TraceEvent::RangesRestated {
         ranges: restated,
         run,
+        departed: marks.departed(),
     });
     if let Some(descriptors) = bootstrap_meta.or(reseeded_meta) {
         env.trace(TraceEvent::MetaApplied {
@@ -4867,6 +4918,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             descriptors: descriptors.clone(),
             applied: applied_at.clone(),
             switching: switching.clone(),
+            marks: marks.clone(),
             configured: configured.clone(),
         };
         let jobs = jobs.clone();
@@ -4931,6 +4983,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         );
         task.peer_lookup = Some(peer_lookup);
         task.quiet = Some(quiet);
+        task.marks = marks;
         task.base_dir = base_dir;
         async move {
             task.run().await;
@@ -4964,18 +5017,28 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 ///
 /// A parent with no listing at all is a node starting on an empty disk: no candidates,
 /// and the caller opens the directory configuration named.
+///
+/// The marks of the ranges that this node has left are read from the same listing, one for each
+/// name (SHARD.md §7). They stand beside the directories, not in them, so a node that lost its
+/// engine still has them.
+///
+/// # Errors
+///
+/// The listing, or a directory's marker, could not be read, or a mark's name says less than a
+/// mark says ([`read_mark`](crate::collection::read_mark)).
 // PROPOSED(D-077): Q15's whole-node refusal, and the re-seed per replica.
+// D-166, D-211: the ranges this node has left, and at which generation.
 async fn generations<E: Environment>(
     env: &E,
     base: &Path,
-) -> io::Result<(Vec<Candidate>, BTreeSet<RangeId>)> {
+) -> io::Result<(Vec<Candidate>, Vec<(RangeId, Mark)>)> {
     let directory = crate::collection::inventory_dir(base);
     let listed = match env.fs().read_dir(directory).await {
         Ok(listed) => listed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
-    let mut dynamic = BTreeSet::new();
+    let mut marked = Vec::new();
     let mut candidates = Vec::new();
     for entry in listed {
         // A listing hands back names, not paths: the parent is put back on, or the
@@ -4983,8 +5046,8 @@ async fn generations<E: Environment>(
         let Some(name) = entry.file_name() else {
             continue;
         };
-        if let Some(range) = crate::collection::dynamic_range(base, name) {
-            dynamic.insert(range);
+        if let Some(mark) = crate::collection::read_mark(base, name)? {
+            marked.push(mark);
             continue;
         }
         let Some(generation) = generation_of(base, &name.to_string_lossy()) else {
@@ -4998,7 +5061,7 @@ async fn generations<E: Environment>(
         });
     }
     candidates.sort_by_key(|candidate| candidate.generation);
-    Ok((candidates, dynamic))
+    Ok((candidates, marked))
 }
 
 /// Q15's whole-node re-seed: the refusal of every replica the node holds, and the fresh
@@ -5527,6 +5590,7 @@ pub(crate) async fn split_applied_by<E: Environment>(
         id_block: 8,
         raft: RaftConfig::default(),
         switching,
+        marks: Marks::default(),
         configured: Arc::new(by.configured),
     };
     matches!(
@@ -5815,6 +5879,7 @@ mod tests {
                     id_block: 8,
                     raft: RaftConfig::default(),
                     switching: Arc::default(),
+                    marks: Marks::default(),
                     configured: Arc::default(),
                 };
                 let outcome = applier
@@ -5947,12 +6012,13 @@ mod tests {
         use crate::install::{Admission, admission};
 
         let case = split_case();
+        let left_none = Marks::default();
         let refuses_r = |held: &BTreeMap<RangeId, RangeDescriptor>| {
             admission(
                 case.r,
                 Some(&case.right),
                 held,
-                true,
+                Some(&left_none),
                 RangeVariants::correct(),
             ) == Admission::Overlaps
         };
@@ -6221,6 +6287,7 @@ mod tests {
             let descriptor = lock(&host.descriptors)[&range].clone();
             let proof = Local::RemovalVerified(RemovalProof {
                 excluded_at: descriptor.generation + 1,
+                seq: 1,
                 candidate: RemovalCandidate {
                     node: host.id,
                     incarnation: lock(&host.stores)[&range].incarnation(),
@@ -7805,6 +7872,7 @@ mod tests {
                     id_block: 8,
                     raft: RaftConfig::default(),
                     switching: Arc::default(),
+                    marks: Marks::default(),
                     configured: Arc::new(configured),
                 };
                 let answered = applier
@@ -8010,10 +8078,43 @@ mod tests {
             .expect("a seek")
     }
 
+    /// What the node of [`split_after`] is like as P's log comes to the split.
+    // D-211
+    #[derive(Clone, Debug, Default)]
+    struct Before {
+        /// R, where the node holds it.
+        held: Option<Held>,
+        /// The node's mark of R, where it has left it.
+        left: Option<Mark>,
+        /// Whether the node holds R's own right half, [`grandchild`], which came by a stream.
+        grandchild: bool,
+    }
+
+    /// The right half of R, range 11 from `k7` on, two generations after R's birth.
+    // D-211
+    fn grandchild() -> RangeDescriptor {
+        let mut right = split_case().right;
+        right.range = RangeId(11);
+        right.start = user_key(b"k7");
+        right.generation += 2;
+        right
+    }
+
+    /// The keys of [`split_on_keys`] that [`grandchild`]'s span holds, each with its value there.
+    // D-211
+    fn grandchild_keys() -> Vec<(Bytes, Bytes)> {
+        (7..9)
+            .map(|i| {
+                (
+                    user_key(format!("k{i}").as_bytes()),
+                    Bytes::from(format!("g{i}")),
+                )
+            })
+            .collect()
+    }
+
     /// [`split_on`] under `range_variants`, and, where `held` says so, on a node that holds R
-    /// already. There P is what lets R in: a re-seeded replica that its log brought back, with
-    /// no descriptor in its store or in the host's table (PROPOSED D-138). Configuration names
-    /// `case.parent` for it, and index 1 wrote the user keys alone.
+    /// already ([`split_after`]).
     // D-214
     fn split_beside(
         id: ServerId,
@@ -8021,7 +8122,34 @@ mod tests {
         held: Option<Held>,
         range_variants: RangeVariants,
     ) -> SplitOn {
+        let before = Before {
+            held,
+            ..Before::default()
+        };
+        split_after(id, config, before, range_variants)
+    }
+
+    /// [`split_on`] under `range_variants`, on a node that is like `before`. Where that says
+    /// anything the node has lost its store, and P is what lets R or R's right half in: a
+    /// re-seeded replica that its log brought back, with no descriptor in its store or in the
+    /// host's table (PROPOSED D-138). Configuration names `case.parent` for it, and index 1
+    /// wrote the user keys alone.
+    // D-214
+    // D-211: what the node has left, and R's right half.
+    fn split_after(
+        id: ServerId,
+        config: Configuration,
+        before: Before,
+        range_variants: RangeVariants,
+    ) -> SplitOn {
         use ananke_env::sim::{Sim, SimConfig, SimEnv};
+
+        let replays = before.held.is_some() || before.left.is_some() || before.grandchild;
+        let Before {
+            held,
+            left,
+            grandchild: beside_it,
+        } = before;
 
         let case = split_case();
         let (p, r) = (case.parent.range, case.r);
@@ -8029,9 +8157,14 @@ mod tests {
         let node = sim.add_node();
         let env = sim.env(node);
         let mut before = case.before.clone();
-        if held.is_some() {
+        if replays {
             before.remove(&p);
+        }
+        if held.is_some() {
             before.insert(r, right_here());
+        }
+        if beside_it {
+            before.insert(grandchild().range, grandchild());
         }
         let table = Arc::new(Mutex::new(before));
         let found: Arc<Mutex<Option<SplitOn>>> = Arc::default();
@@ -8055,7 +8188,7 @@ mod tests {
                 for index in 1..=8 {
                     let mut batch = WriteBatch::new();
                     if index == 1 {
-                        if held.is_none() {
+                        if !replays {
                             batch.put(prefix.descriptor_key(), parent.encode());
                         }
                         for (key, value) in split_on_keys().into_iter().chain(beside_keys()) {
@@ -8092,6 +8225,15 @@ mod tests {
                         lock(&stores).insert(r, Arc::new(opened));
                     }
                 }
+                if beside_it {
+                    let mut batch = WriteBatch::new();
+                    let own = KeyPrefix::group(grandchild().range.get());
+                    batch.put(own.descriptor_key(), grandchild().encode());
+                    for (key, value) in grandchild_keys() {
+                        batch.put(key, value);
+                    }
+                    store.engine().write(batch, true).await.expect("its state");
+                }
                 let right_before = raft_state(&store, r).await;
                 let sock = env
                     .net()
@@ -8125,7 +8267,10 @@ mod tests {
                     id_block: 8,
                     raft: RaftConfig::default(),
                     switching: Arc::default(),
-                    configured: Arc::new(held.map(|_| (p, parent)).into_iter().collect()),
+                    marks: Marks::as_left(
+                        &left.map(|mark| (r, mark)).into_iter().collect::<Vec<_>>(),
+                    ),
+                    configured: Arc::new(replays.then_some((p, parent)).into_iter().collect()),
                 };
                 let answered = applier
                     .split(p, 9, &Bytes::from_static(b"k5"), r.get(), &store)
@@ -8627,6 +8772,103 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A split does not make a right half again that its node has left at a later generation than
+    /// the split gives it (SHARD.md §7, D-211). This is P's log on a node that lost its store: it
+    /// comes back to the split that made R, after the node was told that it is out of a later R.
+    /// The apply takes, P's left half is written, and nothing else changes, on a voter at the
+    /// split and on a node that was none. At the split's own generation, which is the first that
+    /// R has, the mark refuses nothing.
+    ///
+    /// **The right span is left as it is.** R has split too since, and the node holds R's right
+    /// half, which came by a stream while P had no descriptor. The keys of that replica stay.
+    /// The deletion that a node outside the configuration makes would take them.
+    ///
+    /// Under `ReturnsBelowRemoval` the voter makes R from the split again, with the
+    /// configuration of that time.
+    // D-211
+    #[test]
+    fn a_split_makes_no_right_half_its_node_has_left_and_deletes_nothing() {
+        let case = split_case();
+        let born = case.right.generation;
+        let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+        let correct = RangeVariants::correct();
+        let below = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        let (voter, other) = (ServerId(1), ServerId(4));
+        let all = kept(split_on_keys());
+        let gone = |from: usize| {
+            let mut keys = all.clone();
+            keys[from..].fill(None);
+            keys
+        };
+        for (id, removed_at, variants, makes, keeps) in [
+            (voter, None, correct, true, all.clone()),
+            (voter, Some(born), correct, true, all.clone()),
+            (voter, Some(born + 1), correct, false, all.clone()),
+            (voter, Some(born + 1), below, true, all.clone()),
+            (other, None, correct, false, gone(5)),
+            (other, Some(born), correct, false, gone(5)),
+            (other, Some(born + 1), correct, false, all.clone()),
+            (other, Some(born + 1), below, false, gone(5)),
+        ] {
+            let what = format!("node {}, out at {removed_at:?}, under {variants}", id.0);
+            let left = removed_at.map(|excluded_at| Mark {
+                excluded_at,
+                term: 4,
+                vote: Some(ServerId(2)),
+            });
+            let before = Before {
+                left,
+                ..Before::default()
+            };
+            let found = split_after(id, config.clone(), before, variants);
+            assert_eq!(
+                found.answered,
+                Some((ApplyEffect::Took, Outcome::Done)),
+                "{what}"
+            );
+            assert_eq!(found.applied, 9, "{what}");
+            assert_eq!(
+                found.left.as_ref(),
+                case.after.get(&case.parent.range),
+                "{what}: P's left half is written"
+            );
+            assert_eq!(split_traced(&found.traced), (true, makes), "{what}");
+            assert_eq!(found.right.is_some(), makes, "{what}: R's descriptor");
+            assert_eq!(found.right_state.is_empty(), !makes, "{what}: R's state");
+            assert_eq!(found.right_store.is_some(), makes, "{what}: R's store");
+            assert_eq!(found.added, usize::from(makes), "{what}: R's core");
+            let table = if makes { &case.after } else { &case.between };
+            assert_eq!(&found.table, table, "{what}: the host's table");
+            assert_eq!(found.values, keeps, "{what}: the keys");
+            assert_eq!(found.beside, kept(beside_keys()), "{what}: range 5's keys");
+        }
+
+        // With R's own right half on the node.
+        let mut table = case.between.clone();
+        table.insert(grandchild().range, grandchild());
+        let keys = [split_on_keys()[..7].to_vec(), grandchild_keys()].concat();
+        for id in [voter, other] {
+            let before = Before {
+                left: Some(Mark {
+                    excluded_at: born + 1,
+                    term: 4,
+                    vote: None,
+                }),
+                grandchild: true,
+                ..Before::default()
+            };
+            let found = split_after(id, config.clone(), before, correct);
+            assert_eq!(split_traced(&found.traced), (true, false), "node {}", id.0);
+            assert_eq!(found.table, table, "node {}", id.0);
+            assert_eq!(
+                found.values,
+                kept(keys.clone()),
+                "node {}: the keys of R's right half are as they were",
+                id.0
+            );
         }
     }
 }

@@ -73,6 +73,7 @@ fn merged_away(node: u64, right: u64) -> [TraceRecord; 2] {
             generation: 4,
             incarnation: 9,
             cause: RangeRemovedCause::Merged,
+            kept: None,
         },
     ]
     .map(|event| record(node, event))
@@ -393,6 +394,7 @@ fn a_collection_needs_an_answer_to_a_read_of_the_present_run() {
             TraceEvent::RangesRestated {
                 ranges: vec![6],
                 run: nonce,
+                departed: Vec::new(),
             },
         )
     };

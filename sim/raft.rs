@@ -5874,6 +5874,11 @@ impl Report {
     /// the switch's decision, and nothing reaches a node once it is cut off; a split's is
     /// its floor's. A raise after the creation is still a raise, from that term.
     ///
+    /// On a node that has left the range and comes back, an install starts the replica in the
+    /// term of the one before it, where that is above the stream's (SHARD.md §7, D-211). The
+    /// term cannot be read from the stream then, and the window is read as before: from the
+    /// last term of the replica before, which is the one the new replica starts in.
+    ///
     /// Without it the decided reading compared two replicas. Shard seed 2147 on the plain
     /// schedule: node 3's refusal at 5.487 s left its range 30 a placeholder with no core;
     /// the install of a term-5 stream, delivered before the isolation from 6.088 s to
@@ -6045,7 +6050,8 @@ impl Report {
     /// the term of the replica's restatement after the creation at `created` in
     /// `records`, when that restatement is the term the install's stream carried.
     ///
-    /// The switch writes the replica's whole state, its term the stream's, durably and
+    /// The switch writes the replica's whole state, its term the stream's or the later one
+    /// that its node kept of the replica before it (D-211), durably and
     /// before anything is awaited, and traces `RangeCreated { cause: snapshot }` there.
     /// The term itself is first traced at the replica's restatement, when its core
     /// starts: `RaftRecovered` and then `RaftTerm` with role `follower` and no receipt
@@ -6111,7 +6117,8 @@ impl Report {
     /// traced, which is later: a chunk delivered between the two cannot be the one the
     /// switch installed; #184's review, N1). Last means delivered last.
     /// That chunk's term is the stream's identity's, which the switch writes as the
-    /// replica's term (`Identity`, the repair's `term`). Keyed by (server, range, when
+    /// replica's term (`Identity`, the repair's `term`), unless its node kept a later one
+    /// (D-211). Keyed by (server, range, when
     /// the creation was traced). A creation no delivered chunk matches is absent, and
     /// the pre-vote fold then takes nothing from it (`Report::installed_term`).
     ///
@@ -12112,6 +12119,7 @@ mod tests {
                     TraceEvent::RangesRestated {
                         ranges: vec![SINGLE_GROUP],
                         run: 1,
+                        departed: Vec::new(),
                     },
                 ),
                 record(
@@ -13421,6 +13429,7 @@ mod tests {
             generation: 1,
             incarnation: 2,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         }
     }
 
@@ -13626,7 +13635,14 @@ mod tests {
                 ),
                 states(800),
                 follows(800),
-                on_1(800, TraceEvent::RangesRestated { ranges, run: 2 }),
+                on_1(
+                    800,
+                    TraceEvent::RangesRestated {
+                        ranges,
+                        run: 2,
+                        departed: Vec::new(),
+                    },
+                ),
                 time(1_300),
             ])
         };
@@ -14515,6 +14531,7 @@ mod tests {
             generation: 2,
             incarnation: 7,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         };
         let mut held = vec![(4, created(SINGLE_GROUP))];
         held.extend(a_rise_a_zero_and_a_rise(7));

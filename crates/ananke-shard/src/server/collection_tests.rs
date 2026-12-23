@@ -133,6 +133,7 @@ async fn server_one(
         id_block: 8,
         raft: RaftConfig::default(),
         switching: Arc::default(),
+        marks: Marks::default(),
         configured: Arc::default(),
     };
     let host = ServerHost {
@@ -1225,6 +1226,7 @@ fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
     let descriptor = lock(&host.descriptors)[&X].clone();
     RemovalProof {
         excluded_at: descriptor.generation + 1,
+        seq: 1,
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,

@@ -8,26 +8,34 @@
 //! descriptor equal to the replica's own is proof as well as one of a later generation
 //! (`Candidate::exclusion`). It answers only once a majority has acknowledged it in a round of
 //! heartbeats that it sent at or after the question. Its lease does not count here.
+//!
+//! Before the replica goes, the node writes down for good what it may not forget ([`Mark`]): the
+//! generation of the answer, and the replica's last term and vote. Whoever makes a replica of the
+//! range on this node again asks that first ([`Marks`]). So the node comes back into the range
+//! only at or above its removal, in no lower term, and with no second vote in one term.
 // D-166
-// D-211: only a majority may tell a node that it is out.
+// D-211: only a majority may tell a node that it is out, and it comes back at or above that.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{CollectionRefusal, Environment, File, FileSystem, Instant, OpenOptions, Socket};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::{Raft, Role, ServerId};
+use ananke_raft::{Raft, Role, ServerId, Term};
 use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
+use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::round::Cores;
+use crate::server::lock;
 use crate::system::META_RANGE;
 
 /// One local incarnation whose leader has been silent.
@@ -104,12 +112,16 @@ impl QuietRanges {
 }
 
 /// What the range's leader answered, where it proves that the range dropped the replica
-/// (`Candidate::exclusion`): the silent incarnation, and the generation of the descriptor
-/// that leaves its node out.
+/// (`Candidate::exclusion`): the silent incarnation, the generation of the descriptor that
+/// leaves its node out, and the number of the question that the leader answered with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovalProof {
     pub(crate) candidate: Candidate,
     pub(crate) excluded_at: u64,
+    /// The answer's number, by which the trace names it
+    /// ([`TraceEvent::RangeCollectionAnswered`](ananke_env::TraceEvent)).
+    // D-211
+    pub(crate) seq: u64,
 }
 
 /// Why this node refuses `read`, or `None` where the range's core may take it (SHARD.md §7,
@@ -167,28 +179,241 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
         .then_some(CollectionRefusal::InChange)
 }
 
-/// A configured placement describes bootstrap only. After the first removal attempt
-/// the local descriptor decides whether the replica exists, just as for a split's
-/// right half. The hint lives beside the engine generations so a whole-store refusal
-/// cannot restore the old placement. It never asserts that deletion succeeded.
-pub(crate) async fn mark_dynamic<E: Environment>(
+/// What this node keeps of a replica that it collected: the range's mark (SHARD.md §7). It is
+/// durable outside the engine before anything of the replica goes, in the name of an empty file
+/// beside the engine's directories (`mark_name`), so that no loss of the engine takes it along
+/// (D-035).
+///
+/// **The generation** is what keeps the node from standing below its own removal. A replica made
+/// again from an older state would hold the configuration of before the removal, and vote in it,
+/// while the entry that took the node out counts without it. The replica that comes back at or
+/// above this generation has applied that entry and everything before it, so nothing that the old
+/// one acknowledged and the node forgot was ever counted above what the new one holds.
+///
+/// **The term** keeps the votes for the old replica from the new one. Others may have voted for
+/// the old one in its last term, and such a vote can still be on its way. A core knows an answer
+/// by its term alone. The new replica starts as a follower in that term or a later one, and it
+/// stands only in a term above its own, so no such vote counts for it. From a lower term it could
+/// win the same term a second time, with another log, and log matching rests on a term having one
+/// leader.
+///
+/// **The vote** is not needed for safety once the other two are kept. It is one word, and with it
+/// the node does what it would have done with its replica still there.
+///
+/// **That there is a mark** says that configuration does not place the range here any more. What
+/// configuration places describes the first start only. From the first removal on, the replica's
+/// own descriptor says whether it exists, as a right half's does. A mark does not say that the
+/// deletion was carried out: a node that crashes before it opens the replica again.
+// D-166
+// D-211: the generation, the term and the vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    /// The generation of the answer that told the node it was out. No state of the range from
+    /// below it is taken again.
+    pub(crate) excluded_at: u64,
+    /// The last term that the replica stood in.
+    pub(crate) term: Term,
+    /// Its vote in that term.
+    pub(crate) vote: Option<ServerId>,
+}
+
+impl Mark {
+    /// What two marks of one range say together: the later removal, and the later term with the
+    /// vote given in it. In one term a vote counts over none. Neither number goes down.
+    // D-211
+    fn and(self, other: Self) -> Self {
+        let standing = |mark: &Self| (mark.term, mark.vote.is_some());
+        let later = if standing(&other) > standing(&self) {
+            other
+        } else {
+            self
+        };
+        Self {
+            excluded_at: self.excluded_at.max(other.excluded_at),
+            ..later
+        }
+    }
+}
+
+/// The marks of this node, one for each range that it has collected a replica of. The `snapshot`
+/// task writes them and asks them at an install, the `apply` task asks them at a split, and a
+/// start reads them back from the files' names. Nothing takes a mark away or lowers it.
+///
+/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
+/// the range, that replica is the later word.
+// D-211
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
+
+impl Marks {
+    /// The mark of `range`, where this node has collected a replica of it.
+    pub(crate) fn of(&self, range: RangeId) -> Option<Mark> {
+        lock(&self.0).get(&range).copied()
+    }
+
+    /// Every marked range with the generation of its mark, in order of the ranges: what a start
+    /// states of them ([`TraceEvent::RangesRestated`](ananke_env::TraceEvent)).
+    pub(crate) fn departed(&self) -> Vec<(u64, u64)> {
+        lock(&self.0)
+            .iter()
+            .map(|(range, mark)| (range.get(), mark.excluded_at))
+            .collect()
+    }
+
+    /// Whether a state of `range` at `generation` is from before this node was told that it is
+    /// out, so that no replica may be made from it. The generation of the removal itself is let
+    /// in: a node that is added back at once is fed exactly that. `ReturnsBelowRemoval` lets
+    /// every state in.
+    // D-211
+    pub(crate) fn refuse(&self, range: RangeId, generation: u64, variants: RangeVariants) -> bool {
+        !variants.contains(RangeVariant::ReturnsBelowRemoval)
+            && self
+                .of(range)
+                .is_some_and(|mark| generation < mark.excluded_at)
+    }
+
+    /// The term and the vote that a replica of `range` starts with, made from the stream of a
+    /// leader of `term`: the mark's, where its term is not below that, and otherwise the
+    /// stream's term with no vote. `ReturnsInTheStreamsTerm` starts every replica so.
+    // D-211
+    pub(crate) fn hard_state(
+        &self,
+        range: RangeId,
+        term: Term,
+        variants: RangeVariants,
+    ) -> (Term, Option<ServerId>) {
+        match self.of(range) {
+            Some(mark)
+                if mark.term >= term
+                    && !variants.contains(RangeVariant::ReturnsInTheStreamsTerm) =>
+            {
+                (mark.term, mark.vote)
+            }
+            _ => (term, None),
+        }
+    }
+
+    /// Raises the mark of `range` by `mark`, for good. A node has one file for each range. The
+    /// one with the new numbers is synced, then the directory, and only then does the one with
+    /// the old numbers go. A crash in between leaves both, and the next start takes the later of
+    /// each number ([`Marks::settle`]). One that cannot be removed now is read there too, so that
+    /// is no failure.
+    ///
+    /// A node that asks its marks for nothing leaves the file of an earlier removal as it is.
+    /// That is the node of before D-211, and its file calls are those it made then.
+    ///
+    /// # Errors
+    ///
+    /// The new file or its directory could not be made durable. The mark is not in force then,
+    /// and the replica stays.
+    // D-211
+    pub(crate) async fn raise<E: Environment>(
+        &self,
+        env: &E,
+        base: &Path,
+        range: RangeId,
+        mark: Mark,
+        variants: RangeVariants,
+    ) -> io::Result<()> {
+        let before = self.of(range);
+        let after = before.map_or(mark, |before| before.and(mark));
+        let asked = !(variants.contains(RangeVariant::ReturnsBelowRemoval)
+            && variants.contains(RangeVariant::ReturnsInTheStreamsTerm));
+        let written = before.filter(|_| !asked).unwrap_or(after);
+        write_mark(env, base, range, written).await?;
+        lock(&self.0).insert(range, after);
+        if let Some(before) = before.filter(|before| *before != written) {
+            let old = inventory_dir(base).join(mark_name(base, range, before));
+            let _ = env.fs().remove_file(&old).await;
+        }
+        Ok(())
+    }
+
+    /// The marks that a start read off the names beside its engine. A range that has two of them
+    /// was marked again as the node crashed ([`Marks::raise`]). The later of each number is made
+    /// durable before the others go, in the same order as there.
+    ///
+    /// # Errors
+    ///
+    /// What the later numbers are could not be made durable. The start stops.
+    // D-211
+    pub(crate) async fn settle<E: Environment>(
+        env: &E,
+        base: &Path,
+        read: Vec<(RangeId, Mark)>,
+    ) -> io::Result<Self> {
+        let mut ranges: BTreeMap<RangeId, Vec<Mark>> = BTreeMap::new();
+        for (range, mark) in read {
+            ranges.entry(range).or_default().push(mark);
+        }
+        let marks = Self::default();
+        for (range, read) in ranges {
+            let Some(last) = read.iter().copied().reduce(Mark::and) else {
+                continue;
+            };
+            if read.len() > 1 {
+                write_mark(env, base, range, last).await?;
+                for old in read.into_iter().filter(|mark| *mark != last) {
+                    let old = inventory_dir(base).join(mark_name(base, range, old));
+                    let _ = env.fs().remove_file(&old).await;
+                }
+            }
+            lock(&marks.0).insert(range, last);
+        }
+        Ok(marks)
+    }
+
+    /// Marks as a node holds them that left each range as said.
+    #[cfg(test)]
+    pub(crate) fn as_left(left: &[(RangeId, Mark)]) -> Self {
+        Self(Arc::new(Mutex::new(left.iter().copied().collect())))
+    }
+}
+
+/// The file that is `mark` of `range`, made durable: the file first and then its directory.
+// D-166
+// D-211: the numbers in its name.
+async fn write_mark<E: Environment>(
     env: &E,
     base: &Path,
     range: RangeId,
+    mark: Mark,
 ) -> io::Result<()> {
+    let directory = inventory_dir(base);
+    let file = env
+        .fs()
+        .open(
+            &directory.join(mark_name(base, range, mark)),
+            OpenOptions::new().write(true).create(true),
+        )
+        .await?;
+    file.sync().await?;
+    env.fs().sync_dir(directory).await
+}
+
+/// What stands between an engine's name and a range's id in the name of a mark.
+const MARK: &str = "-dynamic-r";
+
+/// The name of the file that is `mark` of `range`, beside the engine configured at `base`:
+/// `<engine>-dynamic-r2-g7-t5-v3`, and `-vnone` where the replica had not voted in its last term.
+/// The numbers are in the name so that the file and all of what it says become durable at once.
+// D-166: the file, which says that configuration does not place this range here.
+// D-211: the generation, the term and the vote.
+fn mark_name(base: &Path, range: RangeId, mark: Mark) -> OsString {
     let mut name = base
         .file_name()
         .unwrap_or(OsStr::new(".ananke"))
         .to_os_string();
-    name.push(format!("-dynamic-r{}", range.get()));
-    let parent = inventory_dir(base);
-    let marker = parent.join(name);
-    let file = env
-        .fs()
-        .open(&marker, OpenOptions::new().write(true).create(true))
-        .await?;
-    file.sync().await?;
-    env.fs().sync_dir(parent).await
+    let vote = mark
+        .vote
+        .map_or_else(|| "none".to_owned(), |vote| vote.0.to_string());
+    name.push(format!(
+        "{MARK}{}-g{}-t{}-v{vote}",
+        range.get(),
+        mark.excluded_at,
+        mark.term,
+    ));
+    name
 }
 
 pub(crate) fn inventory_dir(base: &Path) -> &Path {
@@ -200,14 +425,52 @@ pub(crate) fn inventory_dir(base: &Path) -> &Path {
     }
 }
 
-pub(crate) fn dynamic_range(base: &Path, name: &OsStr) -> Option<RangeId> {
-    let base_name = base.file_name().unwrap_or(OsStr::new(".ananke"));
-    let suffix = name
+/// The mark whose file has the name `name`, beside the engine configured at `base`, or `None`
+/// where the name is not a mark's of that engine.
+///
+/// # Errors
+///
+/// `InvalidData` where it is one and does not say all of what a mark says. The node may not start
+/// then. It wrote the file for a promise, and passing over it would forget the promise.
+// D-166
+// D-211
+pub(crate) fn read_mark(base: &Path, name: &OsStr) -> io::Result<Option<(RangeId, Mark)>> {
+    let engine = base.file_name().unwrap_or(OsStr::new(".ananke"));
+    let Some(said) = name
         .as_encoded_bytes()
-        .strip_prefix(base_name.as_encoded_bytes())?;
-    let id = std::str::from_utf8(suffix.strip_prefix(b"-dynamic-r")?).ok()?;
-    let range = RangeId(id.parse().ok()?);
-    (!range.is_system() && id == range.get().to_string()).then_some(range)
+        .strip_prefix(engine.as_encoded_bytes())
+        .and_then(|rest| rest.strip_prefix(MARK.as_bytes()))
+    else {
+        return Ok(None);
+    };
+    let number = |text: &str| {
+        let read: u64 = text.parse().ok()?;
+        (text == read.to_string()).then_some(read)
+    };
+    let read = || {
+        let (range, rest) = std::str::from_utf8(said).ok()?.split_once("-g")?;
+        let (generation, rest) = rest.split_once("-t")?;
+        let (term, vote) = rest.split_once("-v")?;
+        let range = RangeId(number(range)?);
+        let mark = Mark {
+            excluded_at: number(generation)?,
+            term: number(term)?,
+            vote: match vote {
+                "none" => None,
+                vote => Some(ServerId(number(vote)?)),
+            },
+        };
+        (!range.is_system()).then_some((range, mark))
+    };
+    read().map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} marks a replica that this node collected, and its name cannot be read",
+                name.to_string_lossy()
+            ),
+        )
+    })
 }
 
 impl Candidate {
@@ -226,8 +489,10 @@ impl Candidate {
     /// Without the leader's refusal ([`refusal`]) neither would do. A learner being added
     /// holds a descriptor that leaves it out from its install until `C_new` applies, and the
     /// leader's own applied descriptor leaves it out for as long.
+    ///
+    /// `seq` is the number of the question that `answer` came for.
     // D-166
-    fn exclusion(&self, answer: &RangeDescriptor) -> Option<RemovalProof> {
+    fn exclusion(&self, answer: &RangeDescriptor, seq: u64) -> Option<RemovalProof> {
         let own = &self.descriptor;
         (answer.range == own.range
             && !answer.voters.contains(&self.node)
@@ -235,6 +500,7 @@ impl Candidate {
             .then(|| RemovalProof {
                 candidate: self.clone(),
                 excluded_at: answer.generation,
+                seq,
             })
     }
 }
@@ -363,7 +629,10 @@ impl Queries {
         let query = self.requests.remove(&seq)?;
         self.active.remove(&query.candidate.descriptor.range);
         if query.range != META_RANGE {
-            return query.candidate.exclusion(&descriptor).map(Observed::Proof);
+            return query
+                .candidate
+                .exclusion(&descriptor, seq)
+                .map(Observed::Proof);
         }
         if !descriptor.contains(&query.candidate.descriptor.start) {
             return None;
@@ -390,8 +659,12 @@ impl Queries {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::install::tests::on_a_node;
     use ananke_env::RangeState;
+    use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::apply::user_key;
     use ananke_raft::client::Response;
 
@@ -445,26 +718,275 @@ mod tests {
         assert!(!quiet.still_quiet(&next));
     }
 
+    fn mark(excluded_at: u64, term: Term, vote: Option<u64>) -> Mark {
+        Mark {
+            excluded_at,
+            term,
+            vote: vote.map(ServerId),
+        }
+    }
+
+    /// A mark's file name says all of it and is read back to that. It belongs to one engine:
+    /// other files beside it are no marks of its. A name that begins as a mark of this engine's
+    /// and does not read as one is an error, whatever is wrong with it, since passing over it
+    /// would forget what the node wrote it for. The name of before D-211, which had the range
+    /// alone, is one of those.
+    // D-211
     #[test]
-    fn moved_range_names_belong_to_one_engine_and_only_to_user_ranges() {
+    fn a_marks_name_says_all_of_it_and_one_that_cannot_be_read_is_an_error() {
         let base = Path::new("/data/store");
-        assert_eq!(
-            dynamic_range(base, OsStr::new("store-dynamic-r2")),
-            Some(RangeId(2))
-        );
-        for name in [
-            "other-dynamic-r2",
-            "store-g1",
-            "store-dynamic-r0",
-            "store-dynamic-r1",
-            "store-dynamic-r02",
-            "store-dynamic-r-2",
-            "store-dynamic-r2x",
+        let two = RangeId(2);
+        let most = u64::MAX;
+        for (said, name) in [
+            (mark(7, 5, Some(3)), "store-dynamic-r2-g7-t5-v3".to_owned()),
+            (mark(7, 5, None), "store-dynamic-r2-g7-t5-vnone".to_owned()),
+            (mark(1, 0, None), "store-dynamic-r2-g1-t0-vnone".to_owned()),
+            (
+                mark(most, most, Some(most)),
+                format!("store-dynamic-r2-g{most}-t{most}-v{most}"),
+            ),
         ] {
-            assert_eq!(dynamic_range(base, OsStr::new(name)), None, "{name}");
+            assert_eq!(mark_name(base, two, said), OsString::from(&name));
+            let read = read_mark(base, OsStr::new(&name)).expect("a name that reads");
+            assert_eq!(read, Some((two, said)), "{name}");
+        }
+        for name in [
+            "other-dynamic-r2-g7-t5-v3",
+            "store",
+            "store-g1",
+            "store-dynamic",
+        ] {
+            let read = read_mark(base, OsStr::new(name)).expect("no mark of this engine's");
+            assert_eq!(read, None, "{name}");
+        }
+        for name in [
+            "store-dynamic-r2",
+            "store-dynamic-r2-g7",
+            "store-dynamic-r2-g7-t5",
+            "store-dynamic-r2-g7-t5-v",
+            "store-dynamic-r2-g7-t5-vNone",
+            "store-dynamic-r2-g07-t5-v3",
+            "store-dynamic-r2-g7-t+5-v3",
+            "store-dynamic-r2-g7-t5-v3x",
+            "store-dynamic-r2-t5-g7-v3",
+            "store-dynamic-r2-g18446744073709551616-t5-v3",
+            "store-dynamic-r02-g7-t5-v3",
+            "store-dynamic-r-2-g7-t5-v3",
+            "store-dynamic-r0-g7-t5-v3",
+            "store-dynamic-r1-g7-t5-v3",
+            "store-dynamic-r",
+        ] {
+            let error = read_mark(base, OsStr::new(name)).expect_err(name);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
+            assert!(error.to_string().starts_with(name), "{error}");
         }
         assert_eq!(inventory_dir(base), Path::new("/data"));
         assert_eq!(inventory_dir(Path::new("store")), Path::new("."));
+    }
+
+    /// Two marks of one range together never say less than either: the later removal, and the
+    /// later term with the vote given in it. In one term the vote counts and not its absence,
+    /// from whichever of the two it comes.
+    // D-211
+    #[test]
+    fn two_marks_together_keep_the_later_removal_and_the_later_terms_vote() {
+        for (one, other, both) in [
+            (mark(4, 7, Some(1)), mark(6, 9, None), mark(6, 9, None)),
+            (
+                mark(6, 7, Some(1)),
+                mark(4, 9, Some(2)),
+                mark(6, 9, Some(2)),
+            ),
+            (mark(4, 7, Some(1)), mark(6, 7, None), mark(6, 7, Some(1))),
+            (mark(4, 7, None), mark(4, 7, None), mark(4, 7, None)),
+            (
+                mark(4, 7, Some(1)),
+                mark(4, 7, Some(1)),
+                mark(4, 7, Some(1)),
+            ),
+        ] {
+            assert_eq!(one.and(other), both, "{one:?} and {other:?}");
+            assert_eq!(other.and(one), both, "{other:?} and {one:?}");
+        }
+    }
+
+    /// What a node asks its mark of a range where it makes a replica of it. A state of before
+    /// the removal is refused, and one of the removal's own generation is not. The replica goes
+    /// on in the mark's term, with the vote of that term, unless the stream's term is later. A
+    /// range with no mark is refused nothing and starts in the stream's term. Each variant
+    /// leaves out its own half.
+    // D-211
+    #[test]
+    fn a_mark_refuses_what_is_below_it_and_its_term_and_vote_go_on() {
+        let correct = RangeVariants::correct();
+        let below = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        let streams = RangeVariants::of(&[RangeVariant::ReturnsInTheStreamsTerm]);
+        let (left, other) = (RangeId(2), RangeId(7));
+        let voted = mark(4, 5, Some(3));
+        let marks = Marks::as_left(&[(left, voted)]);
+        assert_eq!((marks.of(left), marks.of(other)), (Some(voted), None));
+        assert_eq!(marks.departed(), [(2, 4)]);
+        for (generation, refused) in [(1, true), (3, true), (4, false), (5, false)] {
+            assert_eq!(marks.refuse(left, generation, correct), refused);
+            assert_eq!(marks.refuse(left, generation, streams), refused);
+            assert!(!marks.refuse(left, generation, below));
+            assert!(!marks.refuse(other, generation, correct));
+        }
+        let vote = Some(ServerId(3));
+        for (term, starts) in [(4, (5, vote)), (5, (5, vote)), (6, (6, None))] {
+            assert_eq!(marks.hard_state(left, term, correct), starts);
+            assert_eq!(marks.hard_state(left, term, below), starts);
+            assert_eq!(marks.hard_state(left, term, streams), (term, None));
+            assert_eq!(marks.hard_state(other, term, correct), (term, None));
+        }
+    }
+
+    /// The marks that a node's directory names after a crash, read as a start reads them, with
+    /// the files that are left once they are settled.
+    async fn read_back(env: &SimEnv, base: &Path) -> (Marks, Vec<PathBuf>) {
+        let directory = inventory_dir(base).to_path_buf();
+        let read = env
+            .fs()
+            .read_dir(&directory)
+            .await
+            .expect("a directory")
+            .iter()
+            .filter_map(|entry| read_mark(base, entry.file_name()?).expect("a mark that reads"))
+            .collect();
+        let marks = Marks::settle(env, base, read)
+            .await
+            .expect("a settled mark");
+        let left = env.fs().read_dir(&directory).await.expect("a directory");
+        (marks, left)
+    }
+
+    /// A node that leaves a range for the second time has one file of it at the end, with the
+    /// later numbers. Whenever it crashes in between, what a start reads is the first mark or
+    /// both together, and never less. Once the second is written it is both. A start that finds
+    /// both files leaves one. On two hundred seeds the crash lands at each step.
+    ///
+    /// The second replica stood in an earlier term than the first here, which no correct node
+    /// does, so that the numbers of both marks have to be kept.
+    // D-211
+    #[test]
+    fn a_crash_while_a_mark_is_raised_leaves_the_old_one_or_both() {
+        let base = Path::new("/n1/store");
+        let two = RangeId(2);
+        let (first, second) = (mark(4, 9, Some(1)), mark(6, 7, Some(2)));
+        let both = mark(6, 9, Some(1));
+        let correct = RangeVariants::correct();
+        let mut seen: BTreeMap<(bool, usize, bool), u64> = BTreeMap::new();
+        for seed in 0..200 {
+            let mut config = SimConfig::new(seed);
+            config.fs.latency_min = Duration::from_millis(1);
+            config.fs.latency_max = Duration::from_millis(2);
+            let mut sim = Sim::new(config);
+            let node = sim.add_node();
+            let written: Arc<Mutex<Option<bool>>> = Arc::default();
+            sim.env(node).spawn("leaves twice", {
+                let (env, written) = (sim.env(node), written.clone());
+                async move {
+                    env.fs()
+                        .create_dir_all(Path::new("/n1"))
+                        .await
+                        .expect("a directory");
+                    let marks = Marks::default();
+                    marks
+                        .raise(&env, base, two, first, correct)
+                        .await
+                        .expect("a mark");
+                    *lock(&written) = Some(false);
+                    marks
+                        .raise(&env, base, two, second, correct)
+                        .await
+                        .expect("a mark");
+                    assert_eq!(marks.of(two), Some(both));
+                    *lock(&written) = Some(true);
+                }
+            });
+            // Every call takes one or two milliseconds. The first mark is there after four of
+            // them, and the second after four more.
+            sim.run_for(Duration::from_micros(4_000 + seed * 65));
+            sim.crash(node);
+            sim.restart(node);
+            let was_written = *lock(&written);
+            let names = sim.durable_names(node, Path::new("/n1")).len();
+            let read: Arc<Mutex<Option<(Marks, Vec<PathBuf>)>>> = Arc::default();
+            sim.env(node).spawn("starts again", {
+                let (env, read) = (sim.env(node), read.clone());
+                async move {
+                    *lock(&read) = Some(read_back(&env, base).await);
+                }
+            });
+            sim.run_for(Duration::from_secs(1));
+            let (marks, left) = lock(&read).take().expect("the start read them");
+            let Some(second_written) = was_written else {
+                continue;
+            };
+            let holds = marks.of(two).expect("the first mark is there");
+            assert!(
+                holds == both || (holds == first && !second_written),
+                "seed {seed}: {holds:?} where the second was written {second_written}"
+            );
+            let one = PathBuf::from(mark_name(base, two, holds));
+            assert_eq!(left, [one], "seed {seed}: one file is left");
+            *seen
+                .entry((second_written, names, holds == both))
+                .or_default() += 1;
+        }
+        println!("raised: (second written, files after the crash, both kept) {seen:?}");
+        // Before the new file's name is durable, with both names, and with the new one alone.
+        for crash in [(false, 1, false), (false, 2, true), (true, 1, true)] {
+            assert!(
+                seen.contains_key(&crash),
+                "no crash landed at {crash:?}: {seen:?}"
+            );
+        }
+    }
+
+    /// A node that asks its marks for nothing makes the file calls of before D-211 at a second
+    /// removal: it opens the file that is there, and none is made or removed. Under one of the
+    /// two variants alone the numbers are still asked for, and so written.
+    // D-211
+    #[test]
+    fn a_node_that_asks_no_mark_writes_no_second_file() {
+        let (below, streams) = (
+            RangeVariant::ReturnsBelowRemoval,
+            RangeVariant::ReturnsInTheStreamsTerm,
+        );
+        let base = Path::new("/n1/store");
+        let two = RangeId(2);
+        let (first, second) = (mark(4, 7, Some(1)), mark(6, 9, None));
+        for (variants, kept) in [
+            (RangeVariants::correct(), second),
+            (RangeVariants::of(&[below]), second),
+            (RangeVariants::of(&[streams]), second),
+            (RangeVariants::of(&[below, streams]), first),
+        ] {
+            let (left, _) = on_a_node(move |env| async move {
+                env.fs()
+                    .create_dir_all(Path::new("/n1"))
+                    .await
+                    .expect("a directory");
+                let marks = Marks::default();
+                for mark in [first, second] {
+                    marks
+                        .raise(&env, base, two, mark, variants)
+                        .await
+                        .expect("a mark");
+                }
+                assert_eq!(marks.of(two), Some(second));
+                env.fs()
+                    .read_dir(Path::new("/n1"))
+                    .await
+                    .expect("a directory")
+            });
+            assert_eq!(
+                left,
+                [PathBuf::from(mark_name(base, two, kept))],
+                "{variants}"
+            );
+        }
     }
 
     #[test]
@@ -521,6 +1043,10 @@ mod tests {
             panic!("the range leader confirmed removal")
         };
         assert_eq!((proof.candidate, proof.excluded_at), (local, 5));
+        assert_eq!(
+            proof.seq, confirm.request.request.seq,
+            "the answer it rests on"
+        );
         assert!(
             queries
                 .observe(voter, reply(&confirm, &excluded), |_| None)
@@ -549,12 +1075,13 @@ mod tests {
             Some(RemovalProof {
                 candidate: of.clone(),
                 excluded_at,
+                seq: 18,
             })
         };
 
         for replica in [&missed, &applied] {
             assert_eq!(
-                replica.exclusion(&at(5, [1, 2, 4])),
+                replica.exclusion(&at(5, [1, 2, 4]), 18),
                 proof(replica, 5),
                 "a later generation without the node"
             );
@@ -592,16 +1119,16 @@ mod tests {
                     },
                 ),
             ] {
-                assert_eq!(replica.exclusion(&answer), None, "{what}");
+                assert_eq!(replica.exclusion(&answer, 18), None, "{what}");
             }
         }
         assert_eq!(
-            applied.exclusion(&applied.descriptor),
+            applied.exclusion(&applied.descriptor, 18),
             proof(&applied, 4),
             "its own descriptor in full"
         );
         assert_eq!(
-            missed.exclusion(&applied.descriptor),
+            missed.exclusion(&applied.descriptor, 18),
             None,
             "the generation it holds, without the node it still names"
         );

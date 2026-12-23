@@ -15,7 +15,7 @@
 //! sends the asker, which it names, a heartbeat before anyone can acknowledge it.
 // D-166
 
-use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
+use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -98,6 +98,27 @@ fn span_of(values: impl IntoIterator<Item = u128>) -> String {
     }
 }
 
+/// How long after its leader accepted the change that adds the asker the asker's replica was made
+/// from a checkpoint, in milliseconds, in the shapes that mark both.
+fn made_after(report: &Report) -> Option<u128> {
+    let at = |mark| Some(report.records[*report.marks.get(&mark)?].at);
+    Some(
+        at(Mark::Created)?
+            .duration_since(at(Mark::Added)?)
+            .as_millis(),
+    )
+}
+
+/// The least, the middle and the most of `values`, as "84 to 99, 90 in the middle".
+fn spread_of(values: impl IntoIterator<Item = u128>) -> String {
+    let mut values: Vec<u128> = values.into_iter().collect();
+    values.sort_unstable();
+    match values.get(values.len() / 2) {
+        Some(middle) => format!("{}, {middle} in the middle", span_of(values.clone())),
+        None => "none".to_owned(),
+    }
+}
+
 /// The asker's one collection of the run, its leader's answer, and how long after the change
 /// that dropped the asker committed it was, in milliseconds, where the trace holds the change.
 fn collected_once(report: &Report, from: usize) -> Result<(Collection, u64, Option<u128>), String> {
@@ -136,6 +157,10 @@ struct Caught {
     collected: Vec<usize>,
 }
 
+/// One run of the variant: which of the names check 14 gave, whether the asker deleted its
+/// replica, how long that replica was in the making, and check 14's verdict.
+type OneCaught = (usize, bool, Option<u128>, VariantOutcome);
+
 /// What of a leader's names the asker in check 14's words: the change it is taking on, or the
 /// configuration it has in force.
 const CHANGE: &str = "its change in flight";
@@ -157,7 +182,7 @@ fn caught_with(
     variants: RangeVariants,
     called: &str,
 ) -> Caught {
-    let runs = swept(shape, variants, |report| {
+    let runs: Vec<OneCaught> = swept(shape, variants, |report| {
         let Some(&from) = report.marks.get(&at) else {
             return Err(format!(
                 "the run did not reach {at:?}, so the variant was not tried: {:?}",
@@ -178,10 +203,16 @@ fn caught_with(
             ))
         });
         match by {
-            Some(by) => Ok((by, !report.collections(from).is_empty(), outcome)),
+            Some(by) => Ok((
+                by,
+                !report.collections(from).is_empty(),
+                made_after(report),
+                outcome,
+            )),
             None => Err(format!("check 14 tripped on something else: {words}")),
         }
     });
+    let made: Vec<u128> = runs.iter().filter_map(|(_, _, made, _)| *made).collect();
     let by: Vec<String> = names
         .iter()
         .enumerate()
@@ -194,7 +225,7 @@ fn caught_with(
         collected: runs
             .iter()
             .enumerate()
-            .filter_map(|(seed, (_, collected, _))| collected.then_some(seed))
+            .filter_map(|(seed, (_, collected, ..))| collected.then_some(seed))
             .collect(),
         outcomes: runs.into_iter().map(|(.., outcome)| outcome).collect(),
     };
@@ -208,6 +239,14 @@ fn caught_with(
         100.0 * caught.collected.len() as f64 / caught.outcomes.len() as f64,
         caught.collected
     );
+    if !made.is_empty() {
+        println!(
+            "{} under {called}: the asker's replica was made {} ms after its leader took on the \
+             change that adds it",
+            shape.name(),
+            spread_of(made)
+        );
+    }
     caught
 }
 
@@ -388,12 +427,18 @@ fn refused_and_kept(report: &Report) -> Result<Refused, String> {
     Ok(refused)
 }
 
-/// R1 on the correct node: `n` replayed the entries that removed it, so its own descriptor
-/// leaves it out as its leader's does, and an answer would be an equal proof. Its leader,
-/// whose change is adding it, refuses it instead, and `n` keeps the replica and votes.
+/// R1 on the correct node: `n`'s own descriptor leaves it out as its leader's does, so an answer
+/// would be an equal proof. Its leader, whose change is adding it, refuses it instead, and `n`
+/// keeps the replica and votes.
+///
+/// As the shape was found, `n` was built from a checkpoint of before its removal and replayed the
+/// entries that removed it. The correct node refuses that checkpoint, once, for `n` left X at
+/// generation 2. The leader's next one is of generation 2 and leaves `n` out too, so the premise
+/// is the same (D-211).
 #[test]
 fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
     let refused = correct(Shape::Replayed, |report| {
+        comes_back_at_its_removal(report)?;
         // The premise: the asker would take its leader's descriptor for a proof.
         let own = report
             .held_before(report.at(Mark::Asked))
@@ -404,23 +449,74 @@ fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
                 own.generation, own.voters
             ));
         }
-        refused_and_kept(report)
+        Ok((refused_and_kept(report)?, made_after(report)))
     });
+    let (refused, made): (Vec<Refused>, Vec<Option<u128>>) = refused.into_iter().unzip();
     println!(
         "collection-replayed: {} seeds, refused InChange {} times and Named {} times, collected \
-         nothing once it was being added",
+         nothing once it was being added; one stream refused as outdated on each, and the replica \
+         made {} ms after the change",
         refused.len(),
         refused
             .iter()
             .map(|refused| refused.in_change)
             .sum::<usize>(),
-        refused.iter().map(|refused| refused.named).sum::<usize>()
+        refused.iter().map(|refused| refused.named).sum::<usize>(),
+        spread_of(made.into_iter().flatten())
     );
+}
+
+/// `n` came back to X at the generation of its removal and not below it (SHARD.md §7). It left X
+/// at generation 2, on an answer at generation 2. Its leader still had the checkpoint of
+/// generation 1 when it took on the change that adds `n` back, and streamed it. `n` refused it as
+/// outdated, and its replica starts from the leader's next one.
+// D-211
+fn comes_back_at_its_removal(report: &Report) -> Result<(), String> {
+    let (added, created) = (report.at(Mark::Added), report.at(Mark::Created));
+    let of_asker = |at: usize| {
+        let record = &report.records[at];
+        (record.node.map(|node| u64::from(node.get())) == Some(report.asker))
+            .then_some(&record.event)
+    };
+    let removal = of_asker(report.at(Mark::Retired));
+    let Some(TraceEvent::RangeRemoved {
+        kept: Some(kept), ..
+    }) = removal
+    else {
+        return Err(format!(
+            "the asker's removal says nothing kept: {removal:?}"
+        ));
+    };
+    let made = of_asker(created);
+    let Some(TraceEvent::RangeCreated { generation, .. }) = made else {
+        return Err(format!("the asker's replica was made by {made:?}"));
+    };
+    let outdated = (added..created)
+        .filter(|&at| {
+            matches!(
+                of_asker(at),
+                Some(TraceEvent::RaftSnapshotStartOver {
+                    range,
+                    reason: StartOver::Outdated,
+                    ..
+                }) if *range == report.range
+            )
+        })
+        .count();
+    if (kept.excluded_at, *generation, outdated) != (2, 2, 1) {
+        return Err(format!(
+            "node {} left X at generation {}, refused {outdated} streams as outdated and came \
+             back at generation {generation}, where they were to be 2, 1 and 2",
+            report.asker, kept.excluded_at
+        ));
+    }
+    Ok(())
 }
 
 /// R1 under `CollectionAnswersNamedAsker`: check 14 catches the answer on every seed. Where the
 /// lease answers, the answer beats the leader's next append on a rate of them, and `n` deletes
-/// the replica that its leader is about to count as a voter's.
+/// the replica that its leader is about to count as a voter's. That is the run as it was found:
+/// `n` is built from the checkpoint of before its removal there, and replays it.
 #[test]
 fn a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers() {
     raced(Shape::Replayed, &[CHANGE, CONFIGURATION]);

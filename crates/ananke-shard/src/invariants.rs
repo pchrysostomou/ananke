@@ -4045,6 +4045,7 @@ mod tests {
                 TraceEvent::RangesRestated {
                     ranges: vec![2],
                     run,
+                    departed: Vec::new(),
                 },
             ),
             record(
@@ -4191,6 +4192,7 @@ mod tests {
             TraceEvent::RangesRestated {
                 ranges: ranges.to_vec(),
                 run: run_of(node),
+                departed: Vec::new(),
             },
         )
     }
@@ -4692,6 +4694,7 @@ mod tests {
                 generation: 2,
                 incarnation: 5,
                 cause: ananke_env::RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         removed.push(&installed_as_created(1, 6, 14, b"m", b"z", 2));
@@ -5216,6 +5219,7 @@ mod tests {
                 generation: 2,
                 incarnation: 7,
                 cause: ananke_env::RangeRemovedCause::Collected,
+                kept: None,
             },
         );
         let mut let_go = given.clone();
@@ -7658,6 +7662,7 @@ mod tests {
                 generation: 4,
                 incarnation: 9,
                 cause: ananke_env::RangeRemovedCause::Collected,
+                kept: None,
             },
         )
     }

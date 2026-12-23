@@ -30,11 +30,13 @@
 //! the joint entry: the leader refuses it `InChange` and then `Named`.
 //!
 //! **A replayed removal** ([`Shape::Replayed`], R1). `n` was dropped from X and collected its
-//! replica. It is added back from a checkpoint of before its removal, and replays the entries
-//! that removed it, so its own descriptor leaves it out, as its leader's does. It is cut off
-//! before the leader hears that it caught up, and the cut heals as its next read leaves for
-//! the leader. An answer by the lease races the leader's next append. A leader that waits for a
-//! round sends such an append first (D-211).
+//! replica. It is added back while its leader still holds the checkpoint of before the removal.
+//! A node that asks no mark (`ReturnsBelowRemoval`) is built from it and replays the entries
+//! that removed it. The correct node refuses it, and is built from the checkpoint its leader
+//! takes next (D-211). Either way `n`'s own descriptor leaves it out, as its leader's does. It
+//! is cut off before the leader hears that it caught up, and the cut heals as its next read
+//! leaves for the leader. An answer by the lease races the leader's next append. A leader that
+//! waits for a round sends such an append first (D-211).
 //!
 //! **A learner restarted behind its log** ([`Shape::Restarted`], #312's review). Node 4 is fed
 //! a checkpoint that lies below two changes, neither of which names it. It appends and
@@ -90,7 +92,7 @@ use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
     ClientOp, Clock, CollectionRefusal, Either, Environment, Instant, MessageId, Network, NodeId,
-    RangeCause, RangeRemovedCause, RebalancePhase, Socket, TraceEvent, race,
+    RangeCause, RangeRemovedCause, RebalancePhase, Socket, StartOver, TraceEvent, race,
 };
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
@@ -103,7 +105,7 @@ use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::Fold;
 use ananke_shard::movement::{MoveDriver, MoveStart};
 use ananke_shard::range::RangeId;
-use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
 use crate::raft::{self, ClientStats, admin_addr, election_max, server_addr, spread_addr};
@@ -311,6 +313,9 @@ pub enum Mark {
     Retired,
     /// X's leader accepted the change that adds the asker.
     Added,
+    /// The asker refused its leader's checkpoint, which is from before its removal.
+    // D-211
+    Refused,
     /// The asker's replica was created from its leader's checkpoint.
     Created,
     /// The joint entry that adds the asker is on the leader.
@@ -557,6 +562,7 @@ impl Report {
                     generation,
                     incarnation,
                     cause: RangeRemovedCause::Collected,
+                    ..
                 } if range == self.range => Some(Collection {
                     at,
                     generation,
@@ -1476,6 +1482,22 @@ impl Bench {
         }
     }
 
+    /// The record at which `node` refuses a checkpoint of X that is from before its removal.
+    // D-211
+    fn outdated(&mut self, from: usize, node: u64) -> Result<usize, String> {
+        let what = format!("node {node} refuses a checkpoint of X from before its removal");
+        self.until(from, STEP, &what, |record| match record.event {
+            TraceEvent::RaftSnapshotStartOver {
+                server,
+                range: X,
+                reason: StartOver::Outdated,
+                ..
+            } if server == node => Some(()),
+            _ => None,
+        })
+        .map(|(at, ())| at)
+    }
+
     /// Node `n` crashes and comes back with X: the record at which it restates it.
     fn reboot(&mut self, n: u64) -> Result<usize, String> {
         let from = self.now();
@@ -1677,7 +1699,7 @@ impl Bench {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, m)?;
-        // The checkpoint n will be fed: of before the change that drops it.
+        // The checkpoint n will be fed first: of before the change that drops it.
         let checkpoint = self.checkpoint(l)?;
         let dropped = self.change(X, &[l, m])?;
         let (_, end) = self.plain(dropped, l, n)?;
@@ -1685,25 +1707,35 @@ impl Bench {
         self.mark(Mark::Retired, retired);
         let added = self.change(X, &[l, m, n])?;
         self.mark(Mark::Added, added);
-        let created = self.created(added, n, Some(checkpoint))?;
-        self.mark(Mark::Created, created);
-        // The leader sends n the log past the checkpoint, the change that dropped it included.
+        let below = RangeVariant::ReturnsBelowRemoval;
+        if self.report.range_variants.contains(below) {
+            let created = self.created(added, n, Some(checkpoint))?;
+            self.mark(Mark::Created, created);
+            // The leader sends n the log past the checkpoint, the change that dropped it
+            // included.
+            self.until(
+                created,
+                STEP,
+                "the leader sends n the entries that dropped it",
+                |record| {
+                    let (_, messages) = sent_of_x(record, l, n)?;
+                    messages
+                        .iter()
+                        .any(|message| {
+                            matches!(message, Message::AppendEntries { entries, .. }
+                                if entries.last().is_some_and(|last| last.index >= end))
+                        })
+                        .then_some(())
+                },
+            )?;
+        } else {
+            // The leader's next checkpoint is of after the change that dropped n.
+            let refused = self.outdated(added, n)?;
+            self.mark(Mark::Refused, refused);
+            let created = self.created(refused, n, None)?;
+            self.mark(Mark::Created, created);
+        }
         // What n says from here on is lost, so its round does not end.
-        self.until(
-            created,
-            STEP,
-            "the leader sends n the entries that dropped it",
-            |record| {
-                let (_, messages) = sent_of_x(record, l, n)?;
-                messages
-                    .iter()
-                    .any(|message| {
-                        matches!(message, Message::AppendEntries { entries, .. }
-                            if entries.last().is_some_and(|last| last.index >= end))
-                    })
-                    .then_some(())
-            },
-        )?;
         self.block(n, l);
         self.reaches(&[n], X, 2)?;
         self.block(l, n);

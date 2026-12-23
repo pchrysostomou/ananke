@@ -73,6 +73,8 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-211
     RangeVariant::LeaseAnswersACollector,
+    RangeVariant::ReturnsBelowRemoval,
+    RangeVariant::ReturnsInTheStreamsTerm,
     // D-214
     RangeVariant::SplitIgnoresHeldRightHalf,
 ];

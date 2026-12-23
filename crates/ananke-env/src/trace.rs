@@ -1073,11 +1073,14 @@ pub enum TraceEvent {
     },
     /// A leader's stream to a follower was answered `Overlaps` (SHARD.md §5's overlap
     /// rule, Q27): the follower's node holds another initialised replica the snapshot's
-    /// span overlaps, so nothing was installed. The leader ends the stream here and
+    /// span overlaps, so nothing was installed. Or the follower's node has left the range,
+    /// and the snapshot is from before that (SHARD.md §7). The follower's own
+    /// [`TraceEvent::RaftSnapshotStartOver`] says which. The leader ends the stream here and
     /// streams again after a minimum election timeout
     /// ([`TraceEvent::RaftSnapshotRestream`]); nothing is counted against RAFT.md's
     /// restart bound.
     // D-110: the leader's half of the overlap rule.
+    // D-211: and of the rule on a node that comes back.
     RaftSnapshotOverlapped {
         /// The leader.
         server: u64,
@@ -1090,10 +1093,12 @@ pub enum TraceEvent {
     },
     /// The minimum election timeout after a [`TraceEvent::RaftSnapshotOverlapped`] has
     /// passed and the leader lets its range's core stream again: from a fresh take
-    /// when `retake`, because the checkpoint predates the range's last split or merge
-    /// and only a newer snapshot can stop overlapping, and otherwise from the same
-    /// checkpoint, the overlap being the receiver's to clear (SHARD.md §5, Q27).
+    /// when `retake`, because the checkpoint predates the range's last split, merge or change
+    /// of voters and only a newer snapshot can stop overlapping, or can be from after the
+    /// follower's removal, and otherwise from the same checkpoint, the overlap being the
+    /// receiver's to clear (SHARD.md §5, Q27; §7).
     // D-110: the leader's half of the overlap rule.
+    // D-211: and of the rule on a node that comes back.
     RaftSnapshotRestream {
         /// The leader.
         server: u64,
@@ -1226,6 +1231,13 @@ pub enum TraceEvent {
         /// (D-166).
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
+        /// Every range that the node has collected a replica of, sorted, with the generation
+        /// at which it was told that it is out: the marks that the start read back (SHARD.md
+        /// §7). No replica of the range is made on the node from a state below that. The
+        /// deletion that a mark was written for may not have happened, and the node may hold
+        /// the range again since. Then it is in `ranges` too.
+        // D-211
+        departed: Vec<(u64, u64)>,
     },
     /// A node made a placeholder for a range it does not hold (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -1355,6 +1367,10 @@ pub enum TraceEvent {
         incarnation: u64,
         /// Why it went.
         cause: RangeRemovedCause,
+        /// What the node keeps of a collected replica, durable before this. A replica that a
+        /// merge ends leaves nothing.
+        // D-211
+        kept: Option<RemovalKept>,
     },
     /// A replica answered `RangeMismatch` (SHARD.md §3). A node with no replica of the
     /// range traces [`TraceEvent::RangeUnheldAnswered`] instead (D-195).
@@ -1718,6 +1734,14 @@ pub enum StartOver {
     // D-110: and so is an install onto an initialised replica, with an
     // answer of its own.
     Overlaps,
+    /// The stream completed, and its snapshot is of a generation below the one at which this
+    /// node was told that it is out of the range (SHARD.md §7), so no replica is made from it.
+    /// Nothing was installed and the staged bytes are cleared. The answer is
+    /// `SnapshotStatus::Overlaps`, because the sender has to do the same: it ends the stream,
+    /// counts nothing, waits, and takes a new checkpoint where the range's generation has moved
+    /// on. This event alone says which of the two it was.
+    // D-211
+    Outdated,
 }
 
 impl StartOver {
@@ -1730,6 +1754,7 @@ impl StartOver {
             StartOver::Unusable => "unusable",
             StartOver::NotHosted => "not-hosted",
             StartOver::Overlaps => "overlaps",
+            StartOver::Outdated => "outdated",
         }
     }
 }
@@ -1756,6 +1781,23 @@ impl RangeRemovedCause {
             RangeRemovedCause::Collected => "collected",
         }
     }
+}
+
+/// What a node keeps of a replica that it collected (SHARD.md §7): the `kept` of
+/// [`TraceEvent::RangeRemoved`].
+// D-211
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovalKept {
+    /// The number of the answer that told the node it was out: the `seq` of the
+    /// [`TraceEvent::RangeCollectionAnswered`] that a leader traced for this node.
+    pub seq: u64,
+    /// The generation of the descriptor in that answer. The node makes no replica of the range
+    /// from a state below it.
+    pub excluded_at: u64,
+    /// The last term that the replica stood in. The next one starts in no lower term.
+    pub term: u64,
+    /// Its vote in that term. The next one gives no other in it.
+    pub vote: Option<u64>,
 }
 
 /// Why a node refused a silent replica's descriptor read (SHARD.md §7, Q27): the `cause` of
