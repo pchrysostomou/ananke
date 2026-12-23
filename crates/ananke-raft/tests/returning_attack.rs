@@ -1317,6 +1317,27 @@ fn suspended(
         return Err("the end of the change is not appended");
     }
     if !below(&walk) {
+        if seed < 8 {
+            for id in [two, three, four] {
+                let server = &walk.servers[&id];
+                let core = server.core.as_ref().expect("a replica");
+                let kept = server.checkpoint.as_ref();
+                println!(
+                    "ATTACK-SUSPENDED seed {seed}: {} is {:?} at {}, commit {} applied {} last {} \
+                     snapshot {:?} generation {}, log {:?}, checkpoint {:?}",
+                    id.0,
+                    core.role(),
+                    core.term(),
+                    core.commit(),
+                    core.applied(),
+                    core.last_index(),
+                    core.snapshot(),
+                    server.generation,
+                    core.log(),
+                    kept.map(|kept| (kept.index, kept.generation, &kept.config)),
+                );
+            }
+        }
         return Err("no checkpoint just below the end of the change");
     }
     let joint = walk.config_of(four).expect("4 holds a replica").clone();
