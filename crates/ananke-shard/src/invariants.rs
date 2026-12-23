@@ -2951,6 +2951,8 @@ impl ChangeAfterFirstApply {
 /// the trace records a fresh creation of that range on that node.
 #[derive(Clone, Debug, Default)]
 struct Removals {
+    /// Trial only: each replica's own descriptor as its node last stated it.
+    own: BTreeMap<(u64, u64), (u64, Vec<u64>)>,
     removed: BTreeSet<(u64, u64)>,
     merged_right: BTreeMap<u64, u64>,
     proof_error: Option<String>,
@@ -2996,7 +2998,11 @@ impl Removals {
                             Excluded((*range, *generation)),
                             Included((*range, u64::MAX)),
                         ))
-                        .any(|(_, voters)| !voters.contains(&node)),
+                        .any(|(_, voters)| !voters.contains(&node))
+                        || self
+                            .own
+                            .get(&(node, *range))
+                            .is_some_and(|(at, voters)| at == generation && !voters.contains(&node)),
                     RangeRemovedCause::Merged => preceding_merge == Some(*range),
                     _ => false,
                 };
@@ -3007,13 +3013,30 @@ impl Removals {
                     ));
                 }
             }
-            TraceEvent::RangeCreated { range, .. } => {
+            TraceEvent::RangeCreated {
+                range,
+                generation,
+                voters,
+                ..
+            } => {
                 if let Some(node) = node {
                     self.removed.remove(&(node, *range));
+                    self.own
+                        .insert((node, *range), (*generation, voters.clone()));
                 }
             }
             TraceEvent::RaftRecovered { server, range, .. } => self.check_absent(*server, *range),
-            TraceEvent::RangeDescriptor { range, applied, .. } => {
+            TraceEvent::RangeDescriptor {
+                range,
+                applied,
+                generation,
+                voters,
+                ..
+            } => {
+                if let Some(node) = node {
+                    self.own
+                        .insert((node, *range), (*generation, voters.clone()));
+                }
                 if let Some(node) = node
                     && self.removed.contains(&(node, *range))
                     && !descriptors.restated.contains(&node)
