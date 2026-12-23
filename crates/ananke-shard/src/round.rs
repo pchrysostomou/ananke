@@ -911,6 +911,7 @@ mod tests {
                 }],
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
             now: 0,
         }
@@ -1078,6 +1079,7 @@ mod tests {
                     entries: Vec::new(),
                     commit: 389,
                     sent: 0,
+                    settled: false,
                 },
                 now: 0,
             };
