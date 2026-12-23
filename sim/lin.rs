@@ -54,9 +54,12 @@
 //! reduction, and it is what makes the checker's cost track the number of writes in
 //! a window rather than the number of operations.
 //!
-//! The checker replays each key's successful order, checks completed operations and
-//! their real-time intervals, and returns the verdict (D-199). A caller that needs
-//! a witness first appears with the distributed scan in Phase 5 (SHARD.md Q35).
+//! The checker replays each key's successful order under the register model: every
+//! completed operation occurs once, each pending one at most once, and every
+//! placement fits its operation's interval. An order that fails this is the
+//! checker's own bug. It panics with the key and the operation, and is never a
+//! violation (D-199). The order is not returned: that API comes back with its first
+//! caller, the distributed scan in Phase 5 (SHARD.md Q35).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -297,11 +300,13 @@ impl std::fmt::Display for Violation {
 ///
 /// If the search returns an invalid witness, naming the key and offending operation.
 pub fn check(history: &History) -> Result<(), Violation> {
-    check_with(history, |_, _, _| {})
+    check_with(history, linearize, |_, _, _| {})
 }
 
+/// [`check`] with its search given, so that a test can hand it a bad witness (D-199).
 fn check_with(
     history: &History,
+    search: impl Fn(&[&Op]) -> Result<Vec<usize>, Stuck>,
     mut changed: impl FnMut(&Bytes, Instant, &Option<Bytes>),
 ) -> Result<(), Violation> {
     let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
@@ -310,7 +315,7 @@ fn check_with(
     }
     for (key, mut ops) in by_key {
         ops.sort_by_key(|op| op.call);
-        match linearize(&ops) {
+        match search(&ops) {
             Ok(order) => {
                 verify_order(&key, &ops, &order, &mut changed);
             }
@@ -602,7 +607,7 @@ mod tests {
     // transitions observed by the same verification that the public checker runs.
     fn checked_changes(history: &History) -> BTreeMap<Bytes, Vec<(Instant, Option<Bytes>)>> {
         let mut changes = BTreeMap::<_, Vec<_>>::new();
-        check_with(history, |key, at, value| {
+        check_with(history, linearize, |key, at, value| {
             changes
                 .entry(key.clone())
                 .or_default()
@@ -1021,6 +1026,20 @@ mod tests {
                     && text.contains(operation),
                 "{text}"
             );
+        }
+    }
+
+    /// A search that returns a bad order is the checker's bug, and the checker must
+    /// not report it as a violation: a variant's counter would take it for a catch.
+    #[test]
+    fn a_bad_witness_panics_and_is_never_a_violation() {
+        let history = history(vec![put(1, 0, Some(1), "a"), get(2, 0, 4, Some("a"))]);
+        assert!(check_with(&history, |_| Ok(vec![0, 1]), |_, _, _| {}).is_ok());
+        for order in [vec![], vec![0], vec![1, 0], vec![0, 1, 1], vec![0, 1, 2]] {
+            let verdict = std::panic::catch_unwind(|| {
+                check_with(&history, |_| Ok(order.clone()), |_, _, _| {})
+            });
+            assert!(verdict.is_err(), "{order:?} was reported as {verdict:?}");
         }
     }
 

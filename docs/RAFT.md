@@ -967,17 +967,18 @@ boundary moves the partition (SHARD.md §9). Each partition is checked on its ow
 so the search is small even over long runs. The checker verifies each successful
 order against the register model. Every completed operation occurs once, each pending
 operation at most once, and each placement fits the operation's invocation and return
-times. An invalid witness fails the checker and names the key and operation (D-199).
-Phase 3 callers receive the verdict. The witness API returns with its first caller,
-the distributed scan in SPEC §6, Phase 5 (SHARD.md Q35, D-053).
+times. An invalid witness is the checker's own bug: it panics, naming the key and the
+operation, and is never reported as a violation (D-199). Phase 3 callers receive the
+verdict. The witness API returns with its first caller, the distributed scan in SPEC §6,
+Phase 5 (SHARD.md Q35, D-053).
 
 **Search.** For one partition, sort operations by invocation time; state is (the set
 of linearized operations as a bitmask, the register's value); depth-first search
-takes any operation whose invocation is before every unlinearized operation's return,
-applies it to the model, and recurses; a state seen before is not searched twice. The
-model is a register with the four single-key operations. Pending operations may be
-skipped at the end. A violation reports the shortest prefix that cannot be linearized
-and the operations in it, which the studio shows as the clients' lanes.
+takes any operation whose invocation is at or before every unlinearized operation's
+return, applies it to the model, and recurses; a state seen before is not searched
+twice. The model is a register with the four single-key operations. Pending operations
+may be skipped at the end. A violation reports the shortest prefix that cannot be
+linearized and the operations in it, which the studio shows as the clients' lanes.
 
 **What is asserted.** Every partition linearizable, for the correct variant on every
 seed (D-053); `Variant::ApplyBeforeCommit` and `Variant::LeaseTrustsTheClock` are the
