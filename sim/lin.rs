@@ -54,8 +54,9 @@
 //! reduction, and it is what makes the checker's cost track the number of writes in
 //! a window rather than the number of operations.
 //!
-//! Each key's search leaves a timeline of (time, value) for the linearization it
-//! found, so a multi-key read can later be checked against every key it covers.
+//! The checker replays each key's successful order, checks completed operations and
+//! their real-time intervals, and returns the verdict (D-199). A caller that needs
+//! a witness first appears with the distributed scan in Phase 5 (SHARD.md Q35).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,11 +238,6 @@ impl History {
     }
 }
 
-/// A key's value over time under the linearization found: each change, as (the
-/// time it took effect, the value from then on). The value before the first change
-/// is absent.
-pub type Timeline = Vec<(Instant, Option<Bytes>)>;
-
 /// How many states one key's search may visit.
 pub const BUDGET: usize = 2_000_000;
 
@@ -291,22 +287,32 @@ impl std::fmt::Display for Violation {
     }
 }
 
-/// Checks every key's operations and returns each key's timeline.
+/// Checks every key's operations and verifies each successful search witness.
 ///
 /// # Errors
 ///
 /// The first key with no linearization, or whose search ran out of budget.
-pub fn check(history: &History) -> Result<BTreeMap<Bytes, Timeline>, Violation> {
+///
+/// # Panics
+///
+/// If the search returns an invalid witness, naming the key and offending operation.
+pub fn check(history: &History) -> Result<(), Violation> {
+    check_with(history, |_, _, _| {})
+}
+
+fn check_with(
+    history: &History,
+    mut changed: impl FnMut(&Bytes, Instant, &Option<Bytes>),
+) -> Result<(), Violation> {
     let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
     for op in &history.ops {
         by_key.entry(op.op.key().clone()).or_default().push(op);
     }
-    let mut timelines = BTreeMap::new();
     for (key, mut ops) in by_key {
         ops.sort_by_key(|op| op.call);
         match linearize(&ops) {
             Ok(order) => {
-                timelines.insert(key, timeline(&ops, &order));
+                verify_order(&key, &ops, &order, &mut changed);
             }
             Err(stuck) => {
                 return Err(Violation {
@@ -319,7 +325,7 @@ pub fn check(history: &History) -> Result<BTreeMap<Bytes, Timeline>, Violation> 
             }
         }
     }
-    Ok(timelines)
+    Ok(())
 }
 
 /// The value after `op` runs on `value`, or `None` when its result contradicts
@@ -541,24 +547,49 @@ fn linearize(ops: &[&Op]) -> Result<Vec<usize>, Stuck> {
     }
 }
 
-/// The timeline of the linearization `order`: each operation takes effect at its
-/// invocation or right after the operation before it, whichever is later, which is
-/// inside its window by construction.
-fn timeline(ops: &[&Op], order: &[usize]) -> Timeline {
-    let mut value: Option<Bytes> = None;
+// D-199: the earliest instant at which each operation can follow its predecessor
+// must fit inside its own interval. Operations at the same instant may be ordered
+// either way. The model itself decides whether this operation's result is legal.
+fn verify_order(
+    key: &Bytes,
+    ops: &[&Op],
+    order: &[usize],
+    changed: &mut impl FnMut(&Bytes, Instant, &Option<Bytes>),
+) {
+    let mut placed = vec![false; ops.len()];
     let mut at = Instant::ZERO;
-    let mut out = Vec::new();
-    for &i in order {
-        let op = ops[i];
+    let mut value = None;
+    for &index in order {
+        let Some(&op) = ops.get(index) else {
+            panic!(
+                "invalid linearization witness for key {key:?}: unknown operation index {index}"
+            );
+        };
+        assert!(
+            !placed[index],
+            "invalid linearization witness for key {key:?}: duplicate operation {op:?}"
+        );
+        placed[index] = true;
         at = at.max(op.call);
-        let after =
-            apply(&op.op, op.result.as_ref(), &value).expect("the order is a linearization");
+        assert!(
+            op.ret.is_none_or(|ret| at <= ret),
+            "invalid linearization witness for key {key:?}: operation {op:?} returned before its position at {at:?}"
+        );
+        let after = apply(&op.op, op.result.as_ref(), &value).unwrap_or_else(|| {
+            panic!("invalid linearization witness for key {key:?}: operation {op:?} cannot apply at value {value:?}")
+        });
         if after != value {
-            out.push((at, after.clone()));
+            changed(key, at, &after);
             value = after;
         }
     }
-    out
+    if let Some((_, op)) = ops
+        .iter()
+        .enumerate()
+        .find(|(i, op)| op.ret.is_some() && !placed[*i])
+    {
+        panic!("invalid linearization witness for key {key:?}: missing completed operation {op:?}");
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +597,20 @@ mod tests {
     use super::*;
     use ananke_env::{ApplyEffect, NodeId};
     use std::time::Duration;
+
+    // Existing witness regressions assert the values and virtual instants of the
+    // transitions observed by the same verification that the public checker runs.
+    fn checked_changes(history: &History) -> BTreeMap<Bytes, Vec<(Instant, Option<Bytes>)>> {
+        let mut changes = BTreeMap::<_, Vec<_>>::new();
+        check_with(history, |key, at, value| {
+            changes
+                .entry(key.clone())
+                .or_default()
+                .push((at, value.clone()));
+        })
+        .unwrap();
+        changes
+    }
 
     fn at(ms: u64) -> Instant {
         Instant::ZERO + Duration::from_millis(ms)
@@ -648,7 +693,7 @@ mod tests {
             cas(1, 4, 5, Some("a"), "b", true),
             get(2, 6, 7, Some("b")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(
             timelines[&b("k")],
             vec![(at(0), Some(b("a"))), (at(4), Some(b("b")))]
@@ -761,7 +806,7 @@ mod tests {
     #[test]
     fn a_write_is_never_forced_so_its_value_is_never_lost() {
         let h = history(vec![put(1, 0, Some(1), "a"), get(2, 2, 3, Some("a"))]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(timelines[&b("k")], vec![(at(0), Some(b("a")))]);
         // A delete writes too.
         let deleted = history(vec![
@@ -836,7 +881,7 @@ mod tests {
         ops.extend((0..80u64).map(|i| get(10 + i, 2, 400, Some("a"))));
         ops.push(put(1, 3, Some(401), "b"));
         ops.push(get(999, 402, 403, Some("b")));
-        let timelines = check(&history(ops)).unwrap();
+        let timelines = checked_changes(&history(ops));
         assert_eq!(
             timelines[&b("k")],
             vec![(at(0), Some(b("a"))), (at(3), Some(b("b")))]
@@ -897,7 +942,7 @@ mod tests {
             get(4, 2, 11, Some("b")),
             get(5, 20, 21, Some("a")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(
             timelines[&b("k")],
             vec![(at(1), Some(b("b"))), (at(2), Some(b("a")))],
@@ -909,11 +954,8 @@ mod tests {
     /// every operation of the key exactly once, and a replay of it from an absent
     /// register applies at every step.
     ///
-    /// Nothing outside this module reads it — `check`'s timelines are dropped at
-    /// all three call sites — so a commit that marked an operation linearized
-    /// without putting it in the order would be invisible everywhere else. The
-    /// history mixes forced reads with writes so the forced commit's own
-    /// bookkeeping is what is under test.
+    /// The public checker verifies this witness too (D-199). This independent
+    /// replay mixes forced reads with writes to pin the forced commit's bookkeeping.
     #[test]
     fn the_order_a_search_returns_replays_under_the_specification() {
         let ops = vec![
@@ -949,6 +991,37 @@ mod tests {
             placed.iter().all(|&p| p),
             "an operation is missing from the order: {order:?}"
         );
+    }
+
+    #[test]
+    fn invalid_witnesses_name_the_key_and_first_bad_operation() {
+        let ops = [
+            put(1, 0, Some(1), "a"),
+            get(2, 0, 4, Some("a")),
+            put(3, 5, None, "b"),
+        ];
+        let refs: Vec<_> = ops.iter().collect();
+        let key = b("witness-fixture");
+        verify_order(&key, &refs, &[0, 1], &mut |_, _, _| {});
+        verify_order(&key, &refs, &[0, 1, 2], &mut |_, _, _| {});
+        for (order, message, operation) in [
+            (&[0][..], "missing completed operation", "process: 2"),
+            (&[1, 0], "cannot apply at value", "process: 2"),
+            (&[2, 0, 1], "returned before its position", "process: 1"),
+            (&[0, 1, 2, 2], "duplicate operation", "process: 3"),
+            (&[3], "unknown operation index 3", "index 3"),
+        ] {
+            let panic =
+                std::panic::catch_unwind(|| verify_order(&key, &refs, order, &mut |_, _, _| {}))
+                    .expect_err("the invalid witness passed");
+            let text = panic.downcast_ref::<String>().unwrap();
+            assert!(
+                text.contains("witness-fixture")
+                    && text.contains(message)
+                    && text.contains(operation),
+                "{text}"
+            );
+        }
     }
 
     /// A record of the trace at `ms`, decided then.
@@ -1404,7 +1477,752 @@ mod tests {
             put(1, 2, Some(3), "a"),
             get(2, 4, 5, Some("a")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(timelines.len(), 2);
+    }
+}
+
+// ==== REV343 r2: reviewer's differential and timing harness, not part of the PR ====
+#[cfg(test)]
+mod rev343_diff {
+    use super::*;
+    use crate::lin_base;
+    use ananke_raft::core::{Variant, Variants};
+    use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+    use ananke_shard::variant::NodeVariants;
+    use std::hint::black_box;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Duration;
+
+    type Changes = BTreeMap<Bytes, Vec<(Instant, Option<Bytes>)>>;
+
+    fn to_base(h: &History) -> lin_base::History {
+        lin_base::History {
+            ops: h
+                .ops
+                .iter()
+                .map(|o| lin_base::Op {
+                    process: o.process,
+                    seq: o.seq,
+                    call: o.call,
+                    ret: o.ret,
+                    op: o.op.clone(),
+                    result: o.result.clone(),
+                })
+                .collect(),
+            closed_by_apply: h.closed_by_apply,
+            never_proposed: h.never_proposed,
+            applied_as_nothing: h.applied_as_nothing,
+        }
+    }
+
+    fn message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "<no message>".to_owned())
+    }
+
+    /// What the two checkers said of one history.
+    struct Row {
+        seed: u64,
+        ops: usize,
+        completed: usize,
+        closed: usize,
+        keys: usize,
+        head: String,
+        base: String,
+        changes_agree: bool,
+        /// Placements at the very instant the operation returned.
+        ties: usize,
+        /// Best of three public head checks, in nanoseconds.
+        ns: u128,
+    }
+
+    fn row(seed: u64, h: &History) -> Row {
+        let b = to_base(h);
+        let head = match catch_unwind(AssertUnwindSafe(|| check(h))) {
+            Ok(Ok(())) => "OK".to_owned(),
+            Ok(Err(v)) => format!("ERR {v} | {v:?}"),
+            Err(p) => format!("PANIC {}", message(p)),
+        };
+        let mut changes = Changes::new();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            check_with(h, |k, at, v| {
+                changes.entry(k.clone()).or_default().push((at, v.clone()));
+            })
+        }));
+        let (base, old) = match catch_unwind(AssertUnwindSafe(|| lin_base::check(&b))) {
+            Ok(Ok(t)) => ("OK".to_owned(), Some(t)),
+            Ok(Err(v)) => (format!("ERR {v} | {v:?}"), None),
+            Err(p) => (format!("PANIC {}", message(p)), None),
+        };
+        let changes_agree = old.is_none_or(|t| {
+            t.into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .collect::<Changes>()
+                == changes
+        });
+        let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
+        for op in &h.ops {
+            by_key.entry(op.op.key().clone()).or_default().push(op);
+        }
+        let keys = by_key.len();
+        let mut ties = 0;
+        for (_, mut ops) in by_key {
+            ops.sort_by_key(|op| op.call);
+            if let Ok(order) = linearize(&ops) {
+                let mut at = Instant::ZERO;
+                for i in order {
+                    at = at.max(ops[i].call);
+                    ties += usize::from(ops[i].ret == Some(at));
+                }
+            }
+        }
+        let mut ns = u128::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let _ = black_box(catch_unwind(AssertUnwindSafe(|| check(black_box(h)).is_ok())));
+            ns = ns.min(t.elapsed().as_nanos());
+        }
+        Row {
+            seed,
+            ops: h.ops.len(),
+            completed: h.completed(),
+            closed: h.closed_by_apply,
+            keys,
+            head,
+            base,
+            changes_agree,
+            ties,
+            ns,
+        }
+    }
+
+    type Run = Box<dyn Fn(u64) -> History + Sync + Send>;
+
+    fn range(v: &[RangeVariant]) -> RangeVariants {
+        RangeVariants::of(v)
+    }
+
+    /// Every scenario whose verdict reads the history checker, with its seed count over `n`.
+    fn scenarios() -> Vec<(&'static str, u64, Run)> {
+        let node = |v: Variant| -> Run {
+            Box::new(move |s| {
+                crate::raft::run_on_the_node(
+                    s,
+                    Variants::from(v),
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                )
+                .history
+            })
+        };
+        let raft = |v: Variant| -> Run { Box::new(move |s| crate::raft::run(s, v).history) };
+        vec![
+            ("raft Correct", 100, raft(Variant::Correct)),
+            ("raft LeaseTrustsTheClock", 300, raft(Variant::LeaseTrustsTheClock)),
+            ("raft ApplyBeforeCommit", 300, raft(Variant::ApplyBeforeCommit)),
+            ("node Correct", 100, node(Variant::Correct)),
+            ("node LeaseTrustsTheClock", 100, node(Variant::LeaseTrustsTheClock)),
+            ("node ApplyBeforeCommit", 100, node(Variant::ApplyBeforeCommit)),
+            (
+                "membership one-group Correct",
+                100,
+                Box::new(|s| crate::membership::run(s, Variant::Correct).history),
+            ),
+            (
+                "membership node Correct",
+                100,
+                Box::new(|s| {
+                    crate::membership::run_on(crate::raft::Cluster::Node, s, Variant::Correct)
+                        .history
+                }),
+            ),
+            (
+                "membership SingleMajority",
+                100,
+                Box::new(|s| {
+                    crate::membership::run(s, Variant::SingleMajorityInJointConsensus).history
+                }),
+            ),
+            (
+                "quorum Open Correct",
+                100,
+                Box::new(|s| {
+                    crate::quorum::run(s, Variant::Correct, crate::quorum::Half::Open).history
+                }),
+            ),
+            (
+                "quorum Blocked Correct",
+                100,
+                Box::new(|s| {
+                    crate::quorum::run(s, Variant::Correct, crate::quorum::Half::Blocked).history
+                }),
+            ),
+            (
+                "quorum node Correct",
+                100,
+                Box::new(|s| {
+                    crate::quorum::node_run(s, Variant::Correct, NodeVariants::correct()).history
+                }),
+            ),
+            (
+                "shard Correct",
+                100,
+                Box::new(|s| crate::shard::run(s).checked.history),
+            ),
+            (
+                "shard ApplyIgnoresSpan to the end",
+                100,
+                Box::new(|s| {
+                    crate::shard::run_to_the_end(
+                        s,
+                        Variants::default(),
+                        NodeVariants::correct(),
+                        range(&[RangeVariant::ApplyIgnoresSpan]),
+                    )
+                    .checked
+                    .history
+                }),
+            ),
+            (
+                "shard TrustStaleDescriptor to the end",
+                100,
+                Box::new(|s| {
+                    crate::shard::run_to_the_end(
+                        s,
+                        Variants::default(),
+                        NodeVariants::correct(),
+                        range(&[RangeVariant::TrustStaleDescriptor]),
+                    )
+                    .checked
+                    .history
+                }),
+            ),
+            (
+                "split vote shape",
+                100,
+                Box::new(|s| {
+                    History::from_trace(&crate::split::run(s, RangeVariants::correct()).records)
+                }),
+            ),
+            (
+                "split overlap shape",
+                100,
+                Box::new(|s| {
+                    History::from_trace(
+                        &crate::split::run_overlap(s, RangeVariants::correct()).records,
+                    )
+                }),
+            ),
+            (
+                "split late copy Correct",
+                100,
+                Box::new(|s| {
+                    History::from_trace(
+                        &crate::split::run_late_copy(s, RangeVariants::correct()).records,
+                    )
+                }),
+            ),
+            (
+                "split late copy Trust+Ignore",
+                100,
+                Box::new(|s| {
+                    History::from_trace(
+                        &crate::split::run_late_copy(
+                            s,
+                            range(&[
+                                RangeVariant::TrustStaleDescriptor,
+                                RangeVariant::ApplyIgnoresSpan,
+                            ]),
+                        )
+                        .records,
+                    )
+                }),
+            ),
+            (
+                "ranges Correct",
+                100,
+                Box::new(|s| {
+                    crate::ranges::run(s, Variant::Correct, NodeVariants::correct())
+                        .checked
+                        .history
+                }),
+            ),
+        ]
+    }
+
+    /// Head's public check against main's on every history the sweeps feed it.
+    #[test]
+    #[ignore = "reviewer"]
+    fn r2_head_and_main_agree_on_every_sweeps_history() {
+        let mut bad = 0;
+        let mut heavy: Vec<(u128, String)> = Vec::new();
+        for (name, n, run) in scenarios() {
+            let t = std::time::Instant::now();
+            let rows = crate::sweep(n, |seed| row(seed, &run(seed)));
+            let count = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
+            let differ: Vec<u64> = rows
+                .iter()
+                .filter(|r| r.head != r.base || !r.changes_agree)
+                .map(|r| r.seed)
+                .collect();
+            let panics: Vec<&Row> = rows.iter().filter(|r| r.head.starts_with("PANIC")).collect();
+            bad += differ.len() + panics.len();
+            let top = rows.iter().max_by_key(|r| r.ns).unwrap();
+            let most = rows.iter().max_by_key(|r| r.ops).unwrap();
+            println!(
+                "R2DIFF {name}: {n} seeds, {} histories OK, {} ERR ({} exhausted), {} PANIC; \
+                 head differs from main on seeds {differ:?}; {} operations, {} completed of which \
+                 {} closed by apply, at most {} keys; placements at a return instant {}; most \
+                 operations seed {} ({}); slowest check seed {} ({} operations, {:.3} ms); {:.1} s",
+                count(&|r| r.head == "OK"),
+                count(&|r| r.head.starts_with("ERR")),
+                count(&|r| r.head.contains("exhausted: true")),
+                panics.len(),
+                rows.iter().map(|r| r.ops).sum::<usize>(),
+                rows.iter().map(|r| r.completed).sum::<usize>(),
+                rows.iter().map(|r| r.closed).sum::<usize>(),
+                rows.iter().map(|r| r.keys).max().unwrap(),
+                rows.iter().map(|r| r.ties).sum::<usize>(),
+                most.seed,
+                most.ops,
+                top.seed,
+                top.ops,
+                top.ns as f64 / 1e6,
+                t.elapsed().as_secs_f64(),
+            );
+            for r in panics.iter().take(3) {
+                println!("R2DIFF   panic seed {}: {}", r.seed, r.head);
+            }
+            for r in rows.iter().filter(|r| r.head != r.base).take(3) {
+                println!("R2DIFF   differs seed {}: head {} main {}", r.seed, r.head, r.base);
+            }
+            heavy.extend(rows.iter().map(|r| (r.ns, format!("{name} seed {} ops {}", r.seed, r.ops))));
+        }
+        heavy.sort_by(|a, b| b.0.cmp(&a.0));
+        for (ns, what) in heavy.iter().take(12) {
+            println!("R2HEAVY {:.3} ms {what}", *ns as f64 / 1e6);
+        }
+        assert_eq!(bad, 0);
+    }
+
+    // ---- small random histories ----
+
+    struct Mix(u64);
+    impl Mix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn ms(n: u64) -> Instant {
+        Instant::ZERO + Duration::from_millis(n)
+    }
+
+    fn value(rng: &mut Mix) -> Bytes {
+        Bytes::from_static([b"a", b"b"][rng.below(2) as usize])
+    }
+
+    fn maybe(rng: &mut Mix) -> Option<Bytes> {
+        match rng.below(3) {
+            0 => None,
+            _ => Some(value(rng)),
+        }
+    }
+
+    /// `n` operations on one key over a few milliseconds, so ties, zero-length intervals,
+    /// overlaps, pending operations and operations closed with no result are all common.
+    fn random_ops(rng: &mut Mix, n: usize, horizon: u64) -> Vec<Op> {
+        let key = Bytes::from_static(b"k");
+        let mut ops: Vec<Op> = (0..n as u64)
+            .map(|process| {
+                let call = rng.below(horizon);
+                let (op, result) = match rng.below(6) {
+                    0 | 1 => (
+                        ClientOp::Put {
+                            key: key.clone(),
+                            value: value(rng),
+                        },
+                        ClientResult::Done,
+                    ),
+                    2 => (ClientOp::Delete { key: key.clone() }, ClientResult::Done),
+                    3 | 4 => (
+                        ClientOp::Get { key: key.clone() },
+                        ClientResult::Value(maybe(rng)),
+                    ),
+                    _ => (
+                        ClientOp::Cas {
+                            key: key.clone(),
+                            expect: maybe(rng),
+                            value: value(rng),
+                        },
+                        ClientResult::Swapped(rng.below(2) == 0),
+                    ),
+                };
+                let ret = ms(call + rng.below(4));
+                let (ret, result) = match rng.below(10) {
+                    0 | 1 => (None, None),
+                    2 => (Some(ret), None),
+                    _ => (Some(ret), Some(result)),
+                };
+                Op {
+                    process,
+                    seq: call,
+                    call: ms(call),
+                    ret,
+                    op,
+                    result,
+                }
+            })
+            .collect();
+        ops.sort_by_key(|op| op.call);
+        ops
+    }
+
+    /// Head's public check against main's on random small histories.
+    #[test]
+    #[ignore = "reviewer"]
+    fn r2_head_and_main_agree_on_random_histories() {
+        let mut rng = Mix(343);
+        let (mut ok, mut err, mut with_tie) = (0u64, 0u64, 0u64);
+        for round in 0..600_000u64 {
+            let n = 1 + rng.below(8) as usize;
+            let ops = random_ops(&mut rng, n, 6);
+            let h = History {
+                ops,
+                ..History::default()
+            };
+            let r = row(round, &h);
+            assert!(!r.head.starts_with("PANIC"), "round {round}: {}\n{h:?}", r.head);
+            assert_eq!(r.head, r.base, "round {round}: {h:?}");
+            assert!(r.changes_agree, "round {round}: {h:?}");
+            if r.head == "OK" {
+                ok += 1;
+                with_tie += u64::from(r.ties > 0);
+            } else {
+                err += 1;
+            }
+        }
+        println!(
+            "R2RANDOM 600000 histories: {ok} linearizable ({with_tie} with a placement at a \
+             return instant), {err} not; head and main agree on every verdict, violation and \
+             value change; no panic"
+        );
+    }
+
+    /// D-199's sentence, written without `verify_order` or `apply`: every completed operation
+    /// exactly once, a pending one at most once, nothing placed after an operation invoked
+    /// later than it returned, and the register replays.
+    fn valid(ops: &[&Op], order: &[usize]) -> bool {
+        if order.iter().any(|&i| i >= ops.len()) {
+            return false;
+        }
+        for (i, op) in ops.iter().enumerate() {
+            let n = order.iter().filter(|&&j| j == i).count();
+            if n > 1 || (op.ret.is_some() && n == 0) {
+                return false;
+            }
+        }
+        for p in 0..order.len() {
+            for q in p..order.len() {
+                let (earlier, later) = (ops[order[p]], ops[order[q]]);
+                if later.ret.is_some_and(|ret| ret < earlier.call) {
+                    return false;
+                }
+            }
+        }
+        let mut register: Option<Bytes> = None;
+        for &i in order {
+            let result = ops[i].result.as_ref();
+            match &ops[i].op {
+                ClientOp::Put { value, .. } => {
+                    if !matches!(result, None | Some(ClientResult::Done)) {
+                        return false;
+                    }
+                    register = Some(value.clone());
+                }
+                ClientOp::Delete { .. } => {
+                    if !matches!(result, None | Some(ClientResult::Done)) {
+                        return false;
+                    }
+                    register = None;
+                }
+                ClientOp::Get { .. } => match result {
+                    None => {}
+                    Some(ClientResult::Value(seen)) if *seen == register => {}
+                    Some(_) => return false,
+                },
+                ClientOp::Cas { expect, value, .. } => {
+                    let swaps = register == *expect;
+                    match result {
+                        None => {}
+                        Some(ClientResult::Swapped(said)) if *said == swaps => {}
+                        Some(_) => return false,
+                    }
+                    if swaps {
+                        register = Some(value.clone());
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// `verify_order` accepts exactly the valid witnesses: over random operation sets, every
+    /// sequence of positions (one out-of-range position included) up to one longer than the set.
+    #[test]
+    #[ignore = "reviewer"]
+    fn r2_the_witness_check_is_exactly_its_definition() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut rng = Mix(199);
+        let key = Bytes::from_static(b"k");
+        let (mut sequences, mut accepted, mut lenient, mut strict) = (0u64, 0u64, 0u64, 0u64);
+        let mut unnamed = 0u64;
+        let mut first = String::new();
+        for (n, sets) in [(1usize, 400u64), (2, 1_500), (3, 1_500), (4, 250)] {
+            for _ in 0..sets {
+                let ops = random_ops(&mut rng, n, 4);
+                let refs: Vec<&Op> = ops.iter().collect();
+                let base = n + 1;
+                for len in 0..=n + 1 {
+                    for code in 0..base.pow(len as u32) {
+                        let mut c = code;
+                        let order: Vec<usize> = (0..len)
+                            .map(|_| {
+                                let d = c % base;
+                                c /= base;
+                                d
+                            })
+                            .collect();
+                        sequences += 1;
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            verify_order(&key, &refs, &order, &mut |_, _, _| {});
+                        }));
+                        let wanted = valid(&refs, &order);
+                        accepted += u64::from(result.is_ok());
+                        match (&result, wanted) {
+                            (Ok(()), false) => {
+                                lenient += 1;
+                                if first.is_empty() {
+                                    first = format!("accepted an invalid {order:?} of {ops:?}");
+                                }
+                            }
+                            (Err(_), true) => {
+                                strict += 1;
+                                if first.is_empty() {
+                                    first = format!("refused a valid {order:?} of {ops:?}");
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Err(payload) = result {
+                            let text = message(payload);
+                            let named = text.contains("key b\"k\"")
+                                && (text.contains("operation Op { process: ")
+                                    || text.contains("unknown operation index"));
+                            unnamed += u64::from(!named);
+                        }
+                    }
+                }
+            }
+        }
+        std::panic::set_hook(hook);
+        println!(
+            "R2EXACT {sequences} index sequences: {accepted} accepted; {lenient} invalid ones \
+             accepted, {strict} valid ones refused, {unnamed} refusals that do not name the key \
+             and operation {first}"
+        );
+        assert_eq!((lenient, strict, unnamed), (0, 0, 0));
+    }
+
+    /// Where a placement sits exactly at its operation's return, which a strict `<` would refuse:
+    /// the shard sweep's stale-descriptor variant, and the correct sweep beside it.
+    #[test]
+    #[ignore = "reviewer"]
+    fn r2_ties_on_the_shard_sweeps() {
+        for (name, variants) in [
+            ("TrustStaleDescriptor", range(&[RangeVariant::TrustStaleDescriptor])),
+            ("Correct", RangeVariants::correct()),
+        ] {
+            let found = crate::sweep(100, |seed| {
+                let h = crate::shard::run_to_the_end(
+                    seed,
+                    Variants::default(),
+                    NodeVariants::correct(),
+                    variants,
+                )
+                .checked
+                .history;
+                let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
+                for op in &h.ops {
+                    by_key.entry(op.op.key().clone()).or_default().push(op);
+                }
+                let zero = h.ops.iter().filter(|op| op.ret == Some(op.call)).count();
+                let (mut n, mut pushed, mut first) = (0, 0, String::new());
+                for (_, mut ops) in by_key {
+                    ops.sort_by_key(|op| op.call);
+                    if let Ok(order) = linearize(&ops) {
+                        let mut at = Instant::ZERO;
+                        for i in order {
+                            at = at.max(ops[i].call);
+                            if ops[i].ret == Some(at) {
+                                n += 1;
+                                pushed += usize::from(at > ops[i].call);
+                                if first.is_empty() {
+                                    first = format!("{:?}", ops[i]);
+                                }
+                            }
+                        }
+                    }
+                }
+                (n, pushed, zero, first)
+            });
+            let at: Vec<(usize, usize, usize, usize)> = found
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.0 > 0 || f.2 > 0)
+                .map(|(seed, f)| (seed, f.0, f.1, f.2))
+                .collect();
+            println!(
+                "R2TIES shard {name}: (seed, placements at a return, of them pushed there by an \
+                 earlier operation, zero-length operations) {at:?}; first: {}",
+                found.iter().map(|f| f.3.as_str()).find(|s| !s.is_empty()).unwrap_or("")
+            );
+        }
+    }
+
+    // ---- timing ----
+
+    /// Head's check, main's check, and head's search and witness halves, on the heaviest
+    /// histories, in one process and in alternation.
+    #[test]
+    #[ignore = "reviewer timing"]
+    fn r2_time_head_against_main() {
+        let picks = std::env::var("R2_PICKS").expect("R2_PICKS=name:seed,...");
+        for pick in picks.split(',') {
+            let (name, seed) = pick.split_once(':').unwrap();
+            let seed: u64 = seed.parse().unwrap();
+            let run = match name {
+                "raft" => crate::raft::run(seed, Variant::Correct).history,
+                "raft-lease" => crate::raft::run(seed, Variant::LeaseTrustsTheClock).history,
+                "node" => {
+                    crate::raft::run_on_the_node(
+                        seed,
+                        Variants::default(),
+                        NodeVariants::correct(),
+                        RangeVariants::correct(),
+                    )
+                    .history
+                }
+                "shard" => crate::shard::run(seed).checked.history,
+                "ranges" => {
+                    crate::ranges::run(seed, Variant::Correct, NodeVariants::correct())
+                        .checked
+                        .history
+                }
+                "membership" => crate::membership::run(seed, Variant::Correct).history,
+                "membership-node" => {
+                    crate::membership::run_on(crate::raft::Cluster::Node, seed, Variant::Correct)
+                        .history
+                }
+                "quorum-open" => {
+                    crate::quorum::run(seed, Variant::Correct, crate::quorum::Half::Open).history
+                }
+                "quorum-node" => {
+                    crate::quorum::node_run(seed, Variant::Correct, NodeVariants::correct()).history
+                }
+                other => panic!("no scenario {other}"),
+            };
+            let base = to_base(&run);
+            let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
+            for op in &run.ops {
+                by_key.entry(op.op.key().clone()).or_default().push(op);
+            }
+            for ops in by_key.values_mut() {
+                ops.sort_by_key(|op| op.call);
+            }
+            // `check` stops at the first key with no linearization, and so do the halves.
+            let mut orders: Vec<Vec<usize>> = Vec::new();
+            let mut failing = 0;
+            for ops in by_key.values() {
+                match linearize(ops) {
+                    Ok(order) => orders.push(order),
+                    Err(_) => {
+                        failing = 1;
+                        break;
+                    }
+                }
+            }
+            let calls = 40u32;
+            let (mut h, mut b, mut s, mut w) = (vec![], vec![], vec![], vec![]);
+            let time = |f: &mut dyn FnMut()| {
+                let t = std::time::Instant::now();
+                for _ in 0..calls {
+                    f();
+                }
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(calls)
+            };
+            for round in 0..31 {
+                let mut head = || {
+                    black_box(check(black_box(&run)).is_ok());
+                };
+                let mut main = || {
+                    black_box(lin_base::check(black_box(&base)).is_ok());
+                };
+                // Alternate which goes first, so drift in the machine's speed is shared.
+                if round % 2 == 0 {
+                    h.push(time(&mut head));
+                    b.push(time(&mut main));
+                } else {
+                    b.push(time(&mut main));
+                    h.push(time(&mut head));
+                }
+                s.push(time(&mut || {
+                    for ops in by_key.values().take(orders.len() + failing) {
+                        black_box(linearize(black_box(ops)).is_ok());
+                    }
+                }));
+                w.push(time(&mut || {
+                    for ((key, ops), order) in by_key.iter().zip(&orders) {
+                        verify_order(key, black_box(ops), black_box(order), &mut |_, _, _| {});
+                    }
+                }));
+            }
+            let mut ratios: Vec<f64> = h.iter().zip(&b).map(|(h, b)| h / b).collect();
+            for v in [&mut h, &mut b, &mut s, &mut w, &mut ratios] {
+                v.sort_by(f64::total_cmp);
+            }
+            println!(
+                "R2TIME {name}:{seed} ({}) ops {} keys {}: head median {:.4} ms [{:.4}, {:.4}], main \
+                 median {:.4} ms [{:.4}, {:.4}], paired ratio median {:.4} [q1 {:.4}, q3 {:.4}]; \
+                 head's search {:.4} ms, its witness check {:.5} ms ({:.2} %)",
+                if failing == 1 { "a violation" } else { "linearizable" },
+                run.ops.len(),
+                by_key.len(),
+                h[15],
+                h[0],
+                h[30],
+                b[15],
+                b[0],
+                b[30],
+                ratios[15],
+                ratios[7],
+                ratios[23],
+                s[15],
+                w[15],
+                100.0 * w[15] / h[15],
+            );
+        }
     }
 }

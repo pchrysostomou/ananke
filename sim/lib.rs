@@ -26,6 +26,8 @@ pub mod engine;
 pub mod folds;
 pub mod install;
 pub mod lin;
+#[cfg(test)]
+pub mod lin_base;
 pub mod membership;
 pub mod parallel;
 pub mod quorum;

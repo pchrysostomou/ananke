@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ClientOp, DropReason, Instant, MismatchAt, TraceEvent};
-use ananke_shard::range::RangeId;
 
 use crate::raft::{self, range_of};
 
@@ -496,7 +495,10 @@ impl NodeCoverageFold {
             }
             TraceEvent::ClientMismatch { .. } => c.client_mismatches += 1,
             TraceEvent::ClientSend { .. } => c.client_sends += 1,
-            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => {
+            TraceEvent::RaftRead { range, .. }
+                if *range == ananke_shard::system::ROOT_RANGE.get()
+                    || *range == ananke_shard::system::META_RANGE.get() =>
+            {
                 c.lookups_served += 1;
             }
             TraceEvent::MetaApplied { index, descriptors } if *index > 0 => {
