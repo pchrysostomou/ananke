@@ -204,6 +204,12 @@ pub enum Variant {
     /// the first one's lease runs (#362).
     // D-215: a server that starts keeps the longest promise it can have made.
     PromiseForgottenAtStart,
+    /// A follower takes a later term from an answer, whatever it promised: the core as built
+    /// before D-215. The answer can be to a vote request or an append that the server sent in
+    /// an earlier term, and come at any later time. With that term the follower forgets its
+    /// leader and votes for anyone, while the leader's lease still counts on it.
+    // D-215: no answer lifts a promise.
+    PromiseForgottenAtAnswer,
 }
 
 impl Variant {
@@ -235,6 +241,7 @@ impl Variant {
         Variant::LeaseOutlivesHandOver,
         Variant::HandOverMarkKept,
         Variant::PromiseForgottenAtStart,
+        Variant::PromiseForgottenAtAnswer,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -268,6 +275,7 @@ impl Variant {
             Variant::LeaseOutlivesHandOver => 1 << 22,
             Variant::HandOverMarkKept => 1 << 23,
             Variant::PromiseForgottenAtStart => 1 << 24,
+            Variant::PromiseForgottenAtAnswer => 1 << 25,
         }
     }
 }
@@ -1718,7 +1726,8 @@ impl Raft {
         });
     }
 
-    /// The term rule (moirae rule 1): a higher term makes a follower of anyone.
+    /// The term rule (moirae rule 1): a higher term makes a follower of anyone. What a
+    /// follower's promise keeps out does not get this far (`on_message`).
     fn become_follower(&mut self, term: Term, leader: Option<ServerId>) {
         if term > self.term {
             self.term = term;
@@ -2780,7 +2789,8 @@ impl Raft {
 
     /// Whether this server has heard from a leader within its minimum election
     /// timeout, can have heard from one before it started, or is one: the test behind
-    /// pre-votes, the promise behind leases, and the vote rule below (RAFT.md §1).
+    /// pre-votes, the promise behind leases, and the two rules below that keep a vote
+    /// request and an answer from lifting it (RAFT.md §1).
     fn heard_from_leader(&self) -> bool {
         self.role == Role::Leader
             || self.ticks < self.promised_until
@@ -2814,6 +2824,29 @@ impl Raft {
                 granted: false,
                 pre: false,
             });
+            return;
+        }
+        // An answer in a later term is ignored in the same way. It answers what this server
+        // asked in an earlier term, as a candidate or a leader, and nothing here waits for it.
+        // With its term the follower would forget its leader and vote for anyone. The leader
+        // needs no word of the term from here: the server that is in it answers the leader's
+        // own messages, and then the lease goes with the office.
+        // D-215: no answer lifts a promise.
+        let answer = matches!(
+            message,
+            Message::RequestVoteResponse { .. }
+                | Message::AppendEntriesResponse { .. }
+                | Message::InstallSnapshotResponse { .. }
+        );
+        if answer
+            && term > self.term
+            && self.role == Role::Follower
+            && self.heard_from_leader()
+            && !self
+                .config
+                .variants
+                .contains(Variant::PromiseForgottenAtAnswer)
+        {
             return;
         }
         // The term rule first (moirae rule 1), except for pre-votes, which carry a

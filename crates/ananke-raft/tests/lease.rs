@@ -4,14 +4,15 @@
 //!
 //! The cores are the real ones, and the test delivers every message, so a schedule is what the
 //! test says. The network may hold a message for any time or lose it. A process may be slow,
-//! so its ticks may come late, but it never gets more ticks than the clock has counted.
+//! so its ticks may come late, but it never gets more ticks than the clock has counted. At the
+//! end random schedules look for what no directed one thought of.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant, Variants};
 use ananke_raft::invariants;
-use ananke_raft::message::Message;
+use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::types::{Configuration, Entry, Index, ServerId, Term};
 use bytes::Bytes;
 
@@ -25,6 +26,14 @@ const PATIENCE: u64 = 200;
 
 fn ids(servers: &[u64]) -> Vec<ServerId> {
     servers.iter().copied().map(ServerId).collect()
+}
+
+/// Whether this is a pre-vote or the answer to one.
+fn pre_vote(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::PreVote { .. } | Message::PreVoteResponse { .. }
+    )
 }
 
 /// What a server's disk holds.
@@ -61,19 +70,36 @@ struct Group {
     /// The first moment at which a leader's lease held although another server knew of a
     /// commit that the leader lacked. A read asked at that moment is stale.
     stale: Option<String>,
+    /// Each server's last promise: to which leader, in which term, and for how long the lease
+    /// counts on it.
+    promises: BTreeMap<u64, (u64, Term, u64)>,
+    /// The leaders that handed over, each with its term.
+    handed_over: BTreeSet<(u64, Term)>,
+    /// The last term in which a leader was elected.
+    elected: Term,
+    /// The first vote that a server gave another one, or itself, while a lease could count on
+    /// its promise.
+    broken: Option<String>,
     /// How many processes have started, so that each one draws timeouts of its own.
     starts: u64,
 }
 
 impl Group {
     fn new(voters: &[u64], variants: impl Into<Variants>) -> Self {
+        let config = RaftConfig {
+            election_ticks: (PROMISE, 2 * PROMISE),
+            tick_nanos: TICK,
+            variants: variants.into(),
+            ..RaftConfig::default()
+        };
+        Self::with(config, voters, &[])
+    }
+
+    /// A group of these voters, beside servers with nothing on their disks that a change of
+    /// the voters may bring in.
+    fn with(config: RaftConfig, voters: &[u64], spares: &[u64]) -> Self {
         let mut group = Self {
-            config: RaftConfig {
-                election_ticks: (PROMISE, 2 * PROMISE),
-                tick_nanos: TICK,
-                variants: variants.into(),
-                ..RaftConfig::default()
-            },
+            config,
             voters: voters.to_vec(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -83,9 +109,13 @@ impl Group {
             served: Vec::new(),
             events: Vec::new(),
             stale: None,
+            promises: BTreeMap::new(),
+            handed_over: BTreeSet::new(),
+            elected: 0,
+            broken: None,
             starts: 0,
         };
-        for &id in voters {
+        for &id in voters.iter().chain(spares) {
             group.stores.insert(id, Store::default());
             group.start(id);
         }
@@ -96,9 +126,14 @@ impl Group {
     fn start(&mut self, id: u64) {
         let store = self.stores[&id].clone();
         self.starts += 1;
+        let first = if self.voters.contains(&id) {
+            Configuration::of(&ids(&self.voters))
+        } else {
+            Configuration::default()
+        };
         let core = Raft::restore(
             ServerId(id),
-            Configuration::of(&ids(&self.voters)),
+            first,
             self.config.clone(),
             id * 7919 + self.starts,
             store.term,
@@ -134,8 +169,21 @@ impl Group {
                         match &mut message {
                             Message::AppendEntries { sent, .. } => *sent = clock,
                             Message::AppendEntriesResponse {
-                                incarnation, local, ..
-                            } => (*incarnation, *local) = (1, clock),
+                                term,
+                                echo,
+                                incarnation,
+                                local,
+                                ..
+                            } => {
+                                (*incarnation, *local) = (1, clock);
+                                if self.core(id).leader() == Some(to) {
+                                    let until = *echo + self.config.lease_span_nanos();
+                                    self.promises.insert(id, (to.0, *term, until));
+                                }
+                            }
+                            Message::TimeoutNow { term } => {
+                                self.handed_over.insert((id, *term));
+                            }
                             _ => {}
                         }
                         self.wire.push((id, to.0, message));
@@ -154,7 +202,10 @@ impl Group {
                         index,
                         lease,
                     }),
-                    Output::Trace(event) => self.events.push(event),
+                    Output::Trace(event) => {
+                        self.look_for_a_broken_promise(&event);
+                        self.events.push(event);
+                    }
                     Output::Snapshot(action) => panic!("no log here is that long: {action:?}"),
                     Output::ReadDropped { .. } | Output::Rejected { .. } => {}
                 }
@@ -185,6 +236,41 @@ impl Group {
                 core.id().0,
                 core.term(),
                 core.commit()
+            ));
+        }
+    }
+
+    /// A lease counts on a promise for as long as its leader has not handed over and nobody has
+    /// been elected in a later term. That election needed a majority without any promise.
+    fn look_for_a_broken_promise(&mut self, event: &TraceEvent) {
+        let (server, term, candidate) = match event {
+            TraceEvent::RaftLeader { term, .. } => {
+                self.elected = self.elected.max(*term);
+                return;
+            }
+            TraceEvent::RaftVote {
+                server,
+                term,
+                candidate,
+                granted: true,
+                ..
+            } => (*server, *term, *candidate),
+            TraceEvent::RaftTerm {
+                server,
+                term,
+                role: "candidate",
+                ..
+            } => (*server, *term, *server),
+            _ => return,
+        };
+        let Some(&(leader, of, until)) = self.promises.get(&server) else {
+            return;
+        };
+        let counts = self.elected <= of && !self.handed_over.contains(&(leader, of));
+        if term > of && self.clock < until && counts {
+            self.broken.get_or_insert(format!(
+                "server {server} is for server {candidate} in term {term}, within its promise to \
+                 server {leader}, the leader of term {of}"
             ));
         }
     }
@@ -240,6 +326,18 @@ impl Group {
             }
             self.settle_among(together);
         }
+    }
+
+    /// Time passes until the timer of `id` fires, which hears nobody, and it asks for
+    /// pre-votes. The servers of `together` hear each other.
+    fn until_it_asks(&mut self, id: u64, together: &[u64]) {
+        for _ in 0..PATIENCE {
+            if self.asks(id) {
+                return;
+            }
+            self.pass(together, &[id], 1);
+        }
+        panic!("the timer of server {id} never fired");
     }
 
     /// Server `id` is elected by these servers, who have heard no leader for as long as they
@@ -439,12 +537,6 @@ fn the_requests_of_a_later_election(variants: impl Into<Variants>) -> Group {
     group.pass(&[], &[1, 2, 4, 5], 2 * PROMISE);
     assert!(!group.leads(1), "it has heard from no majority");
     group.lose_all();
-    let pre_vote = |message: &Message| {
-        matches!(
-            message,
-            Message::PreVote { .. } | Message::PreVoteResponse { .. }
-        )
-    };
     for _ in 0..PATIENCE {
         if group.core(3).term() == 3 {
             break;
@@ -477,13 +569,7 @@ fn the_requests_of_a_later_election(variants: impl Into<Variants>) -> Group {
         "it has heard no leader for so long"
     );
     group.lose_all();
-    for _ in 0..PATIENCE {
-        if group.asks(5) {
-            break;
-        }
-        group.pass(&[1, 2, 4], &[5], 1);
-    }
-    assert!(group.asks(5), "its timer fires");
+    group.until_it_asks(5, &[1, 2, 4]);
     deliver_to(&mut group, 2);
     group.settle_among(&[2, 3, 5]);
     if group.leads(5) {
@@ -529,13 +615,7 @@ fn the_mark_of_a_hand_over_holds_for_one_election() {
 fn a_vote_asked_of_a_server_that_restarted(variants: impl Into<Variants>) -> Group {
     let mut group = led_by_one(&[1, 2, 3], variants);
     group.lose_all();
-    for _ in 0..PATIENCE {
-        if group.asks(2) {
-            break;
-        }
-        group.pass(&[1, 3], &[2], 1);
-    }
-    assert!(group.asks(2), "it has heard no leader for so long");
+    group.until_it_asks(2, &[1, 3]);
     group.clock += 3 * TICK;
     group.start(3);
     group.settle_among(&[2, 3]);
@@ -675,4 +755,531 @@ fn a_server_that_starts_ignores_vote_requests_for_one_election_timeout() {
     let core = started(3, Variant::Correct, true);
     assert_eq!(answer(&core, pre_vote.clone()), Some(false));
     assert_eq!(answer(&core, vote(false)), Some(false));
+}
+
+/// Server 3 stands in term 1 and is not elected: its request to server 2 stays under way, and
+/// the other one is lost. Server 1 is elected in that term. Before server 3 hears of it, it
+/// tells server 2 that an election in term 2 would succeed, and this stays under way too. When
+/// the lease of server 1 holds, server 2 stops hearing it, asks again, and gets that old
+/// answer, so it stands in term 2. Nobody hears of that, until server 3's old request arrives
+/// there and is answered with the term. Server 2 asks for the next election.
+fn an_answer_with_a_later_term(variants: impl Into<Variants>) -> Group {
+    let mut group = Group::new(&[1, 2, 3], variants);
+    group.until_it_asks(3, &[]);
+    group.settle(|from, to, message| from != 1 && to != 1 && pre_vote(message));
+    assert_eq!(group.core(3).term(), 1);
+    let request = group.take(|from, to, _| (from, to) == (3, 2));
+    group.elect(1, &[1, 2]);
+    assert_eq!(group.core(1).term(), 1);
+    group.lose_all();
+    group.until_it_asks(2, &[]);
+    group.settle(|from, to, _| (from, to) == (2, 3));
+    let granted = group.take(|from, to, _| (from, to) == (3, 2));
+
+    group.lose_all();
+    group.pass(&[1, 2, 3], &[], 2);
+    group.write(1, &[1, 2, 3]);
+    group.trust(1, &[1, 2, 3]);
+    group.lose_all();
+    group.until_it_asks(2, &[1, 3]);
+    group.wire.clone_from(&granted);
+    group.settle_among(&[2, 3]);
+    assert_eq!(
+        (group.core(2).role(), group.core(2).term()),
+        (Role::Candidate, 2)
+    );
+
+    group.wire.clone_from(&request);
+    group.settle(|from, _, _| from == 3);
+    let answer = group.take(|from, to, _| (from, to) == (2, 3));
+    assert_eq!((request.len(), granted.len(), answer.len()), (1, 1, 1));
+    group.until_it_asks(2, &[1, 3]);
+    group.wire.splice(0..0, answer);
+    group.settle_among(&[2, 3]);
+    if group.leads(2) {
+        group.write(2, &[2, 3]);
+    }
+    group.read(1, 7);
+    group
+}
+
+/// An answer in a later term lifts no promise. It can come at any time after the request that
+/// it answers, and as built it made a follower forget its leader and vote for another one.
+// D-215
+#[test]
+fn an_answer_in_a_later_term_lifts_no_promise() {
+    let group = an_answer_with_a_later_term(Variant::Correct);
+    let core = group.core(3);
+    assert_eq!((core.term(), core.leader()), (1, Some(ServerId(1))));
+    assert!(!group.leads(2));
+    let fresh = Served {
+        by: 1,
+        read: 7,
+        index: group.committed,
+        lease: true,
+    };
+    assert_eq!(group.served, [fresh]);
+    assert_eq!(group.verdict(), Ok(()));
+
+    let group = an_answer_with_a_later_term(Variant::PromiseForgottenAtAnswer);
+    assert!(group.leads(1) && group.leads(2));
+    let [read] = group.served[..] else {
+        panic!("one read was asked: {:?}", group.served);
+    };
+    assert!(read.lease && read.index < group.committed, "{read:?}");
+    assert!(group.verdict().is_err());
+}
+
+/// So it is with every kind of answer. The leader takes the later term from each of them, and
+/// so does the follower when its promise has run out.
+// D-215
+#[test]
+fn a_promise_keeps_every_kind_of_answer_out() {
+    let term = 9;
+    let answers = [
+        Message::RequestVoteResponse {
+            term,
+            granted: false,
+        },
+        Message::AppendEntriesResponse {
+            term,
+            success: false,
+            prev_index: 1,
+            match_index: 0,
+            hint: 1,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+        },
+        Message::InstallSnapshotResponse {
+            term,
+            last_index: 1,
+            last_term: 1,
+            file: Bytes::new(),
+            offset: 0,
+            status: SnapshotStatus::More,
+            incarnation: 1,
+        },
+    ];
+    for answer in answers {
+        let mut group = led_by_one(&[1, 2, 3], Variant::Correct);
+        group.deliver(3, 2, answer.clone());
+        let core = group.core(2);
+        assert_eq!(
+            (core.term(), core.leader()),
+            (1, Some(ServerId(1))),
+            "{answer:?}"
+        );
+        group.deliver(3, 1, answer.clone());
+        assert_eq!(
+            (group.core(1).term(), group.leads(1)),
+            (term, false),
+            "{answer:?}"
+        );
+        group.pass(&[], &[2], PROMISE);
+        group.deliver(3, 2, answer.clone());
+        assert_eq!(group.core(2).term(), term, "{answer:?}");
+    }
+}
+
+/// A small generator, so that a schedule is a number and the same everywhere.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.roll() % n
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn one_of<T: Copy>(&mut self, these: &[T]) -> Option<T> {
+        let n = these.len() as u64;
+        let at = if n == 0 { return None } else { self.below(n) };
+        Some(these[usize::try_from(at).expect("small")])
+    }
+}
+
+/// Where random schedules run: the voters, and the servers that a change may bring in. Without
+/// any there are no changes.
+#[derive(Clone, Copy, Debug)]
+struct World {
+    voters: &'static [u64],
+    spares: &'static [u64],
+}
+
+const THREE: World = World {
+    voters: &[1, 2, 3],
+    spares: &[],
+};
+const FIVE: World = World {
+    voters: &[1, 2, 3, 4, 5],
+    spares: &[],
+};
+const CHANGING: World = World {
+    voters: &[1, 2, 3],
+    spares: &[4, 5],
+};
+
+/// How many random schedules each world gets under the correct core.
+const SCHEDULES: u64 = 400;
+/// How many a variant gets. Each is found in a few per cent of them, so there are a thousand
+/// (D-061).
+const SCHEDULES_OF_A_VARIANT: u64 = 1_000;
+
+/// What random schedules did, so that one that did nothing shows.
+#[derive(Debug, Default)]
+struct Tally {
+    hand_overs: usize,
+    restarts: usize,
+    elections: usize,
+    by_a_lease: usize,
+    by_a_round: usize,
+    /// Servers that took on the voters in which a change ended.
+    changes: usize,
+}
+
+/// How a message from one server to another fares while time passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Open,
+    /// It stays under way.
+    Holds,
+    Loses,
+}
+
+/// What a while is like. A server that is not named ticks, and a link that is not named is
+/// open.
+#[derive(Clone, Debug, Default)]
+struct Weather {
+    /// These servers do nothing, and the ticks that they miss never come.
+    slow: Vec<u64>,
+    links: BTreeMap<(u64, u64), Link>,
+    /// It ends when a server asks for pre-votes, before the question arrives.
+    until_asked: bool,
+}
+
+impl Weather {
+    fn at_random(all: &[u64], leader: Option<u64>, dice: &mut Dice) -> Self {
+        let slow = all.iter().copied().filter(|_| dice.one_in(10)).collect();
+        let mut links = BTreeMap::new();
+        for from in all {
+            for to in all {
+                let how = match dice.below(12) {
+                    0 | 1 => Link::Holds,
+                    2 => Link::Loses,
+                    _ => continue,
+                };
+                links.insert((*from, *to), how);
+            }
+        }
+        // More often than not one server hears nobody, and the leader before any other.
+        let deaf = match dice.below(6) {
+            0 | 1 => leader,
+            2 | 3 => dice.one_of(all),
+            _ => None,
+        };
+        let mute = dice.one_in(2);
+        for &other in all {
+            if let Some(deaf) = deaf {
+                links.insert((other, deaf), Link::Holds);
+                if mute {
+                    links.insert((deaf, other), Link::Holds);
+                }
+            }
+        }
+        let until_asked = dice.one_in(2);
+        Self {
+            slow,
+            links,
+            until_asked,
+        }
+    }
+
+    fn link(&self, from: u64, to: u64) -> Link {
+        let link = self.links.get(&(from, to));
+        link.copied().unwrap_or(Link::Open)
+    }
+}
+
+impl Group {
+    /// How many questions for a pre-vote are under way.
+    fn questions(&self) -> usize {
+        let asks =
+            |(_, _, message): &&(u64, u64, Message)| matches!(message, Message::PreVote { .. });
+        self.wire.iter().filter(asks).count()
+    }
+
+    /// Time passes. What is under way on an open link arrives for the most part, in an order
+    /// that the dice choose, and some of it twice. Of the rest some is lost, and some stays
+    /// under way for any later moment.
+    fn pass_at_random(&mut self, weather: &Weather, ticks: u64, dice: &mut Dice) {
+        let all: Vec<u64> = self.cores.keys().copied().collect();
+        for _ in 0..ticks {
+            self.clock += TICK;
+            let before = self.questions();
+            for id in &all {
+                if !weather.slow.contains(id) {
+                    self.step(*id, Input::Tick);
+                }
+            }
+            let asked = self.questions() > before;
+            self.wire
+                .retain(|(from, to, _)| weather.link(*from, *to) != Link::Loses);
+            if asked && weather.until_asked {
+                break;
+            }
+            for _ in 0..60 {
+                let ready: Vec<usize> = (0..self.wire.len())
+                    .filter(|&at| {
+                        let (from, to, _) = &self.wire[at];
+                        weather.link(*from, *to) == Link::Open && !weather.slow.contains(to)
+                    })
+                    .collect();
+                if ready.is_empty() || dice.one_in(60) {
+                    break;
+                }
+                let any = dice.one_of(&ready).expect("one is ready");
+                let at = if dice.one_in(4) { any } else { ready[0] };
+                self.arrives(at, dice);
+            }
+        }
+        self.wire.retain(|(_, _, message)| {
+            let appends = matches!(
+                message,
+                Message::AppendEntries { .. } | Message::AppendEntriesResponse { .. }
+            );
+            !dice.one_in(if appends { 2 } else { 12 })
+        });
+        let over = self.wire.len().saturating_sub(60);
+        self.wire.drain(..over);
+    }
+
+    /// The message at this place on the wire arrives, and once in a while a second copy of it
+    /// stays under way.
+    fn arrives(&mut self, at: usize, dice: &mut Dice) {
+        let (from, to, message) = self.wire.remove(at);
+        if dice.one_in(40) {
+            self.wire.push((from, to, message.clone()));
+        }
+        self.deliver(from, to, message);
+    }
+}
+
+/// What went wrong in a schedule.
+#[derive(Debug, Default)]
+struct Wrong {
+    /// A lease that held against a commit, a read that missed one, or a violation of what every
+    /// trace must satisfy.
+    harm: Option<String>,
+    /// A vote within a promise, which is what does the harm.
+    broken: Option<String>,
+}
+
+/// One schedule, which its number decides, and what is wrong with it. With `say` it tells what
+/// it does.
+fn random_schedule(
+    world: World,
+    variants: Variants,
+    number: u64,
+    say: bool,
+    tally: &mut Tally,
+) -> Wrong {
+    let mut dice = Dice(number);
+    let all: Vec<u64> = world.voters.iter().chain(world.spares).copied().collect();
+    let config = RaftConfig {
+        election_ticks: (PROMISE, 2 * PROMISE),
+        tick_nanos: TICK,
+        variants,
+        // Two short windows, so that a lease holds soon. No clock here drifts.
+        guard_window_nanos: 4 * TICK,
+        ..RaftConfig::default()
+    };
+    let mut group = Group::with(config, world.voters, world.spares);
+    group.starts = dice.below(1 << 40);
+    for &id in &all {
+        group.start(id);
+    }
+    let calm = Weather::default();
+    group.pass_at_random(&calm, 5 * PROMISE, &mut dice);
+    // For each read, the last index that anyone knew to be committed when it was asked.
+    let mut asked: Vec<Index> = Vec::new();
+    for _ in 0..10 + dice.below(40) {
+        let leaders: Vec<u64> = all.iter().copied().filter(|&id| group.leads(id)).collect();
+        let leader = dice.one_of(&leaders);
+        let any = dice.one_of(&all).expect("a server");
+        let what = match (dice.below(20), leader) {
+            (0..=8, _) => {
+                let weather = Weather::at_random(&all, leader, &mut dice);
+                let ticks = if dice.one_in(2) {
+                    PROMISE - 2 + dice.below(2 * PROMISE)
+                } else {
+                    1 + dice.below(3)
+                };
+                group.pass_at_random(&weather, ticks, &mut dice);
+                format!("up to {ticks} ticks: {weather:?}")
+            }
+            (9..=10, _) if !group.wire.is_empty() => {
+                let places: Vec<usize> = (0..group.wire.len()).collect();
+                let at = dice.one_of(&places).expect("one is under way");
+                let late = group.wire[at].clone();
+                group.arrives(at, &mut dice);
+                format!("late, or just sent: {late:?}")
+            }
+            (11, Some(leader)) => {
+                group.step(leader, Input::Propose(Bytes::from_static(b"w")));
+                format!("server {leader} appends a write")
+            }
+            (12..=13, _) => {
+                // As often as not one that has a question under way to it.
+                let asked: Vec<u64> = group
+                    .wire
+                    .iter()
+                    .filter(|(_, _, message)| pre_vote(message))
+                    .map(|(_, to, _)| *to)
+                    .collect();
+                let asked = dice.one_of(&asked).filter(|_| dice.one_in(2));
+                let id = asked.unwrap_or(any);
+                group.start(id);
+                tally.restarts += 1;
+                format!("server {id} restarts")
+            }
+            (14..=15, Some(leader)) => {
+                group.step(leader, Input::Transfer(ServerId(any)));
+                format!("server {leader} is asked to hand over to {any}")
+            }
+            (16, Some(leader)) if !world.spares.is_empty() => {
+                let mut voters = all.clone();
+                while voters.len() > world.voters.len() {
+                    let gone = dice.one_of(&voters);
+                    voters.retain(|&id| Some(id) != gone);
+                }
+                group.step(leader, Input::Change(ids(&voters)));
+                format!("server {leader} is asked for the voters {voters:?}")
+            }
+            (16..=19, Some(leader)) => {
+                asked.push(group.committed);
+                let read = asked.len() as u64 - 1;
+                group.read(leader, read);
+                format!("server {leader} is asked for read {read}")
+            }
+            _ => continue,
+        };
+        if say {
+            println!("  {what}");
+            for core in group.cores.values() {
+                println!(
+                    "    {}: {:?} in {} of {:?}, {} of {}, its lease holds: {}",
+                    core.id().0,
+                    core.role(),
+                    core.term(),
+                    core.leader(),
+                    core.commit(),
+                    core.last_index(),
+                    core.lease_holds(group.clock)
+                );
+            }
+        }
+        if group.stale.is_some() {
+            break;
+        }
+    }
+    // What is still under way may do harm yet.
+    group.pass_at_random(&calm, 3 * PROMISE, &mut dice);
+
+    for event in &group.events {
+        match event {
+            TraceEvent::RaftTransfer { .. } => tally.hand_overs += 1,
+            TraceEvent::RaftLeader { .. } => tally.elections += 1,
+            TraceEvent::RaftConfig {
+                index: 1..,
+                joint: false,
+                ..
+            } => tally.changes += 1,
+            _ => {}
+        }
+    }
+    let mut harm = group.verdict().err();
+    for read in &group.served {
+        if read.lease {
+            tally.by_a_lease += 1;
+        } else {
+            tally.by_a_round += 1;
+        }
+        let floor = asked[usize::try_from(read.read).expect("small")];
+        if read.index < floor {
+            harm.get_or_insert(format!("{floor} was committed when it was asked: {read:?}"));
+        }
+    }
+    Wrong {
+        harm,
+        broken: group.broken,
+    }
+}
+
+/// So many schedules of a world under one core: what they did, and what went wrong in which.
+fn random_schedules(world: World, variant: Variant, count: u64) -> (Tally, Vec<(u64, Wrong)>) {
+    let mut tally = Tally::default();
+    let wrong = (0..count)
+        .map(|number| {
+            let wrong = random_schedule(world, variant.into(), number, false, &mut tally);
+            (number, wrong)
+        })
+        .filter(|(_, wrong)| wrong.harm.is_some() || wrong.broken.is_some())
+        .collect();
+    (tally, wrong)
+}
+
+/// Random schedules on three voters, on five, and on three that change: links that hold or
+/// lose what is sent, slow servers, restarts, hand-overs, writes and reads. No server votes
+/// within its promise, no lease holds against a commit that its leader lacks, and no read
+/// misses one. The same schedules find the lease that outlived a hand-over and the promise that
+/// a start forgot. What the other two variants do needs messages that are held for longer, in
+/// an order that these find too seldom.
+// D-215
+#[test]
+fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
+    for world in [THREE, FIVE, CHANGING] {
+        let (tally, wrong) = random_schedules(world, Variant::Correct, SCHEDULES);
+        println!("{world:?}: {tally:?}");
+        if let Some((number, wrong)) = wrong.first() {
+            println!("schedule {number}: {wrong:?}");
+            let mut again = Tally::default();
+            random_schedule(world, Variant::Correct.into(), *number, true, &mut again);
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {SCHEDULES} schedules of {world:?}",
+            wrong.len()
+        );
+        assert!(tally.hand_overs > 0 && tally.restarts > 0 && tally.elections > 0);
+        assert!(tally.by_a_lease > 0 && tally.by_a_round > 0);
+        assert_eq!(tally.changes > 0, !world.spares.is_empty());
+    }
+    for variant in [
+        Variant::LeaseOutlivesHandOver,
+        Variant::PromiseForgottenAtStart,
+    ] {
+        let (_, wrong) = random_schedules(THREE, variant, SCHEDULES_OF_A_VARIANT);
+        let harm = wrong.iter().filter(|(_, wrong)| wrong.harm.is_some());
+        let broken = wrong.iter().filter(|(_, wrong)| wrong.broken.is_some());
+        println!(
+            "{variant:?} of {SCHEDULES_OF_A_VARIANT}: {} do harm, {} break a promise, the first \
+             {:?}",
+            harm.count(),
+            broken.count(),
+            wrong.first(),
+        );
+        assert!(!wrong.is_empty(), "{variant:?}");
+    }
 }
