@@ -766,7 +766,7 @@ pub struct Excused {
 // D-128: and what a switch replaced.
 // D-116: and the created-twice clause.
 // PROPOSED(D-141): the right half's clause under reading R, and the installed voters.
-// D-107: a node owes the right half it has until it removes it, and each closed restatement
+// D-218: a node owes the right half it has until it removes it, and each closed restatement
 // is asked of every split.
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
