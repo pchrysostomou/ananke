@@ -52,7 +52,7 @@ machines runs inside a deterministic simulator, which injects the faults under a
 | **Code** | About 128 000 lines of Rust: 72 000 in the crates, 56 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A and B are done (tag `phase-3-stage-b`). Stage C (descriptors, routing, the meta range and split) is nearly done |
-| **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night across 16 simulation groups and one workspace group. A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
+| **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
 | **Known-buggy variants** | 20 in the Raft core, 56 in the node and 14 in the range layer, plus 4 in the WAL and 12 in the engine |
 | **Checks read off the trace** | 15 of the 22 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 16 to 20, the tiling check (19) among them since S7. The move and merge checks (11 to 15, 21, 22) come with Stages D and E |
 
@@ -346,7 +346,7 @@ scripts/premerge.sh          # every current sweep at 1 000 seeds (some fewer, s
 
 CI green on a pull request's exact head is the gate; `scripts/gate.sh` runs CI's checks as one
 local command. The premerge's 1 000 seeds run on GitHub too, in the nightly workflow's own
-jobs (D-156's matrix): dispatched with `tier=premerge`, or with `tier=both`, the premerge and
+jobs (D-156, D-206): dispatched with `tier=premerge`, or with `tier=both`, the premerge and
 then, if it passed, the 10 000 seeds on the same build, which a pull request's head gets before
 its merge (D-154). `scripts/premerge.sh` is that tier as one local command. Any tier can be run
 by hand:
@@ -401,7 +401,8 @@ sim/                 scenarios, sweeps, the linearizability checker, trace folds
   tests/             the tiered sweeps, variant pairs and pinned seeds
 docs/                SPEC, RAFT, SHARD, DECISIONS, the devlogs
 scripts/             gate.sh, premerge.sh, nightly.sh, the nightly's shard table and its check
-.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds, or the premerge's 1 000, in 16 simulation groups plus the workspace)
+.github/workflows/   ci.yml (100 seeds), nightly.yml (10 000 seeds, or the premerge's 1 000, in parallel jobs),
+                     nightly-dev.yml (the gate's 20 seeds without optimization, once a day)
 ```
 
 ---
