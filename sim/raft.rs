@@ -16339,9 +16339,10 @@ mod refusers {
     }
 
     /// Four scripted servers on a network that loses nothing and takes a millisecond a
-    /// message, every clock exact, and a node beside them for whoever asks.
-    fn scripted(answers: Answers) -> (Sim, NodeId) {
-        let mut sim = Sim::new(SimConfig::new(7));
+    /// message, every clock exact, and a node beside them for whoever asks. `seed` is what the
+    /// client's draws come from.
+    fn scripted(seed: u64, answers: Answers) -> (Sim, NodeId) {
+        let mut sim = Sim::new(SimConfig::new(seed));
         for id in 1..=4 {
             let node = sim.add_node_with_clock(0, 0);
             let env = sim.env(node);
@@ -16360,11 +16361,26 @@ mod refusers {
         hint: Option<u64>,
         script: Script,
     ) -> (Vec<TraceRecord>, ClientStats) {
-        let (mut sim, at) = scripted(answers);
+        client_from(7, holding_the_range(hint), answers, script)
+    }
+
+    /// A cache that holds the range with voters 1 to 3, and `hint` as its leader.
+    fn holding_the_range(hint: Option<u64>) -> Cache {
         let mut cache = Cache::seeded(&[descriptor(ASKED, &[1, 2, 3])]);
         if let Some(leader) = hint {
             cache.set_hint(RangeId(ASKED), ServerId(leader));
         }
+        cache
+    }
+
+    /// [`client_against`], with its draws from `seed` and `cache` as its first cache.
+    fn client_from(
+        seed: u64,
+        cache: Cache,
+        answers: Answers,
+        script: Script,
+    ) -> (Vec<TraceRecord>, ClientStats) {
+        let (mut sim, at) = scripted(seed, answers);
         let stats = SharedStats::default();
         let env = sim.env(at);
         env.clone().spawn(
@@ -16405,6 +16421,41 @@ mod refusers {
         ClientOp::Get {
             key: Bytes::from_static(KEY),
         }
+    }
+
+    /// The range that holds the key once the asked one has split there, in the tests where a
+    /// refusal says so.
+    const MOVED_TO: u64 = 9;
+
+    /// The descriptors that split made, at a generation above the client's: what is left of
+    /// the asked range, without the key, and [`MOVED_TO`], with it.
+    fn split_at_the_key() -> (Bytes, Bytes) {
+        let left = RangeDescriptor {
+            generation: 3,
+            end: user_key(KEY),
+            ..descriptor(ASKED, &[1, 2, 3])
+        };
+        let right = RangeDescriptor {
+            generation: 3,
+            start: user_key(KEY),
+            ..descriptor(MOVED_TO, &[1, 2, 3])
+        };
+        (left.encode(), right.encode())
+    }
+
+    /// Every send of `records` in order: its number counted from the first send's, its range
+    /// and its server.
+    fn sends(records: &[TraceRecord]) -> Vec<(u64, u64, u64)> {
+        let sent: Vec<(u64, u64, u64)> = records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::ClientSend { seq, range, to, .. } => Some((seq, range, to)),
+                _ => None,
+            })
+            .collect();
+        sent.iter()
+            .map(|(seq, range, to)| (seq - sent[0].0, *range, *to))
+            .collect()
     }
 
     /// When each operation of `records` was invoked, and the servers it was sent to in order.
@@ -16470,7 +16521,7 @@ mod refusers {
         type Ended = Arc<Mutex<Option<(Result<Option<Outcome>, ()>, Duration)>>>;
         const WAITED_FOR: u64 = 5;
         let wait = |answers: Answers| {
-            let (mut sim, at) = scripted(answers);
+            let (mut sim, at) = scripted(7, answers);
             let ended = Ended::default();
             let env = sim.env(at);
             let (inner, out) = (env.clone(), ended.clone());
@@ -16519,6 +16570,8 @@ mod refusers {
     /// - Server 3's outcome arrives while it waits: the put returns, counted a wait that an
     ///   outcome ended, and the leader hint is still the cache's. The wait's target was
     ///   server 4, which refused the range, so it is no hint, and the get goes to server 2.
+    /// - The same where the hint names server 4 itself (K4): the refusal cleared it, so the get's
+    ///   first server is drawn, and not every seed draws server 4.
     /// - Nothing arrives: the put is abandoned at its deadline and not before, so the client's
     ///   next operation starts one `OP_GAP` after it, and the wait counts as one that lasted.
     #[test]
@@ -16541,6 +16594,16 @@ mod refusers {
         );
         assert_eq!((counted.completed, counted.abandoned), (2, 0));
         assert_eq!(writes_keep_their_seq(&records), Ok(()));
+
+        let answers = a_follower_that_answers_in_the_wait;
+        let drawn: Vec<u64> = (0..8)
+            .map(|seed| client_from(seed, holding_the_range(Some(4)), answers, script()).0)
+            .map(|records| operations(&records)[1].1[0])
+            .collect();
+        assert_ne!(
+            drawn, [4; 8],
+            "the get's first server on each seed, with the hint that named server 4 cleared"
+        );
 
         let (records, counted) = client_against(a_follower_then_no_replica, Some(2), script());
         let ran = operations(&records);
@@ -16571,35 +16634,15 @@ mod refusers {
     /// write's number across ranges (#341).
     #[test]
     fn a_write_whose_key_moved_by_a_refusers_descriptor_is_sent_nowhere_else() {
-        const MOVED_TO: u64 = 9;
         fn answers(server: u64, _: usize) -> Vec<(u64, Reply)> {
             let reply = match server {
-                4 => {
-                    let moved = RangeDescriptor {
-                        generation: 3,
-                        ..descriptor(MOVED_TO, &[1, 2, 3])
-                    };
-                    Reply::RangeMismatch {
-                        descriptors: vec![moved.encode()],
-                    }
-                }
+                4 => Reply::RangeMismatch {
+                    descriptors: vec![split_at_the_key().1],
+                },
                 _ => Reply::Outcome(Outcome::Value(None)),
             };
             vec![(0, reply)]
         }
-        // Each send: its number counted from the operation's first, its range and its server.
-        let sends = |records: &[TraceRecord]| -> Vec<(u64, u64, u64)> {
-            let sent: Vec<(u64, u64, u64)> = records
-                .iter()
-                .filter_map(|record| match record.event {
-                    TraceEvent::ClientSend { seq, range, to, .. } => Some((seq, range, to)),
-                    _ => None,
-                })
-                .collect();
-            sent.iter()
-                .map(|(seq, range, to)| (seq - sent[0].0, *range, *to))
-                .collect()
-        };
         let (records, counted) = client_against(answers, None, vec![put_first_to(4)]);
         assert_eq!(
             sends(&records),
@@ -16665,5 +16708,297 @@ mod refusers {
             (1, 1),
             "one send back, and the get returned: {counted:?}"
         );
+    }
+
+    /// **The wait where the key has moved** (SHARD.md §3; D-195, K3): a replica answered a
+    /// send of the put, whose late copy can still take effect, and the key has left the range
+    /// the put names. The put sends nothing more, waits out its deadline and is abandoned.
+    /// - Server 4 refuses it with no replica, and then server 1 refuses it as a replica, whose
+    ///   own descriptor no longer holds the key.
+    /// - Server 1 answers it `NotLeader`, and then server 4 refuses it with no replica and
+    ///   carries the range the key moved to.
+    ///
+    /// The get after it starts only once the deadline has come, and goes to that range. With
+    /// either wait left out the sweeps still pass, so this is what fails.
+    #[test]
+    fn a_write_a_replica_answered_waits_out_its_deadline_where_its_key_has_moved() {
+        fn refused_by_a_replica_last(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let (left, right) = split_at_the_key();
+            let reply = match (server, nth) {
+                (4, 0) => no_replica(),
+                (1, 0) => Reply::RangeMismatch {
+                    descriptors: vec![left, right],
+                },
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        fn refused_with_no_replica_last(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (1, 0) => Reply::NotLeader {
+                    leader: Some(ServerId(4)),
+                },
+                (4, 0) => Reply::RangeMismatch {
+                    descriptors: vec![split_at_the_key().1],
+                },
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        let cases: [(Answers, [u64; 2]); 2] = [
+            (refused_by_a_replica_last, [4, 1]),
+            (refused_with_no_replica_last, [1, 4]),
+        ];
+        for (answers, [first, last]) in cases {
+            let (records, counted) = client_against(
+                answers,
+                None,
+                vec![put_first_to(first), Scripted::op(get())],
+            );
+            let sent = sends(&records);
+            assert_eq!(
+                sent[..2],
+                [(0, ASKED, first), (0, ASKED, last)],
+                "the put: {sent:?}"
+            );
+            let then: Vec<(u64, u64)> = sent[2..].iter().map(|send| (send.0, send.1)).collect();
+            assert_eq!(
+                then,
+                [(1, MOVED_TO)],
+                "the put sends nothing after server {last}'s refusal, and the get goes to the \
+                 range the key moved to: {sent:?}"
+            );
+            let ran = operations(&records);
+            assert_eq!(
+                ran[1].0.duration_since(ran[0].0),
+                WRITE_TIMEOUT + OP_GAP,
+                "the put waited to its deadline after server {last}'s refusal"
+            );
+            assert_eq!(
+                (counted.returned_waiting, counted.waited_out),
+                (0, 1),
+                "one wait, which lasted: {counted:?}"
+            );
+            assert_eq!((counted.completed, counted.abandoned), (1, 1));
+            assert_eq!(writes_keep_their_seq(&records), Ok(()));
+        }
+    }
+
+    /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an
+    /// operation, no send of it comes at or after its deadline, and no lookup outlives it. A
+    /// `NotLeader` that names no leader has the client pause 20 ms before its next send, and
+    /// here the pause ends past the deadline.
+    /// - A put, which has 60 ms: server 4 refuses it, and server 1's `NotLeader` arrives at
+    ///   49 ms.
+    /// - A get, which has 250 ms: server 4 refuses it, each voter is silent for a try, and
+    ///   server 3's `NotLeader` to its second try arrives at 234 ms.
+    /// - A get that every server refuses with no replica looks the range up at once, and no
+    ///   server answers the lookup, whose tries would run for 320 ms.
+    /// - A get of a client that knows no range. Server 4 refuses it, and then server 1, a replica
+    ///   that does not hold the key and names no range that does. The get looks the key up in the
+    ///   same way, and no server answers.
+    /// - The same put sent first to server 1, which no such node has refused, is sent on past
+    ///   its deadline, as it was before D-195.
+    ///
+    /// Without this rule the sweeps still pass, so this is what fails.
+    #[test]
+    fn nothing_of_an_operation_a_node_with_no_replica_refused_goes_past_its_deadline() {
+        fn late_not_leader_to_a_put(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            match (server, nth) {
+                (4, 0) => vec![(0, no_replica())],
+                (1, 0) => vec![(45, Reply::NotLeader { leader: None })],
+                _ => vec![(0, Reply::Outcome(Outcome::Value(None)))],
+            }
+        }
+        fn late_not_leader_to_a_get(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            match (server, nth) {
+                (4, 0) => vec![(0, no_replica())],
+                (3, 1) => vec![(30, Reply::NotLeader { leader: None })],
+                _ => Vec::new(),
+            }
+        }
+        fn no_replica_and_then_silence(_: u64, nth: usize) -> Vec<(u64, Reply)> {
+            if nth == 0 {
+                vec![(0, no_replica())]
+            } else {
+                Vec::new()
+            }
+        }
+        // Silent to the client's first lookup too, two tries a server, after which the get goes
+        // to the range the fixed map names.
+        fn no_range_is_known(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let without_the_key = RangeDescriptor {
+                end: user_key(KEY),
+                ..descriptor(node_range_of_key(&Bytes::from_static(KEY)), &[1, 2, 3])
+            };
+            let reply = match (server, nth) {
+                (4, 2) => no_replica(),
+                (1, 2) => Reply::RangeMismatch {
+                    descriptors: vec![without_the_key.encode()],
+                },
+                _ => return Vec::new(),
+            };
+            vec![(0, reply)]
+        }
+        // The servers `first` was sent to, each with how long after it was invoked, and how
+        // long it took, which the next operation follows by an `OP_GAP`.
+        let run = |answers: Answers, first: Scripted| {
+            let (records, counted) =
+                client_against(answers, None, vec![first, Scripted::op(get())]);
+            let ran = operations(&records);
+            let (invoked, next) = (ran[0].0, ran[1].0);
+            let sent: Vec<(u64, Duration)> = records
+                .iter()
+                .filter(|record| record.at < next)
+                .filter_map(|record| match record.event {
+                    TraceEvent::ClientSend { to, .. } => {
+                        Some((to, record.at.duration_since(invoked)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (sent, next.duration_since(invoked) - OP_GAP, counted)
+        };
+        let get_first_to_4 = || Scripted {
+            op: get(),
+            first: Some(4),
+        };
+        let ms = Duration::from_millis;
+        let cases: [(Answers, Scripted, Duration, &[u64], Duration); 3] = [
+            (
+                late_not_leader_to_a_put,
+                put_first_to(4),
+                WRITE_TIMEOUT,
+                &[4, 1],
+                ms(69),
+            ),
+            (
+                late_not_leader_to_a_get,
+                get_first_to_4(),
+                OP_TIMEOUT,
+                &[4, 1, 2, 3, 1, 2, 3],
+                ms(254),
+            ),
+            (
+                no_replica_and_then_silence,
+                get_first_to_4(),
+                OP_TIMEOUT,
+                &[4, 1, 2, 3],
+                OP_TIMEOUT,
+            ),
+        ];
+        for (answers, first, timeout, servers, ends) in cases {
+            let (sent, took, counted) = run(answers, first);
+            let to: Vec<u64> = sent.iter().map(|send| send.0).collect();
+            assert_eq!(to, servers, "each send, and how long after: {sent:?}");
+            assert!(
+                sent.iter().all(|(_, after)| *after < timeout),
+                "a send at or after the deadline of {timeout:?}: {sent:?}"
+            );
+            assert!(
+                took >= ends && took < ends + ms(1),
+                "the operation took {took:?}, where it ends at {ends:?}"
+            );
+            assert_eq!(
+                (counted.returned_waiting, counted.waited_out),
+                (0, 0),
+                "with no wait: {counted:?}"
+            );
+        }
+        // The next operation would look the key up again, so this get is alone, and the last try
+        // of its lookup is read off the network.
+        let (records, counted) =
+            client_from(7, Cache::new(), no_range_is_known, vec![get_first_to_4()]);
+        let ran = operations(&records);
+        assert_eq!(ran[0].1, [4, 1], "the get, and no send after its lookup");
+        assert_eq!(
+            counted.lookups, 2,
+            "one before the get and its own: {counted:?}"
+        );
+        let last = records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::MessageSent { from, .. } if from == client_addr(1) => {
+                    Some(record.at.duration_since(ran[0].0))
+                }
+                _ => None,
+            })
+            .max();
+        assert!(
+            last.is_some_and(|last| last > OP_TIMEOUT - TRY_TIMEOUT && last < OP_TIMEOUT),
+            "the lookup's last try, after the get was invoked: {last:?}"
+        );
+
+        let (sent, ..) = run(late_not_leader_to_a_put, put_first_to(1));
+        let to: Vec<u64> = sent.iter().map(|send| send.0).collect();
+        assert_eq!(to, [1, 2], "with no such refusal the put is sent on");
+        assert!(sent[1].1 > WRITE_TIMEOUT, "past its deadline: {sent:?}");
+    }
+
+    /// **K4's next target, where the client uses it** (SHARD.md §3; D-195, K4 and K5): server
+    /// 4 refuses the get with no replica, and the next send goes to the range's hint, server 3,
+    /// though server 1 is the first voter. Server 3 serves it, or it does not:
+    /// - it answers `NotLeader` with no leader;
+    /// - it answers nothing;
+    /// - it refuses it as a replica whose descriptor no longer holds the key, and the get moves
+    ///   to the range that does.
+    ///
+    /// The get then goes to server 1, the voter after server 3, and not to server 4, where the
+    /// rotation a client uses before such a refusal would take it. Server 4's refusal carried
+    /// nothing and evicts nothing, so no operation looks the range up.
+    #[test]
+    fn after_a_refusal_a_get_goes_to_the_hint_and_then_to_a_voter_past_the_refuser() {
+        fn hint_serves(server: u64, _: usize) -> Vec<(u64, Reply)> {
+            match server {
+                4 => vec![(0, no_replica())],
+                _ => vec![(0, Reply::Outcome(Outcome::Value(None)))],
+            }
+        }
+        fn hint_does_not_lead(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            match server {
+                3 => vec![(0, Reply::NotLeader { leader: None })],
+                _ => hint_serves(server, nth),
+            }
+        }
+        fn hint_is_silent(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            match server {
+                3 => Vec::new(),
+                _ => hint_serves(server, nth),
+            }
+        }
+        fn hint_has_split(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let (left, right) = split_at_the_key();
+            match server {
+                3 => vec![(
+                    0,
+                    Reply::RangeMismatch {
+                        descriptors: vec![left, right],
+                    },
+                )],
+                _ => hint_serves(server, nth),
+            }
+        }
+        let cases: [(Answers, &[u64]); 4] = [
+            (hint_serves, &[4, 3]),
+            (hint_does_not_lead, &[4, 3, 1]),
+            (hint_is_silent, &[4, 3, 1]),
+            (hint_has_split, &[4, 3, 1]),
+        ];
+        for (answers, servers) in cases {
+            let first = Scripted {
+                op: get(),
+                first: Some(4),
+            };
+            let (records, counted) =
+                client_against(answers, Some(3), vec![first, Scripted::op(get())]);
+            let ran = operations(&records);
+            assert_eq!(ran[0].1, servers, "the get that server 4 refused");
+            assert_eq!(
+                ran[1].1,
+                servers[servers.len() - 1..],
+                "the next goes to the server that served it"
+            );
+            assert_eq!((counted.completed, counted.lookups), (2, 0), "{counted:?}");
+        }
     }
 }
