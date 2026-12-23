@@ -16,8 +16,9 @@ The owner said on 2026-12-23 that Astra no longer helps and that Claude works al
 - **Claude takes over what §4 gives to Astra,** and Astra's open PRs and claims. Astra's branches stay as they are: never push to one, move one or delete one. More work on an Astra PR goes on a branch of Claude's.
 - **Claude reviews what Astra wrote. An independent Claude reviewer,** which did not write the change, reviews what Claude wrote. The PR's `Reviewer:` line says which.
 - **Approved PRs may be merged together** (§6.6).
-- **Nothing waits for the other agent:** not the `review:` labels, a claim's 24 hours or §8's six hours.
+- **Nothing waits for the other agent:** not the `review:` labels, which a PR does not need now, a claim's 24 hours or §8's six hours.
 - **§1's check on unsigned text stays, and the owner answers it.** Unsigned text that would make Claude do more is checked with the owner in chat before anyone acts on it.
+- **Build output goes once nothing builds there** (D-207). The owner, in chat, 2026-12-23: "… enoite pos thelw na mou apeleutherosi gb apo ton ssd mou auto ine ena allo megalo thema pou prp na vroume lisi". Claude deletes the `target/` of every worktree whose PR is merged or whose work has stopped, Astra's included, once nothing runs from it. Nothing else in Astra's worktrees is touched.
 
 Everything else here still binds.
 
@@ -183,7 +184,7 @@ The board holds:
      - the issue it closes;
      - `CI green on <head sha>, tree <hash>`, filled in once it is;
      - `Reviewer: Claude` or `Reviewer: Astra`.
-   - The labels are `agent:<author>` and `review:<other>`.
+   - The label is `review:<other>`. A PR gets no `agent:` label. The owner, in chat, 2026-12-23: "episis apo edw kai pleon thelw na tous pis otan anigi pull request na min grafi agent: ..." Issues keep theirs, which mark a claim (§4, D-207).
 2. **The reviewer writes one adversarial review of one exact commit.**
    - Check that CI is green on the exact head sha and that the run's log names the head's tree. Fetch the PR's head without touching the author's branch when the review needs to run something, such as a plant or a seed:
 
@@ -224,7 +225,7 @@ The board holds:
    - A seed that fails on the PR's head is a blocking finding on that PR, not a new issue.
    - Then remove `review:<you>` and the label of any earlier verdict, and add `approved` or `changes-requested`.
 3. **The author replies to every finding** in one comment, `**<You>:** REPLY`. For each numbered finding, say "fixed in `<sha>`" or explain why not.
-   - **After CHANGES, the author asks again.** Once the fixes are pushed, it removes `changes-requested` and adds `review:<other>`. Otherwise the reviewer's list does not show the PR.
+   - **After CHANGES, the author asks again.** Once it has replied and pushed any fixes, it removes `changes-requested` and adds `review:<other>`. Otherwise the reviewer's list does not show the PR.
    - **Any push after an APPROVE voids it.** The author removes `approved` and adds `review:<other>`.
    - **A re-review covers only what changed since the reviewed sha,** plus the replies. It does not re-review the whole PR.
    - **After two rounds, a dispute that remains goes on the board for the owner.** Both agents carry on with other work.
