@@ -4,8 +4,7 @@
 # to it, binary by binary. `scripts/nightly.sh rest` runs every other test in the workspace,
 # skipping the table's by exact name, so all jobs together run each test once. The
 # seed counts come from the environment as at every tier: the workflow sets ANANKE_SEEDS to
-# 10 000 and ANANKE_DEEP_SEEDS to 1 000 for its nightly tier, and 1 000 and none for its
-# premerge tier (D-154), and the same command runs a shard at any count here.
+# 10 000 and ANANKE_DEEP_SEEDS to 1 000, and the same command runs a shard at any count here.
 # Anything after the shard goes to the test harness: `scripts/nightly.sh 3 --list` names the
 # tests shard 3 runs without running them. CI (D-152) selects the same whole tests with
 # `--ci` before the shard, using the CI shard in column five, its debug profile and ordinary test output capture.
