@@ -33149,9 +33149,10 @@ what ran before it.
 **What it does not do.** The line does not say where in the code the panic happened,
 because the payload does not carry that. The hook's own copy does, under `--nocapture`.
 
-The trace is that of the last simulation the input started. Seven sweeps start more than
-one simulation in an input. So an input must check each report before it starts the next
-simulation, as the documentation of `sweep` says. Two of the seven checked an earlier
+The trace is that of the last simulation the input started. Thirteen sweeps start more
+than one simulation in an input, six of them D-195's directed tests in
+`sim/tests/split.rs`. So an input must check each report before it starts the next
+simulation, as the documentation of `sweep` says. Two of the thirteen checked an earlier
 report after a later simulation had started:
 `a_node_that_leaves_a_refused_reads_registration_behind_is_caught` in
 `sim/tests/ranges.rs`, and
