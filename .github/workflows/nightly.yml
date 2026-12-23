@@ -1,130 +1,57 @@
-name: CI
+name: Plants
+
+# Runs chosen tests on a ref, each case in a job of its own, with a patch applied first
+# if the case has one (D-203). A plant is a defect put into the code on purpose, to see a
+# test catch it: the case expects a failure, and its job is green only if there is one. The
+# job does not show why the test failed, so a plant needs a control: the same tests without
+# the patch, expected to pass. A case like that can also be a directed run of one test.
+#
+# scripts/plants-dispatch.sh builds the inputs from a manifest and starts the run.
+# scripts/plant.sh runs one case. It is no check of a pull request: CI, the premerge and
+# the nightly are (AGENTS.md, section 6.5).
+run-name: "plants on ${{ github.ref_name }}: ${{ inputs.title }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      title:
+        description: "What the cases are for."
+        required: true
+        type: string
+      base:
+        description: "A patch applied before every case's own, or nothing: base64 of its gzip."
+        required: false
+        type: string
+      cases:
+        description: "The cases, a JSON list: scripts/plant.sh gives the fields."
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  # Later pushes to a PR supersede its old head. Each main push gets its own group,
-  # including while earlier runs are still pending.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
-  CARGO_TERM_COLOR: always
-  # Warnings are errors everywhere in CI: rustc, clippy and rustdoc.
-  RUSTFLAGS: -D warnings
-  RUSTDOCFLAGS: -D warnings
+  CARGO_TERM_COLOR: never
 
 jobs:
-  fmt:
-    name: rustfmt
+  case:
+    name: ${{ matrix.case.name }}
     runs-on: ubuntu-latest
-    steps:
-      - &checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - &identify
-        name: Record commit and tree
-        run: |
-          git rev-parse HEAD 'HEAD^{tree}'
-          cp .github/nightly-of-the-tree.yml .github/workflows/nightly.yml
-      # No argument: rustup installs the toolchain and components pinned in
-      # rust-toolchain.toml, so CI and local runs use the same compiler.
-      - run: rustup toolchain install
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy + direct I/O check
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      # disallowed-methods / disallowed-types are configured in clippy.toml.
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: scripts/check-direct-io.sh
-
-  doc:
-    name: cargo doc
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --workspace --no-deps --all-features
-
-  gate:
-    name: 20-seed gate
-    runs-on: ubuntu-latest
-    env:
-      ANANKE_SEEDS: 20
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: scripts/gate.sh
-
-  shards:
-    # PROPOSED(D-156): keep room for the nightly. Run the simulation checks even
-    # if a short check fails, then let the required aggregate report that failure.
-    needs: [fmt, clippy, doc]
-    if: ${{ !cancelled() }}
-    name: ${{ matrix.shard == 'rest' && 'Workspace tests and doctests' || format('Simulation tests {0}/6', matrix.shard) }} (20 seeds)
-    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 3
+      # Half of the 40 jobs that the account runs at once. The rest is for CI and the nightly,
+      # which a merge waits for (D-203).
+      max-parallel: 20
       matrix:
-        shard: ['1', '4', '5', '6', '3', '2', 'rest']
-    env:
-      ANANKE_SEEDS: 20
-      SHARD: ${{ matrix.shard }}
-    # Each successful job sets one distinct output. The required check can then
-    # distinguish a complete matrix from one in which a whole shard was skipped.
-    outputs:
-      shard_1: ${{ steps.passed.outputs.shard_1 }}
-      shard_2: ${{ steps.passed.outputs.shard_2 }}
-      shard_3: ${{ steps.passed.outputs.shard_3 }}
-      shard_4: ${{ steps.passed.outputs.shard_4 }}
-      shard_5: ${{ steps.passed.outputs.shard_5 }}
-      shard_6: ${{ steps.passed.outputs.shard_6 }}
-      shard_rest: ${{ steps.passed.outputs.shard_rest }}
+        case: ${{ fromJSON(inputs.cases) }}
     steps:
-      - *checkout
-      - *identify
+      - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-shards
-          save-if: ${{ matrix.shard == 'rest' }}
-      - id: passed
-        name: Run shard
-        run: |
-          scripts/nightly.sh --ci "$SHARD"
-          if [[ "$SHARD" == rest ]]; then
-            scripts/check-nightly-shards.sh
-            cargo test --workspace --all-features --doc
-          fi
-          echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"
-
-  test:
-    name: cargo test
-    runs-on: ubuntu-latest
-    needs: [fmt, clippy, doc, gate, shards]
-    if: always()
-    steps:
-      - *checkout
-      - *identify
-      - name: Require every job and all seven shards
+      # No RUSTFLAGS and so no `-D warnings`: a plant often leaves something unused. The
+      # inputs reach the script as environment values, never as text of a command.
+      - run: scripts/plant.sh
         env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -e 'all(.[]; .result == "success") and
-            ([.shards.outputs[] | select(. == "passed")] | length == 7)' <<< "$RESULTS"
+          CASE: ${{ toJSON(matrix.case) }}
+          BASE: ${{ inputs.base }}
