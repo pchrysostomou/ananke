@@ -1692,3 +1692,102 @@ fn a_server_with_no_configuration_sits_quiet() {
         "no sends, no persists, no role changes: {outputs:?}"
     );
 }
+
+// Issue 348 on the cores, with the prototype of the rule: changes that meet a lost store.
+
+/// A group of {1, 2, 3} led by server 1, its first command committed and applied, and
+/// server 4 waiting outside on a store that a re-seed rebuilt.
+fn beside_a_reseeded_spare() -> Group {
+    let mut group = Group::new(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        Variant::Correct,
+    );
+    group.cores.insert(s(4), reseeded(s(4)));
+    group.elect(s(1));
+    group.propose(s(1), "a");
+    group.settle();
+    group.apply_committed(s(1));
+    group
+}
+
+/// An empty core on a rebuilt store: quarantined, and no configuration yet.
+fn reseeded(id: ServerId) -> Raft {
+    Raft::restore_compacted(
+        id,
+        Configuration::default(),
+        config(Variant::Correct),
+        id.0 * 7919,
+        0,
+        None,
+        0,
+        0,
+        None,
+        vec![],
+        true,
+    )
+}
+
+/// A change to {1, 2, 4} goes on while server 2, which stays, is away: servers 1 and 3 hold
+/// the joint entry, which is past the barrier of server 4, and the new voters elect nobody
+/// who lacks it.
+#[test]
+fn r348_a_change_to_a_reseeded_server_goes_on_while_one_that_stays_is_away() {
+    let mut group = beside_a_reseeded_spare();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    group.settle_where(|from, to, _| from != s(2) && to != s(2));
+    assert_eq!(
+        group.membership(s(1)),
+        &Configuration::of(&ids(&[1, 2, 4])),
+        "the joint entry committed on 1 and 3, and on 1 and 4"
+    );
+    assert_eq!(
+        group.commit(s(1)),
+        group.cores[&s(1)].last_index(),
+        "and C_new on 1 and 4"
+    );
+    invariants::all(&group.events).unwrap();
+}
+
+/// Server 2 leads term 2 with the joint entry of term 1 in its log. For all it knows server
+/// 1 has committed that entry and holds a C_new, under which the vote of the store that
+/// server 4 lost would do for {1, 2, 4}. So its entry on servers 2 and 3, half of the old
+/// set, is not enough: it commits nothing before server 1 answers.
+#[test]
+fn r348_in_the_joint_entry_of_an_older_leader_the_new_voters_are_asked_too() {
+    let mut group = beside_a_reseeded_spare();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    group.deliver_where(&|_, to, m| carries_config(m) && to == s(2));
+    assert_eq!(group.cores[&s(2)].membership_index(), joint);
+    for other in [1, 3] {
+        group.tick(s(other), 25);
+    }
+    group.inbox.clear();
+    for _ in 0..200 {
+        group.tick(s(2), 1);
+        group.settle_where(|_, _, m| !matches!(m, Message::AppendEntries { .. }));
+        if group.cores[&s(2)].role() == Role::Leader {
+            break;
+        }
+    }
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    for _ in 0..4 {
+        group.tick(s(2), 1);
+        group.settle_where(|from, to, _| from != s(1) && to != s(1));
+    }
+    assert!(
+        group.commit(s(2)) < joint,
+        "servers 2 and 3 are half of the old set and no half of the new one"
+    );
+    group.settle();
+    assert_eq!(group.commit(s(2)), group.cores[&s(2)].last_index());
+    assert_eq!(
+        group.membership(s(2)),
+        &Configuration::of(&ids(&[1, 2, 4])),
+        "server 1's answer lets the change end"
+    );
+    invariants::all(&group.events).unwrap();
+}

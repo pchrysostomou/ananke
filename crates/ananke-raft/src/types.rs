@@ -128,6 +128,18 @@ impl Configuration {
         majority_of(&self.voters) && self.new_voters.as_deref().is_none_or(majority_of)
     }
 
+    /// Whether `servers` are at least half of every voter set in force, which leaves no
+    /// majority of any of them to the rest; with `old_only`, of the old set of a joint
+    /// configuration alone.
+    #[must_use]
+    pub fn has_half(&self, servers: &[ServerId], old_only: bool) -> bool {
+        let half_of = |set: &[ServerId]| {
+            let count = set.iter().filter(|s| servers.contains(s)).count();
+            count * 2 >= set.len()
+        };
+        half_of(&self.voters) && (old_only || self.new_voters.as_deref().is_none_or(half_of))
+    }
+
     /// Whether `server` votes in some configuration in force.
     #[must_use]
     pub fn is_voter(&self, server: ServerId) -> bool {

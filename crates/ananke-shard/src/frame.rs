@@ -355,6 +355,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 1,
                 refused: false,
+                lost: false,
             },
         }
     }
