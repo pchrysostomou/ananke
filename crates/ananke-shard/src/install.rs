@@ -1064,6 +1064,16 @@ impl<E: Environment> Task<E> {
 
     /// The apply queue drained before this job and the Raft core remains held.
     /// Serialize the switch with split applies and with this task's installs.
+    ///
+    /// The replica goes in this order: its keys and its Raft state, durably and in one
+    /// switch; then its store and its descriptor, out of the host's tables; then its core,
+    /// once the host steps the `CollectionFinished` this ends in. A request for the range
+    /// that arrives in between waits behind the hold, and is answered as one that arrives
+    /// later is, by what the tables hold for a range with no core
+    /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
+    /// replica being created here, and the client would hear `NotLeader` for as long as it
+    /// stayed.
+    // D-166, D-195
     async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
         let candidate = &proof.candidate;
         let descriptor = &candidate.descriptor;

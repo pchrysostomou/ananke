@@ -1020,7 +1020,14 @@ impl<E: Environment> ServerHost<E> {
     /// answer naming it, and the client would take that for a replica's refusal. Traced
     /// `RangeUnheldAnswered` and counted in [`Gaps`]; nothing is proposed or created, no
     /// placeholder, core or replica, and meta is not read.
+    ///
+    /// The guard cannot tell a range being created here from what a removed one left
+    /// behind, so a path that removes a replica clears its descriptor and its store before
+    /// its core goes. Collection does (`install::Task::collect`): a request for the range
+    /// that arrives after it, or that waited behind it, gets the `RangeMismatch` of a node
+    /// that holds no replica.
     // D-195: a node without the range answers a client.
+    // D-166: a collected replica leaves nothing the guard would take for a creation.
     fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
         let key = request.command.key().map(|key| user_key(key));
         let (described, held) = {

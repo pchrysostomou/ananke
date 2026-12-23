@@ -1,11 +1,13 @@
-//! What a range's leader answers a node that asks whether the range dropped its replica
-//! (SHARD.md §7, Q27).
+//! What a range's leader answers a node that asks whether the range dropped its replica, and
+//! what a node answers once it has collected a replica of its own (SHARD.md §7, Q27): the
+//! host's part of a collection.
 //!
 //! Server 1 is the node under test throughout, with one range, [`X`]. A test about what the
 //! leader holds steps the core by hand and gives the host one local input at a time, as the
 //! `raft` task would. A test about order runs that task.
-// D-166
+// D-166, D-195
 
+use ananke_env::RangeRemovedCause;
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 
 use super::*;
@@ -992,6 +994,171 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
             assert!(collected.is_some());
         }
     });
+}
+
+/// Once its replica is collected, server 1 answers for X as a node that never held it. A
+/// request that waited behind the hold while the deletion ran and one that comes after it both
+/// hear `RangeMismatch`, naming nothing. `NotLeader` would say that a replica is being created
+/// here (D-195), and would be said for as long as the descriptor or the store stayed in the
+/// host's tables. So those are clear before the core goes, and the range's keys are gone from
+/// the engine before that.
+///
+/// The pair is `UnheldLocalDropped`, the node before D-195: the collection is the same, and
+/// neither request is answered. A probe asks what the node holds, and hears that it holds
+/// nothing from both.
+#[test]
+fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_here() {
+    let correct = NodeVariants::correct();
+    let (answers, told) = asked_through_a_collection(correct);
+    let elsewhere = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let probed = answer(CLIENT, 3, Reply::Outcome(Outcome::Value(None)));
+    assert_eq!(
+        answers,
+        [
+            answer(CLIENT, 1, elsewhere.clone()),
+            answer(CLIENT, 2, elsewhere),
+            probed.clone(),
+        ]
+    );
+    assert_eq!(told, [(None, true), (Some(1), false), (Some(2), false)]);
+
+    let dropped = correct.with(NodeVariant::UnheldLocalDropped);
+    let (answers, told) = asked_through_a_collection(dropped);
+    assert_eq!(answers, [probed]);
+    assert_eq!(told, [(None, true)]);
+}
+
+/// Server 1, a node with `variants`, collects its replica of X on a slow disk. A client's get
+/// comes while the deletion runs, and once the replica is gone another, and a probe. What the
+/// client heard, by number, and what the trace says of X in order: its removal, as `(None,
+/// collected)`, and each request refused for want of a replica, as its number and whether
+/// server 1 took X for a range it is creating.
+fn asked_through_a_collection(
+    variants: NodeVariants,
+) -> (Vec<RangedResponse>, Vec<(Option<u64>, bool)>) {
+    let (answers, trace) = on_a_node_with_a_disk(move |env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let local = Queue::new();
+        let (mut host, applier) = server_one(&env, &held, &local).await;
+        host.node = variants;
+        let core = Raft::restore_compacted(
+            ServerId(1),
+            plain(&[1, 2, 3]),
+            config(),
+            7,
+            1,
+            None,
+            1,
+            1,
+            Some(plain(&[1, 2, 3])),
+            Vec::new(),
+            false,
+        );
+        let proof = silent(&env, &mut host);
+        send_answers(&env, &host);
+
+        let store = lock(&host.stores)[&X].clone();
+        let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
+        let user_span = held.start.clone()..held.end.clone();
+        plan.host(X, vec![store.prefix().span(), user_span]);
+        let mut snapshot = install::Task::new(
+            env.clone(),
+            host.id,
+            host.sock.clone(),
+            BTreeMap::new(),
+            host.stores.clone(),
+            host.raft.clone(),
+            host.node,
+            PathBuf::from("/n1"),
+            host.descriptors.clone(),
+            host.applied.clone(),
+            plan,
+            local.clone(),
+            host.snaps.clone(),
+            host.placeholders.clone(),
+            store.clone(),
+            false,
+            host.range_variants,
+            host.switching.clone(),
+            install::Installing::default(),
+        );
+        snapshot.quiet = host.quiet.clone();
+        env.clone()
+            .spawn("snapshot", async move { snapshot.run().await });
+        env.clone().spawn("apply", {
+            let jobs = host.jobs.clone();
+            async move { apply(&jobs, &applier, NodeVariants::correct()).await }
+        });
+
+        let poll = Duration::from_micros(10);
+        // What the engine still held of X's state when the host's table let go of X.
+        let left: Arc<Mutex<Option<Option<Bytes>>>> = Arc::default();
+        env.clone().spawn("watch", {
+            let (env, left) = (env.clone(), left.clone());
+            let descriptors = host.descriptors.clone();
+            async move {
+                while lock(&descriptors).contains_key(&X) {
+                    env.clock().sleep(poll).await;
+                }
+                let version = store.engine().snapshot();
+                let key = store.prefix().descriptor_key();
+                let found = store.engine().get_at(&key, &version).await;
+                *lock(&left) = Some(found.expect("a read"));
+            }
+        });
+        let answers: Arc<Mutex<Vec<RangedResponse>>> = Arc::default();
+        env.clone().spawn("client", {
+            let (env, local, answers) = (env.clone(), local.clone(), answers.clone());
+            let (switching, replicas) = (host.switching.clone(), host.replicas.clone());
+            async move {
+                let sock = listening(&env, CLIENT).await;
+                let ask = |seq, command| local.push(request(CLIENT, CLIENT, seq, command));
+                let get = || Command::Get {
+                    key: Bytes::from_static(b"k5"),
+                };
+                local.push(Local::RemovalVerified(proof));
+                while !switching.holds(X) {
+                    env.clock().sleep(poll).await;
+                }
+                ask(1, get());
+                while lock(&replicas).contains_key(&X) {
+                    env.clock().sleep(poll).await;
+                }
+                ask(2, get());
+                ask(3, Command::ProbeReplica);
+                let mut heard = heard(&env, &sock).await;
+                heard.sort_by_key(|answered| answered.response.seq);
+                *lock(&answers) = heard;
+                local.close();
+            }
+        });
+
+        let mut node = running(&env, host, core);
+        node.raft(&Inbox::new(1024), &local)
+            .await
+            .expect("the raft task ends");
+        assert_eq!(node.meters().locals_held, 1, "the first get waited");
+        assert_eq!(*lock(&left), Some(None), "the keys went before the tables");
+        assert!(node.cores().core(X).is_none());
+        let host = node.host();
+        assert!(lock(&host.stores).is_empty());
+        assert!(lock(&host.descriptors).is_empty());
+        assert!(lock(&host.replicas).is_empty());
+        std::mem::take(&mut *lock(&answers))
+    });
+    let told = trace
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangeRemoved { cause, .. } => {
+                Some((None, *cause == RangeRemovedCause::Collected))
+            }
+            TraceEvent::RangeUnheldAnswered { seq, creating, .. } => Some((Some(*seq), *creating)),
+            _ => None,
+        })
+        .collect();
+    (answers, told)
 }
 
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:
