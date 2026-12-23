@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{NodeId, TraceEvent};
+use ananke_env::{Instant, NodeId, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
 use ananke_raft::{Command, ServerId};
@@ -48,6 +48,7 @@ struct Found {
     after: Vec<String>,
     bursts: Vec<String>,
     gaps: Vec<String>,
+    kept: Vec<String>,
 }
 
 #[derive(Default)]
@@ -90,7 +91,19 @@ impl Links {
     }
 }
 
-fn found(seed: u64, records: &[TraceRecord]) -> Found {
+fn found(seed: u64, report: &raft::Report) -> Found {
+    let records: &[TraceRecord] = &report.records;
+    // A time on the clock of one server's node, where the task counts its periods.
+    let own = |server: u64, at: u64| {
+        report
+            .run
+            .node_time(node(server), Instant::from_nanos(at))
+            .expect("a node of the run")
+            .as_nanos()
+    };
+    // What reached a node's task from a range: when, and whom it names, 0 for an outcome.
+    let mut heard: BTreeMap<(u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+    let mut told_by = BTreeMap::new();
     let node_of = |client: u64| (1..=SERVERS).find(|one| meta_client(ServerId(*one)) == client);
     let mut asked: BTreeMap<(u64, u64, u64), Asked> = BTreeMap::new();
     let mut on_the_way = BTreeMap::new();
@@ -157,15 +170,29 @@ fn found(seed: u64, records: &[TraceRecord]) -> Found {
                     }
                 } else if let Ok(sent) = RangedResponse::decode(payload.clone())
                     && node_of(sent.response.client).is_some()
-                    && matches!(sent.response.reply, Reply::Outcome(_))
                 {
-                    on_the_way.insert(
-                        *id,
-                        (sent.range.get(), sent.response.client, sent.response.seq),
-                    );
+                    let (range, client) = (sent.range.get(), sent.response.client);
+                    match sent.response.reply {
+                        Reply::Outcome(_) => {
+                            on_the_way.insert(*id, (range, client, sent.response.seq));
+                            told_by.insert(*id, (range, client, 0));
+                        }
+                        Reply::NotLeader {
+                            leader: Some(leader),
+                        } => {
+                            told_by.insert(*id, (range, client, leader.0));
+                        }
+                        _ => {}
+                    }
                 }
             }
             TraceEvent::MessageDelivered { id, .. } => {
+                if let Some((range, client, names)) = told_by.get(id) {
+                    heard
+                        .entry((*range, *client))
+                        .or_default()
+                        .push((at, *names));
+                }
                 if let Some(one) = on_the_way.get(id).and_then(|key| asked.get_mut(key)) {
                     one.answered.get_or_insert(at);
                 }
@@ -293,38 +320,69 @@ fn found(seed: u64, records: &[TraceRecord]) -> Found {
             .and_then(|stops| stops.iter().copied().find(|stop| *stop >= last))
             .unwrap_or(end);
         let until = one.answered.map_or(stop, |answered| answered.min(stop));
-        // Two and a half periods with no send, and the request still had no answer.
-        if until > last + 250 * MS {
+        let since = |from: u64, to: u64| own(one.node, to).saturating_sub(own(one.node, from));
+        // A period and a half with no send, and the request still had no answer.
+        if since(last, until) > 150 * MS {
             let newer = firsts.iter().any(|(whose, of, at)| {
-                *whose == (range, client) && *of == one.of && *at > first && *at <= last + 130 * MS
+                *whose == (range, client)
+                    && *of == one.of
+                    && *at > first
+                    && since(last, *at) <= 101 * MS
             });
             let read_back = range == 0
-                && leased
-                    .get(&one.node)
-                    .is_some_and(|all| all.iter().any(|at| *at >= first && *at <= last + 130 * MS));
+                && leased.get(&one.node).is_some_and(|all| {
+                    all.iter()
+                        .any(|at| *at >= first && since(last, *at) <= 101 * MS)
+                });
             if !newer && !read_back {
                 out.lost
                     .push(told(&format!("no send up to {} ms", until / MS)));
             }
         }
         if let Some(answered) = one.answered
-            && let Some((at, _)) = one.sends.iter().find(|(at, _)| *at > answered + 5 * MS)
+            && let Some((at, _)) = one
+                .sends
+                .iter()
+                .find(|(at, _)| since(answered, *at) > 2 * MS)
         {
             out.after.push(told(&format!("sent at {} ms", at / MS)));
         }
-        if let Some(three) = one.sends.windows(3).find(|w| w[2].0 - w[0].0 < 90 * MS) {
+        if let Some(three) = one
+            .sends
+            .windows(3)
+            .find(|w| since(w[0].0, w[2].0) < 99 * MS)
+        {
             out.bursts
                 .push(told(&format!("three from {} ms", three[0].0 / MS)));
         }
-        if let Some(two) = one.sends.windows(2).find(|w| w[1].0 - w[0].0 > 250 * MS) {
+        if let Some(two) = one
+            .sends
+            .windows(2)
+            .find(|w| since(w[0].0, w[1].0) > 120 * MS)
+        {
             out.gaps
                 .push(told(&format!("none from {} ms", two[0].0 / MS)));
+        }
+        // Two ticks running that asked one server, with nothing between them that says it leads.
+        let answers = heard.get(&(range, client)).map_or(&[][..], Vec::as_slice);
+        if let Some(two) = one.sends.windows(2).find(|w| {
+            w[0].1 == w[1].1
+                && since(w[0].0, w[1].0) > 99 * MS
+                && !answers.iter().any(|(at, names)| {
+                    *at + MS >= w[0].0 && *at <= w[1].0 && (*names == 0 || *names == w[0].1)
+                })
+        }) {
+            out.kept.push(told(&format!(
+                "{} asked again from {} ms",
+                two[0].1,
+                two[0].0 / MS
+            )));
         }
     }
     out
 }
 
-fn print(family: &str, run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send) -> bool {
+fn print(family: &str, run: impl Fn(u64) -> raft::Report + Sync + Send) -> bool {
     let all = sweep(ananke_sim::seeds(), |nth| {
         found(FROM + nth, &run(FROM + nth))
     });
@@ -356,6 +414,7 @@ fn print(family: &str, run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send) -> b
         ),
         ("AFTER", |one| &one.after),
         ("BURST", |one| &one.bursts),
+        ("KEPT", |one| &one.kept),
         ("GAP", |one| &one.gaps),
     ] {
         let these: Vec<&String> = all.iter().flat_map(of).collect();
@@ -368,14 +427,12 @@ fn print(family: &str, run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send) -> b
     clean
 }
 
-fn on_the_node(seed: u64, variants: RangeVariants) -> Vec<TraceRecord> {
-    raft::run_on_the_node(seed, Variants::default(), NodeVariants::correct(), variants).records
+fn on_the_node(seed: u64, variants: RangeVariants) -> raft::Report {
+    raft::run_on_the_node(seed, Variants::default(), NodeVariants::correct(), variants)
 }
 
-fn sharded(seed: u64, variants: RangeVariants) -> Vec<TraceRecord> {
-    shard::run_of(seed, Variants::default(), NodeVariants::correct(), variants)
-        .records()
-        .to_vec()
+fn sharded(seed: u64, variants: RangeVariants) -> raft::Report {
+    shard::run_of(seed, Variants::default(), NodeVariants::correct(), variants).checked
 }
 
 fn old() -> RangeVariants {
