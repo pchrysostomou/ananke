@@ -14713,6 +14713,47 @@ mod tests {
             .expect("no key of a live range was written");
     }
 
+    /// Each check of a report asks its own reading of the write bound: [`Report::check`] asks
+    /// [`Report::liveness`], and [`Report::check_by_final_range`], the sharded sweep's, asks
+    /// [`Report::liveness_by_final_range`]. Both readings fail a run whose first write after
+    /// the heal stays pending and whose next one, 2.4 s later, is quick. Each says so in words
+    /// of its own, so a check that is handed the other's reading fails here.
+    // D-113, D-168
+    #[test]
+    fn each_check_of_a_report_asks_its_own_reading_of_the_write_bound() {
+        let late = Report {
+            history: History {
+                ops: vec![put_at("k1", 100, None), put_at("k1", 2500, Some(2510))],
+                ..History::default()
+            },
+            ended: ms(9000),
+            ..report(
+                vec![record(
+                    ms(0),
+                    ms(0),
+                    Some(1),
+                    term_of(1, SINGLE_GROUP, 1, "follower"),
+                )],
+                Vec::new(),
+            )
+        };
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        assert_eq!(
+            late.check(),
+            Err(format!(
+                "seed 0: liveness: range {SINGLE_GROUP} took 2.51s after the last heal to \
+                 complete a client write, over {bound:?}"
+            ))
+        );
+        assert_eq!(
+            late.check_by_final_range(),
+            Err(format!(
+                "seed 0: liveness: range {SINGLE_GROUP} took 2.41s from its first client write \
+                 after the last heal to complete one, over {bound:?}"
+            ))
+        );
+    }
+
     // PROPOSED(D-102): the exemption asks for the range shown live.
     #[test]
     fn a_write_pending_at_the_end_is_excused_only_on_a_range_shown_live() {
