@@ -92,8 +92,9 @@
 //! **A range that comes back** ([`Shape::Back`], #346). `n` deleted its replica of X, and is given
 //! another one: by the operator, by a stream that arrives late, or by a split that its log brings
 //! again. It takes none from before its removal, and what it kept of the old replica goes on in
-//! the new one. [`Back`] has the schedules, among them the one in which a leader whose clock all
-//! but stands still may not tell a voter that it is out (D-211).
+//! the new one. That holds after the return too, since it can leave X once more. [`Back`] has the
+//! schedules, among them the one in which a leader whose clock all but stands still may not tell a
+//! voter that it is out (D-211).
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -276,7 +277,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -302,6 +303,7 @@ impl Shape {
         Shape::Back(Back::LateAppend),
         Shape::Back(Back::Restarted),
         Shape::Back(Back::StoreLost),
+        Shape::Back(Back::Twice),
         Shape::Back(Back::SplitAgain),
         Shape::Back(Back::LaterTerm),
         Shape::Back(Back::SlowLeader),
@@ -385,6 +387,9 @@ pub enum Mark {
     Healed,
     /// The asker applied the split of X again.
     SplitAgain,
+    /// The asker lost its store as a voter of X with a mark beside it, and came back.
+    // D-211
+    Lost,
 }
 
 /// One node's replica of a range, as its last statement of its descriptor has it.

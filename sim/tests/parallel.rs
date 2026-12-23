@@ -15,6 +15,7 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::held::{self, Case};
+use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
     collection, echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard,
@@ -108,9 +109,9 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs` and
-/// `sim/ranges/held.rs` keep no moirae header in their reports, so theirs is the records
-/// themselves, which is the moirae export's whole input but for the header.
+/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs`,
+/// `sim/ranges/held.rs` and `sim/ranges/left.rs` keep no moirae header in their reports, so
+/// theirs is the records themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -155,6 +156,11 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             format!("{:?}", run.records)
         });
     }
+    // D-211
+    same_inside_the_driver("a split after its right half was left", |seed| {
+        let run = left::split_after(seed, range).expect("the split is built");
+        format!("{:?}", run.records)
+    });
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });
