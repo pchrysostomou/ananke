@@ -102,15 +102,15 @@ ananke/
 _Update this section at the end of every session._
 
 **2026-12-23, Stage D, the promise behind a lease (D-215).** A leader that hands over
-has no lease for the rest of its term, and the mark on a vote request is for the one
-election that the leader asked for (#361). A server that starts keeps the longest
-promise it can have made for one minimum election timeout (#362), and no answer in a
-later term lifts a promise. `sim/lease.rs` builds the three shapes that broke one, and
-the sweeps of the correct system ask on every seed whether promises are kept. The
-decision moves the sweeps' schedules, from a read at a leader that has handed over or
-from a start. A pin that runs its seed as it was found has its cores as they were,
-with `raft_as_found`. The pins that run the system as it stands are repaired by the
-batch's one audit.
+has no lease for the rest of its term, unless it is the only voter, and the mark on a
+vote request is for the one election that the leader asked for (#361). A server that
+starts keeps the longest promise it can have made for one minimum election timeout
+(#362), and no answer in a later term lifts a promise. `sim/lease.rs` builds the three
+shapes that broke one, and the sweeps of the correct system ask on every seed whether
+promises are kept. The decision moves the sweeps' schedules, from a read at a leader
+that has handed over or from a start. A pin that runs its seed as it was found has its
+cores as they were, with `raft_as_found`. The pins that run the system as it stands are
+repaired by the batch's one audit.
 
 **2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own

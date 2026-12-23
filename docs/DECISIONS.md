@@ -35240,7 +35240,9 @@ raft sweep, but no read comes in time to see it.
 
 1. A leader that has sent `TimeoutNow` has no lease for the rest of its term. Its reads take a
    heartbeat round. A promise made later in that term does not bring the lease back, since the
-   marked request can still be on its way.
+   marked request can still be on its way. While a leader is the only voter it has a lease all the
+   same. It needs no promise, since nobody else can be elected without its vote, and a round would
+   have nobody to ask.
 2. The mark of a hand-over is for the one election that the leader asked for. If the server is
    not elected, its next election is an ordinary one, and its voters keep their promises.
 3. A server that starts keeps the longest promise that it can have made. For one minimum
@@ -35253,9 +35255,10 @@ raft sweep, but no read comes in time to see it.
 
 Take a leader L of term T, and the first leader that is elected in a later term while a lease of
 L still runs. A majority promised L, and a majority voted for the other one. Some server F is in
-both. If F voted before it answered L, it was in a later term when it answered, and L stepped
-down at that answer. So F voted after it had promised, and within the promise. There are three
-ways to that vote.
+both. That is not L itself, which leaves its office before it votes for another one, and its lease
+ends with that. If F voted before it answered L, it was in a later term when it answered, and L
+stepped down at that answer. So F voted after it had promised, and within the promise. There are
+three ways to that vote.
 
 - **An ordinary request.** A server that has heard its leader ignores it, term and all.
 - **A marked request.** The leader of the term just before asked for it. If that is L, the lease
@@ -35264,6 +35267,13 @@ ways to that vote.
 - **F had forgotten L.** A start does that (rule 3), and so does a later term. A later term
   comes with a request of its leader, who has been elected then, or with a vote request, or with
   an answer (rule 4). F's own timer does it too, and it is never shorter than the promise.
+
+**The only voter.** If L is the only voter there is no such F, and its lease rests on no promise. So
+a hand-over takes nothing from it. L had other voters when it handed over, and the change to L alone
+is two entries (thesis §4.3). Until the first of them is committed the old voters count as well, and
+L has no lease. Once it is, every majority of the old voters has a server with that entry, which
+refuses a candidate that lacks it. A candidate that has it needs the vote of L as well. When others
+vote again later in the term, L has no lease again.
 
 The lease runs from the moment at which L sent the append. The promise runs from the moment at
 which F took it, or from a start that comes after F's answer. F counts whole ticks, and the
@@ -35293,6 +35303,12 @@ since nobody else led when it was asked.
 - **A core that is made anew in a running process.** A node does that after an install. No
   process has ended, and the promise is gone all the same. So the wait belongs to the core that
   is made (`Raft::restore_compacted`) and not to the start of a server.
+- **A leader that is the only voter.** The ruling's rule 1 has no exception, and the first build had
+  none. A leader had handed over and nothing had come of it, and then the voters changed to that
+  leader alone. It answered no read for as long as nobody wrote. A read took a round, and nobody was
+  left to answer that. On whole servers none of 2,000 such reads had an answer, on one group and on
+  the node alike. All of them have one now, as they had before this entry
+  ([51461099321](https://github.com/pchrysostomou/ananke/actions/runs/51461099321)).
 
 ### Where else the rule was tried
 
@@ -35301,7 +35317,8 @@ since nobody else led when it was asked.
   node will ask before it collects a replica (#346) goes to a majority, and not to the lease.
 - **A marked request, or a `TimeoutNow`, that comes very late.** Its term is that of the hand-over or
   the next one. A server in a later term refuses it. At any other it can start or win only the
-  election that the leader asked for, and that leader has no lease.
+  election that the leader asked for. That leader has no lease, or it is the only voter and nobody
+  wins without its vote.
 - **A hand-over asked for twice, or of two servers.** The first `TimeoutNow` ends the lease. The two
   servers stand in the same term, and a server votes once in a term.
 - **A hand-over to a server that cannot stand**, since it is no voter any more or is re-seeded. It
@@ -35352,7 +35369,8 @@ every schedule commits, about 400 entries at the median. Without them, 396 of 40
 nothing where that server is up for 30, 60 or 90 ms at a time, and 225 where it is up for 105 ms. At
 120 ms all commit, 339 entries at the median, and from 200 ms on the difference is two entries at most
 ([51444726022](https://github.com/pchrysostomou/ananke/actions/runs/51444726022)). A promise on the
-disk would spare the group that, at the price given under "Not chosen".
+disk, with a time that outlives the process, would spare the group that, at the price given under "Not
+chosen".
 
 **What serves the reads.** Over the 1,000 seeds of each sweep, from the same run:
 
@@ -35362,7 +35380,8 @@ disk would spare the group that, at the price given under "Not chosen".
 | the node sweep | 144,056 | 139,434 | 276,854 | 278,120 |
 
 So the lease serves 3 % fewer. A hand-over came to nothing 85 times in 1,621 on one group and 413
-times in 7,669 on the node. The leader stays in office then, and has no lease until its term ends.
+times in 7,669 on the node. The leader stays in office then, and has no lease until its term ends or
+it is the only voter.
 
 ### Not chosen
 
@@ -35370,8 +35389,10 @@ times in 7,669 on the node. The leader stays in office then, and has no lease un
   its reads for that time all the same, and the hand-over would take up to 80 ms more.
 - **Giving the lease back when a hand-over has failed.** The leader cannot know that it has. The
   marked request can still be on its way, for however long the network keeps it.
-- **A promise on the disk.** A follower that starts would know its promise. But every answer to a
-  heartbeat would wait for a write, and today an answer to an empty append writes nothing.
+- **A promise on the disk.** A follower that starts would know what it promised. To know how much of
+  that is left it needs a time that outlives the process too, and a real server's clock starts with
+  its process (D-013). And every answer to a heartbeat would wait for a write, while today an answer
+  to an empty append writes nothing.
 - **A promise that only time ends, in place of rule 4.** The follower would take the later term from
   the answer, and refuse its vote until its promise is over. That is safe too. But it is then in a
   later term than its leader, refuses the leader's next append, and so deposes it, and nobody can be
@@ -35391,9 +35412,9 @@ under the same delegation.
   §1, leases), and a newer leader holds `f` (leader completeness) and serves nothing before it has
   applied past its own no-op, which lies above `f`." It is now: "Any other replica of R serving a read
   would have to be a leader: an older leader's lease ended before a newer one could be elected, since
-  it ran out or that leader had handed over (RAFT.md §1, leases; D-215), and a newer leader holds `f`
-  (leader completeness) and serves nothing before it has applied past its own no-op, which lies above
-  `f`."
+  it ran out, or that leader had handed over or left its office (RAFT.md §1, leases; D-215), and a
+  newer leader holds `f` (leader completeness) and serves nothing before it has applied past its own
+  no-op, which lies above `f`."
 - §8, check 6, lease safety. It ended: "It carries over the same way." This follows now: "The promises
   that a lease rests on have a check of their own, which the sweeps of the correct system ask on every
   seed (RAFT.md §2, `sim/lease.rs`; D-215)."
@@ -35406,7 +35427,14 @@ under the same delegation.
   (bit 22) the old leader still says that its lease holds once its successor has committed.
 - `a_lease_holds_until_timeout_now_leaves` and
   `a_promise_made_after_a_hand_over_brings_no_lease_back`. The lease ends when the message goes and
-  not when the operator asks, and it does not come back in that term.
+  not when the operator asks, and it does not come back in that term. The second test waits two
+  seconds, in which the followers go on answering the old leader. What is still on its way then is the
+  marked request, or `TimeoutNow` itself.
+- `a_leader_that_is_the_only_voter_keeps_its_lease` and `nobody_is_elected_beside_the_only_voter`. In
+  the first a hand-over comes to nothing, the voters change to the leader alone, and later the others
+  come back. It has a lease for just as long as it is alone. In the second a late hand-over meets the
+  change at three moments: before the change is committed, after that, and at a server that has the
+  change itself. Nobody is elected beside a leader whose lease holds.
 - `the_mark_of_a_hand_over_holds_for_one_election` (#361). Five servers, and a request that is on its
   way while two leaders are elected. With `HandOverMarkKept` (bit 23) it takes a voter from the
   second one's lease.
@@ -35415,13 +35443,13 @@ under the same delegation.
   exception of rule 3. With `PromiseForgottenAtStart` (bit 24) the server votes at once.
 - `an_answer_in_a_later_term_lifts_no_promise` and `a_promise_keeps_every_kind_of_answer_out`, with
   `PromiseForgottenAtAnswer` (bit 25).
-- `no_random_schedule_finds_a_broken_promise_or_a_stale_lease`. Cores of three voters, of five, and of
-  three whose voters change take random ticks, messages, hand-overs, starts and cuts. After each step
-  no lease holds against an entry that its leader lacks and another one committed, and no server
-  stands or votes within a promise that a lease can count on. A run makes 400 such schedules of each
-  kind.
+- `no_random_schedule_finds_a_broken_promise_or_a_stale_lease`. Cores of three voters, of five, of
+  three whose voters change, and of three whose voters can shrink to one take random ticks, messages,
+  hand-overs, starts and cuts. After each step no lease holds against an entry that its leader lacks
+  and another one committed, and no server stands or votes within a promise that a lease can count on.
+  A run makes 400 such schedules of each kind.
 
-A run with 100,000 schedules of each kind, and as many again with each variant
+A run with 100,000 schedules of each of the first three kinds, and as many again with each variant
 ([51401888334](https://github.com/pchrysostomou/ananke/actions/runs/51401888334)), found this. "Stale"
 is a lease that holds against a commit its leader lacks, and "broken" a vote within a promise.
 
@@ -35432,6 +35460,15 @@ is a lease that holds against a commit its leader lacks, and "broken" a vote wit
 | `PromiseForgottenAtStart` | 308 | 16,119 |
 | `HandOverMarkKept` | none | 15 |
 | `PromiseForgottenAtAnswer` | none | 13 |
+
+The fourth kind came later. A million schedules of each of the four kinds have neither, and 45,936 of
+those of the fourth ask a read of a leader that is alone after a hand-over
+([51464000263](https://github.com/pchrysostomou/ananke/actions/runs/51464000263)). On 100,000 of the
+fourth kind with each variant, `LeaseOutlivesHandOver` was stale on 3,247 and `PromiseForgottenAtStart`
+on 57. The latter broke a promise on 2,652, and each of the other two on one
+([51465873537](https://github.com/pchrysostomou/ananke/actions/runs/51465873537)). Another search drives
+the cores in continuous time, with clocks that drift. It found neither in 200,000 schedules of groups
+with few voters ([51461099321](https://github.com/pchrysostomou/ananke/actions/runs/51461099321)).
 
 **The simulator**, in `sim/lease.rs`, on one group and on the node. Each shape builds its situation on
 every seed, and runs the correct system and the variant beside each other. At 1,000 seeds
@@ -35500,6 +35537,17 @@ are the random ones above.
 | from an answer to an append; to a snapshot; only within its promise | `a_promise_keeps_every_kind_of_answer_out` |
 | only a follower | the same test, and two of `crates/ananke-raft/tests/paper.rs` in which a leader steps down at an answer |
 
+The only voter's lease and the longer wait were tried in the same way
+([51462493121](https://github.com/pchrysostomou/ananke/actions/runs/51462493121)):
+
+| Planted | What fails |
+|---|---|
+| the mark of a hand-over is asked before the case of the only voter | `a_leader_that_is_the_only_voter_keeps_its_lease`, `nobody_is_elected_beside_the_only_voter` |
+| while the voters change after a hand-over, the later end of the two sets counts and not the earlier | the same two, and the schedules: 915 of 100,000 of the fourth kind do harm |
+| the only voter forgets that it has handed over | the first of the two |
+| the lease comes back 30 ticks after `TimeoutNow` | the first, and `a_promise_made_after_a_hand_over_brings_no_lease_back` |
+| it comes back when the server that was asked answers the leader again | the same two, and the schedules |
+
 **The system as it was.** With the four variants on, the branch runs as its base did. In the premerge at
 1,000 seeds every test of the base prints the same lines, but for the line number of one panic
 ([51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469) the base,
@@ -35520,6 +35568,11 @@ there:
 | membership on one group; on the node | 218 of 1,000; 51 of 300 |
 | ranges; the vote shape of a split; a move | 100 of 300; 180 of 200; 5 of 100 |
 | quorum on one group and on the node, re-seed, re-seed after a split, install, the other shapes of a split | none |
+
+The lease of the only voter moves none of these runs. The digests are the same with it and without it
+([51460868222](https://github.com/pchrysostomou/ananke/actions/runs/51460868222)). With the four
+variants on they are still those of the base
+([51460889875](https://github.com/pchrysostomou/ananke/actions/runs/51460889875)).
 
 So pins move. 29 tests that pin a seed no longer had what they pin: ten of `sim/tests/node.rs`, nine of
 `raft.rs` and ten of `shard.rs`. Each passes with the four variants on, and where a run of it differs,
@@ -35580,13 +35633,33 @@ Replay with `cargo test -p ananke-raft --test lease` and
   And if the old append began where the log begins, the leader takes the follower for one that needs a
   snapshot. A new group has none to give. If it needs that follower, it commits nothing for good: on 400
   of 400 schedules, and on none when the late append was lost
-  ([51438496310](https://github.com/pchrysostomou/ananke/actions/runs/51438496310)).
+  ([51438496310](https://github.com/pchrysostomou/ananke/actions/runs/51438496310)). The random schedules of
+  the cores come to it by themselves, on 3 of four million
+  ([51464000263](https://github.com/pchrysostomou/ananke/actions/runs/51464000263)), and with the rule for
+  it none of the three does ([51465873537](https://github.com/pchrysostomou/ananke/actions/runs/51465873537)).
   The rule for it is that a leader takes nothing from an answer to an append of an earlier term. With it
   nothing went wrong on 1,600,000 random schedules whose clocks start with the process
   ([51439097063](https://github.com/pchrysostomou/ananke/actions/runs/51439097063)). It has an issue of its
   own ([#374](https://github.com/pchrysostomou/ananke/issues/374)).
 - **A hand-over that comes to nothing.** One in nineteen hand-overs of the sweeps ends so. The leader
-  has no lease until the next election, and each of its reads takes a round.
+  has no lease until the next election, unless it is the only voter, and each of its reads takes a
+  round.
+- **A read that a rejection confirms.** A read without a lease waits until a majority has answered an
+  append that was sent after it came. A rejection is such an answer, and the leader counts it. But it
+  serves the reads that are confirmed only at a success, at an applied entry, or when a later read comes
+  under a lease. A follower that is fed a snapshot rejects every append meanwhile. If the other one is
+  away, every read waits until the snapshot is in. That was so before this entry, and the lease hid it.
+  On the cores it served 50 reads in five seconds of such a wait
+  ([51451518000](https://github.com/pchrysostomou/ananke/actions/runs/51451518000)). After a hand-over
+  that came to nothing none of them is served in that time now
+  ([51449546773](https://github.com/pchrysostomou/ananke/actions/runs/51449546773)). No read is wrong
+  because of it. The rule for it is that the leader serves its reads after a rejection too. That moves
+  4,857 of the 6,500 runs, each run of the raft sweep and of the sharded sweep among them
+  ([51460868222](https://github.com/pchrysostomou/ananke/actions/runs/51460868222)), and with the
+  four variants on it moves the system as it was as well
+  ([51460889875](https://github.com/pchrysostomou/ananke/actions/runs/51460889875)). So it goes with a
+  change that moves every seed all the same
+  ([#375](https://github.com/pchrysostomou/ananke/issues/375)).
 - **A restart with another election timeout.** The promise was made under the old one. A cluster whose
   election timeout changes has to change it on a server that is not needed for a lease, or wait one
   old timeout before it starts the server again.
