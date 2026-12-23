@@ -8034,7 +8034,13 @@ mod tests {
                     address: Bytes::from_static(b"10.0.0.4:7000"),
                 },
             ),
-            (ROOT_RANGE, Command::RemoveNode { node: 4 }),
+            (
+                ROOT_RANGE,
+                Command::RemoveNode {
+                    node: 4,
+                    address: Bytes::from_static(b"10.0.0.4:7000"),
+                },
+            ),
         ];
         for (range, command) in &again {
             assert_eq!(
