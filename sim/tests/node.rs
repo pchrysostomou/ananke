@@ -79,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, variant_violation,
+    verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -107,7 +107,8 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
+/// absent from the run on the node as it stands ([`moved_by_d195`]). Such a run takes its range
+/// set from [`ranges_as_found`].
 // D-195
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
@@ -120,7 +121,7 @@ fn correct_as_found(seed: u64) -> raft::Report {
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -131,7 +132,7 @@ fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
         seed,
         variants,
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -3486,8 +3487,8 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 /// (`the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span`).
 /// Its created-twice clause stops a run and is asserted absent
 /// here with the others ([`Fold::VERDICT`]), and its comparison in violation comes with
-/// `IdBlockResumed`
-/// (`the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed`).
+/// `IdBlockResumed` on nodes whose split is as built (D-214;
+/// `the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed`).
 /// Its right half's clause, under the owner's reading R, stops no run and is asserted
 /// absent here beside the stopping folds, as the correct node's sweep asserts it
 /// (PROPOSED D-141); its pinned seed, 2388 ([`RIGHT_HALF_PINNED`], seed 45 until PROPOSED
@@ -4283,13 +4284,27 @@ fn by_the_range_id_clause(violation: &str) -> bool {
 /// pinned: `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second`)
 /// and on none of `sim/split.rs` (i)'s. The run's own verdict names check 18 or an
 /// earlier check on every one of the 630, since the clause is asked last.
+///
+/// **The split as built goes with it** (D-214). A split now leaves a right half that its node
+/// holds, so with `IdBlockResumed` alone no voter makes the reused id's range again, and the
+/// clause has nothing to trip on. With `SplitIgnoresHeldRightHalf` beside it the runs are those
+/// from before D-214, and so are the figures above. `IdBlockResumed` alone is
+/// `a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split`'s, by check 18's
+/// clause, and the sharded sweep's.
 // D-106: the range layer's folds compared fold by fold, per pair.
 // D-116: and check 8's created-twice clause, its tripping variant.
+// D-214: with the split's apply as built.
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("IdBlockResumed", seeds, |seed| {
-        node_records(seed, &[RangeVariant::IdBlockResumed])
+    let found = range_folds_under("IdBlockResumed, the split as built", seeds, |seed| {
+        node_records(
+            seed,
+            &[
+                RangeVariant::IdBlockResumed,
+                RangeVariant::SplitIgnoresHeldRightHalf,
+            ],
+        )
     });
     let reused = |seed: &FoldsFound| {
         [Fold::RangeIds, Fold::SplitLineage].iter().any(|fold| {
@@ -4758,9 +4773,15 @@ fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_plac
 /// as before D-195), and asserts a creation by a split and then by an install, on any node and
 /// range, absent from the variant's run on the node as it stands, by the clause itself, so that the
 /// day that run reaches it again this says so and the pin is upgraded back to it (CLAUDE.md).
+///
+/// **D-214 took the situation out of the node.** A split leaves a right half that is here, and an
+/// install into a placeholder asks once more, right before its switch, whether its range is here.
+/// So the later of the two finds what the earlier one made, under `SnapshotOverlapsReplica` too.
+/// The run as found has the split as built (`ranges_as_found`), and this pin stays on it.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
 // D-195: run as found; the situation asserted absent from the correct node's run.
+// D-214: the split as built is part of the run as found.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 48u64, 14u64);
@@ -4769,7 +4790,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         seed,
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]),
+        ranges_as_found(RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica])),
     );
     // D-195: the situation, absent from the node as it stands.
     moved_by_d195(
