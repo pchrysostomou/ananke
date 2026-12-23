@@ -30,7 +30,7 @@ use ananke_raft::core::Variants;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{VariantOutcome, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -191,18 +191,18 @@ fn every_seed_passes_on_the_correct_node() {
 #[test]
 fn a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught() {
     let seeds = seeds();
-    let mut caught = 0usize;
     let results = sweep(seeds, |seed| {
         let report = ranges::run(
             seed,
             Variants::default(),
             NodeVariants::of(&[NodeVariant::StepWhilePersisting]),
         );
-        (report.check().is_err(), ())
+        VariantOutcome::reported(report.check())
     });
-    for (failed, ()) in &results {
-        caught += usize::from(*failed);
-    }
+    let caught = results
+        .iter()
+        .filter(|outcome| outcome.violation().is_some())
+        .count();
     let rate = caught as f64 * 100.0 / seeds as f64;
     println!("ranges: StepWhilePersisting caught on {caught}/{seeds} seeds ({rate:.1}%)");
     // D-061: the rate is measured before it is asserted, and the assertion is made
@@ -1029,10 +1029,9 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
             NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
         );
         let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
-        let verdict = leaking.check();
-        let named = verdict
-            .as_ref()
-            .err()
+        let outcome = VariantOutcome::reported(leaking.check());
+        let named = outcome
+            .violation()
             .is_some_and(|violation| violation.contains("registered reads"));
         let worst = |report: &ranges::Report| {
             report
@@ -1040,7 +1039,12 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (verdict.is_err(), named, worst(&leaking), worst(&correct))
+        (
+            outcome.violation().is_some(),
+            named,
+            worst(&leaking),
+            worst(&correct),
+        )
     });
     let caught = results.iter().filter(|(failed, _, _, _)| *failed).count();
     let named = results.iter().filter(|(_, named, _, _)| *named).count();
