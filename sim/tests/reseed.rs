@@ -39,13 +39,18 @@
 //! - a re-seeded node takes the split of a range its log brought back, which holds no
 //!   descriptor, from the descriptor configuration names, and `ReplayedRangeRefusesItsSplit`,
 //!   the refusal it made before, is caught by state machine safety on every seed
-//!   (`reseed::run_split_of_a_replayed_range`, #199, PROPOSED D-138).
+//!   (`reseed::run_split_of_a_replayed_range`, #199, PROPOSED D-138);
+//! - a crash inside the re-seed leaves no replica without its refused mark: the next start
+//!   refuses the node again, with the refused directory beside the unfinished one and with
+//!   that one cleared away. A start that opens the unfinished directory is caught
+//!   (`reseed_cut_short`, #99, D-212).
 
 use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::invariants::Fold;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::reseed::{self, Report};
+use ananke_sim::reseed_cut_short::{self, Crash};
 use ananke_sim::{seeds, sweep, verdict};
 
 /// The correct system.
@@ -1028,4 +1033,125 @@ fn a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_cau
         reseed::REPLAYED_RANGE
     );
     verdict(&verdicts).expect("the refusal is caught by state machine safety on every seed");
+}
+
+/// The most runs of [`reseed_cut_short`]'s sweep of the correct node, at any tier. A run is
+/// about 17 simulated seconds and 0.44 CPU seconds, so ten thousand would be a whole nightly
+/// shard. The defect that the sweep looks for shows on four runs of five.
+// D-212
+const CUT_SHORT_CAP: u64 = 1_000;
+
+/// The milliseconds after the refusal at which seed 3's re-seed is cut short: from its first
+/// write to well after its last.
+// D-212
+const EVERY_MILLISECOND: u64 = 41;
+
+/// A crash at each millisecond of one re-seed. The run is one schedule up to the crash, so
+/// the directory is whole from one moment on and never before it. A crash on either side of
+/// that moment leaves no replica without its mark (`reseed_cut_short::CutShort::check`).
+// D-212
+#[test]
+fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
+    let runs = sweep(EVERY_MILLISECOND, |after| {
+        let crash = Crash {
+            after: std::time::Duration::from_millis(after),
+            cleared: false,
+        };
+        let run = reseed_cut_short::run(3, crash, NodeVariants::correct());
+        (run.check(), run.whole)
+    });
+    let verdicts: Vec<Result<(), String>> = runs.iter().map(|(v, _)| v.clone()).collect();
+    verdict(&verdicts).expect("the node is safe after a crash at every millisecond");
+    let finished = runs.iter().filter(|(_, whole)| !whole).count();
+    println!(
+        "reseed cut short: seed 3's re-seed has marked its directory whole after {finished} ms"
+    );
+    assert!(
+        finished > 0 && finished < runs.len(),
+        "the crashes must fall on both sides of the re-seed's end, not on one: {finished}"
+    );
+    assert!(
+        runs[..finished].iter().all(|(_, whole)| !whole),
+        "one schedule up to the crash, so one moment at which the directory becomes whole"
+    );
+}
+
+/// A crash inside the re-seed, one moment of each seed, on the correct node. The next start
+/// refuses the node again unless the re-seed had finished. That holds beside the refused
+/// directory and with that one cleared away.
+// D-212
+#[test]
+fn a_crash_inside_a_reseed_leaves_no_replica_without_its_mark() {
+    let run = seeds().min(CUT_SHORT_CAP);
+    println!(
+        "reseed cut short: ANANKE_SEEDS={} ran {run} (CUT_SHORT_CAP={CUT_SHORT_CAP}, D-212)",
+        seeds()
+    );
+    let runs = sweep(run, |seed| {
+        let run = reseed_cut_short::run(seed, Crash::of(seed), NodeVariants::correct());
+        let unfinished = run.refused_again.as_deref() == Some(ananke_shard::UNFINISHED_RESEED);
+        (run.check(), unfinished, run.cleared)
+    });
+    let verdicts: Vec<Result<(), String>> = runs.iter().map(|(v, _, _)| v.clone()).collect();
+    let inside = runs.iter().filter(|(_, unfinished, _)| *unfinished).count();
+    let cleared = runs.iter().filter(|(_, u, cleared)| *u && *cleared).count();
+    println!(
+        "reseed cut short: {inside} of {run} starts found the directory of a re-seed that had \
+         not finished, {cleared} of them with the refused directory cleared away"
+    );
+    verdict(&verdicts).expect("no crash inside a re-seed leaves a replica without its mark");
+    // Most runs reach each, at every tier.
+    assert!(
+        inside > cleared && cleared > 0,
+        "the crashes no longer fall inside the re-seed, or none of them stands alone"
+    );
+}
+
+/// The pairs: a start that opens the newest directory whatever its marker says, and the node
+/// before D-212, which neither marks the end of a re-seed nor asks for it. Both open what the
+/// crash left. The replicas without a mark are what fails the run, and the vote that such a
+/// replica gives fails D-035's promise on its own.
+// D-212
+#[test]
+fn a_start_that_opens_an_unfinished_reseed_is_caught() {
+    for variant in [
+        NodeVariant::OpenNewestEvenIfLost,
+        NodeVariant::UnfinishedReseedOpened,
+    ] {
+        let runs = sweep(HIGH_RATE_SHARE, |seed| {
+            let run = reseed_cut_short::run(seed, Crash::of(seed), NodeVariants::of(&[variant]));
+            let promise =
+                ananke_raft::invariants::no_vote_after_a_loss(ananke_sim::traced(&run.records));
+            (
+                run.check().err(),
+                !run.unmarked().is_empty(),
+                promise.err(),
+                !run.elected.is_empty(),
+                !run.starved.is_empty(),
+            )
+        });
+        let caught = runs.iter().filter(|(why, ..)| why.is_some()).count();
+        let unmarked = runs.iter().filter(|(_, unmarked, ..)| *unmarked).count();
+        let voted: Vec<&String> = runs
+            .iter()
+            .filter_map(|(_, _, vote, ..)| vote.as_ref())
+            .collect();
+        let elected = runs.iter().filter(|(.., elected, _)| *elected).count();
+        let starved = runs.iter().filter(|(.., starved)| *starved).count();
+        println!(
+            "{variant}: caught on {caught} of {HIGH_RATE_SHARE} runs; replicas without a mark on \
+             {unmarked}, a vote after the loss on {}, a leader by such a vote on {elected}, a \
+             replica given nothing on {starved}; first {:?}",
+            voted.len(),
+            runs.iter().find_map(|(why, ..)| why.as_ref())
+        );
+        assert!(
+            2 * unmarked > runs.len() && caught >= unmarked,
+            "{variant} no longer brings replicas back without their mark: {unmarked}"
+        );
+        assert!(
+            !voted.is_empty(),
+            "{variant}: no replica without a mark voted, so the promise is asked about nothing"
+        );
+    }
 }

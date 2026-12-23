@@ -1028,9 +1028,9 @@ pub fn refused_whole_dirs(
 /// of directory is made in the run above and read off the names it leaves; which
 /// directory a later start then opens is a second decision, made in `server::run`
 /// before any store opens, and until a node here is restarted nothing in the simulator
-/// asked it — `newest_not_lost` was exercised only by `reseed::tests` calling it
-/// directly, so a `run` that ignored it and opened the configured directory every time
-/// passed the whole tree. A restart is what binds the two: the configured directory is
+/// asked it — the choice (`start_dir` since D-212) was exercised only by `reseed::tests`
+/// calling it directly, so a `run` that ignored it and opened the configured directory every
+/// time passed the whole tree. A restart is what binds the two: the configured directory is
 /// marked lost, so a node that opens it is refused a second time and re-seeds again,
 /// and both the second refusal and the third generation it would build are visible
 /// here.
@@ -1545,12 +1545,7 @@ pub fn run_with_of(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
-        let one = one.lock().expect("the stats");
-        clients_total.completed += one.completed;
-        clients_total.abandoned += one.abandoned;
-        clients_total.redirected += one.redirected;
-        clients_total.mismatched += one.mismatched;
-        clients_total.lookups += one.lookups;
+        clients_total.add(&one.lock().expect("the stats"));
     }
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
@@ -1588,6 +1583,9 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
     invariants::all(crate::traced(records))?;
     invariants::commit_majority(crate::traced(records), NODES as usize)
 }
+
+pub(crate) mod fixture;
+pub mod placeholder;
 
 #[cfg(test)]
 mod registration;
