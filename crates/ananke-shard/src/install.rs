@@ -5885,6 +5885,133 @@ pub(crate) mod tests {
         }
     }
 
+    /// Check 8's install clause beside what the node holds, wherever in the trace the split of a
+    /// range falls around that range's switch (D-220; route 4 of #225). R2 over `[k0, k9)` holds
+    /// `k7x`, and an install brings its snapshot of after its split at 9. The split's apply begins
+    /// at every point of the switch in turn, half a millisecond apart, on a disk of a millisecond
+    /// or two an operation.
+    ///
+    /// Under `SplitAppliesInsideTheSwitch` a split that reads R2's descriptor before the switch
+    /// makes R9, whose key the switch removes, unless the store has moved past the entry by then
+    /// and refuses it. The clause names every run with an R9 that has lost its key, and no other.
+    /// In some the split is traced before the switch, and in some after it, where the clause as
+    /// it was saw nothing.
+    ///
+    /// On the correct node a split that begins there finds its entry covered by the install, and
+    /// makes no R9.
+    // D-220
+    #[test]
+    fn check_8_names_every_right_half_that_a_switch_emptied_wherever_its_split_is_traced() {
+        const SPLIT: Index = 9;
+        /// Whether the node holds R9, and whether it holds R9's key.
+        type Held = (bool, bool);
+        let run = |after: Duration, variants: NodeVariants| {
+            on_a_node_with_a_disk(move |env| async move {
+                let parent = described(R2, "k0", "k9", 1);
+                let (mut task, store, _local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&parent)).await;
+                task.variants = variants;
+                let mut first = ananke_storage::WriteBatch::new();
+                first.put(KeyPrefix::group(R2.get()).descriptor_key(), parent.encode());
+                store.apply(1, first).await.expect("an apply");
+                for index in 2..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                one_key(&store, "k7x").await;
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                let left = described(R2, "k0", "k5", 2);
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let split = {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        task.switching.clone(),
+                        variants,
+                    );
+                    let (env, store, ended) = (env.clone(), store.clone(), ended.clone());
+                    async move {
+                        env.clock().sleep(after).await;
+                        let (by, at) = (crate::server::SplitBy::a_voter(), (SPLIT, &b"k5"[..]));
+                        let _ =
+                            crate::server::split_tried(&env, &store, wired, by, (R2, R9), at).await;
+                        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                *lock(&task.at_the_numbering) = Some(Box::pin(split));
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                // What the host does at `Switched`.
+                task.switching.switched(R2);
+                while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                let held = lock(&task.descriptors).contains_key(&R9);
+                let kept = store.engine().get(&key("k7x")).await.expect("a read");
+                (held, kept.is_some())
+            })
+        };
+        let late = Duration::from_millis(400);
+        let (alone, trace): (Held, _) = run(late, NodeVariants::correct());
+        assert_eq!(alone, (false, false), "an install that meets no split");
+        let at = |want: &dyn Fn(&TraceEvent) -> bool| {
+            let found = trace.iter().find(|record| want(&record.event));
+            found.expect("the install is traced").at
+        };
+        let read_back = at(&|event| matches!(event, TraceEvent::RaftSnapshot { taken: false, .. }));
+        let length = read_back.duration_since(at(&numbers_a_switch));
+        assert!(length < late, "the install takes {length:?}");
+
+        for variants in [
+            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::SplitAppliesInsideTheSwitch]),
+        ] {
+            // The runs whose R9 has no key, by whether its split is traced before the switch.
+            let mut emptied = [0, 0];
+            let points = (0..).map(|point| Duration::from_micros(500) * point);
+            for after in points.take_while(|after| *after < length) {
+                let ((held, kept), trace) = run(after, variants);
+                // The node's start, which the trace of its task alone does not have: what follows
+                // it is no restatement, so the install's read-back is read as one.
+                let started = ananke_env::sim::TraceRecord {
+                    event: TraceEvent::RangesRestated {
+                        ranges: vec![R2.get()],
+                        run: 1,
+                        departed: Vec::new(),
+                    },
+                    ..trace[0].clone()
+                };
+                let clause = install_clause(&trace, Some(started));
+                assert_eq!(
+                    clause.is_err(),
+                    held && !kept,
+                    "{variants}, a split {after:?} after the numbering: R9 is here: {held}, its \
+                     key: {kept}, check 8: {clause:?}"
+                );
+                if held && !kept {
+                    let of = |want: &dyn Fn(&TraceEvent) -> bool| {
+                        trace.iter().position(|record| want(&record.event))
+                    };
+                    let split = of(&|event| matches!(event, TraceEvent::RangeCreated { .. }));
+                    let switch = of(&|event| matches!(event, TraceEvent::SpanInstalled { .. }));
+                    emptied[usize::from(split > switch)] += 1;
+                }
+            }
+            println!("{variants}, an install of {length:?}: R9 without its key {emptied:?} times");
+            let found = emptied.map(|runs| runs > 0);
+            assert_eq!(
+                found,
+                [!variants.is_correct(); 2],
+                "{variants}: {emptied:?}"
+            );
+        }
+    }
+
     /// Whether the engine numbered a switch at `event`: it spawns the task that makes it.
     // D-214
     fn numbers_a_switch(event: &TraceEvent) -> bool {

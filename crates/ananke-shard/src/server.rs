@@ -5639,6 +5639,20 @@ pub(crate) struct SplitBy {
     pub(crate) marks: Marks,
 }
 
+#[cfg(test)]
+impl SplitBy {
+    /// Node 1, which has left no range.
+    // D-220
+    pub(crate) fn a_voter() -> Self {
+        Self {
+            id: ServerId(1),
+            range_variants: RangeVariants::correct(),
+            configured: BTreeMap::new(),
+            marks: Marks::default(),
+        }
+    }
+}
+
 /// A split's apply as the `apply` task makes it, for `install.rs`'s directed tests of what
 /// lands around a switch: the real [`ServerApplier::split`] of `parent` at `index`, cutting
 /// at `key`, on a voter of three, over `store`, the host's `table`, the `snapshot` task's
@@ -5656,13 +5670,9 @@ pub(crate) async fn split_applied<E: Environment>(
     ranges: (RangeId, RangeId),
     at: (Index, &'static [u8]),
 ) -> bool {
-    let by = SplitBy {
-        id: ServerId(1),
-        range_variants: RangeVariants::correct(),
-        configured: BTreeMap::new(),
-        marks: Marks::default(),
-    };
-    split_applied_by(env, store, wired, by, ranges, at).await
+    split_tried(env, store, wired, SplitBy::a_voter(), ranges, at)
+        .await
+        .expect("the split's apply")
 }
 
 /// [`split_applied`] on the node `by` names.
@@ -5671,11 +5681,28 @@ pub(crate) async fn split_applied<E: Environment>(
 pub(crate) async fn split_applied_by<E: Environment>(
     env: &E,
     store: &Arc<RaftStore<E>>,
+    wired: SplitWired,
+    by: SplitBy,
+    ranges: (RangeId, RangeId),
+    at: (Index, &'static [u8]),
+) -> bool {
+    split_tried(env, store, wired, by, ranges, at)
+        .await
+        .expect("the split's apply")
+}
+
+/// [`split_applied_by`], where the store may refuse the entry because an install moved it past
+/// that meanwhile, as `SplitAppliesInsideTheSwitch` lets one do.
+// D-220
+#[cfg(test)]
+pub(crate) async fn split_tried<E: Environment>(
+    env: &E,
+    store: &Arc<RaftStore<E>>,
     (table, snaps, switching, variants): SplitWired,
     by: SplitBy,
     (parent, right): (RangeId, RangeId),
     (index, key): (Index, &'static [u8]),
-) -> bool {
+) -> io::Result<bool> {
     let sock = env
         .net()
         .bind(SocketAddr::from(([10, 0, 0, 1], 7100)))
@@ -5714,15 +5741,12 @@ pub(crate) async fn split_applied_by<E: Environment>(
     };
     let _inside = applier.hold(parent, store).await.expect("the store stays");
     if store.applied() >= index {
-        return false;
+        return Ok(false);
     }
-    matches!(
-        applier
-            .split(parent, index, &Bytes::from_static(key), right.get(), store)
-            .await
-            .expect("the split's apply"),
-        Some((ApplyEffect::Took, _))
-    )
+    let applied = applier
+        .split(parent, index, &Bytes::from_static(key), right.get(), store)
+        .await?;
+    Ok(matches!(applied, Some((ApplyEffect::Took, _))))
 }
 
 #[cfg(test)]
