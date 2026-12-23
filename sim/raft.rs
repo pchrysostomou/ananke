@@ -2441,6 +2441,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftVote { server, .. }
         | TraceEvent::RaftRead { server, .. }
         | TraceEvent::RangeDescriptorRead { server, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { server, .. }
+        | TraceEvent::RangeCollectionRefused { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
@@ -3199,6 +3202,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftRead { range, .. }
         | TraceEvent::RangeDescriptorRead { range, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { range, .. }
+        | TraceEvent::RangeCollectionRefused { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
@@ -3261,7 +3267,9 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   the index come from one engine version, so a record saying otherwise says the
 ///   read was served from a state older than the index it claims.
 /// - a [`TraceEvent::RangeDescriptorRead`] also requires the serving engine version's
-///   applied index to reach the confirmed read index, for both lease and read-index reads.
+///   applied index to reach the confirmed read index, for both lease and read-index reads,
+///   and so does a [`TraceEvent::RangeCollectionAnswered`], the same read served to a
+///   collector (D-166).
 ///
 /// # Errors
 ///
@@ -3346,6 +3354,13 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 }
             },
             TraceEvent::RangeDescriptorRead {
+                server,
+                range,
+                index,
+                applied,
+                ..
+            }
+            | TraceEvent::RangeCollectionAnswered {
                 server,
                 range,
                 index,
@@ -14197,28 +14212,78 @@ mod tests {
         );
     }
 
+    /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
+    /// from an engine version at `applied`.
+    // D-166
+    fn answered_a_collector(range: u64, lease: bool, applied: u64) -> TraceEvent {
+        TraceEvent::RangeCollectionAnswered {
+            server: 4,
+            range,
+            asker: 2,
+            seq: 18,
+            index: 9,
+            lease,
+            applied,
+            generation: Some(3),
+            voters: vec![1, 4, 5],
+        }
+    }
+
+    /// Whoever asked: an operator's descriptor read and a collector's are one read, and the
+    /// engine version either was served from has reached the index the read was confirmed at.
     #[test]
     fn the_payload_oracle_checks_the_serving_index_of_a_descriptor_read() {
         let range = crate::ranges::FIRST_RANGE;
         for lease in [true, false] {
-            let check = |applied| {
-                let read = TraceEvent::RangeDescriptorRead {
-                    server: 4,
-                    range,
-                    index: 9,
-                    applied,
-                    lease,
-                    generation: Some(3),
-                    voters: vec![1, 4, 5],
-                };
-                payload_is_well_formed(&[record(ms(1), ms(1), Some(4), read)], &[range])
+            let operators = |applied| TraceEvent::RangeDescriptorRead {
+                server: 4,
+                range,
+                index: 9,
+                applied,
+                lease,
+                generation: Some(3),
+                voters: vec![1, 4, 5],
             };
-            check(9).expect("the engine reached the confirmed index");
-            assert_eq!(
-                check(8).unwrap_err(),
-                format!(
-                    "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
-                )
+            let collectors = |applied| answered_a_collector(range, lease, applied);
+            for read in [&operators as &dyn Fn(u64) -> TraceEvent, &collectors] {
+                let check = |applied| {
+                    let read = record(ms(1), ms(1), Some(4), read(applied));
+                    payload_is_well_formed(&[read], &[range])
+                };
+                check(9).expect("the engine reached the confirmed index");
+                assert_eq!(
+                    check(8).unwrap_err(),
+                    format!(
+                        "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
+                    )
+                );
+            }
+        }
+    }
+
+    /// What a leader answers a collector and what it refuses one are records of its own
+    /// replica, so the two lists that read a record's replica hold both. [`Restating::saw`]
+    /// reads the record's node beside the first, so no count shows a kind missing there.
+    // D-166
+    #[test]
+    fn a_collectors_answer_and_its_refusal_are_records_of_the_replica_that_gave_them() {
+        let range = crate::ranges::FIRST_RANGE;
+        let refused = TraceEvent::RangeCollectionRefused {
+            server: 4,
+            range,
+            asker: 2,
+            cause: ananke_env::CollectionRefusal::Voided,
+        };
+        for event in [answered_a_collector(range, false, 9), refused] {
+            assert_eq!(replica_of(&event), Some(4), "{event:?}");
+            assert_eq!(range_of(&event), Some(range), "{event:?}");
+            let named_nowhere = payload_is_well_formed(
+                &[record(ms(1), ms(1), Some(4), event.clone())],
+                &[range + 1],
+            );
+            assert!(
+                named_nowhere.is_err_and(|why| why.contains(&format!("carries range {range}"))),
+                "{event:?}: a range the run does not host is a stamp from nowhere"
             );
         }
     }

@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use ananke_env::{Environment, File, FileSystem, Instant, OpenOptions, Socket};
+use ananke_env::{CollectionRefusal, Environment, File, FileSystem, Instant, OpenOptions, Socket};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::{Raft, Role, ServerId};
@@ -110,22 +110,6 @@ pub struct RemovalProof {
     pub(crate) excluded_at: u64,
 }
 
-/// Why a node refuses a silent replica's descriptor read ([`refusal`]). The asker hears
-/// `NotLeader` with no leader whatever the cause, and asks again after another ten
-/// timeouts.
-// D-166
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// The leader's configuration in force names the asker, on either side of it while it
-    /// is joint.
-    Named,
-    /// The leader's change in flight names the asker: it is one of the learners the change
-    /// adds, and no entry of the log names it yet.
-    InChange,
-    /// The request does not carry the asker's collection client.
-    Mismatch,
-}
-
 /// Why this node refuses `read`, or `None` where the range's core may take it (SHARD.md §7,
 /// Q27). A lookup is never refused: it says where the range is and proves nothing.
 ///
@@ -156,20 +140,20 @@ pub(crate) enum Refusal {
 /// under a `C_new` not yet committed, and while others catch up. A node such a change is
 /// dropping gets no proof of it: the answer names that node until `C_new` applies.
 // D-166
-pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<Refusal> {
+pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRefusal> {
     let asker = read.proving()?;
     if read.request.client != crate::server::collection_client(asker) {
-        return Some(Refusal::Mismatch);
+        return Some(CollectionRefusal::Mismatch);
     }
     if core.role() != Role::Leader {
         return None;
     }
     if core.membership().is_voter(asker) {
-        return Some(Refusal::Named);
+        return Some(CollectionRefusal::Named);
     }
     core.change_in_flight()
         .is_some_and(|change| change.new_voters.contains(&asker))
-        .then_some(Refusal::InChange)
+        .then_some(CollectionRefusal::InChange)
 }
 
 /// A configured placement describes bootstrap only. After the first removal attempt

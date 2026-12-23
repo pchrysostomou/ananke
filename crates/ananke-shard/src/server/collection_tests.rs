@@ -8,10 +8,9 @@
 // D-166, D-195
 
 use ananke_env::RangeRemovedCause;
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
 
 use super::*;
-use crate::collection::Refusal;
 use crate::install::tests::{on_a_node, on_a_node_with_a_disk};
 
 type Sock = <<SimEnv as Environment>::Net as Network>::Socket;
@@ -339,6 +338,38 @@ fn refused(read: &CollectionRead) -> (SocketAddr, RangedResponse) {
     (at(read.asker.0), answer(client, seq, nobody))
 }
 
+/// What `trace` says server 1 did with each collector's descriptor read of X, in order: the
+/// asker, and the number of the read it answered or why it refused.
+fn collectors(trace: &[TraceRecord]) -> Vec<(u64, Result<u64, CollectionRefusal>)> {
+    trace
+        .iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeCollectionAnswered {
+                server: 1,
+                range: 2,
+                asker,
+                seq,
+                ..
+            } => Some((asker, Ok(seq))),
+            TraceEvent::RangeCollectionRefused {
+                server: 1,
+                range: 2,
+                asker,
+                cause,
+            } => Some((asker, Err(cause))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many descriptor reads `trace` says were an operator's.
+fn operators(trace: &[TraceRecord]) -> usize {
+    trace
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RangeDescriptorRead { .. }))
+        .count()
+}
+
 /// Every answer `host` queued, in order, with whom each goes to.
 fn queued(host: &ServerHost<SimEnv>) -> Vec<(SocketAddr, RangedResponse)> {
     std::iter::from_fn(|| host.answers.remove_first(|_| true))
@@ -396,25 +427,32 @@ async fn served(
     heard(env, asker).await
 }
 
+/// What a leader holds that names [`ASKER`], that leader, and why it refuses the node's
+/// collector.
+type Naming = (&'static str, fn() -> Raft, CollectionRefusal);
+
+/// A leader for each thing that can name [`ASKER`].
+fn naming() -> [Naming; 4] {
+    let named = CollectionRefusal::Named;
+    [
+        ("a plain configuration", || leading(&[1, 2, ASKER]), named),
+        ("a joint one's old side", dropping, named),
+        ("a joint one's new side", added, named),
+        ("a learner's change", adding, CollectionRefusal::InChange),
+    ]
+}
+
 /// A leader refuses the read that would prove a node's replica removed while its configuration
 /// in force names the node, on either side of a joint one, or its change in flight does. It
-/// answers `NotLeader` naming nobody and registers nothing. The same leader takes the read of
-/// node 4, which nothing it holds names.
+/// answers `NotLeader` naming nobody, traces why and registers nothing. The same leader takes
+/// the read of node 4, which nothing it holds names.
 #[test]
 fn a_leader_refuses_a_collector_that_its_configuration_or_its_change_names() {
-    on_a_node(|env| async move {
+    let (_, trace) = on_a_node(|env| async move {
         let held = described(1, &[1, 2, ASKER]);
         let (host, _) = server_one(&env, &held, &Queue::new()).await;
-        for (seq, (what, core, cause)) in (1..).zip([
-            (
-                "a plain configuration",
-                leading(&[1, 2, ASKER]),
-                Refusal::Named,
-            ),
-            ("a joint one's old side", dropping(), Refusal::Named),
-            ("a joint one's new side", added(), Refusal::Named),
-            ("a learner's change", adding(), Refusal::InChange),
-        ]) {
+        for (seq, (what, leader, cause)) in (1..).zip(naming()) {
+            let core = leader();
             let read = asked_by(ASKER, seq, Command::DescribeRange);
             assert_eq!(refusal(&core, &read), Some(cause), "{what}");
             assert_eq!(host.local_input(arrived(&read), &core), None, "{what}");
@@ -434,6 +472,8 @@ fn a_leader_refuses_a_collector_that_its_configuration_or_its_change_names() {
                 .await;
         }
     });
+    let refusals = naming().map(|(_, _, cause)| (ASKER, Err(cause)));
+    assert_eq!(collectors(&trace), refusals);
 }
 
 /// A leader whose log brings node 4 back refuses 4 before that entry commits, whatever it has
@@ -479,7 +519,8 @@ fn a_leader_that_holds_the_joint_entry_naming_a_collector_refuses_it_before_it_c
     for applied in [10, 12] {
         let holding = leader(5, applied);
         assert_eq!(holding.membership_index(), 15);
-        assert_eq!(refusal(&holding, &read), Some(Refusal::Named), "{applied}");
+        let named = Some(CollectionRefusal::Named);
+        assert_eq!(refusal(&holding, &read), named, "{applied}");
         assert_eq!(refusal(&leader(4, applied), &read), None, "{applied}");
     }
 }
@@ -489,14 +530,14 @@ fn a_leader_that_holds_the_joint_entry_naming_a_collector_refuses_it_before_it_c
 /// not held to it.
 #[test]
 fn a_collection_read_under_another_nodes_client_is_refused() {
-    on_a_node(|env| async move {
+    let (_, trace) = on_a_node(|env| async move {
         let (host, _) = server_one(&env, &described(1, &[1, 2]), &Queue::new()).await;
         let follower = Raft::new(ServerId(1), plain(&[1, 2]), config(), 7);
         for core in [leading(&[1, 2]), follower] {
             let mut read = asked_by(4, 1, Command::DescribeRange);
             assert_eq!(refusal(&core, &read), None);
             read.request.client = collection_client(ServerId(5));
-            assert_eq!(refusal(&core, &read), Some(Refusal::Mismatch));
+            assert_eq!(refusal(&core, &read), Some(CollectionRefusal::Mismatch));
             assert_eq!(host.local_input(arrived(&read), &core), None);
             assert_eq!(queued(&host), [refused(&read)]);
             assert!(registered(&host).is_empty());
@@ -506,14 +547,16 @@ fn a_collection_read_under_another_nodes_client_is_refused() {
             assert_eq!(refusal(&core, &read), None);
         }
     });
+    let mismatch = (4, Err(CollectionRefusal::Mismatch));
+    assert_eq!(collectors(&trace), [mismatch; 2]);
 }
 
 /// A core that does not lead refuses a collector's read at the step, as it refuses any other,
 /// and what its own configuration says of the asker is not asked: the answer names the leader
-/// it knows.
+/// it knows. The trace says nothing of it.
 #[test]
 fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
-    on_a_node(|env| async move {
+    let (_, trace) = on_a_node(|env| async move {
         let held = described(1, &[1, 2, ASKER]);
         let (host, _) = server_one(&env, &held, &Queue::new()).await;
         let mut core = Raft::new(ServerId(1), plain(&[1, 2, ASKER]), config(), 7);
@@ -546,12 +589,14 @@ fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
         assert_eq!(queued(&host), [(at(ASKER), answer(client, seq, hint))]);
         assert!(registered(&host).is_empty());
     });
+    assert_eq!(collectors(&trace), []);
 }
 
 /// A change that names the asker nowhere keeps nothing from it: the leader answers a node the
 /// range dropped earlier while another node catches up, under a joint entry that adds another
 /// and under one that drops another, and while a `C_new` is uncommitted. So a change stuck on
-/// a dead node keeps no other node's removed replica.
+/// a dead node keeps no other node's removed replica. The trace holds the answer as it was
+/// given.
 #[test]
 fn a_leader_answers_a_collector_that_its_change_does_not_name() {
     /// The state, the leader in it, and the voters X's descriptor names there.
@@ -563,7 +608,7 @@ fn a_leader_answers_a_collector_that_its_change_does_not_name() {
         ("C_new drops another, uncommitted", dropped, &[1, 2, ASKER]),
     ];
     for (what, leader, voters) in cases {
-        on_a_node(move |env| async move {
+        let (through, trace) = on_a_node(move |env| async move {
             let held = described(1, voters);
             let (host, applier) = server_one(&env, &held, &Queue::new()).await;
             let sock = listening(&env, 4).await;
@@ -579,18 +624,34 @@ fn a_leader_answers_a_collector_that_its_change_does_not_name() {
             assert_eq!(heard, [answer(client, seq, holding(&held))], "{what}");
             assert_eq!(core.membership(), &under, "{what}: the change still waits");
             assert!(core.changing(), "{what}");
+            through
         });
+        let given = TraceEvent::RangeCollectionAnswered {
+            server: 1,
+            range: X.get(),
+            asker: 4,
+            seq: 1,
+            index: through,
+            lease: false,
+            applied: through,
+            generation: Some(1),
+            voters: voters.to_vec(),
+        };
+        let is_given = |record: &&TraceRecord| record.event == given;
+        assert_eq!(trace.iter().filter(is_given).count(), 1, "{what}");
+        assert_eq!(collectors(&trace), [(4, Ok(1))], "{what}");
+        assert_eq!(operators(&trace), 0, "{what}");
     }
 }
 
 /// A change refuses no operator's descriptor read and no collector's location read, though it
 /// names the node that sends them: a move polls the first for its whole length, and the second
 /// proves nothing. Only the collector's tag makes a read a collector's, so the client id here
-/// is one.
+/// is one, and the trace keeps the operator's under its own name.
 #[test]
 fn a_change_refuses_no_operators_read_and_no_location_read() {
     for leader in [adding, added, dropping] {
-        on_a_node(move |env| async move {
+        let (_, trace) = on_a_node(move |env| async move {
             let held = described(1, &[1, 2, ASKER]);
             let (host, _) = server_one(&env, &held, &Queue::new()).await;
             let sock = listening(&env, ASKER).await;
@@ -611,6 +672,7 @@ fn a_change_refuses_no_operators_read_and_no_location_read() {
                 "a user range locates nothing"
             );
         });
+        assert_eq!((operators(&trace), collectors(&trace)), (1, Vec::new()));
     }
 }
 
@@ -670,7 +732,7 @@ async fn collected(
 /// descriptor.
 #[test]
 fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() {
-    on_a_node(|env| async move {
+    let (_, trace) = on_a_node(|env| async move {
         let before = described(1, &[1, 2, ASKER]);
         let after = described(2, &[1, 2]);
         let (host, applier) = server_one(&env, &before, &Queue::new()).await;
@@ -698,6 +760,9 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
             );
         }
     });
+    let [(ASKER, Ok(_)), (ASKER, Ok(_)), (ASKER, Ok(_))] = collectors(&trace)[..] else {
+        panic!("the leader answers {ASKER} each time")
+    };
 }
 
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
@@ -787,11 +852,9 @@ fn a_change_takes_back_the_collectors_reads_the_core_still_holds() {
             assert_eq!(answers, [0, 0, 1, 1, 1]);
             assert!(registered(&host).is_empty());
         });
-        let served = trace
-            .iter()
-            .filter(|record| matches!(record.event, TraceEvent::RangeDescriptorRead { .. }))
-            .count();
-        assert_eq!(served, 1, "only the operator's descriptor read is served");
+        assert_eq!(operators(&trace), 1, "the operator's read is served");
+        let voided = Err(CollectionRefusal::Voided);
+        assert_eq!(collectors(&trace), [(4, voided), (5, voided)]);
     }
 }
 
@@ -916,6 +979,15 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
     assert!(
         answered < accepted,
         "answered before the change it is not judged against"
+    );
+    assert_eq!(
+        collectors(&trace),
+        [
+            (4, Ok(1)),
+            (4, Err(CollectionRefusal::InChange)),
+            (5, Err(CollectionRefusal::Voided)),
+            (5, Ok(2)),
+        ]
     );
 }
 

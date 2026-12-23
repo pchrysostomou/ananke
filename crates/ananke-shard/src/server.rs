@@ -46,7 +46,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
-    ApplyEffect, FileSystem, MetaDescriptor, MismatchAt, RangeCause, RangeState, RecoveredAs,
+    ApplyEffect, CollectionRefusal, FileSystem, MetaDescriptor, MismatchAt, RangeCause, RangeState,
+    RecoveredAs,
 };
 use ananke_env::{Clock, Decision, Either, Environment, Network, Rng, Socket, TraceEvent, race};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
@@ -521,13 +522,13 @@ impl Replica {
     }
 
     /// Takes back every read whose answer could prove its asker removed, in the order they
-    /// were registered. The core still holds their ids, and what it says of one later finds
-    /// nothing to answer.
+    /// were registered, each with its asker. The core still holds their ids, and what it says
+    /// of one later finds nothing to answer.
     // D-166
-    fn take_collection_reads(&mut self) -> Vec<WaitingRead> {
+    fn take_collection_reads(&mut self) -> Vec<(ServerId, WaitingRead)> {
         self.reads
             .extract_if(.., |_, waiting| waiting.asker.is_some())
-            .map(|(_, waiting)| waiting)
+            .filter_map(|(_, waiting)| Some((waiting.asker?, waiting)))
             .collect()
     }
 
@@ -1120,14 +1121,9 @@ impl<E: Environment> ServerHost<E> {
         request: &Request,
         voters: Vec<ServerId>,
     ) -> Input {
-        for waiting in state.take_collection_reads() {
-            self.answer_later(
-                range,
-                waiting.from,
-                waiting.request.client,
-                waiting.request.seq,
-                Reply::NotLeader { leader: None },
-            );
+        for (asker, waiting) in state.take_collection_reads() {
+            let voided = CollectionRefusal::Voided;
+            self.refuse_collector(range, waiting.from, &waiting.request, asker, voided);
         }
         state.in_flight = Some(InFlight::Change {
             from,
@@ -1135,6 +1131,28 @@ impl<E: Environment> ServerHost<E> {
             seq: request.seq,
         });
         Input::Change(voters)
+    }
+
+    /// Refuses the descriptor read of `asker`'s collector for `range`, and traces why. The
+    /// asker hears `NotLeader` with no leader whatever the cause, which is nothing to a
+    /// collector, and asks again after another ten timeouts.
+    // D-166
+    fn refuse_collector(
+        &self,
+        range: RangeId,
+        to: SocketAddr,
+        request: &Request,
+        asker: ServerId,
+        cause: CollectionRefusal,
+    ) {
+        self.env.trace(TraceEvent::RangeCollectionRefused {
+            server: self.id.0,
+            range: range.get(),
+            asker: asker.0,
+            cause,
+        });
+        let reply = Reply::NotLeader { leader: None };
+        self.answer_later(range, to, request.client, request.seq, reply);
     }
 
     /// Answers one client.
@@ -1791,20 +1809,15 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
                 // A node this leader's configuration in force or its change in flight names
                 // is refused here, before the read is registered, and so is a request that
-                // is not its asker's own. It hears `NotLeader` with no leader, which is
-                // nothing to a collector, and asks again after another ten timeouts.
+                // is not its asker's own.
                 // D-166: the leader decides at admission.
-                if refusal(core, &read).is_some() {
-                    self.answer_later(
-                        read.range,
-                        from,
-                        read.request.client,
-                        read.request.seq,
-                        Reply::NotLeader { leader: None },
-                    );
+                let asker = read.proving();
+                if let Some(asker) = asker
+                    && let Some(cause) = refusal(core, &read)
+                {
+                    self.refuse_collector(read.range, from, &read.request, asker, cause);
                     return None;
                 }
-                let asker = read.proving();
                 (read.range, from, read.request, asker)
             }
         };
@@ -2339,13 +2352,18 @@ impl<E: Environment> Host for ServerHost<E> {
             let Some(store) = lock(&self.stores).get(&range).cloned() else {
                 return Ok(());
             };
-            let command = {
+            // The node whose collector asked and the number it gave its request, for a read
+            // whose answer can prove that node removed (D-166).
+            let (command, collector) = {
                 let Some(replica) = self.replica(range) else {
                     return Ok(());
                 };
                 let state = lock(&replica);
                 match state.reads.get(&id) {
-                    Some(waiting) => waiting.request.command.clone(),
+                    Some(WaitingRead { request, asker, .. }) => (
+                        request.command.clone(),
+                        asker.map(|asker| (asker, request.seq)),
+                    ),
                     None => return Ok(()),
                 }
             };
@@ -2360,16 +2378,32 @@ impl<E: Environment> Host for ServerHost<E> {
                 let applied = store.applied_at(&version).await?;
                 drop(version);
                 let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
-                self.env.trace(TraceEvent::RangeDescriptorRead {
-                    server: self.id.0,
-                    range: range.get(),
-                    index,
-                    lease,
-                    applied,
-                    generation: descriptor.as_ref().map(|d| d.generation),
-                    voters: descriptor
-                        .as_ref()
-                        .map_or_else(Vec::new, |d| d.voters.iter().map(|v| v.0).collect()),
+                let server = self.id.0;
+                let generation = descriptor.as_ref().map(|d| d.generation);
+                let voters = descriptor
+                    .as_ref()
+                    .map_or_else(Vec::new, |d| d.voters.iter().map(|v| v.0).collect());
+                self.env.trace(match collector {
+                    Some((asker, seq)) => TraceEvent::RangeCollectionAnswered {
+                        server,
+                        range: range.get(),
+                        asker: asker.0,
+                        seq,
+                        index,
+                        lease,
+                        applied,
+                        generation,
+                        voters,
+                    },
+                    None => TraceEvent::RangeDescriptorRead {
+                        server,
+                        range: range.get(),
+                        index,
+                        lease,
+                        applied,
+                        generation,
+                        voters,
+                    },
                 });
                 self.answer_read(range, id, Reply::Outcome(Outcome::Value(bytes)))
                     .await;
