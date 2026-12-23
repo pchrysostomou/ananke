@@ -31864,12 +31864,11 @@ the search, so a test can hand it a bad order.
   2,400 seeds in 20 scenarios (1,148,560 operations, 256 histories with a violation)
   and on 600,000 small random histories. Each time both gave the same verdict, the same
   violation and the same value changes. No search of the sweeps ran out of its budget.
-- *Time.* Eight histories were timed, among them the four slowest of the sweeps and the
-  two that once ran out of the budget (Raft seeds 3085 and 4065). In three rounds the
-  checker took 96 to 100 % of the time it took before. The witness check itself is 1 to
-  2 % of a call.
-- *Plants.* 29 defects were planted one at a time in the search, in the witness check
-  and in `check`; 27 fail a test of `sim/lin.rs`
+- *Time.* Eight histories of 754 to 1,826 operations were timed, among them the two that
+  once ran out of the budget (Raft seeds 3085 and 4065). In three rounds the checker took
+  96 to 100 % of the time it took before. The witness check itself is 1 to 2 % of a call.
+- *Plants.* 29 plants were tried one at a time in the search, in the witness check and in
+  `check`, each a single defect but for one pair; 27 fail a test of `sim/lin.rs`
   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)). Six of
   the 27 passed at first, and
   `a_witness_is_held_to_every_returned_operations_interval` and
