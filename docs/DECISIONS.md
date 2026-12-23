@@ -35208,11 +35208,14 @@ pinned seed waits for the moves workload.
 After ten maximum election timeouts without an append, transfer or snapshot from
 a leader of a user range, the replica looks up its start key in meta. It asks
 the voters in that result for the range's descriptor. Only the range leader
-can complete that read. The range, generation, voters, local incarnation and
-last contact are checked before the core is held. An old answer, an equal
-generation, a different range or a descriptor still naming this node gives
-no authority to delete. An unanswered read is tried again after another ten
-timeouts. A self-leading range has heard from its leader at every tick.
+can complete that read, and only by a round that it sent at or after the
+question. Its lease does not answer (D-211). The range, generation, voters,
+local incarnation and last contact are checked before the core is held. An
+old answer, a different range or a descriptor still naming this node gives
+no authority to delete. An answer of the replica's own generation gives it
+only where it is the descriptor that the replica has applied itself. An
+unanswered read is tried again after another ten timeouts. A self-leading
+range has heard from its leader at every tick.
 
 The apply queue drains first. The snapshot task holds the range against a
 split and checks the span against the other local descriptors. Stage A's
@@ -35225,7 +35228,10 @@ After a restart the volatile commit index starts at the snapshot floor. The engi
 
 The initial configuration cannot decide whether a moved range still lives
 on this node. Before deletion, sync a per-range name beside the engine
-generations. It means “discover this replica from its descriptor.” If the
+generations. It means “discover this replica from its descriptor.” It also
+holds the generation of the answer and the last term and vote of the replica,
+and a replica that the node makes of the range later goes on from them
+(D-211). If the
 node crashes before deletion its descriptor still opens it. After deletion
 the descriptor is gone. A re-add's installed descriptor opens it again. A
 refused engine cannot supply descriptors, so a marked range returns only
@@ -35241,7 +35247,8 @@ whole-store refusal, restated no such replica. A return move gave it a new
 incarnation and the last written value. This exercises the rule for an older
 replica. When the old leader applied its own removal, its descriptor and
 the authoritative descriptor both had generation 2 and voters [2,3,4].
-It retains its state until a higher generation supplies the exclusion (§7).
+The one it holds is then the exclusion, once the range's leader has answered
+with it.
 
 Collection uses a separate ranged request tag for its location and descriptor
 reads. A receiver with a read still waiting for the same collector, socket
@@ -35326,26 +35333,33 @@ Three assertions came of it. The move's test asserts node 3's collection,
 which D-168 left to this entry. The shapes of a move that was given up ask
 check 15 too. The node that keeps the left half of a split restarts after it
 collected the right one. It states the left half alone, and check 8 owes it
-nothing. With the removal left out of the trace, the check takes the right
-half for lost.
+nothing. That is so with the removal left out of the trace too, since the start
+says that the node left the right half (D-211). With that left out as well, the
+check takes the right half for lost.
 
 The registration tests that collect asked only the folds that judge a
 removal. Their operator changes voters, so they ask the whole range layer
 now, check 15 among it (D-168).
 
-Two gaps stay open, and no sweep reaches them today. A crash can fall between
-a collection's switch and its `RangeRemoved`. Then check 8 takes a right half
-that the node collected for lost (D-107). Or it can fall between a re-add's
-switch and its `RangeCreated`. Then check 21 fails the next start (D-174). In
-the thousand runs of the membership scenario above the first is at most
-26.4 ms long. In the same runs, done again, the second is at most 12.6 ms
+A crash can fall between a collection's switch and its `RangeRemoved`. The
+next start names the range as left, and check 8 reads the removal there
+(D-211). One gap stays open, and no sweep reaches it today. A crash can fall
+between a re-add's switch and its `RangeCreated`. Then check 21 fails the next
+start (D-174). In the thousand runs of the membership scenario above the first
+of the two is at most 26.4 ms long. In the same runs, done again, the second
+is at most 12.6 ms
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51365238940)). That scenario
-crashes no node, and the sharded sweep removes no replica. Both gaps have to
-be settled before one sweep does both. The timer check also reads servers 1
+crashes no node, and the sharded sweep removes no replica. The gap has to be
+settled before one sweep does both. The timer check also reads servers 1
 to 3 alone. The probe widened it to five.
 
 A node that collected its replica answers as one that never held the range.
 So D-195's proposer that has lost the range exists in ordinary running now.
+
+**Corrected on 2026-12-23 for D-211**, before this entry reached main. It said
+that any read of the leader's is an answer, that an equal generation never is,
+that the old leader waits for a higher one, that the name beside the engine says
+one thing, and that two gaps stay open.
 
 ---
 
