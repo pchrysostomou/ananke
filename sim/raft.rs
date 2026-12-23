@@ -238,7 +238,7 @@ pub fn server_of(addr: SocketAddr) -> Option<u64> {
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
-fn node_of_server(id: u64) -> NodeId {
+pub(crate) fn node_of_server(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
@@ -406,7 +406,7 @@ impl Cluster {
     }
 
     /// Spawns server `id` on its node, as a start or as a restart.
-    fn spawn(
+    pub(crate) fn spawn(
         self,
         sim: &Sim,
         id: u64,
@@ -4146,7 +4146,7 @@ impl Report {
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
     /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
     /// nothing, until the split's apply or an install makes the replica there. Where neither
-    /// can come, it is still counted: that is the first exception below. While a configuration is
+    /// can come, it is still counted: that is the exception below. While a configuration is
     /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
     /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
     /// joint phase it names the old side only.
@@ -4160,20 +4160,17 @@ impl Report {
     /// majority. The second is the leader of a change that leaves it out. It has appended the
     /// configuration the change ends in and not yet committed it.
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. A voter it
+    /// - It never calls a range live that could elect nobody, with one exception. A voter it
     ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
     ///   the log and never at who is a member. The same voters then acknowledge its entries. A
     ///   leader it finds outside its own configuration sends that entry to the voter it still
-    ///   leads, and with the entry that voter wins. The first exception is a right half that needs
+    ///   leads, and with the entry that voter wins. The exception is a right half that needs
     ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
     ///   ends it: an install put that voter's replica of the parent past the split, or it has
     ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
     ///   the right half could then install it there, and nobody is elected. The range is called
     ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
-    ///   #220's shape in the meta convergence bound alone (D-113, D-142). The second is a voter
-    ///   that has no address of another one while range 0 has no leader to give it (#320). The
-    ///   rule reads no routes, so it counts the two as able to elect each other. No sweep on
-    ///   main reaches that: every node there has every address in its configuration.
+    ///   #220's shape in the meta convergence bound alone (D-113, D-142).
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never
@@ -15532,7 +15529,8 @@ mod tests {
     }
 
     /// The core of `server` as a start finds it: in `term`, with `log`, in a group whose
-    /// bootstrap made it of servers 1 to 3.
+    /// bootstrap made it of servers 1 to 3. The promise that a start keeps has run out
+    /// (D-215), since these tests ask who can be elected and not when.
     // D-186
     fn core_on(server: u64, term: u64, log: Vec<Entry>, quarantined: bool) -> Raft {
         Raft::restore_compacted(
@@ -15548,6 +15546,7 @@ mod tests {
             log,
             quarantined,
         )
+        .promised_nothing()
     }
 
     /// The records that leave a replica of `range` where `core` is: its log, its
