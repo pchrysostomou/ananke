@@ -13,8 +13,10 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
+use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, quorum, raft, ranges, reseed, shard, split, sweep, wal,
+    echo, engine, install, left_out, membership, r#move, quorum, raft, ranges, reseed, shard,
+    split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -44,6 +46,13 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     // It starts its simulator in a place of its own, and so names its decoder there (D-198).
     same_inside_the_driver("one group's quorum", |seed| {
         quorum::run(seed, RaftVariant::Correct, quorum::Half::Open).jsonl()
+    });
+    // D-213: a change whose leader is gone, and a leader that an answer deposes.
+    same_inside_the_driver("one group's unfinished change", |seed| {
+        left_out::unfinished(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
+    });
+    same_inside_the_driver("one group's lead handed over", |seed| {
+        left_out::handed_over(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
     });
 }
 
@@ -104,8 +113,9 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs` and `sim/install.rs` keep no moirae header in their reports, so theirs
-/// is the records themselves, which is the moirae export's whole input but for the header.
+/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs` and `sim/ranges/placeholder.rs` keep no
+/// moirae header in their reports, so theirs is the records themselves, which is the moirae
+/// export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -130,11 +140,31 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("the node scenario", |seed| {
         ranges::run(seed, cores, node).checked.jsonl()
     });
+    // D-180
+    same_inside_the_driver("a placeholder cut off from range 0", |seed| {
+        let run = placeholder::cut(seed, Arm::Correct).expect("the cut is built");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
+        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
+        format!("{:?}", run.records)
+    });
+    same_inside_the_driver("three streams at two receive slots", |seed| {
+        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        format!("{:?}", run.records)
+    });
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });
     same_inside_the_driver("quorum on the node", |seed| {
         quorum::node_run(seed, cores, node).jsonl()
+    });
+    // D-213: a change whose leader is gone, and a leader that an answer deposes.
+    same_inside_the_driver("the unfinished change on the node", |seed| {
+        left_out::unfinished(Cluster::Node, seed, cores).jsonl()
+    });
+    same_inside_the_driver("the lead handed over on the node", |seed| {
+        left_out::handed_over(Cluster::Node, seed, cores).jsonl()
     });
     same_inside_the_driver("the install scenario", |seed| {
         format!("{:?}", install::run(seed, cores, node).records)
@@ -223,6 +253,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
             split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
         });
     }
+    // D-168: a move with a stayer down.
+    same_inside_the_driver("the move's hold", |seed| {
+        format!("{:?}", r#move::crash_stayer(seed, range).records)
+    });
     same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
     same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
         shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
