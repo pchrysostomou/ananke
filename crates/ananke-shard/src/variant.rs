@@ -24,7 +24,10 @@
 //! every tier. A variant no sweep can see keeps its deterministic check and says so:
 //! [`NodeVariant::HeldLocalDropped`] is one, because a client retries a request it
 //! loses and an `Applied` is superseded by the next one, so the sweep passes it at a
-//! thousand seeds. The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
+//! thousand seeds. D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
+//! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch both on every seed.
+//! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
 //!
@@ -516,6 +519,26 @@ pub enum NodeVariant {
     /// asserts never happens.
     // PROPOSED(D-127)
     SilentWhileInstalling,
+    /// The node as it stood before D-180: a placeholder's rejection to a leader this node
+    /// holds no route to is dropped, as every message without a route is, and never goes
+    /// back to the sender of the append it answers. The placeholder is then silent. Its
+    /// leader starts no snapshot stream for it, and counts it able to confirm reads that
+    /// it never can (D-129), so it registers them until its node passes
+    /// `READS_OUTSTANDING`. Caught by a deterministic check in this crate
+    /// (`a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`) and, on
+    /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
+    // D-180
+    PlaceholderRefusalDropped,
+    /// A stream whose sender this node holds no route to takes a slot under the receive
+    /// cap, as it did before D-180. No answer to it ever leaves, so its sender starts it
+    /// again and again and it never ends here, and the slot is held for as long as that
+    /// sender leads. Under D-180 every placeholder without a route draws such a stream, so
+    /// two of them starve the routable streams to a node with a cap of two. Caught by a
+    /// deterministic check in this crate
+    /// (`streams_without_a_route_leave_both_receive_slots_to_one_with`) and, on every seed,
+    /// by `sim/ranges/placeholder.rs`'s three streams.
+    // D-180
+    UnanswerableStreamTakesASlot,
 }
 
 impl NodeVariant {
@@ -577,6 +600,8 @@ impl NodeVariant {
         NodeVariant::SwitchForgetsLateApplies,
         NodeVariant::ReplayedRangeRefusesItsSplit,
         NodeVariant::SilentWhileInstalling,
+        NodeVariant::PlaceholderRefusalDropped,
+        NodeVariant::UnanswerableStreamTakesASlot,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
@@ -812,6 +837,11 @@ impl NodeVariant {
             // is made. Bit 55: D-127 took bit 52 on a tree without D-133, D-126 or D-138, and
             // was renumbered at the Stage C integration. Eight bits are left.
             NodeVariant::SilentWhileInstalling => 1 << 55,
+            // D-180: a placeholder's rejection dropped where it has no route.
+            NodeVariant::PlaceholderRefusalDropped => 1 << 57,
+            // D-180: a slot taken by a stream the node has no route to answer. Six bits
+            // are left.
+            NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
         }
     }
 
@@ -875,6 +905,8 @@ impl NodeVariant {
             NodeVariant::SwitchForgetsLateApplies => "SwitchForgetsLateApplies",
             NodeVariant::ReplayedRangeRefusesItsSplit => "ReplayedRangeRefusesItsSplit",
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
+            NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
+            NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
         }
     }
 }
@@ -977,7 +1009,9 @@ mod tests {
         // D-133's one a split's apply landing inside its range's switch.
         // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
         // one is a replica with no descriptor refusing a split its log brings, and D-127's
-        // one, the bounds' third, a receiver silent while it installs.
+        // one, the bounds' third, a receiver silent while it installs. D-180's two are a
+        // placeholder's rejection dropped where the node has no route to its leader, and a
+        // receive slot taken by a stream the node has no route to answer.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -988,7 +1022,8 @@ mod tests {
         // PROPOSED(D-126)
         // PROPOSED(D-138)
         // PROPOSED(D-127)
-        assert_eq!(NodeVariant::BUGS.len(), 56);
+        // D-180
+        assert_eq!(NodeVariant::BUGS.len(), 58);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
