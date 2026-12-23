@@ -118,6 +118,7 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
                             local: 1,
                             incarnation: 2,
                             refused: false,
+                            lost: true,
                         }
                     }
                     _ => continue,
