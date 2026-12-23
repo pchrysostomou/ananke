@@ -51,7 +51,9 @@ pub trait Environment: Clone + Send + Sync + 'static {
     /// Runs `f` as a task named `name`.
     ///
     /// The name appears in traces and need not be unique. Dropping the returned handle
-    /// detaches the task; it keeps running.
+    /// detaches the task. A panic escaping the task propagates to the simulator's
+    /// caller. In the real environment it aborts the process, including when
+    /// dropping the task during cancellation or runtime shutdown.
     fn spawn<F: Future<Output = ()> + Send + 'static>(
         &self,
         name: &'static str,

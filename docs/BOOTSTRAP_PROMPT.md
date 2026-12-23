@@ -118,6 +118,11 @@ on main. All other timed records and driver draws matched main.
 fixture names the root and meta ranges explicitly because it expects those two to
 recover from the log.
 
+**2026-12-20, real environment task panics (D-200, #112).** Both constructors
+abort the process if a spawned task panics. The child-process tests check SIGABRT,
+the original panic and the task identity for an initial poll, a later poll and
+a panic during cancellation. The simulator still propagates the panic to its caller.
+
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
