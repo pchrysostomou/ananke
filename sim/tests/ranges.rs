@@ -29,7 +29,7 @@ use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{VariantOutcome, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -1021,7 +1021,7 @@ fn a_core_that_asks_for_a_snapshot_action_fails_the_run() {
 #[test]
 fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     let seeds = seeds();
-    let results: Vec<(bool, bool, u64, u64)> = sweep(seeds, |seed| {
+    let results: Vec<(VariantOutcome, bool, u64, u64)> = sweep(seeds, |seed| {
         let leaking = ranges::run(
             seed,
             Variants::default(),
@@ -1038,14 +1038,12 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (
-            outcome.violation().is_some(),
-            named,
-            worst(&leaking),
-            worst(&correct),
-        )
+        (outcome, named, worst(&leaking), worst(&correct))
     });
-    let caught = results.iter().filter(|(failed, _, _, _)| *failed).count();
+    let caught = results
+        .iter()
+        .filter(|(outcome, _, _, _)| outcome.violation().is_some())
+        .count();
     let named = results.iter().filter(|(_, named, _, _)| *named).count();
     let leaking_worst = results.iter().map(|(_, _, l, _)| *l).max().unwrap_or(0);
     let correct_worst = results.iter().map(|(_, _, _, c)| *c).max().unwrap_or(0);
@@ -1072,6 +1070,7 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     );
     // A catch here is the bound's or it is not this pair's; the catch itself is
     // asserted under the raft arms, where the bound sees it (D-076 point 12).
+    assert_decided(results.iter().map(|(outcome, _, _, _)| outcome));
     assert_eq!(
         named,
         caught,

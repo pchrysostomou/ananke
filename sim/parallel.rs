@@ -292,13 +292,7 @@ impl VariantOutcome {
         let Err(message) = result else {
             return Self::Passed;
         };
-        // Scenario reports add a seed (and sometimes a quorum half) ahead of
-        // the check name. Keys and other evidence can contain arbitrary text.
-        let check = message
-            .strip_prefix("seed ")
-            .and_then(|seeded| seeded.split_once(": "))
-            .map_or(message.as_str(), |(_, check)| check);
-        if check.starts_with(crate::lin::UNDECIDED) {
+        if run_and_check(&message).1.starts_with(crate::lin::UNDECIDED) {
             say(message.as_str());
             Self::Undecided(message)
         } else {
@@ -314,6 +308,46 @@ impl VariantOutcome {
             Self::Passed | Self::Undecided(_) => None,
         }
     }
+}
+
+/// Splits a scenario's message into the run it names and the check's own words. The run is
+/// a seed and sometimes a quorum half, as in `seed 18 Blocked`. Keys and other evidence can
+/// contain arbitrary text, so only the first `: ` counts. If the message names no seed,
+/// both parts are the whole message.
+fn run_and_check(message: &str) -> (&str, &str) {
+    match message.split_once(": ") {
+        Some((run, check)) if run.starts_with("seed ") => (run, check),
+        _ => (message, message),
+    }
+}
+
+/// Fails if the history search did not decide one of `outcomes`, and names every such run
+/// (D-204).
+///
+/// A test calls this before it claims that something happened on none of these runs: that a
+/// variant is caught on no seed, that nothing but one check catches it, or that the correct
+/// node never fails. An undecided run is not a pass, so it cannot support such a claim.
+/// What the search said of the run is already printed, by [`VariantOutcome::reported`].
+///
+/// # Panics
+///
+/// If one of `outcomes` is [`VariantOutcome::Undecided`].
+#[track_caller]
+pub fn assert_decided<'a>(outcomes: impl IntoIterator<Item = &'a VariantOutcome>) {
+    let mut runs = 0;
+    let mut undecided = Vec::new();
+    for outcome in outcomes {
+        runs += 1;
+        if let VariantOutcome::Undecided(message) = outcome {
+            undecided.push(run_and_check(message).0);
+        }
+    }
+    assert!(
+        undecided.is_empty(),
+        "this test rests on every run being decided, and {} of {runs} were not: {}",
+        undecided.len(),
+        undecided.join(", ")
+    );
 }
 
 /// The evidence a negative control can count as a catch. Its denominator
@@ -392,6 +426,26 @@ mod tests {
         assert!(proven.starts_with("seed 18: linearizability: "));
         assert_eq!(variant_violation(Err(proven.clone())), Some(proven));
         assert_eq!(VariantOutcome::reported(Ok(())), VariantOutcome::Passed);
+    }
+
+    #[test]
+    fn a_claim_of_absence_fails_on_undecided_runs_and_names_them() {
+        let passed = || VariantOutcome::reported(Ok(()));
+        let caught = |message: &str| VariantOutcome::reported(Err(message.to_owned()));
+        assert_decided(&[passed(), caught("seed 1: linearizability: key 7")]);
+        assert_decided(&[]);
+
+        let runs = [
+            passed(),
+            caught("seed 1: undecided: key 7: seed 9: x"),
+            caught("seed 2: linearizability: key 7"),
+            caught("seed 3 Blocked: undecided: key 7"),
+        ];
+        let panicked = catch_unwind(|| assert_decided(&runs)).unwrap_err();
+        assert_eq!(
+            panicked.downcast_ref::<String>().unwrap(),
+            "this test rests on every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked"
+        );
     }
 
     #[test]

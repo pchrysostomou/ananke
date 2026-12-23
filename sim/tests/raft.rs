@@ -16,7 +16,8 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
-    VariantOutcome, released_seeds, sweep, tally, traced, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, released_seeds, sweep, tally, traced, variant_violation,
+    verdict, write_trace,
 };
 use moirae_trace::trace_hash;
 
@@ -2102,7 +2103,8 @@ fn a_server_without_pre_vote_is_caught_on_the_term_raise_schedule() {
             raft::Schedule::term_raise_behind_a_step(TERM_RAISE_TRIES),
             Variant::NoPreVote,
         );
-        let _ = checked(&report, &moved);
+        // Nothing below reads the verdict, but an undecided run is still printed (D-204).
+        let _ = VariantOutcome::reported(checked(&report, &moved));
         // PROPOSED(D-050): the excuse needs every change received by the start.
         let mut mixed = 0;
         for &(server, from, until) in &report.isolations {
@@ -4760,16 +4762,18 @@ fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
 #[test]
 fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count() {
     for variant in [Variant::RefusedCountsForQuorum, Variant::Correct] {
-        let outcomes: Vec<(u64, bool, Option<Vec<u64>>)> = sweep(released_seeds(), |seed| {
+        let outcomes = sweep(released_seeds(), |seed| {
             let report = quorum::run_on(seed, variant, Half::Open, Disk::Sweep);
             let lost = report
                 .hold()
                 .and_then(|hold| hold.quorum_lost)
                 .map(|(_, uncounted)| uncounted);
-            (seed, variant_violation(report.check()).is_some(), lost)
+            (seed, VariantOutcome::reported(report.check()), lost)
         });
-        let failed: Vec<&(u64, bool, Option<Vec<u64>>)> =
-            outcomes.iter().filter(|(_, f, _)| *f).collect();
+        let failed: Vec<_> = outcomes
+            .iter()
+            .filter(|(_, outcome, _)| outcome.violation().is_some())
+            .collect();
         let silent = failed
             .iter()
             .filter(|(_, _, l)| l.as_ref().is_some_and(Vec::is_empty))
@@ -4793,6 +4797,7 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             unfinished.len()
         );
         if variant == Variant::RefusedCountsForQuorum {
+            assert_decided(outcomes.iter().map(|(_, outcome, _)| outcome));
             assert_eq!(
                 named, 0,
                 "the leader as built named an uncounted follower: the variant was not injected"
