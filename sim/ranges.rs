@@ -1590,6 +1590,9 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod fixture;
+
+#[cfg(test)]
 mod registration;
 
 #[cfg(test)]
