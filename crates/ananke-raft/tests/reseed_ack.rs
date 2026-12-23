@@ -3624,6 +3624,54 @@ fn what_the_fence_costs() {
     }
 }
 
+/// Five servers, and the leader hears two of them: a whole follower, which hears the two
+/// others as well, and the one whose store is lost. The fence wants three whole servers, so
+/// this leader can commit nothing. A follower it cannot commit with does not keep it in
+/// office either: it leaves, and the three that hear each other elect and commit.
+#[test]
+fn a_follower_behind_an_open_fence_keeps_no_leader_in_office() {
+    for kind in [Kind::Node, Kind::OneGroup] {
+        let mut plan = Plan {
+            variants: Variants::of(MENDED),
+            ..Plan::lan(kind)
+        };
+        plan.voters = vec![1, 2, 3, 4, 5];
+        let mut world = settled(plan);
+        world.crash(5);
+        world.only_cut(&[(1, 3), (1, 4), (5, 2), (5, 3), (5, 4)]);
+        let cut = world.now;
+        world.at(
+            cut + 5 * MS,
+            Event::Restart {
+                server: 5,
+                lost: true,
+            },
+        );
+        assert!(
+            world.run_while(SECOND, |w| w.fence(1, 5).is_some()),
+            "{kind:?}: the leader hears of the loss"
+        );
+        let other = |w: &World| [2, 3, 4].into_iter().find(|&id| w.leads(id));
+        assert!(
+            world.run_while(2 * SECOND, |w| other(w).is_some()),
+            "{kind:?}: the leader that can commit nothing stands in the way of an election"
+        );
+        let new = other(&world).expect("a leader");
+        world.propose(new, "from the three");
+        assert!(world.run_while(SECOND, |w| {
+            w.facts
+                .told
+                .iter()
+                .any(|told| told.value == "from the three")
+        }));
+        println!(
+            "== {kind:?}: server {new} leads and has answered a write {} ms after the cut",
+            (world.now - cut) / MS
+        );
+        assert!(world.verdicts().iter().all(|(_, verdict)| verdict.is_ok()));
+    }
+}
+
 /// The leader of a group with a store lost long ago: a new leader fences it once more, and
 /// from that commit on goes on without the third server.
 #[test]
@@ -3668,5 +3716,88 @@ fn a_new_leader_fences_a_follower_that_lost_its_store_long_ago() {
             "and so do its commits"
         );
         assert!(world.verdicts().iter().all(|(_, verdict)| verdict.is_ok()));
+    }
+}
+
+/// For the reader of a run: what stands at the end of a drawn run whose last write no leader
+/// answered.
+#[test]
+fn an_unanswered_last_write() {
+    for (kind, samples) in [
+        (Kind::Node, vec![115, 256, 486]),
+        (Kind::OneGroup, vec![486]),
+    ] {
+        let draw = Draw {
+            kind,
+            voters: 3,
+            losses: 1,
+            moves: true,
+        };
+        for sample in samples {
+            for leader in [BUILT, MENDED] {
+                let (mut world, answered) = drawn_run(draw, leader, sample);
+                println!(
+                    "== {draw:?}, sample {sample}, {leader:?}: answered {answered}, twice {}, {} ms",
+                    !world.facts.twice.is_empty(),
+                    world.now / MS
+                );
+                let ids: Vec<u64> = world.servers.keys().copied().collect();
+                let show = |world: &World| {
+                    for &id in &ids {
+                        match world.core(id) {
+                            Some(core) => println!(
+                                "    s{id}: {:?} term {} commit {} last {} of term {:?}, quarantined {}, {:?} at {}",
+                                core.role(),
+                                core.term(),
+                                core.commit(),
+                                core.last_index(),
+                                core.term_at(core.last_index()),
+                                core.quarantined(),
+                                core.membership(),
+                                core.membership_index()
+                            ),
+                            None => println!("    s{id}: no core"),
+                        }
+                    }
+                };
+                show(&world);
+                let fences: Vec<String> = world
+                    .trace
+                    .iter()
+                    .filter(|(_, _, event)| matches!(event, TraceEvent::RaftFenced { .. }))
+                    .map(|(at, _, event)| format!("{} ms {event:?}", at / MS))
+                    .collect();
+                for line in fences.iter().rev().take(3) {
+                    println!("    {line}");
+                }
+                world.story = Some(Vec::new());
+                let from = world.now;
+                world.run_for(120 * MS);
+                for (at, text) in world.story.iter().flatten().take(60) {
+                    println!("      {} {text}", when(*at, from));
+                }
+                world.story = None;
+                let mut later = None;
+                for turn in 0..200 {
+                    for &id in &ids {
+                        if world.leads(id) {
+                            world.propose(id, "asked again");
+                        }
+                    }
+                    world.run_for(50 * MS);
+                    if world
+                        .facts
+                        .told
+                        .iter()
+                        .any(|told| told.value == "asked again")
+                    {
+                        later = Some(turn);
+                        break;
+                    }
+                }
+                println!("    asked again every 50 ms for 10 s: {later:?}");
+                show(&world);
+            }
+        }
     }
 }
