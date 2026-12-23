@@ -5,7 +5,7 @@
 //!
 //! What it asserts, at every tier: the correct system passes every seed under every
 //! check `sim/shard.rs`'s `Report::check` makes — checks 1 to 4 keyed by range, the range
-//! layer's folds (7, 8, 9, 10, 16, 17, 18, 19, 20), linearizability of every key across every
+//! layer's folds (7 to 10 and 14 to 22), linearizability of every key across every
 //! split, pre-vote's property, on uniform seeds the timer check, the write bound per key
 //! and per range the run ended with and the meta convergence bound — and, beside them, check
 //! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that nodes 4
@@ -108,6 +108,11 @@ struct Seen {
     drawn: [bool; 4],
     /// The holds an install let go with no replica restored (PROPOSED D-134).
     released: Released,
+    /// The replicas the timer check asked no election of, since they may hold none (D-174).
+    timer_skips: raft::TimerSkips,
+    /// The ranges the majority rule excused with a majority of voters able on each side
+    /// (D-186, #349).
+    dead_ends: usize,
     /// Whether this seed drew `Fault::MetaReorder` (PROPOSED D-135).
     reorder_drawn: bool,
     /// What each reorder arm that found a range came to (PROPOSED D-135).
@@ -381,6 +386,8 @@ fn seen_of(seed: u64) -> Seen {
         lease_reads: count(|e| matches!(e, TraceEvent::RaftRead { lease: true, .. })),
         placeholders: count(|e| matches!(e, TraceEvent::RangeReplicaCreated { .. })),
         released: released_of(&report),
+        timer_skips: checked.timer_skips(),
+        dead_ends: checked.dead_ends().len(),
         shapes: report.shapes(),
         drawn: [
             report
@@ -685,8 +692,8 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         "shard: installed voters (PROPOSED D-141), measured and not asserted: {} on {} seeds, {} \
          given their right half by its creation, median {:?}, p99 {:?}, worst {:?}; {} at a \
          restatement holding it, the longest {:?}; {} refused first; {} still waiting at the \
-         run's end, the longest {:?}; late against the candidate bound of {:?} on {}/{count} \
-         seeds {:?}, first: {}",
+         run's end, counting each whose right half moved off before it held it, the longest \
+         {:?}; late against the candidate bound of {:?} on {}/{count} seeds {:?}, first: {}",
         waits.len()
             + restated.len()
             + open.len()
@@ -715,6 +722,30 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     );
     // PROPOSED(D-134): how often an install lets a hold go with no replica restored.
     print_released("the correct node", seen.iter().map(|s| &s.released));
+    // D-174: how many replicas the timer check asked no election of, and why. A sweep that
+    // moves no range and collects no replica has none of either. Printed, not asserted: a
+    // count of a correct system's events is no property.
+    let non_voters = |s: &Seen| s.timer_skips.non_voters.len();
+    let removed = |s: &Seen| s.timer_skips.removed.len();
+    println!(
+        "shard: the timer check, asked on {} uniform seeds, skipped {} replicas as non-voters of \
+         their own configuration in force, on {} seeds, and {} as removed, on {} seeds (D-174)",
+        seen.iter().filter(|s| s.uniform).count(),
+        seen.iter().map(non_voters).sum::<usize>(),
+        seen.iter().filter(|s| non_voters(s) > 0).count(),
+        seen.iter().map(removed).sum::<usize>(),
+        seen.iter().filter(|s| removed(s) > 0).count(),
+    );
+    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes
+    // neither a crash nor a loss. A sweep that moves no range has none. Printed, not asserted:
+    // whether the core may end so is open, and until it is settled no check asks those ranges
+    // anything.
+    println!(
+        "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
+         on {} seeds (D-186, #349)",
+        seen.iter().map(|s| s.dead_ends).sum::<usize>(),
+        seen.iter().filter(|s| s.dead_ends > 0).count(),
+    );
 
     // D-131: each shape, seeds that drew it and seeds that reached its window, each
     // reached well above D-061's 5 % over the seeds that draw it.
@@ -4137,7 +4168,9 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// unable to vote, since D-130's rule quarantined it, and nodes 1 and 2 could elect were #220
 /// fixed. With the same replica made by an install instead, quarantined by another route, and with
 /// its quarantine ended, by a restatement saying the disk carries no mark, the bound trips on
-/// range 51 again.
+/// range 51 again. With Q27's wire reads, the drawn final crash loses a table on node 2.
+/// Both impaired voters are pinned there. Delaying that same crash by 100 ms restores
+/// the one-impaired-voter case above and makes the update due at 8.257 s.
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
 /// replica of, the clients' traffic and the schedule changed. So the pin runs the seed as it was
@@ -4156,9 +4189,35 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
     let (seed, range, parent, split) = (1137, 51, 2, 215);
-    let mut report = run_as_found(seed);
+    // Q27's extra reads move the final crash onto a lost table on node 2.
+    // The drawn run therefore ends with two impaired voters. Keep that finding
+    // and repeat the same faults with the final crash 100 ms later to isolate
+    // the original case, in which node 2 can still vote.
+    let drawn = run_as_found(seed);
+    drawn.check().unwrap();
+    assert_eq!(
+        drawn.checked.impaired_voters().get(&range),
+        Some(&BTreeSet::from([2, 3]))
+    );
+    let mut schedule = drawn.schedule.clone();
+    assert!(matches!(
+        schedule.faults.last(),
+        Some(shard::Fault::CrashLeader { .. })
+    ));
+    let before_last = schedule.gaps.len() - 2;
+    schedule.gaps[before_last] += Duration::from_millis(100);
+    let run = |node| {
+        shard::run_with(
+            seed,
+            schedule.clone(),
+            Variants::correct(),
+            node,
+            RangeVariants::correct(),
+        )
+    };
+    let mut report = run(as_found(NodeVariants::correct()));
     // D-195: the situation, absent from the correct node's run.
-    let now = shard::run(seed);
+    let now = run(NodeVariants::correct());
     now.check().unwrap();
     now.meta_converges().unwrap();
     moved_by_d195(
@@ -5206,6 +5265,33 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
         18925,
         "the restart arm's asker spending its asks before its first `NoRangeId`",
         restart_arms_asker_spent_its_asks_before_its_first_no_range_id,
+    );
+}
+
+/// Seed 833, where Stage D's driver of replica moves found D-180: a voter lost its store while
+/// range 0 had no leader, and its placeholder held no address for the node that led its range.
+/// The placeholder was silent, and the leader kept reads no round could confirm until its node
+/// stopped. That driver is not on main. This sweep moves no replica, so nodes 4 and 5 hold
+/// nothing, and every node has every other's address in its configuration. So no placeholder
+/// is without a route, and none sends its rejection back to an append's sender. The situation
+/// is absent, asserted, with that reason.
+///
+/// The PR that brings the driver brings the situation, and this fails there. The test is then
+/// upgraded to the pin the ruling asks for. D-180 lists what that pin asserts, under "For the PR
+/// that brings the moves".
+// D-180
+#[test]
+fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas() {
+    let report = shard::run(833);
+    report.check().unwrap();
+    let returned = report
+        .records()
+        .iter()
+        .find(|record| matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. }));
+    assert!(
+        returned.is_none(),
+        "seed 833 reaches a placeholder without a route: pin it on its mechanism, as D-180 lists \
+         it for the PR that brings the moves (CLAUDE.md): {returned:?}"
     );
 }
 
