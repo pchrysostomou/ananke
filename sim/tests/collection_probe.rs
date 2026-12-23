@@ -206,65 +206,64 @@ fn dump(report: &collection::Report, from: usize, span_ms: u128, limit: usize) {
     }
 }
 
-/// The runs that were not built: every one of them over the tier's seeds, and for the first few
-/// of each shape what the operator asked and was answered in the last step, who led, and what
-/// its nodes said of X, the root and the meta range meanwhile.
+/// The end of the runs of `TAILS`, "shape:seed:milliseconds": what the operator asked and was
+/// answered, who led X, the root and the meta range, and their changes.
+const TAILS: &str = "collection-dropped-restarted:996:3100 collection-new-leader:79:3060 collection-new-leader:246:3060 collection-new-leader:839:120 collection-old-leader-again:176:3060 collection-joint-survives:230:150";
+
 #[test]
-fn unbuilt() {
+fn tails() {
     use ananke_env::TraceEvent;
     use ananke_shard::client::{RangedRequest, RangedResponse};
     use ananke_sim::raft::admin_addr;
-    for shape in SHAPES {
-        let failing: Vec<(u64, String)> = sweep(seeds(), |seed| {
-            let report = collection::run(seed, shape, RangeVariants::correct());
-            report.unbuilt.map(|why| (seed, why))
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-        println!("== unbuilt {}: {} {failing:?}", shape.name(), failing.len());
-        for (seed, why) in failing.into_iter().take(3) {
-            let report = collection::run(seed, shape, RangeVariants::correct());
-            println!("-- {} seed {seed}: leader {} asker {} marks {:?}: {why}", shape.name(), report.leader, report.asker, report.marks);
-            let end = report.records.last().unwrap().at;
-            let operators: Vec<_> = (1..=200).map(admin_addr).collect();
-            let mut ids: BTreeMap<u64, String> = BTreeMap::new();
-            let mut lines = 0;
-            for (at, record) in report.records.iter().enumerate() {
-                let late = end.duration_since(record.at) <= std::time::Duration::from_millis(3300);
-                let node = record.node.map(|n| n.get()).unwrap_or(0);
-                let ms = record.at.as_nanos() as f64 / 1e6;
-                let line = match &record.event {
-                    TraceEvent::MessageSent { id, from, to, payload } if operators.contains(from) || operators.contains(to) => {
-                        let text = if let Ok(request) = RangedRequest::decode(payload.clone()) {
-                            format!("{from}->{to} {:?} {:?}", request.range, request.request)
-                        } else if let Ok(answer) = RangedResponse::decode(payload.clone()) {
-                            format!("{from}->{to} {:?} {:?}", answer.range, answer.response)
-                        } else {
-                            continue;
-                        };
-                        ids.insert(id.get(), text.clone());
-                        format!("SENT {} {text}", id.get())
-                    }
-                    TraceEvent::MessageDelivered { id, .. } if ids.contains_key(&id.get()) => format!("DELIVERED {}", id.get()),
-                    TraceEvent::MessageDropped { id, reason, .. } if ids.contains_key(&id.get()) => format!("DROPPED {} {reason:?}", id.get()),
-                    TraceEvent::RaftTerm { .. } | TraceEvent::RaftLeader { .. } | TraceEvent::RaftConfig { .. } | TraceEvent::RaftChangeAccepted { .. } | TraceEvent::RangeDescriptor { .. } | TraceEvent::RaftQuorumLost { .. } | TraceEvent::RaftTransfer { .. } | TraceEvent::NodeCrashed { .. } | TraceEvent::NodeRestarted { .. } | TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCreated { .. } | TraceEvent::RangeSplit { .. } => {
-                        let text = format!("{:?}", record.event);
-                        let of = [0_u64, 1, 2, report.range];
-                        if text.contains("range: ") && !of.iter().any(|r| text.contains(&format!("range: {r},"))) {
-                            continue;
-                        }
-                        text
-                    }
-                    _ => continue,
-                };
-                if late && lines < 130 {
-                    let mut line = line;
-                    line.truncate(300);
-                    println!("  #{at} {ms:.3} n{node} {line}");
-                    lines += 1;
+    for one in TAILS.split_whitespace() {
+        let parts: Vec<&str> = one.split(':').collect();
+        let shape = SHAPES.into_iter().find(|s| s.name() == parts[0]).unwrap();
+        let seed: u64 = parts[1].parse().unwrap();
+        let span: u64 = parts[2].parse().unwrap();
+        let report = collection::run(seed, shape, RangeVariants::correct());
+        println!("-- {} seed {seed}: leader {} asker {} marks {:?}: {:?}", shape.name(), report.leader, report.asker, report.marks, report.unbuilt);
+        let end = report.records.last().unwrap().at;
+        let operators: Vec<_> = (1..=200).map(admin_addr).collect();
+        let mut ids: BTreeMap<u64, String> = BTreeMap::new();
+        let mut lines = Vec::new();
+        for (at, record) in report.records.iter().enumerate() {
+            let late = end.duration_since(record.at) <= std::time::Duration::from_millis(span);
+            let node = record.node.map(|n| n.get()).unwrap_or(0);
+            let ms = record.at.as_nanos() as f64 / 1e6;
+            let line = match &record.event {
+                TraceEvent::MessageSent { id, from, to, payload } if operators.contains(from) || operators.contains(to) => {
+                    let text = if let Ok(request) = RangedRequest::decode(payload.clone()) {
+                        format!("{from}->{to} {:?} {:?}", request.range, request.request)
+                    } else if let Ok(answer) = RangedResponse::decode(payload.clone()) {
+                        format!("{from}->{to} {:?} {:?}", answer.range, answer.response)
+                    } else {
+                        continue;
+                    };
+                    ids.insert(id.get(), text.clone());
+                    format!("SENT {} {text}", id.get())
                 }
+                TraceEvent::MessageDelivered { id, .. } if ids.contains_key(&id.get()) => format!("DELIVERED {}", id.get()),
+                TraceEvent::MessageDropped { id, reason, .. } if ids.contains_key(&id.get()) => format!("DROPPED {} {reason:?}", id.get()),
+                TraceEvent::RaftTerm { .. } | TraceEvent::RaftLeader { .. } | TraceEvent::RaftConfig { .. } | TraceEvent::RaftChangeAccepted { .. } | TraceEvent::RaftQuorumLost { .. } | TraceEvent::RaftTransfer { .. } | TraceEvent::NodeCrashed { .. } | TraceEvent::NodeRestarted { .. } | TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCreated { .. } | TraceEvent::RangeSplit { .. } => {
+                    let text = format!("{:?}", record.event);
+                    if text.contains("range: ") && ![0_u64, report.range].iter().any(|r| text.contains(&format!("range: {r},"))) {
+                        continue;
+                    }
+                    text
+                }
+                _ => continue,
+            };
+            if late {
+                let mut line = line;
+                line.truncate(260);
+                lines.push(format!("  #{at} {ms:.3} n{node} {line}"));
             }
+        }
+        for line in lines.iter().take(60) {
+            println!("{line}");
+        }
+        if lines.len() > 60 {
+            println!("  ... {} lines", lines.len() - 60);
         }
     }
 }
