@@ -82,8 +82,9 @@ struct Seen {
     /// Check 8's right-half clause under reading R tripped (PROPOSED D-141).
     right_half: bool,
     /// The restatements past a split the clause excused, by a voter that had not applied it
-    /// and whose P an install had put there (`Excused`), and of those how many held no
-    /// right half, where §8's reading fails and reading R passes (PROPOSED D-141).
+    /// and whose P an install had put there, or that had applied it beside a part of the right
+    /// half (D-214) (`Excused`), and of those how many held no right half, where §8's reading
+    /// fails and reading R passes (PROPOSED D-141).
     right_half_excused: (usize, usize),
     /// The installs check 8's fold read off a restatement, a crash having cut the switch
     /// before its read-back (PROPOSED D-141, review F5).
