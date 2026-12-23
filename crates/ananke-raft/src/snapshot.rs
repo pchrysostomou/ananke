@@ -1652,11 +1652,13 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 
 /// The receiver's answer that the stream completed and its snapshot was not installed,
 /// because its span overlaps another initialised replica on the receiving node (the
-/// range layer's overlap rule, SHARD.md §5, Q27). Nothing is wrong with the checkpoint,
+/// range layer's overlap rule, SHARD.md §5, Q27), or because the node has left the range
+/// since the checkpoint (SHARD.md §7). Nothing is wrong with the checkpoint,
 /// so this is not a [`start_over`] and RAFT.md:210-212's restart bound does not count
 /// it (#177). Only a node's receiver sends it; the one-group server holds one group and
 /// never does.
 // D-110: the overlap rule's refusal is its own status.
+// D-211: the same answer to a node that comes back.
 #[must_use]
 pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
