@@ -188,6 +188,7 @@ fn response(term: u64, prev: Index, matched: Index) -> Message {
         local: 0,
         incarnation: 1,
         refused: false,
+        reseeded: false,
     }
 }
 
