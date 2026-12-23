@@ -129,6 +129,26 @@ fn refused(server: u64) -> TraceEvent {
     }
 }
 
+/// `server`'s answer to `candidate`, which asked for its vote in `term`, or, for `pre`,
+/// for its pre-vote.
+fn voted(
+    server: u64,
+    range: u64,
+    term: u64,
+    candidate: u64,
+    granted: bool,
+    pre: bool,
+) -> TraceEvent {
+    TraceEvent::RaftVote {
+        server,
+        range,
+        term,
+        candidate,
+        granted,
+        pre,
+    }
+}
+
 /// The events as a trace with no node: every event here names its server, so this
 /// is every case but the two that fold `RangeCreated` and `RangeRemoved`.
 fn check(events: &[TraceEvent]) -> Result<(), String> {
@@ -404,6 +424,310 @@ fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
         invariants::commit_majority(&on_one, SERVERS).unwrap_err(),
         "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
     );
+}
+
+// --- A store that a re-seed built counts later than the store its server lost ---
+
+/// The start of #348's trace. Every log ends at index 1. Server 1 leads term 1 and appends its
+/// entry 2. Server 2 is elected in term 2 with server 3's vote, and commits its own entry 2
+/// with it. Then server 3 loses its store.
+// D-212
+fn a_voter_lost_after_its_vote() -> Vec<TraceEvent> {
+    vec![
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        append(1, B, 2, 1, 0xa2),
+        role(2, B, 2, "leader"),
+        leader(2, B, 2),
+        append(2, B, 2, 2, 0xb2),
+        append(3, B, 2, 2, 0xb2),
+        commit(2, B, 2, 2),
+        refused(3),
+    ]
+}
+
+/// The store that server 1 gives server 3 back in term 1: its prefix as a snapshot, then
+/// server 1's own entry 2.
+// D-212
+fn reseeded_by_server_1() -> Vec<TraceEvent> {
+    vec![
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 1,
+            last_term: 1,
+            taken: false,
+        },
+        append(3, B, 2, 1, 0xa2),
+    ]
+}
+
+/// The verdict of every check, with the commit check as it was before D-212.
+// D-212
+fn counting_servers(events: &[TraceEvent]) -> Result<(), String> {
+    let mut checker = invariants::Checker::new(SERVERS).counting_servers();
+    checker.extend(events);
+    checker.verdict()
+}
+
+/// A deposed leader commits through the voter that it re-seeded. Its entry is durable on two
+/// servers of three. It is short of a majority all the same: the store that voted for the
+/// next leader is gone, and the one that answers was built later. The check that counts
+/// servers sees nothing wrong.
+// D-212
+#[test]
+fn a_reseeded_follower_counts_for_nothing_before_an_entry_of_after_its_loss_is_committed() {
+    let mut events = a_voter_lost_after_its_vote();
+    events.extend(reseeded_by_server_1());
+    invariants::commit_majority(&events, SERVERS).unwrap();
+    events.push(commit(1, B, 1, 2));
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+    counting_servers(&events).unwrap();
+}
+
+/// The same where the voter had compacted the new leader's entry before its store went, and
+/// where the new leader has. What a store compacted was committed, but not by the leader that
+/// commits here, so the entries are compared and not taken as the same one.
+// D-212
+#[test]
+fn a_replicas_own_snapshot_does_not_vouch_for_another_leaders_entry() {
+    let taken = |server| TraceEvent::RaftSnapshot {
+        server,
+        range: B,
+        last_index: 2,
+        last_term: 2,
+        taken: true,
+    };
+    for by in [2, 3] {
+        let mut events = a_voter_lost_after_its_vote();
+        let lost = events.pop();
+        events.push(taken(by));
+        events.extend(lost);
+        events.extend(reseeded_by_server_1());
+        events.push(commit(1, B, 1, 2));
+        assert_eq!(
+            invariants::commit_majority(&events, SERVERS).unwrap_err(),
+            "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost",
+            "compacted by server {by}"
+        );
+        counting_servers(&events).unwrap();
+    }
+}
+
+/// The follower counts once its leader has committed, without it, an entry made after the
+/// loss. It does not count for that entry itself.
+// D-212
+#[test]
+fn a_reseeded_follower_counts_once_an_entry_of_after_its_loss_is_committed_without_it() {
+    let before = [
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        append(2, B, 1, 1, 0xa1),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+        refused(3),
+        // Made after the loss.
+        append(1, B, 2, 1, 0xf2),
+    ];
+    let reseeded = [
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: B,
+            last_index: 1,
+            last_term: 1,
+            taken: false,
+        },
+        append(3, B, 2, 1, 0xf2),
+        commit(1, B, 1, 2),
+    ];
+    // On servers 1 and 3 it is not enough.
+    let mut short = before.to_vec();
+    short.extend(reseeded.iter().cloned());
+    assert_eq!(
+        invariants::commit_majority(&short, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+    // On servers 1 and 2 it is, and from there on server 3 counts.
+    let mut events = before.to_vec();
+    events.push(append(2, B, 2, 1, 0xf2));
+    events.extend(reseeded);
+    events.extend([
+        append(1, B, 3, 1, 0xa3),
+        append(3, B, 3, 1, 0xa3),
+        commit(1, B, 1, 3),
+    ]);
+    invariants::commit_majority(&events, SERVERS).unwrap();
+}
+
+/// What the lost store held stays counted. Its answer was on the way when the store went, and
+/// the leader commits after the node has made the replica anew, with nothing in it. A check
+/// that asked what each log holds at the commit would call this sound run a violation.
+// D-212
+#[test]
+fn what_a_lost_store_had_acknowledged_stays_counted() {
+    let events = [
+        (1, role(1, B, 1, "leader")),
+        (1, leader(1, B, 1)),
+        (1, append(1, B, 1, 1, 0xa1)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (1, commit(1, B, 1, 1)),
+        (1, append(1, B, 2, 1, 0xa2)),
+        (3, append(3, B, 2, 1, 0xa2)),
+        (3, refused(3)),
+        (3, created(B, &[1, 2, 3], 0, 0)),
+        (1, commit(1, B, 1, 2)),
+    ];
+    commit_majority_on(&events).unwrap();
+}
+
+/// The commit check over records that name their node.
+// D-212
+fn commit_majority_on(events: &[(u64, TraceEvent)]) -> Result<(), String> {
+    invariants::commit_majority(
+        events
+            .iter()
+            .map(|(node, event)| Traced::new(Some(*node), event)),
+        SERVERS,
+    )
+}
+
+/// A follower that counts again loses its rebuilt store too, with an answer on the way. What
+/// that store held stays counted: no store after the first ever voted.
+// D-212
+#[test]
+fn what_a_rebuilt_store_had_acknowledged_stays_counted_at_its_own_loss() {
+    let empty = || (3, created(B, &[1, 2, 3], 0, 0));
+    let mut events = vec![
+        (1, role(1, B, 1, "leader")),
+        (1, leader(1, B, 1)),
+        (1, append(1, B, 1, 1, 0xa1)),
+        (2, append(2, B, 1, 1, 0xa1)),
+        (1, commit(1, B, 1, 1)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (3, refused(3)),
+        empty(),
+        (1, append(1, B, 2, 1, 0xf2)),
+        (2, append(2, B, 2, 1, 0xf2)),
+        (1, commit(1, B, 1, 2)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (3, append(3, B, 2, 1, 0xf2)),
+        (1, append(1, B, 3, 1, 0xa3)),
+        (3, append(3, B, 3, 1, 0xa3)),
+        (3, refused(3)),
+        empty(),
+        (1, commit(1, B, 1, 3)),
+    ];
+    commit_majority_on(&events).unwrap();
+    // Entry 4 it had acknowledged in none of its lives.
+    events.extend([(1, append(1, B, 4, 1, 0xa4)), (1, commit(1, B, 1, 4))]);
+    assert_eq!(
+        commit_majority_on(&events).unwrap_err(),
+        "commit majority: leader 1 committed index 4 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
+    );
+}
+
+/// An entry of after the loss clears the follower for the leaders of its term and of later
+/// ones. For an older leader that is still in office it does not: the lost store may have
+/// voted in between. Written by hand in a way that no run is, to keep it short: server 4 goes
+/// back to term 1. With servers that keep their terms it takes seven of them and three lost
+/// stores.
+// D-212
+#[test]
+fn a_later_leaders_entry_does_not_clear_a_follower_for_an_older_leader() {
+    let mut events = vec![created(B, &[1, 2, 3, 4, 5], 0, 0)];
+    events.extend(a_voter_lost_after_its_vote());
+    // Server 2's commit of index 2 is on two servers of five here, so it is left out.
+    events.retain(|event| !matches!(event, TraceEvent::RaftCommit { server: 2, .. }));
+    events.extend([
+        // Server 2 commits an entry of after the loss with servers 4 and 5.
+        append(2, B, 3, 2, 0xb3),
+        append(4, B, 1, 1, 0xa1),
+        append(4, B, 2, 2, 0xb2),
+        append(4, B, 3, 2, 0xb3),
+        append(5, B, 1, 1, 0xa1),
+        append(5, B, 2, 2, 0xb2),
+        append(5, B, 3, 2, 0xb3),
+        commit(2, B, 2, 3),
+    ]);
+    invariants::commit_majority(&events, SERVERS).unwrap();
+    events.extend(reseeded_by_server_1());
+    events.extend([
+        truncate(4, B, 2),
+        append(4, B, 2, 1, 0xa2),
+        commit(1, B, 1, 2),
+    ]);
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1, 4] of voters [1, 2, 3, 4, 5], and on [3] only in a store built after its first was lost"
+    );
+}
+
+/// A server that lost its store before it held anything of the group lost no vote of it. Its
+/// replica of the group came later, on the engine that the re-seed built, and is quarantined
+/// from its start. It counts at once, and it still does after that engine is lost too. A
+/// check that remembers the server and not the replica calls this sound run a violation.
+// D-212
+#[test]
+fn a_replica_that_came_after_its_servers_loss_counts_at_once() {
+    let mut events = vec![
+        // Server 3 holds group A and not B when its store goes.
+        (3, append(3, A, 1, 1, 0xaa)),
+        (3, refused(3)),
+        (1, role(1, B, 1, "leader")),
+        (1, leader(1, B, 1)),
+        (1, append(1, B, 1, 1, 0xa1)),
+        (3, created(B, &[1, 2, 3], 0, 0)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (1, commit(1, B, 1, 1)),
+    ];
+    commit_majority_on(&events).unwrap();
+    events.extend([
+        (1, append(1, B, 2, 1, 0xa2)),
+        (3, append(3, B, 2, 1, 0xa2)),
+        (3, refused(3)),
+        (3, created(B, &[1, 2, 3], 0, 0)),
+        (1, commit(1, B, 1, 2)),
+        (1, append(1, B, 3, 1, 0xa3)),
+        (3, append(3, B, 1, 1, 0xa1)),
+        (3, append(3, B, 2, 1, 0xa2)),
+        (3, append(3, B, 3, 1, 0xa3)),
+        (1, commit(1, B, 1, 3)),
+    ]);
+    commit_majority_on(&events).unwrap();
+}
+
+/// And a store that was lost with an empty log had still voted. Server 3 votes for server 2 in
+/// term 2 before it holds anything of the group, loses its store, and is given its log by the
+/// leader of term 1. A check that looks for a lost log finds none and lets the commit pass.
+// D-212
+#[test]
+fn a_store_that_was_lost_with_an_empty_log_may_have_voted() {
+    let mut events = vec![
+        role(1, B, 1, "leader"),
+        leader(1, B, 1),
+        append(1, B, 1, 1, 0xa1),
+        voted(3, B, 2, 2, true, false),
+        refused(3),
+        append(3, B, 1, 1, 0xa1),
+        commit(1, B, 1, 1),
+    ];
+    assert_eq!(
+        invariants::commit_majority(&events, SERVERS).unwrap_err(),
+        "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
+    );
+    // A pre-vote is no vote, and one that was refused is none either.
+    for (granted, pre) in [(true, true), (false, false)] {
+        events[3] = voted(3, B, 2, 2, granted, pre);
+        invariants::commit_majority(&events, SERVERS).unwrap();
+    }
 }
 
 /// Seed 48's historical shape (#235). Servers 3, 4 and 5 are a majority of the
@@ -835,4 +1159,129 @@ fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
         (1, joint(1, A, &[1, 2])),
     ])
     .unwrap();
+}
+
+// --- A server that lost its store votes no more ---
+
+/// What a server gave before it lost its store stands, and what it refuses afterwards is
+/// right. Another server's votes are its own affair, and so is a term that another one leads
+/// with an old vote of the lost store.
+// D-212
+#[test]
+fn votes_from_before_the_loss_and_refusals_after_it_are_no_violation() {
+    invariants::no_vote_after_a_loss(&[
+        voted(3, A, 1, 2, true, true),
+        voted(3, A, 1, 2, true, false),
+        refused(3),
+        leader(2, A, 1),
+        voted(3, A, 2, 1, false, true),
+        voted(3, A, 2, 1, false, false),
+        voted(1, A, 2, 2, true, true),
+        voted(1, A, 2, 2, true, false),
+        leader(2, A, 2),
+        role(3, A, 2, "follower"),
+    ])
+    .unwrap();
+}
+
+/// A vote after the loss is a violation, and so is a pre-vote, in every group on the server:
+/// one store holds them all. The verdict is on the first of them.
+// D-212
+#[test]
+fn a_vote_or_a_pre_vote_after_the_loss_is_a_violation_in_any_group() {
+    for (range, pre, what) in [
+        (A, false, "vote"),
+        (B, false, "vote"),
+        (B, true, "pre-vote"),
+    ] {
+        assert_eq!(
+            invariants::no_vote_after_a_loss(&[
+                voted(3, A, 4, 2, true, false),
+                refused(3),
+                refused(1),
+                voted(3, range, 5, 2, true, pre),
+                voted(1, range, 6, 2, true, false),
+            ])
+            .unwrap_err(),
+            format!(
+                "a lost store: server 3 lost its store and then gave server 2 its {what} in term 5 of group {range}"
+            )
+        );
+    }
+}
+
+/// And so is a term that the server leads after its loss, with the votes of the others.
+// D-212
+#[test]
+fn a_server_that_leads_after_its_loss_is_a_violation() {
+    assert_eq!(
+        invariants::no_vote_after_a_loss(&[
+            leader(3, A, 1),
+            refused(3),
+            voted(1, A, 2, 3, true, false),
+            voted(2, A, 2, 3, true, false),
+            leader(3, A, 2),
+        ])
+        .unwrap_err(),
+        "a lost store: server 3 lost its store and then led term 2 of group 2"
+    );
+}
+
+// --- A re-seeded store is told once that its loss is settled ---
+
+fn told(server: u64, range: u64, term: u64) -> TraceEvent {
+    TraceEvent::RaftReseedSettled {
+        server,
+        range,
+        term,
+    }
+}
+
+/// Each store of a server is told on its own, and in each group. The server's next loss ends
+/// what its stores were told, and a removal ends it for one replica.
+// D-212
+#[test]
+fn every_rebuilt_store_is_told_once_in_every_group() {
+    let events = [
+        (3, refused(3)),
+        (3, told(3, A, 1)),
+        (3, told(3, B, 1)),
+        (2, refused(2)),
+        (2, told(2, A, 1)),
+        (3, refused(3)),
+        (3, told(3, A, 2)),
+        (3, told(3, B, 1)),
+        (3, removed(B)),
+        (3, told(3, B, 4)),
+    ];
+    invariants::settled_once(
+        events
+            .iter()
+            .map(|(node, event)| Traced::new(Some(*node), event)),
+    )
+    .unwrap();
+}
+
+/// A second word for one store says that the first was lost. Another server's loss, and a
+/// removal on another node, end nothing here.
+// D-212
+#[test]
+fn a_store_that_is_told_a_second_time_is_a_violation() {
+    let events = [
+        (3, refused(3)),
+        (3, told(3, A, 1)),
+        (2, refused(2)),
+        (2, removed(A)),
+        (3, told(3, A, 4)),
+    ];
+    assert_eq!(
+        invariants::settled_once(
+            events
+                .iter()
+                .map(|(node, event)| Traced::new(Some(*node), event))
+        )
+        .unwrap_err(),
+        "a lost store: server 3 was told in term 1 that the loss of group 2 is settled, and \
+         again in term 4 on the same store"
+    );
 }
