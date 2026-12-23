@@ -6754,6 +6754,51 @@ pub(crate) mod tests {
         assert!(in_snapshot.is_some(), "the snapshot's key is installed");
     }
 
+    /// An install whose switch the engine refuses leaves the host's table as it stands (D-220).
+    /// The descriptor there is the one that the range's store holds. Here a removal somewhere
+    /// else has the engine, which makes one switch at a time. The range is let go, and the
+    /// stream starts over. The next one switches, and its descriptor is in the table then.
+    // D-220
+    #[test]
+    fn an_install_that_the_engine_refuses_leaves_the_table_as_it_stands() {
+        let (table, trace) = on_a_node(|env| async move {
+            let parent = described(R2, "k0", "k2", 1);
+            let left = described(R2, "k0", "k1", 2);
+            let (mut task, store, local, _follower) = task_on(&env, R2, &[parent]).await;
+            let mut table = Vec::new();
+            for (index, refused) in [(30, true), (31, false)] {
+                let at = Identity {
+                    term: 2,
+                    last_index: index,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                checkpoint_with(&env, R2, index, Some(&left), &["k0x"], &staged).await;
+                if refused {
+                    let store = store.clone();
+                    *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                        drop(store.engine().delete_range(key("x")..key("y")));
+                    }));
+                }
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let switched = matches!(
+                    local.remove_first(|_| true),
+                    Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. }))
+                );
+                assert_eq!((switched, task.switching.holds(R2)), (!refused, !refused));
+                table.push(lock(&task.descriptors)[&R2].generation);
+                env.clock().sleep(Duration::from_secs(1)).await;
+            }
+            table
+        });
+        assert_eq!(table, [1, 2], "after the refusal, and after the switch");
+        assert_eq!(
+            switches(&trace),
+            [vec![(key("x"), key("y"))], r2_replaced("k2")],
+            "the removal, and the second stream's switch over what the table had"
+        );
+    }
+
     /// An install onto a replica with no descriptor, through the task (D-128):
     /// node `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor of it, as a
     /// re-seed leaves a user range, and holds R9 over `[k1, k2)`, as R9's placeholder's
