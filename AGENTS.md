@@ -193,7 +193,7 @@ The board holds:
 
      Then work on `FETCH_HEAD`, in a detached worktree of your own or in your cloud checkout. Never use `gh pr checkout`.
    - Try to refute the PR. Check at least these:
-     - **The test can fail.** Plant the fix out, see the test fail, and say so. `scripts/plants-dispatch.sh` runs plants on GitHub, a job for each, beside a control of the same tests (D-203). A green job does not show why the test failed: read its output and the control's. Link the run and state its outcome in words (§5).
+     - **The test can fail.** Plant the fix out, see the test fail, and say so. `scripts/plants-dispatch.sh` runs plants on GitHub, a job for each, beside a control of the same tests (D-203). A green job does not show why the test failed: read its output and the control's, and run both with `-- --nocapture` or `-- --show-output`, because libtest hides what a passing test prints. Link the run and state its outcome in words (§5).
      - **A pinned seed asserts its mechanism,** not only that the run is green. A new fault arm or a new draw moves every schedule: check that the existing pins still reach their situations.
      - **An assertion sits at the tier its statistics support** (CLAUDE.md, D-061). A variant caught on less than 5 % of seeds asserts only at `seeds() >= 1000`.
      - **No bound or tolerance was widened,** and no check was weakened. Look for:
