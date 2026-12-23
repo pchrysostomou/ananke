@@ -101,6 +101,12 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
+input, its simulation's seed and what it said, in input order. The first five leave
+their traces, and the lowest input's panic reaches the test. Inputs take the locks they
+share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
+`ANANKE_DEEP_SEEDS` stops the run instead of selecting another count.
+
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
 premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
