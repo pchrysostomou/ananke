@@ -32493,10 +32493,10 @@ Main's node says nothing there.
   answer that its node does not give. It completes more often for that, and it can take
   effect twice where main's client applies it at most once.
 
-A run or the code has shown seven ways for a write to be proposed twice. Main's client meets
-six of them, on writes that it sends first to a replica. This client meets all seven there,
-and all but the last on writes that a node with no replica refused first. So it adds the
-fifth way, and it opens the others to writes that main's client leaves waiting at a silent
+Seven ways are known for a write to be proposed twice, and each has been run. Main's client
+meets six of them, on writes that it sends first to a replica. This client meets all seven
+there, and all but the last on writes that a node with no replica refused first. So it adds
+the fifth way, and it opens the others to writes that main's client leaves waiting at a silent
 node.
 
 | how the write is proposed twice | main's client |
@@ -32508,6 +32508,25 @@ node.
 | 5. The proposer's node has lost the range, and it answers a late copy as a node with no replica does, which sends the client on. | no |
 | 6. A `NotLeader` that the proposer gave before it led comes late, and sends the client on. | yes |
 | 7. A `NotLeader` from another server comes late, before a node with no replica has refused the write, and sends the client on. | yes |
+
+**The second way on a write sent first to a replica.** In the second schedule above the node
+with no replica is the write's first server, and main's client stops there. Where the write
+came to that node from a replica, main's client can be sent on from it:
+
+1. Node 3 is a voter of P and has not applied P's split. Node 1 leads R, the right half. Node
+   2 has just started again and knows no leader of R.
+2. A client that knows R sends W to node 2, which answers `NotLeader` with no leader. The
+   client goes on to node 3, which holds no replica of R.
+3. The network's late copy of the send in step 2 reaches node 2, which names node 1 by now.
+   The client, waiting on node 3, takes that answer and sends W to node 1, which proposes it.
+4. Node 3 applies the split, takes R's lead, and gets the late copy of its own send. It has no
+   record of W, and proposes it again.
+
+A probe made for this entry, and not in the tree, ran this at two hundred seeds
+([the run](https://github.com/pchrysostomou/ananke/actions/runs/51364218232)). With main's
+client the write was proposed twice on every seed. With this client it was on 188, where node
+2's answer came before node 3's refusal. On the other 12 the refusal came first, so the write
+sent nothing more, and it was proposed once.
 
 **A proposer without its record.** Where it leads again, it proposes the late copy itself.
 Where it does not, the client's own next send is the second one:
@@ -32586,17 +32605,24 @@ proposed twice on every seed, by this client sent first to node 4 and by main's 
 node 1. The compare-and-set answered that it failed on 160 of them and on 155, and had no
 answer by its deadline on the rest.
 
-Until a node with no replica has refused the write, K1 counts a late `NotLeader` from any
-server, as main's client does. So there an earlier server's answer can send the client on from
-a proposer that has its record and its lead. That is read from the code and not run.
+Until a node with no replica has refused the write, K1 counts a `NotLeader` from any server,
+as main's client does. So an earlier server's can send the client on too. Node 2 proposes the
+write and its answer is lost. The lead moves to node 3, and the late copy of an earlier send
+reaches node 1, which names node 3. The client leaves node 2, and node 3 proposes the write
+again. The probe above ran this at two hundred seeds too
+([the run](https://github.com/pchrysostomou/ananke/actions/runs/51364218232)). Sent first to
+node 1, this client and main's both had the write proposed twice on every seed, and the
+compare-and-set answered that it failed. This client sent first to node 4 had it proposed once
+on every seed: after node 4's refusal K1 leaves node 1's answer out.
 
 **While the client waits.** On each of these schedules the second proposal can come while the
 client is still waiting, and its answer can then be the one the client gets. A put returns
 `Done` and has taken effect twice. A compare-and-set answers that it failed although it took
 effect. It is so on the first schedule of "The scope of K3" too, where the leader's answer is
-lost and the lead moves before the deadline. In the same run the compare-and-set answered so
-on all two hundred seeds, by this client sent first to node 4 and by main's sent first to
-node 1.
+lost and the lead moves before the deadline. The review of `a6dbe1e` ran that at two hundred
+seeds ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51342678988)). The
+compare-and-set answered so on all of them, by this client sent first to node 4 and by main's
+sent first to node 1.
 
 Client sessions (#21) would stop all of these, where their record is replicated with the
 range, so that a restart, a compaction and a lost store on one node leave it, and where it
@@ -33479,10 +33505,10 @@ outside this decision, so `sim/lin.rs` stays as it is.
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322484036)). 35 of them
   pass with an undecided run. None of the 35 claims an absence, and none is a pin of a
   seed.
-- *Each of the claims, on an undecided run.* With a budget of 1 thirteen of the twenty-two
-  fail in `assert_decided`. Eight do not get that far. In three every run
-  at 20 seeds is caught before the search, and in two the floor fails first. So a plant
-  read every violation of an even seed as undecided
+- *Each of the claims, on an undecided run.* With a budget of 1 thirteen of the first
+  twenty-one fail in `assert_decided`. Eight do not get that far. In three every run at 20
+  seeds is caught before the search, and in two the floor fails first. So a plant read every
+  violation of an even seed as undecided
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
   and name those seeds. In the pins of seeds 57, 5620 and 9535 the run that must pass is
   undecided first. So a plant left one search of a test undecided, each in its turn
@@ -33560,8 +33586,8 @@ entry does not rest on it.
    The seed count is 1 to 1000, with no leading zero. With 0 a test can pass and have run
    nothing, as `a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice`
    would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
-   alone (CLAUDE.md). A count too large to parse would stop every test (D-198), and the case
-   would fail for that and not for its plant.
+   alone (CLAUDE.md). A count too large to parse would stop every test that reads it (D-198),
+   and the case would fail for that and not for its plant.
 
    The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
    `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
