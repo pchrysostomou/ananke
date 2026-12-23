@@ -51,20 +51,22 @@ encode() { # a patch's file, relative to the manifest
     gzip -9nc -- "$dir/$1" | base64 | tr -d '\n'
 }
 
-jq -e '
+jq -es '
   def line: type == "string" and length > 0 and (test("[\\r\\n]") | not);
   def lines: type == "array" and all(.[]; line);
   def absent_or(key; right): (has(key) | not) or (.[key] | right);
-  (keys - ["title", "base", "cases"] == [])
-  and (.title | line) and absent_or("base"; line)
-  and (.cases | type == "array" and length > 0 and length <= 256)
-  and ([.cases[].name] | length == (unique | length))
-  and all(.cases[];
+  def case:
     (keys - ["name", "test", "expect", "fails", "says", "patch", "seeds"] == [])
     and (.name | line) and (.test | line) and absent_or("patch"; line)
     and absent_or("fails"; lines) and absent_or("says"; lines)
     and (.expect == "pass" or (.expect == "fail" and ((.says // []) + (.fails // []) | length > 0)))
-    and absent_or("seeds"; tostring | test("\\A([1-9][0-9]{0,2}|1000)\\z")))
+    and absent_or("seeds"; tostring | test("\\A([1-9][0-9]{0,2}|1000)\\z"));
+  def manifest:
+    (keys - ["title", "base", "cases"] == [])
+    and (.title | line) and absent_or("base"; line)
+    and (.cases | type == "array" and length > 0 and length <= 256 and all(.[]; case))
+    and ([.cases[].name] | length == (unique | length));
+  length == 1 and (.[0] | manifest)
 ' "$manifest" > /dev/null || fail "$manifest is not a manifest: its keys are title, base and cases, and scripts/plant.sh gives the fields of a case"
 
 # What the manifest says is public with the run, as its patches are.
