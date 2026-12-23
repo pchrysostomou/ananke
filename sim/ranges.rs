@@ -1545,12 +1545,7 @@ pub fn run_with_of(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
-        let one = one.lock().expect("the stats");
-        clients_total.completed += one.completed;
-        clients_total.abandoned += one.abandoned;
-        clients_total.redirected += one.redirected;
-        clients_total.mismatched += one.mismatched;
-        clients_total.lookups += one.lookups;
+        clients_total.add(&one.lock().expect("the stats"));
     }
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
