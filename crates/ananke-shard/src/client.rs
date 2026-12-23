@@ -19,7 +19,7 @@
 //! client's — so a stale cache costs a round trip and never a wrong answer (§3).
 // D-097: the generation on every request, and the client's cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -179,17 +179,22 @@ impl Cached {
 /// generation is a contradiction the rule of §1 excludes, and the first learned
 /// keeps its place. So the entries never overlap, and a lookup finds at most one.
 ///
-/// Descriptors are learned from meta lookups and from `RangeMismatch` (§3); a
-/// `RangeMismatch` that carries nothing evicts the entry, and the client looks the
-/// key up again. The cache is advisory: with the server's three checks a stale
-/// cache costs a round trip and never a wrong answer, which is the rule
-/// `TrustStaleDescriptor` breaks on the server (§10, Q38).
+/// Descriptors are learned from meta lookups and from `RangeMismatch` (§3). A
+/// `RangeMismatch` from a node with no replica of the range, which carries no
+/// descriptor of it and often nothing, keeps the entry: the client tries the cached
+/// voters, then every other server, and when every one has refused it marks the range
+/// for a lookup at its next route ([`Cache::mark_stale`]; D-195, K4 and K5). The cache
+/// is advisory: with the server's three checks a stale cache costs a round trip and never
+/// a wrong answer, which is the rule `TrustStaleDescriptor` breaks on the server (§10,
+/// Q38).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cache {
     /// The entries, keyed by end key: no two overlap.
     entries: BTreeMap<Bytes, Cached>,
     /// The leader last heard of, per range.
     hints: BTreeMap<RangeId, ServerId>,
+    /// The ranges to look up again at the next route (D-195, K4).
+    stale: BTreeSet<RangeId>,
 }
 
 impl Cache {
@@ -301,11 +306,27 @@ impl Cache {
         changed
     }
 
-    /// Forgets the entry that contains `key`: a `RangeMismatch` that carried nothing
-    /// (SHARD.md §3).
+    /// Forgets the entry that contains `key`: what the client as built did on a
+    /// `RangeMismatch` that carried nothing, and what `ClientRetriesRefuser` keeps
+    /// (D-195). The correct client keeps the entry (K5).
     pub fn evict(&mut self, key: &[u8]) -> Option<Cached> {
         let end = self.lookup(key).map(|entry| entry.end.clone())?;
         self.entries.remove(&end)
+    }
+
+    /// Marks `range` to be looked up again at the client's next route: every server
+    /// an operation could send it to refused it with no replica (SHARD.md §3; D-195,
+    /// K4). The entry stays until the lookup answers.
+    // D-195
+    pub fn mark_stale(&mut self, range: RangeId) {
+        self.stale.insert(range);
+    }
+
+    /// Whether `range` was marked by [`Cache::mark_stale`], clearing the mark: the
+    /// route that reads it looks the range up.
+    // D-195
+    pub fn take_stale(&mut self, range: RangeId) -> bool {
+        self.stale.remove(&range)
     }
 
     /// The leader last heard of for `range`.
@@ -476,5 +497,21 @@ mod tests {
         assert_eq!(cache.hint(RangeId(3)), None);
         // An empty span is not a descriptor the cache takes.
         assert!(!cache.learn(&descriptor(9, "q", "q", 5)));
+    }
+
+    /// A range every server refused with no replica is marked for one lookup and keeps
+    /// its entry and its other ranges' hints until then (D-195, K4 and K5).
+    #[test]
+    fn a_stale_mark_is_taken_once_and_keeps_the_entry() {
+        let mut cache = Cache::seeded(&[descriptor(2, "a", "m", 1), descriptor(3, "m", "z", 1)]);
+        cache.set_hint(RangeId(2), ServerId(1));
+        assert!(!cache.take_stale(RangeId(3)));
+        cache.mark_stale(RangeId(3));
+        assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
+        assert_eq!(cache.hint(RangeId(2)), Some(ServerId(1)));
+        assert!(!cache.take_stale(RangeId(2)));
+        assert!(cache.take_stale(RangeId(3)));
+        assert!(!cache.take_stale(RangeId(3)));
+        assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
     }
 }
