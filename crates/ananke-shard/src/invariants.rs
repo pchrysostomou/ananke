@@ -582,6 +582,17 @@ struct Restatement {
     lost: BTreeSet<u64>,
     /// The ranges it had removed and not held since.
     removed: BTreeSet<u64>,
+    /// The ranges it was known to have left by then, each at the highest generation.
+    // D-211
+    left: BTreeMap<u64, u64>,
+}
+
+/// Whether a node that left a right half at generation `left` did so later than at `birth`, the
+/// half's first. It makes no such half when it applies the split again. A half whose first
+/// generation the trace has not told was left later: only an answer from after it says so.
+// D-211
+fn left_later(left: Option<u64>, birth: Option<u64>) -> bool {
+    left.is_some_and(|left| birth.is_none_or(|birth| left > birth))
 }
 
 impl Restatement {
@@ -593,10 +604,12 @@ impl Restatement {
     /// start's. Where an install put the parent past the split, a right half the node never
     /// had is excused ([`Excused`]), and one it had removed is neither. An apply that a crash
     /// cut made no right half either where the node holds one of `parts`, the ranges that
-    /// `right` has split into: nothing is asked for there.
+    /// `right` has split into, or where it had left `right` at a later generation than `birth`,
+    /// its first: nothing is asked for there.
     // D-107
     // PROPOSED(D-141): what an install excuses.
     // D-214: a part of the right half.
+    // D-211: a right half that the node had left.
     fn ask(
         &self,
         parent: u64,
@@ -604,6 +617,7 @@ impl Restatement {
         right: u64,
         voters: &[u64],
         parts: &BTreeSet<u64>,
+        birth: Option<u64>,
     ) -> Result<Option<Excused>, String> {
         if !voters.contains(&self.server) {
             return Ok(None);
@@ -617,7 +631,8 @@ impl Restatement {
             .map(|statement| statement.before.passed(index));
         let held = self.held.contains(&right);
         let in_part = !self.held.is_disjoint(parts);
-        if !held && ((past == Some(None) && !in_part) || self.lost.contains(&right)) {
+        let makes = !in_part && !left_later(self.left.get(&right).copied(), birth);
+        if !held && ((past == Some(None) && makes) || self.lost.contains(&right)) {
             let passed = past.map(|passed| passed.unwrap_or(Passed::Applied));
             let at = "at its restatement";
             return Err(OneOwnerPerKey::missing(
@@ -756,7 +771,7 @@ pub struct Excused {
 /// the node had left R at a later generation than the split gave it: it makes no replica from
 /// before its removal, and it owes none (D-211). What the trace said of the first replica of P
 /// went with it, so a second apply that a crash cut from the trace is read off its restatement
-/// as a first one is.
+/// as a first one is, with the same exception.
 ///
 /// Each restatement is asked as it stood when it closed, and asked of every split, also of
 /// one that becomes known later. So nothing that follows a restatement hides a loss that it
@@ -968,11 +983,8 @@ impl OneOwnerPerKey {
         }
         account.applied.insert(index);
         // D-211
-        let left_later = self
-            .left
-            .get(&(node, right))
-            .is_some_and(|left| self.births.get(&right).is_none_or(|birth| left > birth));
-        if !left_later {
+        let left = self.left.get(&(node, right)).copied();
+        if !left_later(left, self.births.get(&right).copied()) {
             self.owe(node, right);
         }
     }
@@ -1019,10 +1031,11 @@ impl OneOwnerPerKey {
         self.splits
             .insert((parent, index), (right, voters.to_vec()));
         let parts = self.parts_of(right);
+        let birth = self.births.get(&right).copied();
         let answers = self
             .closed
             .iter()
-            .map(|closed| closed.ask(parent, index, right, voters, &parts))
+            .map(|closed| closed.ask(parent, index, right, voters, &parts, birth))
             .collect();
         self.answered(answers);
         // PROPOSED(D-141): a node whose P an install put at or past the split is an
@@ -1075,6 +1088,11 @@ impl OneOwnerPerKey {
             stated: self.stating.remove(&node).unwrap_or_default(),
             lost: of(&self.owed).difference(&held).copied().collect(),
             removed: of(&self.released),
+            left: self
+                .left
+                .range((node, 0)..=(node, u64::MAX))
+                .map(|((_, range), at)| (*range, *at))
+                .collect(),
             held,
         };
         self.accounts
@@ -1089,7 +1107,8 @@ impl OneOwnerPerKey {
             .splits
             .iter()
             .map(|((parent, index), (right, voters))| {
-                closed.ask(*parent, *index, *right, voters, &self.parts_of(*right))
+                let (parts, birth) = (self.parts_of(*right), self.births.get(right).copied());
+                closed.ask(*parent, *index, *right, voters, &parts, birth)
             })
             .collect();
         self.answered(answers);
@@ -6033,7 +6052,9 @@ mod tests {
     /// no right half, and starts again without it. That is right if it left range 6 at a later
     /// generation than 2, the split's. The split's own is let in, so there the node owes the right
     /// half as before. What it left is read off its removal's record, or off a start, where a
-    /// crash cut that record. Another node's removal and another range's excuse nothing.
+    /// crash cut that record. Another node's removal and another range's excuse nothing. A crash
+    /// can cut the second apply from the trace as well: the start after it then tells of it, and
+    /// is asked the same.
     // D-211
     #[test]
     fn a_split_applied_again_owes_no_right_half_that_its_node_left_later() {
@@ -6066,23 +6087,26 @@ mod tests {
             ("removed from node 2", leaves(2, 6, 3), true),
             ("range 7 removed", leaves(3, 7, 3), true),
         ] {
-            let mut records = three_voters();
-            records.extend(a_split_on(3, true));
-            records.extend(removal);
-            records.extend([crashed(3), refused(3), restated(3, &[])]);
-            records.push(installed_as_created(3, 2, 5, b"a", b"z", 1));
-            assert_eq!(right_half_verdict_of(&records), Ok(()), "{case}");
-            records.extend(a_split_on(3, false));
-            records.extend(node_3_restarts(500, false));
-            let verdict = right_half_verdict_of(&records);
-            if owes {
-                let why = verdict.expect_err(case);
-                assert!(
-                    why.contains("at its apply of 9 it holds no replica of the right half 6"),
-                    "{case}: {why}"
-                );
-            } else {
-                assert_eq!(verdict, Ok(()), "{case}");
+            for (second, asked) in [("traced", "apply of 9"), ("cut", "restatement")] {
+                let case = format!("{case}, the second apply {second}");
+                let mut records = three_voters();
+                records.extend(a_split_on(3, true));
+                records.extend(removal.clone());
+                records.extend([crashed(3), refused(3), restated(3, &[])]);
+                records.push(installed_as_created(3, 2, 5, b"a", b"z", 1));
+                assert_eq!(right_half_verdict_of(&records), Ok(()), "{case}");
+                if second == "traced" {
+                    records.extend(a_split_on(3, false));
+                }
+                records.extend(node_3_restarts(500, false));
+                let verdict = right_half_verdict_of(&records);
+                if owes {
+                    let why = verdict.expect_err(&case);
+                    let words = format!("at its {asked} it holds no replica of the right half 6");
+                    assert!(why.contains(&words), "{case}: {why}");
+                } else {
+                    assert_eq!(verdict, Ok(()), "{case}");
+                }
             }
         }
     }
