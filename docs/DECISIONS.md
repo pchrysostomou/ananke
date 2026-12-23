@@ -35268,8 +35268,9 @@ ways to that vote.
 The lease runs from the moment at which L sent the append. The promise runs from the moment at
 which F took it, or from a start that comes after F's answer. F counts whole ticks, and the
 first can come early, so the lease is one tick shorter for that and shorter by another as a
-margin (D-028). This takes a follower that steps its ticks when they are due, and the first
-point of "What is left" is about one that does not. While the voters change, a lease takes a
+margin (D-028). This takes a follower that steps its ticks when they are due, and a leader that
+counts only the answers to the appends of its present office. The first two points of "What is
+left" are about a follower and a leader that do not. While the voters change, a lease takes a
 majority of each set, as an election and a commit do, so the argument is the one that keeps such
 a change safe (thesis §4.3). A read that the lease covered before the hand-over stays right,
 since nobody else led when it was asked.
@@ -35342,6 +35343,16 @@ leader and answers it, and until then it refuses to split. On 1,000 seeds of the
 was so for 69 of the 5,144 splits asked for, and is now for 121 of 5,166
 ([51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469) before,
 [51407995658](https://github.com/pchrysostomou/ananke/actions/runs/51407995658) after).
+
+**A server that does not stay up.** One whose process ends again and again, each time within a minimum
+election timeout, grants no ordinary vote. A group that has no leader and needs that vote stands still
+until the server stays up. The cores were run so for five seconds: three servers, the leader gone for
+good, and one of the other two ending again and again and back after 1 ms. With the four variants on
+every schedule commits, about 400 entries at the median. Without them, 396 of 400 schedules commit
+nothing where that server is up for 30, 60 or 90 ms at a time, and 225 where it is up for 105 ms. At
+120 ms all commit, 339 entries at the median, and from 200 ms on the difference is two entries at most
+([51444726022](https://github.com/pchrysostomou/ananke/actions/runs/51444726022)). A promise on the
+disk would spare the group that, at the price given under "Not chosen".
 
 **What serves the reads.** Over the 1,000 seeds of each sweep, from the same run:
 
@@ -35461,6 +35472,16 @@ every seed that its first leader comes within a minimum election timeout of its 
 made its core as any other
 ([51403221121](https://github.com/pchrysostomou/ananke/actions/runs/51403221121)).
 
+**The core that an install makes** waits too. A unit test in `crates/ananke-shard/src/server.rs` takes
+both of the host's ways to such a core, a live install's and a placeholder's
+(`the_core_that_an_install_makes_keeps_the_longest_promise`). For one minimum election timeout the core
+refuses a pre-vote and ignores a vote request, and with `PromiseForgottenAtStart` it grants both at
+once. The test fails if the host says on either way that the core has promised nothing
+([51445206761](https://github.com/pchrysostomou/ananke/actions/runs/51445206761)). No other test notices
+that at 20 seeds ([51428324778](https://github.com/pchrysostomou/ananke/actions/runs/51428324778)). At
+1,000 the node sweep does, on two seeds, and the sharded sweep and the membership scenario do not
+([51430867429](https://github.com/pchrysostomou/ananke/actions/runs/51430867429)).
+
 **Each line taken out**, one at a time, beside a control that passed
 ([51408049543](https://github.com/pchrysostomou/ananke/actions/runs/51408049543)). "The schedules"
 are the random ones above.
@@ -35521,6 +35542,12 @@ variant fails that passes at 20, `a_client_that_ignores_a_mismatch_trips_the_wri
 One seed of the base completed its first write too late there, by 61 ms, and none does now
 ([51413582764](https://github.com/pchrysostomou/ananke/actions/runs/51413582764)). It waits for the same audit.
 
+**The nightly's rows.** The six tests of `sim/tests/lease.rs` were weighed as D-206 says: each alone at
+1,000 seeds, beside `every_seed_passes_on_the_correct_node` of `ranges` on the same machine
+([51407501368](https://github.com/pchrysostomou/ananke/actions/runs/51407501368), under the names
+that the tests had then). They weigh 768.8, 635.3, 589.3, 117.5, 105.2 and 97.7, and went into the
+lightest shard one after the other: 20, 22, 23, 24, 2 and 3.
+
 Replay with `cargo test -p ananke-raft --test lease` and
 `cargo test -p ananke-sim --all-features --test lease`.
 
@@ -35538,7 +35565,26 @@ Replay with `cargo test -p ananke-raft --test lease` and
   could count on its promise ([51410892443](https://github.com/pchrysostomou/ananke/actions/runs/51410892443)).
   The rule for it is that the loop steps the ticks that are due before it takes what has waited with
   them. With it the same 1,000 seeds are clean. It changes the order of ticks and messages in every
-  run, so it is a decision of its own.
+  run, so it is a decision of its own ([#367](https://github.com/pchrysostomou/ananke/issues/367)).
+- **An answer to an append of an earlier office.** A server led before, and leads again. An append of its
+  earlier term is late, and reaches a follower that is in the new term already. The follower refuses it
+  in the new term, with the old append's `sent` in its answer, and the leader takes that for an answer
+  to its present office. The cores did so before this entry too. Two things come of it.
+  The leader counts the old `sent` as a promise, and as the confirmation of a read. While its clock runs
+  on that does no harm: the old moment lies before its election, and a lease needs a majority that has
+  answered since. But the clock of a real server starts with its process (D-013). After a restart the
+  old `sent` can lie far ahead of it, and then the lease lasts about as long as the former process was
+  up. Where that was a minute, the lease served a stale read on 93 of 400 schedules, and on none when the
+  late append was lost. The simulator's clock runs on through a restart, so no sweep can see this. No
+  server runs on the real clock yet.
+  And if the old append began where the log begins, the leader takes the follower for one that needs a
+  snapshot. A new group has none to give. If it needs that follower, it commits nothing for good: on 400
+  of 400 schedules, and on none when the late append was lost
+  ([51438496310](https://github.com/pchrysostomou/ananke/actions/runs/51438496310)).
+  The rule for it is that a leader takes nothing from an answer to an append of an earlier term. With it
+  nothing went wrong on 1,600,000 random schedules whose clocks start with the process
+  ([51439097063](https://github.com/pchrysostomou/ananke/actions/runs/51439097063)). It has an issue of its
+  own ([#374](https://github.com/pchrysostomou/ananke/issues/374)).
 - **A hand-over that comes to nothing.** One in nineteen hand-overs of the sweeps ends so. The leader
   has no lease until the next election, and each of its reads takes a round.
 - **A restart with another election timeout.** The promise was made under the old one. A cluster whose
