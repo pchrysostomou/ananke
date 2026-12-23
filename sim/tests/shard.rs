@@ -33,7 +33,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, seeds, sweep, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, lease, lin, seeds, sweep, variant_violation, verdict,
+    write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -237,12 +238,17 @@ fn seen_of(seed: u64) -> Seen {
     // replica its client counted, a write keeps its number and range, and sends nothing more
     // once such a refusal finds a send no such node refused; and no operation goes twice back
     // to a server that had refused it.
+    // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
     let verdict = report
         .check()
         .and_then(|()| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
-        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone));
+        .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
+        .and_then(|()| {
+            let run = &report.checked;
+            lease::promises_kept(seed, &run.records, &run.schedule.drifts)
+        });
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
     }

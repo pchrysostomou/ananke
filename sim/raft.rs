@@ -238,7 +238,7 @@ pub fn server_of(addr: SocketAddr) -> Option<u64> {
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
-fn node_of_server(id: u64) -> NodeId {
+pub(crate) fn node_of_server(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
@@ -406,7 +406,7 @@ impl Cluster {
     }
 
     /// Spawns server `id` on its node, as a start or as a restart.
-    fn spawn(
+    pub(crate) fn spawn(
         self,
         sim: &Sim,
         id: u64,
