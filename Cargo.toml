@@ -31,7 +31,6 @@ tempfile = "3.27"
 tokio = { version = "1.53", default-features = false }
 tracing = "0.1"
 
-# D-197: keep overflow checks and debug assertions in optimized simulation tests.
 [profile.sweep]
 inherits = "release"
 debug-assertions = true
