@@ -27,12 +27,14 @@ use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
 use ananke_raft::invariants::Traced;
 use bytes::Bytes;
 
+pub mod collection;
 pub mod echo;
 pub mod engine;
 pub mod folds;
 pub mod install;
 pub mod lin;
 pub mod membership;
+pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
 mod profile;
