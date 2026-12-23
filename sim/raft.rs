@@ -2586,6 +2586,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotResumed { server, .. }
         | TraceEvent::RaftAdopted { server, .. }
         | TraceEvent::RaftProgressReset { server, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { server, .. }
+        | TraceEvent::RaftReseedSettled { server, .. }
         | TraceEvent::RaftSnapshotDeleted { server, .. }
         | TraceEvent::RaftSnapshotReused { server, .. }
         | TraceEvent::RaftSnapshotStreams { server, .. }
@@ -3316,8 +3319,8 @@ fn median(sorted: &[Duration]) -> Option<Duration> {
 /// something else: a node's store (`RaftRefused`, `RaftAdopted`,
 /// `RaftServerFailed`), the network, a client or the simulator itself.
 ///
-/// The twenty-six `Raft*` kinds about a replica: the twenty-three D-069 gave
-/// a `range` and the three it adds carrying one. A kind a later stage adds
+/// The `Raft*` kinds about a replica: the twenty-three D-069 gave a `range`, the
+/// three it adds carrying one, and those added since. A kind a later stage adds
 /// joins this list; the moirae export's exhaustive `convert` is what says one
 /// exists.
 #[must_use]
@@ -3344,6 +3347,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftReseeded { range, .. }
         | TraceEvent::RaftSnapshotResumed { range, .. }
         | TraceEvent::RaftProgressReset { range, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { range, .. }
+        | TraceEvent::RaftReseedSettled { range, .. }
         | TraceEvent::RaftSnapshotDeleted { range, .. }
         | TraceEvent::RaftSnapshotReused { range, .. }
         | TraceEvent::RaftSnapshotStreams { range, .. }
@@ -4146,7 +4152,7 @@ impl Report {
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
     /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
     /// nothing, until the split's apply or an install makes the replica there. Where neither
-    /// can come, it is still counted: that is the first exception below. While a configuration is
+    /// can come, it is still counted: that is the exception below. While a configuration is
     /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
     /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
     /// joint phase it names the old side only.
@@ -4160,20 +4166,17 @@ impl Report {
     /// majority. The second is the leader of a change that leaves it out. It has appended the
     /// configuration the change ends in and not yet committed it.
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. A voter it
+    /// - It never calls a range live that could elect nobody, with one exception. A voter it
     ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
     ///   the log and never at who is a member. The same voters then acknowledge its entries. A
     ///   leader it finds outside its own configuration sends that entry to the voter it still
-    ///   leads, and with the entry that voter wins. The first exception is a right half that needs
+    ///   leads, and with the entry that voter wins. The exception is a right half that needs
     ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
     ///   ends it: an install put that voter's replica of the parent past the split, or it has
     ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
     ///   the right half could then install it there, and nobody is elected. The range is called
     ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
-    ///   #220's shape in the meta convergence bound alone (D-113, D-142). The second is a voter
-    ///   that has no address of another one while range 0 has no leader to give it (#320). The
-    ///   rule reads no routes, so it counts the two as able to elect each other. No sweep on
-    ///   main reaches that: every node there has every address in its configuration.
+    ///   #220's shape in the meta convergence bound alone (D-113, D-142).
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never
@@ -4864,12 +4867,29 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
-        self.check_with(ananke_shard::invariants::all, Self::liveness)
+        self.check_with(ananke_shard::invariants::all, Self::liveness)?;
+        self.no_vote_after_a_loss()
+    }
+
+    /// D-035's promise, over the whole run ([`invariants::no_vote_after_a_loss`]): a server
+    /// that lost its store grants no vote and no pre-vote again, and leads nothing. It is
+    /// asked after every other check, here and in the sharded sweep's verdict, so a run
+    /// that breaks one of those names that one.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the first such vote or leader.
+    // D-212
+    pub fn no_vote_after_a_loss(&self) -> Result<(), String> {
+        let seed = self.seed;
+        invariants::no_vote_after_a_loss(crate::traced(&self.records))
+            .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
     /// [`Report::check`] for a run whose ranges are made by splits, its write bound asked
     /// per range the run ended with ([`Report::liveness_by_final_range`]) and check 15 asked
-    /// among the range layer's (Q32); every other check is the same, in the same order.
+    /// among the range layer's (Q32); every other check is the same, in the same order, but
+    /// the last one: [`Report::no_vote_after_a_loss`] is the caller's to ask, after its own.
     ///
     /// # Errors
     ///
@@ -4949,12 +4969,8 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
-            return fail(violation);
-        }
-        if let Err(violation) =
-            invariants::commit_majority(crate::traced(&self.records), SERVERS as usize)
-        {
+        // D-212: the commit check asks which store holds an entry.
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
         // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
@@ -10612,7 +10628,7 @@ pub fn run_on(
     // D-097
     let mut watch = Watch {
         shard: ananke_shard::invariants::Checker::new(cluster == Cluster::Node),
-        ..Watch::default()
+        ..Watch::of(variants)
     };
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
@@ -11259,27 +11275,28 @@ pub(crate) struct Watch {
     checked: usize,
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`, which say what the commit check asks
+    /// ([`crate::judging`]). The range layer's checks do not fold.
+    // D-212
+    pub(crate) fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
             stops: true,
-            checker: invariants::Checker::new(SERVERS as usize),
+            checker: crate::judging(invariants::Checker::new(SERVERS as usize), variants),
             shard: ananke_shard::invariants::Checker::new(false),
             checked: 0,
         }
     }
-}
 
-impl Watch {
-    /// A watch whose range layer's checks fold, as the node's traces need, check 15 among
-    /// them: the sharded sweep's.
+    /// [`Self::of`] with the range layer's checks folding, as the node's traces need, check 15
+    /// among them: the sharded sweep's.
     // D-168
-    pub(crate) fn for_moves() -> Self {
+    pub(crate) fn for_moves(variants: Variants) -> Self {
         Self {
             shard: ananke_shard::invariants::Checker::for_moves(),
-            ..Self::default()
+            ..Self::of(variants)
         }
     }
 
