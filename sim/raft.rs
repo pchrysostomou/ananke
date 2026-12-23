@@ -3838,11 +3838,11 @@ impl Report {
     /// first change or its node's next start, and starts under the voters its
     /// `RangeCreated` names. A server that has stated neither holds nothing of the range
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
-    /// before, unless a re-seed built its engine. All it has is a placeholder, which grants
-    /// nothing, but the split's apply or an install makes the replica there. Where neither can
-    /// come, it is still counted, which is the exception below. While a configuration is joint
-    /// an election needs a majority on each side (thesis §4.3), and so does this rule. The
-    /// descriptor alone will not do: it changes where `C_new` applies, so through the whole
+    /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
+    /// nothing, until the split's apply or an install makes the replica there. Where neither
+    /// can come, it is still counted: that is the exception below. While a configuration is
+    /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
+    /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
     /// joint phase it names the old side only.
     ///
     /// **Servers can disagree about it.** A configuration is in force on a server from its
@@ -3859,12 +3859,12 @@ impl Report {
     ///   the log and never at who is a member. The same voters then acknowledge its entries. A
     ///   leader it finds outside its own configuration sends that entry to the voter it still
     ///   leads, and with the entry that voter wins. The exception is a right half that needs
-    ///   the vote of a placeholder no apply can end (#220). An install put that voter's
-    ///   replica of the parent past the split, or it has no replica of the parent, so only a
-    ///   leader of the right half could install it there. A placeholder grants nothing (Q22), so
-    ///   nobody is elected, and the range is called live all the same, as it was before.
-    ///   [`crate::shard::RightHalf::excused`] answers for it in the meta convergence bound
-    ///   alone (D-113, D-142).
+    ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
+    ///   ends it: an install put that voter's replica of the parent past the split, or it has
+    ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
+    ///   the right half could then install it there, and nobody is elected. The range is called
+    ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
+    ///   #220's shape in the meta convergence bound alone (D-113, D-142).
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never

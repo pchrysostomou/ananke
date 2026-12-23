@@ -5940,6 +5940,8 @@ mod tests {
         InstallCut(u64, bool),
         /// Another voter applies the split.
         AnotherApplies,
+        /// Another voter splits range 2 again, at 20, which node 1 never reaches.
+        AnotherSplits,
     }
 
     /// What node 1 has: range 2 at this index, if at all, and the right half or not. The last
@@ -5951,7 +5953,11 @@ mod tests {
     /// correct node takes it, which loses no right half at a start.
     // D-107
     fn steps((parent, right, open): Has) -> Vec<(Step, Has, bool)> {
-        let mut steps = vec![(Step::AnotherApplies, (parent, right, open), true)];
+        let has = (parent, right, open);
+        let mut steps = vec![
+            (Step::AnotherApplies, has, true),
+            (Step::AnotherSplits, has, true),
+        ];
         // What its next start finds: what it has, or what a step that the crash cut left.
         let mut found = vec![(parent, right)];
         if !open {
@@ -5971,9 +5977,9 @@ mod tests {
             let below = (parent.is_none() && !right).then_some(5);
             let past = (parent != Some(12)).then_some(12);
             for at in below.into_iter().chain(past) {
-                let has = (Some(at), right, false);
-                steps.push((Step::Installs(2, at), has, true));
-                steps.push((Step::InstallCut(at, right), has, true));
+                let put = (Some(at), right, false);
+                steps.push((Step::Installs(2, at), put, true));
+                steps.push((Step::InstallCut(at, right), put, true));
             }
         }
         for (parent, right) in found {
@@ -6023,6 +6029,7 @@ mod tests {
         match step {
             Step::Applies => a_split_on(1, true),
             Step::AnotherApplies => a_split_on(2, true),
+            Step::AnotherSplits => split_records(2, 2, 20, 2, b"g", b"a", b"m", 2, 8),
             Step::Restarts(parent, right) => start(parent, right),
             Step::StartCut(at, right) => {
                 let mut records = start(Some(at), right);
@@ -6055,7 +6062,11 @@ mod tests {
     /// it: from then on the clause fails if a start lost a right half, however long before,
     /// and holds if none did. The steps leave out what the clause documents as wrong, a crash
     /// that cuts the right half's own removal.
+    ///
+    /// Where no start lost it, node 1 waits for the right half once at most, whatever range 2
+    /// is split into later, and waits for none that it has while it is up.
     // D-107
+    // PROPOSED(D-141): the waits.
     #[test]
     fn the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half() {
         let mut first = OneOwnerPerKey::default();
@@ -6067,7 +6078,11 @@ mod tests {
         let (mut traces, mut caught) = (0, 0);
         while let Some((owners, has, sound, known, before)) = open.pop_front() {
             for (step, after, correct) in steps(has) {
-                if known && step == Step::AnotherApplies {
+                // Each split becomes known once, and the second after the first.
+                let again = before.contains(&Step::AnotherSplits);
+                if (step == Step::AnotherApplies && known)
+                    || (step == Step::AnotherSplits && (again || !known))
+                {
                     continue;
                 }
                 let mut owners = owners.clone();
@@ -6079,6 +6094,12 @@ mod tests {
                 let known = known || matches!(step, Step::Applies | Step::AnotherApplies);
                 let verdict = owners.right_half_verdict();
                 assert_eq!(verdict.is_ok(), sound || !known, "{trace:?}: {verdict:?}");
+                let (_, right, starting) = after;
+                let waits = owners.installed_voters().iter();
+                let waits: Vec<_> = waits.filter(|wait| wait.right == 6).collect();
+                let waiting = waits.iter().any(|wait| wait.ended.is_none());
+                let once = waits.len() <= 1 && !(waiting && right && !starting);
+                assert!(once || !sound, "{trace:?}: {waits:?}");
                 traces += 1;
                 caught += usize::from(verdict.is_err());
                 if verdict.is_ok() && trace.len() < 5 {
@@ -6086,7 +6107,109 @@ mod tests {
                 }
             }
         }
-        assert_eq!((traces, caught), (27_822, 2_972));
+        assert_eq!((traces, caught), (31_919, 3_490));
+    }
+
+    /// Comparison only: every short trace on the older clauses too.
+    #[test]
+    fn cmp_every_short_trace_on_the_older_clauses() {
+        #[derive(Clone, Default)]
+        struct Four {
+            new: OneOwnerPerKey,
+            main: crate::rev_main::OneOwnerPerKey,
+            head: crate::rev_head::OneOwnerPerKey,
+            fix: crate::rev_fix::OneOwnerPerKey,
+        }
+        impl Four {
+            fn push(&mut self, record: &TraceRecord) {
+                self.new.push(record);
+                self.main.push(record);
+                self.head.push(record);
+                self.fix.push(record);
+            }
+            fn holds(&self) -> [bool; 4] {
+                [
+                    self.new.right_half_verdict().is_ok(),
+                    self.main.right_half_verdict().is_ok(),
+                    self.head.right_half_verdict().is_ok(),
+                    self.fix.right_half_verdict().is_ok(),
+                ]
+            }
+            /// How many waits for the right half, and how many of them run.
+            fn waits(&self) -> [(usize, usize); 4] {
+                macro_rules! of {
+                    ($fold:expr) => {{
+                        let all = $fold.installed_voters().iter().filter(|w| w.right == 6);
+                        let run = all.clone().filter(|w| w.ended.is_none()).count();
+                        (all.count(), run)
+                    }};
+                }
+                [of!(self.new), of!(self.main), of!(self.head), of!(self.fix)]
+            }
+            fn excused(&self) -> [usize; 4] {
+                [
+                    self.new.excused().len(),
+                    self.main.excused().len(),
+                    self.head.excused().len(),
+                    self.fix.excused().len(),
+                ]
+            }
+        }
+        for depth in [5, 6] {
+            let mut first = Four::default();
+            for record in traced_by(Step::Restarts(Some(5), false), false) {
+                first.push(&record);
+            }
+            let start = (first, (Some(5), false, false), true, false, Vec::new());
+            let mut open = vec![start];
+            let (mut traces, mut lost) = (0, 0);
+            let (mut catches, mut alarms, mut unseen) = ([0; 4], [0; 4], [0; 4]);
+            let (mut twice, mut runs_on, mut excuses) = ([0; 4], [0; 4], [0; 4]);
+            let mut shortest: [Option<Vec<Step>>; 4] = Default::default();
+            while let Some((owners, has, sound, known, before)) = open.pop() {
+                for (step, after, correct) in steps(has) {
+                    let again = before.contains(&Step::AnotherSplits);
+                    if (step == Step::AnotherApplies && known)
+                        || (step == Step::AnotherSplits && (again || !known))
+                    {
+                        continue;
+                    }
+                    let mut owners = owners.clone();
+                    for record in traced_by(step, has.0.is_some()) {
+                        owners.push(&record);
+                    }
+                    let trace = [before.clone(), vec![step]].concat();
+                    let sound = sound && correct;
+                    let known = known || matches!(step, Step::Applies | Step::AnotherApplies);
+                    let holds = owners.holds();
+                    let broken = known && !sound;
+                    traces += 1;
+                    lost += usize::from(broken);
+                    let (_, right, starting) = after;
+                    for (i, hold) in holds.into_iter().enumerate() {
+                        catches[i] += usize::from(broken && !hold);
+                        alarms[i] += usize::from(!broken && !hold);
+                        let misses = broken && hold && !holds[1];
+                        unseen[i] += usize::from(misses);
+                        if misses && shortest[i].as_ref().is_none_or(|s| s.len() > trace.len()) {
+                            shortest[i] = Some(trace.clone());
+                        }
+                        let (all, run) = owners.waits()[i];
+                        twice[i] += usize::from(sound && all > 1);
+                        runs_on[i] += usize::from(sound && run > 0 && right && !starting);
+                        excuses[i] += usize::from(sound) * owners.excused()[i];
+                    }
+                    if holds[0] && trace.len() < depth {
+                        open.push((owners, after, sound, known, trace));
+                    }
+                }
+            }
+            println!("cmp depth {depth}: {traces} traces, a right half of a known split lost in {lost}; by the new fold, main's, the reviewed head's, the review's fixed one:");
+            println!("cmp depth {depth}: catches {catches:?}, fires where none is lost {alarms:?}, misses of what main's catches {unseen:?}");
+            println!("cmp depth {depth}: sound traces with a second wait {twice:?}, with one that runs on where the node has it {runs_on:?}, excused starts {excuses:?}");
+            println!("cmp depth {depth}: the shortest such miss {shortest:?}");
+            assert_eq!((catches[0], alarms[0], unseen[0]), (lost, 0, 0));
+        }
     }
 
     /// The first index past a split that a replica was seen at says how it came past it.

@@ -84,6 +84,9 @@ pub mod registry;
 pub mod rev_fix;
 #[doc(hidden)]
 #[allow(missing_docs)]
+pub mod rev_head;
+#[doc(hidden)]
+#[allow(missing_docs)]
 pub mod rev_main;
 pub mod reseed;
 pub mod round;
