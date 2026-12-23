@@ -32993,10 +32993,13 @@ change still under it, locally, in release.
   again, on GitHub
   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327456793)). The whole
   gate passed there too
-  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327435269)).
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327435269)), and again
+  once main's `sweep` profile (D-197, D-205) was merged in
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51335359166)).
 
-**At a thousand seeds**, on GitHub: the premerge tier, on `3ca1f27`
-([the run](https://github.com/pchrysostomou/ananke/actions/runs/51310844951)). It passed.
+**At a thousand seeds**, on GitHub: the premerge tier, on `3ca1f27`, in release, as the tier
+was built then ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51310844951)).
+It passed.
 
 - T1 returned lossless on 1,000 writes and 1,000 gets; with every message duplicated on 1,000
   and 1,000, its clients leaving 4,994 replies uncounted; lossy on 762 and 987. T2 lossless
