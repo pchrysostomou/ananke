@@ -9727,16 +9727,19 @@ impl Refusers {
     }
 
     /// Whether a node with no replica of the range refused every send of the current
-    /// number so far: what K3 asks at each such refusal, and nowhere else. If so, no
-    /// delivery so far has reached a replica and been refused by one, and the write goes on
-    /// as a new write would. A send answered otherwise, or not at all, makes this false: a
-    /// `NotLeader` came from a replica, which proposes a late copy of that send once it
-    /// leads, knowing no proposal of another server's.
+    /// number so far: what K3 asks at each such refusal, and nowhere else. If so, the write
+    /// goes on as a new write would. A send answered otherwise, or not at all, makes this
+    /// false: a `NotLeader` came from a replica, or from a node creating one, which proposes
+    /// a late copy of that send once it leads, knowing no proposal of another server's.
     ///
-    /// It does not say that nothing can be pending. A refusal is definite for the delivery
-    /// refused and not for the send: a late copy of it can still be proposed by the refuser,
-    /// if that node comes to hold the range and leads it (D-195, "Safety against main";
-    /// #21).
+    /// It does not say that no replica has had the write, or that nothing can be pending. A
+    /// refusal is definite for the delivery refused and not for the send, which the network
+    /// can deliver twice:
+    /// - the refuser may itself have proposed the write, from an earlier delivery of the same
+    ///   send, before it lost the range;
+    /// - it can come to hold the range and lead it, and propose a late copy then.
+    ///
+    /// The write can take effect twice either way (D-195, "Safety against main"; #21).
     fn every_send_refused(&self) -> bool {
         self.number.1 == self.number.2
     }
@@ -9870,11 +9873,14 @@ async fn wait_out<E: Environment>(
 ///   `sim/tests/split.rs`; #21);
 /// - a replica's refusal after such a one always moves the key, and the write's number stays
 ///   on the range, so the write sends nothing more and waits in the same way;
-/// - the refuser's hint is cleared and `(refuser, range)` is not sent to again, but
-///   for a `NotLeader` hint naming it, followed once; the next target is a server not
-///   yet refused, the cached voters first, chosen with no draw; when none is left, a
-///   write is abandoned as pending, after its wait where it has one, and the range marked
-///   for a lookup at the next route, and a get looks it up within its deadline (K4);
+/// - the refuser's hint is cleared and `(refuser, range)` is not sent to again, but for the
+///   operation's first `NotLeader` hint naming a refuser, which is followed. After such a
+///   refusal the next target is the range's hint, where it names no refuser. Otherwise, and
+///   after silence, a `NotLeader` with no leader or one whose hint is not followed, it is the
+///   next server that has not refused, the cached voters first, chosen with no draw. When
+///   none is left, a write is abandoned as pending, after its wait where it has one, and the
+///   range marked for a lookup at the next route, and a get looks it up within its deadline
+///   (K4);
 /// - an empty refusal keeps the cache's entry, and a full one is learned by the
 ///   generation rule (K5);
 /// - no send and no lookup goes past the deadline (K4), and no lookup runs for a write
@@ -17661,8 +17667,9 @@ mod refusers {
     }
 
     /// K4: a `NotLeader` hint naming a server that refused the range with no replica is
-    /// followed the first time in the operation and never again; a hint naming any other
-    /// server, or the refuser for another range, is always followed.
+    /// followed the first time in the operation and never again, whichever refuser it names
+    /// then; a hint naming any other server, or the refuser for another range, is always
+    /// followed.
     #[test]
     fn a_hint_naming_a_refuser_is_followed_once() {
         let mut refusers = Refusers::default();
@@ -17676,6 +17683,11 @@ mod refusers {
         assert!(
             refusers.follows(1, 2),
             "a server that did not refuse, still"
+        );
+        refusers.refused.insert((1, 2));
+        assert!(
+            !refusers.follows(1, 2),
+            "another refuser: the operation has followed its one hint"
         );
     }
 
@@ -18376,6 +18388,45 @@ mod refusers {
         let ran = operations(&records);
         assert_eq!(ran.len(), 1, "one get: {ran:?}");
         assert_eq!(ran[0].1, [4, 1, 4, 1, 2]);
+        assert_eq!(sends_back_to_a_refuser(&records), Ok(1));
+        assert_eq!(
+            (counted.resent_to_refuser, counted.completed),
+            (1, 1),
+            "one send back, and the get returned: {counted:?}"
+        );
+    }
+
+    /// **K4's one hint is the operation's, and not one for each refuser** (SHARD.md §3;
+    /// D-195, K4): servers 4 and 1 refuse the get with no replica each time. Server 2 names
+    /// server 4 as the leader the first time it is asked, and the client follows that hint
+    /// back. The second time it names server 1, which no hint has named yet, and the client
+    /// goes on to server 3 instead, which answers. No sweep has reached a second such hint, so
+    /// this is what fails if each refuser is given one.
+    #[test]
+    fn a_second_hint_naming_another_refuser_is_not_followed() {
+        fn answers(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let names = |leader| Reply::NotLeader {
+                leader: Some(ServerId(leader)),
+            };
+            let reply = match (server, nth) {
+                (4 | 1, _) => no_replica(),
+                (2, 0) => names(4),
+                (2, 1) => names(1),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        let (records, counted) = client_against(
+            answers,
+            None,
+            vec![Scripted {
+                op: get(),
+                first: Some(4),
+            }],
+        );
+        let ran = operations(&records);
+        assert_eq!(ran.len(), 1, "one get: {ran:?}");
+        assert_eq!(ran[0].1, [4, 1, 2, 4, 2, 3]);
         assert_eq!(sends_back_to_a_refuser(&records), Ok(1));
         assert_eq!(
             (counted.resent_to_refuser, counted.completed),
