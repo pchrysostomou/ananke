@@ -631,8 +631,7 @@ mod tests {
             ),
             (
                 |run| {
-                    let at = &mut run.records[run.removal].at;
-                    *at = *at + Duration::from_nanos(1);
+                    run.records[run.removal].at += Duration::from_nanos(1);
                 },
                 "node 3's removal of X is later than the switch before it",
             ),
