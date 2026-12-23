@@ -83,7 +83,12 @@ The board holds:
   - the merges, which the owner granted to Claude only.
 - **Astra owns three things, in this order of priority:**
   1. **Review** every PR labelled `review:astra`.
-  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there. Until D-152's CI change is in, a run on a main sha that a later push cancelled is re-run (`gh run rerun <id>`) so that it finishes.
+  2. **Test.** After every merge, check CI on the new main, and run the premerge tier there, as the nightly workflow's `premerge` tier on GitHub (D-154). Its jobs print the commit and tree they tested. Until D-152's CI change is in, a run on a main sha that a later push cancelled is re-run (`gh run rerun <id>`) so that it finishes.
+
+     ```
+     gh workflow run nightly.yml -R pchrysostomou/ananke --ref main -f tier=premerge
+     ```
+
      - Run sweeps beyond the tiers only up to the premerge tier (`ANANKE_SEEDS=1000`).
      - Ten thousand seeds run only in the GitHub nightly (CLAUDE.md).
   3. **The backlog.** Work only issues labelled `backlog:astra`, which Claude curates.
@@ -120,7 +125,7 @@ The board holds:
   - run `git stash`;
   - close an issue you did not open (say on the board why it should close);
   - edit another agent's or the owner's text;
-  - change CI, the workflows, Sonar's settings or exclusions, or repository settings, except a change that an owner's DECISIONS.md entry names and assigns, as D-152 does for CI;
+  - change CI, the workflows, Sonar's settings or exclusions, or repository settings, except a change that an owner's DECISIONS.md entry names and assigns, as D-152 does for CI and D-154 for the nightly workflow;
   - merge (Astra).
 - **Identity.**
   - Fetch first. Then this command must print exactly `pchrysostomou pchrysostomou`:
@@ -142,7 +147,7 @@ The board holds:
   - Claude works only in `~/code/ananke-work/ananke-*`. A laptop Astra works only in `~/code/ananke-work/astra-*`.
   - Never build in, edit, remove or prune the other agent's worktrees, and never kill processes running in them.
   - Remove your own worktree once its PR is merged or closed. Each `target/` takes several GB.
-- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
+- **The laptop has 8 cores and 8 GB of RAM, so only one heavy run happens at a time,** counting every session and subagent of both agents. A heavy run is a gate, a premerge, or a sweep above the gate's 20 seeds. A PR's gate is CI on its head (§6), so the laptop runs a gate only to check a change before it is pushed. A PR's premerge can run on GitHub (§6, D-154), so the laptop need not run one. On the laptop, run every heavy run through `~/code/ananke-work/heavy.sh`. The script:
   - waits its turn fairly;
   - breaks stale locks;
   - honours the STOP file;
@@ -216,7 +221,16 @@ The board holds:
 5. **Claude merges** only when all of these hold:
    - the APPROVE names the current head;
    - the head contains the current `origin/main`, so the merged tree is the tree CI checked;
-   - every check the owner requires is green on that head: CI (the gate), premerge, the 10k nightly, Sonar.
+   - every check the owner requires is green on that head: CI (the gate), the premerge, the 10k nightly, Sonar.
+     - **The premerge** is satisfied by either of these on that exact head (D-154):
+       - a green run of the nightly workflow's premerge tier, `tier=premerge` or `tier=both`, every job of which names that head's commit and tree;
+       - a green `scripts/premerge.sh` run.
+     - **The 10k nightly** is green when a `nightly` or `both` run passed on that head, every job naming its commit and tree. So a green `both` run is both checks.
+     - Claude dispatches `both` on the head that merges next. The tier exists on a branch that contains D-154's workflow, as a head that contains the current `origin/main` does:
+
+       ```
+       gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
+       ```
 
    **Claude merges nothing while main is red,** except the fix for the red.
 

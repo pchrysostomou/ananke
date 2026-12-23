@@ -129,7 +129,7 @@ clippy.toml            Banned I/O paths (disallowed-methods / disallowed-types)
 
 ```
 scripts/gate.sh          # CI's checks as one local command: 20 seeds, debug (CI on the exact head is the gate)
-scripts/premerge.sh      # before asking for a merge: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), release, ~15 min
+scripts/premerge.sh      # the premerge as one local command: 1000 seeds of the current phase's sweeps, 100 of the released phases' (D-094), release; on a PR's head GitHub runs the same tier (nightly.yml, tier=premerge or both, D-154)
 git log --format='%an %cn' main..HEAD | sort -u   # before any push: one line, pchrysostomou pchrysostomou
 ```
 
@@ -138,8 +138,9 @@ The gate runs, in order: `cargo fmt --all -- --check`, `cargo clippy --workspace
 --workspace --no-deps` with warnings as errors, `cargo test --workspace --all-targets`,
 `scripts/check-nightly-shards.sh` and the doctests. A new sweep in `sim/tests` names its
 nightly shard in `scripts/nightly-shards.txt` in the commit that adds it (D-064). The sweeps' four tiers (D-040): 20 seeds at the gate, 100 in CI,
-1000 under `scripts/premerge.sh` on the machine in front of you, 10 000 in the
-nightly workflow on GitHub — the only place ten thousand run. A sweep of a released
+1000 at the premerge, which runs on GitHub in the nightly workflow's own jobs (`tier=premerge`,
+or `tier=both` on a PR's head before its merge, D-154) and locally as `scripts/premerge.sh`,
+10 000 in the nightly workflow on GitHub — the only place ten thousand run. A sweep of a released
 phase's system, Phase 1's storage sweeps and Phase 2's one-group Raft sweeps, runs
 `released_seeds()`, which only the premerge lowers, to CI's hundred, so the premerge's
 thousand is the current phase's and those sweeps' thousand-seed assertions run in the
