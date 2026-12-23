@@ -27,10 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
-use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -191,18 +190,18 @@ fn every_seed_passes_on_the_correct_node() {
 #[test]
 fn a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught() {
     let seeds = seeds();
-    let mut caught = 0usize;
     let results = sweep(seeds, |seed| {
         let report = ranges::run(
             seed,
             Variants::default(),
             NodeVariants::of(&[NodeVariant::StepWhilePersisting]),
         );
-        (report.check().is_err(), ())
+        VariantOutcome::reported(report.check())
     });
-    for (failed, ()) in &results {
-        caught += usize::from(*failed);
-    }
+    let caught = results
+        .iter()
+        .filter(|outcome| outcome.violation().is_some())
+        .count();
     let rate = caught as f64 * 100.0 / seeds as f64;
     println!("ranges: StepWhilePersisting caught on {caught}/{seeds} seeds ({rate:.1}%)");
     // D-061: the rate is measured before it is asserted, and the assertion is made
@@ -582,7 +581,7 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
         // system ranges' draws are two more, read beside them (D-096).
         let user_at: BTreeSet<_> = first
             .iter()
-            .filter(|(range, _)| !RangeId(**range).is_system())
+            .filter(|(range, _)| **range >= ranges::FIRST_RANGE)
             .map(|(_, at)| *at)
             .collect();
         all_four += usize::from(user_at.len() == ranges::RANGES as usize);
@@ -1022,17 +1021,16 @@ fn a_core_that_asks_for_a_snapshot_action_fails_the_run() {
 #[test]
 fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     let seeds = seeds();
-    let results: Vec<(bool, bool, u64, u64)> = sweep(seeds, |seed| {
+    let results: Vec<(VariantOutcome, bool, u64, u64)> = sweep(seeds, |seed| {
         let leaking = ranges::run(
             seed,
             Variants::default(),
             NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
         );
         let correct = ranges::run(seed, Variants::default(), NodeVariants::correct());
-        let verdict = leaking.check();
-        let named = verdict
-            .as_ref()
-            .err()
+        let outcome = VariantOutcome::reported(leaking.check());
+        let named = outcome
+            .violation()
             .is_some_and(|violation| violation.contains("registered reads"));
         let worst = |report: &ranges::Report| {
             report
@@ -1040,9 +1038,12 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
                 .reads_outstanding_worst()
                 .map_or(0, |(_, _, outstanding)| outstanding)
         };
-        (verdict.is_err(), named, worst(&leaking), worst(&correct))
+        (outcome, named, worst(&leaking), worst(&correct))
     });
-    let caught = results.iter().filter(|(failed, _, _, _)| *failed).count();
+    let caught = results
+        .iter()
+        .filter(|(outcome, _, _, _)| outcome.violation().is_some())
+        .count();
     let named = results.iter().filter(|(_, named, _, _)| *named).count();
     let leaking_worst = results.iter().map(|(_, _, l, _)| *l).max().unwrap_or(0);
     let correct_worst = results.iter().map(|(_, _, _, c)| *c).max().unwrap_or(0);
@@ -1069,6 +1070,7 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
     );
     // A catch here is the bound's or it is not this pair's; the catch itself is
     // asserted under the raft arms, where the bound sees it (D-076 point 12).
+    assert_decided(results.iter().map(|(outcome, _, _, _)| outcome));
     assert_eq!(
         named,
         caught,
