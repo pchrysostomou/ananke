@@ -14,7 +14,7 @@ use ananke_shard::invariants;
 use bytes::Bytes;
 
 use crate::raft::{leader_of_range, server_addr};
-use crate::ranges::fixture::{Cluster, add, config};
+use crate::ranges::fixture::{Cluster, add, config, start};
 use crate::ranges::{FIRST_RANGE, ROOT_RANGE};
 use crate::{seeds, sweep, traced};
 
@@ -48,7 +48,7 @@ fn run(seed: u64) -> (u64, Vec<TraceRecord>) {
     let mut simulation = SimConfig::new(seed);
     simulation.net.delay_min = ms(1);
     simulation.net.delay_max = ms(10);
-    let mut cluster = Cluster::with_sim(simulation, (1..=4).map(config));
+    let mut cluster = Cluster::with_sim(simulation, (1..=4).map(config), start);
     let _ = cluster.call(ROOT_RANGE, add(4, server_addr(4)));
     for voters in [vec![1, 2, 3, 4], vec![1, 2, 3]] {
         let _ = cluster.call(FIRST_RANGE, Command::Change { voters });
