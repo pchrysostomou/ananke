@@ -101,6 +101,23 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, an install and the jobs of its range (D-220, #225).** The
+engine numbers an install when it is asked for it and switches tens of
+milliseconds later. What the node's `apply` task wrote between lay over the
+snapshot: a delete that the replaced replica had left there took a key that the
+snapshot has again (seed 2047 of the node sweep). Only a split, a change of voters
+and a registration were kept out of the switch. The task now holds an entry's range
+from before it asks whether the entry is applied already until the apply has ended,
+and so for a take and a record. After a wait it asks again. The host's table has the
+installed descriptor from the switch on, and check 8 names a right half whose split
+comes in the trace after the switch that removed its keys. That closes the four
+routes of #225, but for what a crash cuts out of the trace. The node, the membership
+and the sharded sweep print how often either side waited. In 1,000 seeds of each none
+did, and in 10,000 of the sharded sweep five jobs did, 117 ms on average. The table
+alone moves runs: 96 of 1,000 of the sharded sweep and 20 of 1,000 of the split
+scenario, each at the answer to a request for a range that the node does not hold. A
+pin found before the decision turns `JobsRunInsideTheSwitch` on with `node_as_found`.
+
 **2026-12-23, Stage D, a range that comes back to a node (D-211).** Before a
 node deletes its replica of a range it keeps three numbers outside the engine:
 the generation of the answer that told it that it is out, and its replica's last
@@ -348,7 +365,8 @@ Move completion, collection and the policy that drains replicas follow.
   1 000 passes with both coverage assertions (182 and 24 seeds), and the node sweep at 1 000 passes.
   **Issues the merge closes:** a820ee1 (#239) says "Closes #225", so #225 closes when the merge
   reaches `main`, though D-133 §5's routes stay open. Reopen it then, or move its open routes to an
-  issue of their own (D-133 §7, question 6). 1d10694 (#238) says "Closes #167", deliberately: #167
+  issue of their own (D-133 §7, question 6). (It was reopened on 2026-11-16, and D-220 has closed
+  those routes since.) 1d10694 (#238) says "Closes #167", deliberately: #167
   closes once the correct node is green at ten thousand, and the merge waits for that nightly.
   **Found and not fixed, blocking the ten thousand:** seed 1137 of the sharded sweep's own schedule
   fails the correct system on the meta convergence bound. Range 51, a right half, has one able
@@ -472,7 +490,7 @@ Move completion, collection and the policy that drains replicas follow.
   open and asked of the owner (D-126 §7, §8): a late job's entries at or below the snapshot,
   landing in that window, are applied again over the installed state, and one in flight across the
   restatement is refused and fails the range; the recommendation is #225's exclusion widened to
-  every apply of the range. A second review (2026-11-15) found the keep in `finish` rested on
+  every apply of the range (built since: D-220). A second review (2026-11-15) found the keep in `finish` rested on
   D-132's second re-check, which `InstallReplacesCopiedSpan` skips, so under that variant it kept
   an index the switch had overwritten (N1): `finish` now keeps only where the store stood below
   the snapshot at the numbering, every store on the correct node, held by a directed test; and the
@@ -493,7 +511,8 @@ Move completion, collection and the policy that drains replicas follow.
   1 to 3 for every apply but a split's and of its route 4 (check 8's install clause), so the branch now
   says "Refs #225"; a820ee1's own message still says "Closes #225" (D-133 §7, question 6). D-133 §5 names
   each audit route as this tree leaves it, §6 gives the 10 000-seed sweep and seeds 10 000 to 19 999,
-  and §7 asks whether the hold is widened to every job of the range, as the audit proposes.
+  and §7 asks whether the hold is widened to every job of the range, as the audit proposes. It is
+  since D-220, which closes route 2 and the audit's routes too.
 - Branch `phase-3-stage-c-check19-tiling` (2026-11-15), off 8760c49 (#236), **PROPOSED D-140**, #162's
   S7, on the owner's ruling of 2026-11-14 on D-093 (option A): check 19, the ranges tile the keyspace, as a
   fold of the range layer's checker (`invariants::Tiling`), asked last by its verdict; the keyspace is the
@@ -622,7 +641,7 @@ Move completion, collection and the policy that drains replicas follow.
   13283 of S11's sweep reaches, past the nightly's range, with and without this fix; the switch
   removes the right half's keys and the store goes back from 168 to the snapshot's 167. #215's
   related window is unchanged and also #225's: a directed run removes the right half's key, and no
-  sweep has reached this order.
+  sweep has reached this order. (D-133 has closed the first since, and D-220 the second.)
 - Branch `phase-3-stage-c-right-half-quarantine` (2026-11-09), off 91a1946, the merge of the eight
   open Stage C PRs, **D-130**, the owner's ruling on #175 and Closes #223: a replica of a right half
   that a split's apply makes on a quarantined replica of its parent takes the quarantine, durable

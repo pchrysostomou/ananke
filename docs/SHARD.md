@@ -470,7 +470,8 @@ groups (Q2, Q14):
   structural batches one at a time; if that is too slow, several ranges' ready applies
   are grouped into one synced batch inside that task, never more tasks (Q14). Under
   D-036 a take is a job between two applies and "applies wait behind the take"
-  (RAFT.md:177-181), so one range's take stalls every range's applies on the node. One
+  (RAFT.md:177-181), so one range's take stalls every range's applies on the node. So does a
+  job that waits for an install of its range (§5, D-220). One
   `snapshot` task whose streams are keyed by range and follower, with per-node caps on
   the streams received and assembled, one assembly per (range, sender), and no per-node
   cap on streams sent that would stop a leader feeding all of a range's designated
@@ -894,9 +895,14 @@ initialised, P's post-split snapshot onto a lagging P for instance, changes that
 replica's descriptor and is traced as a `RangeDescriptor` at the snapshot's last index
 (§8). Its switch replaces the span the host's descriptor names at the switch, not the span
 the node held when the stream completed: a split applied through the log in between has moved
-it (D-132). That switch and the range's split's apply exclude each other: the split applies
-before the switch reads the table and the store, or after the switch has moved the store,
-and never between the engine's numbering of the switch and the switch (D-133). A replica with no descriptor, a re-seeded user range for instance, is not
+it (D-132). That switch and every job that the node's `apply` task has of the range exclude
+each other, an entry's apply, a take and a compaction record. The job ends before the switch
+reads the table and the store, or begins after the switch has moved the store. It never runs
+between the engine's numbering of the switch and the switch: what it wrote there would lie
+over the snapshot (D-133, D-220). After a wait the task asks the applied index again. So an
+entry that the snapshot covers is not applied, and one past it is applied once. The removal of
+a collected replica (§7) is such a switch too. From the switch on the host's descriptor is the
+one installed (D-220). A replica with no descriptor, a re-seeded user range for instance, is not
 initialised, so the rule lets a right half in beside it: its install replaces its Raft
 interval and the snapshot's span, as a placeholder's does, and no key configuration
 names for it beyond that (D-128). A node's replica of P that already applied past a
@@ -906,9 +912,10 @@ back below it. The same rule makes the apply's "R already initialised here" unre
 a replica of P whose descriptor was in the host's table when R's install asked the rule for
 the last time, right before its switch: R could have been installed on the node only if that
 descriptor did not cover its span. P can still get a descriptor over that span after the
-question: from an earlier split, from a change of its voters, or when the host steps an install
-of P's own. Then both hold the span until the apply of `s`, which finds R there and leaves it
-(D-214, the fourth window). A replica with no
+question, from an earlier split or from a change of its voters. Then both hold the span until
+the apply of `s`, which finds R there and leaves it (D-214, the fourth window). An install of
+P's own gives it none so late. Its descriptor is in the table from its switch on, so the rule
+refuses R there (D-220). A replica with no
 descriptor that replays to `s` is a re-seeded replica of a range configuration names, whose
 log brought it back from the first entry; it applies `s` from the descriptor configuration
 names, which is the one its replay implies, as every other replica of P applies it (D-138,
@@ -1388,7 +1395,10 @@ when its consequence lands.
    `RangeCreated { cause: split }` of R. And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
-   what a replica claims and a switch what it removes (D-128). And a node creates
+   what a replica claims and a switch what it removes (D-128). Nor do they overlap the span
+   of a right half that a split of that range makes on the node later in the trace, where the
+   snapshot covers the split: the snapshot brought no key of that half, and the switch removed
+   those that were there (D-220). And a node creates
    no replica it holds: a `RangeCreated` of a range on a node whose spans hold it —
    created there, or restated there since its last crash, with no `RangeRemoved` of it and
    no `RaftRefused` on the node between — is a violation, whatever the cause of either

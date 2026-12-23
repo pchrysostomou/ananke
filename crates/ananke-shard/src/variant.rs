@@ -562,7 +562,7 @@ pub enum NodeVariant {
     UnanswerableStreamTakesASlot,
     /// The node as it stood before D-220. Of the jobs that its `apply` task runs for a range, a
     /// split, a change of voters and a registration alone hold the range against its install
-    /// (PROPOSED D-133, D-160), and each only from after the task has asked the applied index.
+    /// (PROPOSED D-133, D-160, D-159), and each only after the task has asked the applied index.
     /// Every other entry, a take and a record run inside the switch.
     ///
     /// The engine numbers an install when it is asked and switches tens of milliseconds later, so

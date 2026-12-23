@@ -752,8 +752,8 @@ fn switched_spans(
 /// `Switched` whatever waits. The engine runs one install at a time, and an install that runs
 /// has every hold it needs.
 ///
-/// The node's hold stops a range's core and not the `apply` task, so an apply job queued
-/// before the hold still lands while the switch runs (`Task::finish`, the re-checks).
+/// The node's hold stops a range's core and not the `apply` task, so without this one an apply
+/// job queued before that hold lands while the switch runs (`Task::finish`, the re-checks).
 /// `Engine::install_spans` numbers an install at the call and switches tens of milliseconds
 /// later (D-107), and a split's apply landing there wrote its batch at a higher number and
 /// narrowed the host's table after the switch had read it: the switch removed the right
@@ -783,8 +783,8 @@ fn switched_spans(
 /// job at a time and the `snapshot` task one switch, so a range is never held twice by one side.
 /// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the range that is
 /// installed, and [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right
-/// half. [`NodeVariant::JobsRunInsideTheSwitch`] holds a range for a split and a change of
-/// voters alone.
+/// half. [`NodeVariant::JobsRunInsideTheSwitch`] holds a range for a split, a change of voters
+/// and a registration alone.
 // PROPOSED(D-133)
 // D-214: the right half, held by its parent's split and by an install into a placeholder.
 // D-220: every job of the range.
@@ -2051,7 +2051,8 @@ impl<E: Environment> Task<E> {
         // half's keys (seed 13283 of the sharded sweep), and a delete took a key that the
         // snapshot had again (seed 2047 of the node sweep under `SharedSnapshotDir`).
         // `SplitAppliesInsideTheSwitch` holds nothing. Under `JobsRunInsideTheSwitch` this side
-        // is as here, and of the jobs a split and a change of voters alone wait for it.
+        // is as here, and of the jobs a split, a change of voters and a registration alone wait
+        // for it.
         // PROPOSED(D-133)
         // D-220
         let inside = if self
