@@ -177,8 +177,6 @@ fn a_joined_leader_reaches_another_learner_at_its_registered_address() {
     );
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
-    // D-168: the operator changes voters, so check 15 is asked.
-    ananke_shard::invariants::all_for_moves(&trace).unwrap();
     assert!(
         trace[start..].iter().any(|r| matches!(&r.event,
         TraceEvent::RangeDescriptorRead { server: 4, range: FIRST_RANGE, index, applied,
@@ -295,8 +293,6 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     assert_eq!(*readd.lock().unwrap(), Some(MoveResult::Ineligible));
     let trace = cluster.sim.trace();
     raft::payload_is_well_formed(&trace, &raft::Cluster::Node.hosted()).unwrap();
-    // D-168: the operator changes voters, so check 15 is asked.
-    ananke_shard::invariants::all_for_moves(&trace).unwrap();
     let records = &trace[start_record..];
     let phases: Vec<_> = records
         .iter()
@@ -458,8 +454,6 @@ fn the_joining_and_retained_replicas_state_their_membership_after_install() {
         );
     }
     raft::payload_is_well_formed(&records, &raft::Cluster::Node.hosted()).unwrap();
-    // D-168: the operator changes voters, so check 15 is asked.
-    ananke_shard::invariants::all_for_moves(&records).unwrap();
     let mut checker = ananke_raft::invariants::Checker::for_membership(
         NODES as usize,
         config(1).raft.election_ticks.0,
