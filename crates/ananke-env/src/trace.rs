@@ -1305,6 +1305,26 @@ pub enum TraceEvent {
         /// The descriptors the answer carried, as (range, generation).
         descriptors: Vec<(u64, u64)>,
     },
+    /// A node with no replica of `range` answered a client's request for it at receipt
+    /// (SHARD.md §3; D-195): `NotLeader` with no leader while the range is being
+    /// created here, its descriptor or its store in place and its core not yet, and
+    /// otherwise `RangeMismatch` with `descriptors`. A kind of its own beside a replica's
+    /// `RangeMismatchSent`, whose counts it leaves to replicas' refusals.
+    // D-195
+    RangeUnheldAnswered {
+        /// The range asked for.
+        range: u64,
+        /// The client process.
+        client: u64,
+        /// The operation's number within the process.
+        seq: u64,
+        /// Whether the range was being created here, so the answer was `NotLeader`
+        /// with no leader and carried no descriptor.
+        creating: bool,
+        /// The descriptors the `RangeMismatch` carried, as (range, generation): every
+        /// one the node holds whose span contains the key, often none.
+        descriptors: Vec<(u64, u64)>,
+    },
     /// A replica of the meta range applied a `MetaUpdate`, and at bootstrap for
     /// range 1's initial record at index 0 (SHARD.md §8).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -1652,7 +1672,8 @@ impl StartOver {
 pub enum RangeRemovedCause {
     /// The range was merged into its left neighbour.
     Merged,
-    /// The replica was collected once its removal committed (D-033).
+    /// The replica was collected, once its range's leader answered with a committed descriptor
+    /// that leaves the node out (D-033, D-166).
     Collected,
 }
 
