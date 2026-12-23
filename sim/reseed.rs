@@ -10,7 +10,7 @@
 //!
 //! **The shape** (SHARD.md §12, Stage B's builds):
 //!
-//! - three servers, each hosting all four user ranges and, since D-096, the
+//! - three servers, each hosting all four user ranges and, since PROPOSED D-096, the
 //!   root and the meta range every bootstrap node hosts: six replicas, refused and
 //!   marked together. The four user ranges are re-seeded by a stream each, as below;
 //!   the two system ranges, which nothing writes to here, are re-seeded by the log
@@ -69,25 +69,23 @@ use std::time::Duration;
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    ApplyEffect, Clock, Either, Environment, File, FileSystem, Instant, Network, NodeId,
-    OpenOptions, RangeCause, RangeState, RecoveredAs, Rng, Socket, StartOver, TraceEvent, race,
+    Clock, Either, Environment, File, FileSystem, Instant, Network, NodeId, OpenOptions,
+    RangeCause, RangeState, RecoveredAs, Rng, Socket, StartOver, TraceEvent, race,
 };
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::message::Message;
-use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost};
+use ananke_raft::store::{is_marked_lost, mark_store_lost};
 use ananke_shard::client::{RangedRequest, RangedResponse};
-use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::generation_dir;
-use ananke_shard::invariants::Held;
+use ananke_shard::descriptor::FIRST_GENERATION;
+use ananke_shard::invariants::{Fold, Held};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
-use ananke_shard::snapshot::parse_version;
 use ananke_shard::variant::NodeVariants;
-use ananke_storage::{Engine, EngineConfig};
+use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
 use crate::raft::{TICK, client_addr, server_addr};
@@ -161,11 +159,6 @@ const DOWN: Duration = Duration::from_millis(300);
 /// How long the run goes on after the arm's restart: long enough for four streams
 /// through two slots, and the installs they complete.
 const AFTER: Duration = Duration::from_secs(7);
-/// How long the run goes on after [`run_restarted_again`]'s second restart: issue #113's
-/// two seconds, long enough for every restarted replica to be appended to, commit and
-/// apply, which is where a watermark below the replica's prefix shows.
-// PROPOSED(D-126)
-const AGAIN_SETTLE: Duration = Duration::from_secs(2);
 /// The longest the arm waits for the refusal, and then for the mark it crashes on.
 /// A wait that runs out is an arm that did not fire, which [`Report::check`] fails on
 /// rather than passing quietly.
@@ -236,7 +229,7 @@ impl Report {
         VICTIM
     }
 
-    /// Every replica the node holds: the four user ranges and, since D-096,
+    /// Every replica the node holds: the four user ranges and, since PROPOSED D-096,
     /// the two system ranges every bootstrap node hosts. A refusal takes all six
     /// down, the re-seed marks all six, and every restatement is read for all six.
     #[must_use]
@@ -263,55 +256,11 @@ impl Report {
     /// first entry; no stream is opened and no install lands. It is the same re-seed
     /// — the mark, the incarnation, the leader's reset — completed by the other of
     /// Raft's two ways to catch a follower up, and (a) asserts it as such
-    /// (D-096). The day a system range carries writes enough to compact,
+    /// (PROPOSED D-096). The day a system range carries writes enough to compact,
     /// (a) says so here and the range moves to [`Self::streamed_ranges`].
     #[must_use]
     pub fn log_ranges() -> BTreeSet<u64> {
         BTreeSet::from([crate::ranges::ROOT_RANGE, crate::ranges::META_RANGE])
-    }
-
-    /// Every apply of an index above a snapshot a replica switched to, made after the
-    /// install's hold and before the replica commits anything on top of the snapshot:
-    /// `(server, range, index)`. [`late_applies`](fn@late_applies) says how it reads the
-    /// trace.
-    // PROPOSED(D-126)
-    #[must_use]
-    pub fn late_applies(&self) -> Vec<(u64, u64, u64)> {
-        late_applies(&self.records)
-    }
-
-    /// The ranges whose replica on the node restated a compacted prefix at the node's last
-    /// start: a `RaftSnapshot { taken: false }` above index 0 after its last
-    /// `NodeRestarted`. In [`run_restarted_again`] that is the second restart, and a
-    /// streamed range here is a restart over a replica its install filled, the situation
-    /// issue #113 is about (PROPOSED D-126).
-    // PROPOSED(D-126)
-    #[must_use]
-    pub fn compacted_at_the_last_start(&self) -> BTreeSet<u64> {
-        let victim = self
-            .node_of
-            .iter()
-            .find(|(_, server)| **server == VICTIM)
-            .map(|(node, _)| *node);
-        let last_start = self.records.iter().rposition(|record| {
-            matches!(record.event, TraceEvent::NodeRestarted { node } if Some(node) == victim)
-        });
-        let Some(last_start) = last_start else {
-            return BTreeSet::new();
-        };
-        self.records[last_start..]
-            .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftSnapshot {
-                    server,
-                    range,
-                    last_index,
-                    taken: false,
-                    ..
-                } if *server == VICTIM && *last_index > 0 => Some(*range),
-                _ => None,
-            })
-            .collect()
     }
 
     /// The trace read for the refusal, the marks, the installs and the answers.
@@ -369,8 +318,8 @@ impl Report {
     pub fn check(&self) -> Result<(), String> {
         let seed = self.seed;
         // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18 — `ananke_shard::invariants`'
-        // seven folds — over this node scenario's trace (Q40; D-097, D-098).
-        // Every node scenario folds them, the sharded quorum scenario since
+        // seven folds — over this node scenario's trace (Q40; PROPOSED D-097, D-098).
+        // Every node scenario folds them, the sharded quorum scenario since PROPOSED
         // D-106 (#140).
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
@@ -440,7 +389,7 @@ impl Report {
         }
         // And the two system ranges rebuilt by the log from its first entry, with
         // nothing streamed and nothing installed: their leaders compacted nothing
-        // (D-096; [`Self::log_ranges`]).
+        // (PROPOSED D-096; [`Self::log_ranges`]).
         for range in &by_log {
             let first = read.first_appended_after_the_mark.get(range).copied();
             let streams = read.streams_to_victim.get(range).copied().unwrap_or(0);
@@ -710,7 +659,7 @@ pub struct Read {
     pub created_by_install: BTreeSet<u64>,
     /// The index of the victim's first `RaftAppend` per range after that range's
     /// refused mark: `1` for a replica the log rebuilt from its first entry
-    /// (D-096; [`Report::log_ranges`]).
+    /// (PROPOSED D-096; [`Report::log_ranges`]).
     pub first_appended_after_the_mark: BTreeMap<u64, u64>,
     /// The ranges whose install completed on the victim after the refusal.
     pub installs: BTreeSet<u64>,
@@ -956,7 +905,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
         node,
-        // D-105: no range-layer variant runs on this scenario.
+        // PROPOSED(D-105): no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
     }
 }
@@ -1009,7 +958,7 @@ async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<
                 // This writer routes by the scenario's fixed map, which no split
                 // moves here, so a mismatch is not a route it can follow: it drops
                 // the hint and tries elsewhere, as it does for a leader it lost.
-                // D-097
+                // PROPOSED(D-097)
                 Reply::NotLeader { leader: None } | Reply::RangeMismatch { .. } => {
                     leaders.remove(&range);
                     break;
@@ -1025,109 +974,11 @@ async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<
     }
 }
 
-/// Every apply of an index above a snapshot a replica switched to, made after the
-/// install's hold and before the replica commits anything on top of the snapshot:
-/// `(server, range, index)`, in the trace's order.
-///
-/// In that window the replica's core hands its `apply` task nothing: the hold stops the
-/// core until the `raft` task steps `Switched`, and the replica the switch builds commits
-/// before it applies. And nothing applied above the snapshot before the switch, or the
-/// switch's re-check would have answered installed without switching (D-083, D-132). So
-/// an index applied above the snapshot there comes from a job the *replaced* core queued
-/// before the hold, landing after the switch (issue #113): the late job whose record
-/// moves the new replica's prefix past the applied watermark.
-///
-/// The window opens at the hold, the snapshot record's decision (D-047), and not at the
-/// record: the record is traced once the switch is durable and its state read back, and
-/// a late job lands as readily while that read-back is in flight as after it. It closes
-/// at the replica's first `RaftCommit`, or at its next snapshot. A start's restatement
-/// is a `RaftSnapshot { taken: false }` too, decided as it is traced, and a start's
-/// `apply` task holds no job of an earlier life, so it adds nothing. The correct node
-/// keeps what such a job applies; this says whether a run had one (PROPOSED D-126).
-// PROPOSED(D-126)
-#[must_use]
-pub fn late_applies(records: &[TraceRecord]) -> Vec<(u64, u64, u64)> {
-    let mut late = Vec::new();
-    for (at, record) in records.iter().enumerate() {
-        let TraceEvent::RaftSnapshot {
-            server,
-            range,
-            last_index,
-            taken: false,
-            ..
-        } = record.event
-        else {
-            continue;
-        };
-        let above = |event: &TraceEvent| match *event {
-            TraceEvent::RaftApply {
-                server: s,
-                range: r,
-                index,
-                ..
-            } if (s, r) == (server, range) && index > last_index => Some(index),
-            _ => None,
-        };
-        // Back to the hold: the records are in the order they were traced, and so in
-        // the order of `at`, which is never before a record's decision.
-        let mut found: Vec<u64> = records[..at]
-            .iter()
-            .rev()
-            .take_while(|earlier| earlier.at >= record.decided)
-            .filter_map(|earlier| above(&earlier.event))
-            .collect();
-        found.reverse();
-        found.extend(
-            records[at + 1..]
-                .iter()
-                .take_while(|later| {
-                    !matches!(later.event,
-                        TraceEvent::RaftCommit { server: s, range: r, .. }
-                        | TraceEvent::RaftSnapshot { server: s, range: r, taken: false, .. }
-                        if (s, r) == (server, range))
-                })
-                .filter_map(|later| above(&later.event)),
-        );
-        late.extend(found.into_iter().map(|index| (server, range, index)));
-    }
-    late
-}
-
 /// Runs the shape for `seed`.
 #[must_use]
 pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants) -> Report {
-    shape(seed, variants.into(), node_variants, false)
-}
-
-/// The shape with a second restart after its `AFTER` window: issue #113's recipe, a node
-/// restarted over the replicas its installs filled.
-///
-/// By the end of `AFTER` every streamed range's replica has been filled by its install, so
-/// the restart is a start over four compacted replicas whose logs begin above index 1 and
-/// whose applied index stands at or above the snapshot under each. The node is crashed,
-/// kept down for the arm's own `DOWN`, started again and run for `AGAIN_SETTLE`.
-/// Everything before the crash is [`run`]'s run of the same seed, draw for draw: the
-/// configuration, `run_length_hint` included, is [`config`]'s, so the extra restart moves
-/// no schedule ahead of it.
-///
-/// It was filed with the issue rather than shipped in the shape, because on the tree it
-/// was found on it failed the correct system on one seed in a hundred (D-081). On this
-/// tree the correct system holds on it but for the harness's runaway cap, which a long
-/// seed's trace passes; the late job behind the issue's failure is reached on no seed
-/// measured; and the hole that job opens is closed and paired as a unit. PROPOSED D-126
-/// has the figures.
-// PROPOSED(D-126): issue #113's recipe, as a run of its own.
-#[must_use]
-pub fn run_restarted_again(
-    seed: u64,
-    variants: impl Into<Variants>,
-    node_variants: NodeVariants,
-) -> Report {
-    shape(seed, variants.into(), node_variants, true)
-}
-
-fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool) -> Report {
-    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
+    let variants = variants.into();
+    let mut sim = Sim::new(config(seed));
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
@@ -1192,7 +1043,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
                     }
                     // The first mark of a range the re-seed streams to: (d) is
                     // about the install that lands after the restart, and a system
-                    // range the log rebuilds has none (D-096). The six
+                    // range the log rebuilds has none (PROPOSED D-096). The six
                     // marks are written inside one arm step, so the crash lands at
                     // the same moment whichever of them it is aimed at.
                     TraceEvent::RaftReseeded { server, range }
@@ -1243,13 +1094,6 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
 
     // The four streams, through two slots, and the installs they complete.
     sim.run_for(AFTER);
-    if again {
-        sim.crash(at);
-        sim.run_for(DOWN);
-        sim.restart(at);
-        spawn(&sim, at, VICTIM, variants, node_variants, false);
-        sim.run_for(AGAIN_SETTLE);
-    }
 
     let refused_at_end = audit(&mut sim, at, Path::new(DIR));
     let still_lost = marked_lost(&mut sim, at, Path::new(DIR));
@@ -1316,76 +1160,6 @@ fn audit(sim: &mut Sim, at: NodeId, dir: &Path) -> Option<DirAudit> {
             out.lock()
                 .expect("the audit")
                 .insert(name, (size, checksum(&bytes)));
-        }
-        *finished.lock().expect("the audit") = true;
-    });
-    let mut waited = Duration::ZERO;
-    while waited < AUDIT_BUDGET && !*done.lock().expect("the audit") {
-        sim.run_for(AUDIT_STEP);
-        waited += AUDIT_STEP;
-    }
-    let complete = *done.lock().expect("the audit");
-    let taken = found.lock().expect("the audit").clone();
-    complete.then_some(taken)
-}
-
-/// Every entry under `dir` on the node's own disk, at any depth: a file by its path
-/// below `dir` against its length and checksum, as [`audit`] records one, and a
-/// directory by its path and a trailing `/` against `(0, 0)`.
-///
-/// [`audit`] reads `dir`'s own files and skips what is not one, so a directory created
-/// inside `dir` — a staging directory, a version directory — and every byte written into
-/// it are invisible to it. This descends. The simulated disk keeps a directory once made
-/// (nothing removes one), so a directory created and later emptied is still listed.
-fn audit_tree(sim: &mut Sim, at: NodeId, dir: &Path) -> Option<DirAudit> {
-    let found: Arc<Mutex<DirAudit>> = Arc::new(Mutex::new(DirAudit::new()));
-    let done: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-    let out = found.clone();
-    let finished = done.clone();
-    let env = sim.env(at);
-    let inner = env.clone();
-    let root = dir.to_path_buf();
-    env.spawn("audit", async move {
-        // Paths below `root`, the empty one being `root` itself.
-        let mut pending: Vec<PathBuf> = vec![PathBuf::new()];
-        while let Some(below) = pending.pop() {
-            let here = if below.as_os_str().is_empty() {
-                root.clone()
-            } else {
-                root.join(&below)
-            };
-            let Ok(listed) = inner.fs().read_dir(&here).await else {
-                return;
-            };
-            for entry in listed {
-                let Some(name) = entry.file_name() else {
-                    continue;
-                };
-                let child = below.join(name);
-                let path = root.join(&child);
-                let shown = child.to_string_lossy().into_owned();
-                match inner.fs().open(&path, OpenOptions::new().read(true)).await {
-                    Ok(file) => {
-                        let Ok(size) = file.size().await else {
-                            continue;
-                        };
-                        let bytes = file
-                            .read_at(0, usize::try_from(size).unwrap_or(usize::MAX))
-                            .await
-                            .unwrap_or_default();
-                        out.lock()
-                            .expect("the audit")
-                            .insert(shown, (size, checksum(&bytes)));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
-                        out.lock()
-                            .expect("the audit")
-                            .insert(format!("{shown}/"), (0, 0));
-                        pending.push(child);
-                    }
-                    Err(_) => {}
-                }
-            }
         }
         *finished.lock().expect("the audit") = true;
     });
@@ -1467,8 +1241,6 @@ fn spawn(
 pub const SPLIT_PARENT: u64 = FIRST_RANGE;
 /// The key it splits at: the right half is `[k1, k2)`.
 pub const SPLIT_KEY: &str = "k1";
-/// The key past the right half's span.
-const RIGHT_END: &str = "k2";
 /// The key the run's writer writes, P's left half's, so that P's log goes on growing past
 /// the split and its leader takes and compacts past it.
 const LEFT_KEY: &str = "k0";
@@ -1484,47 +1256,6 @@ const SPLIT_SLICE: Duration = Duration::from_millis(50);
 /// How long the run goes on after `x` starts again on its lost store: its re-seed
 /// streams, and its right half's stream to its placeholder.
 const SPLIT_AFTER: Duration = Duration::from_secs(8);
-/// How many keys the right half's writer writes, one put a key, resent until it is
-/// answered: a key a resend applies a second time can hide its own loss (D-128 §5).
-// D-128
-const RIGHT_KEYS: u64 = 100;
-/// The gap between two of its writes, so its keys span the split and `x`'s crash and the
-/// right half's snapshot stays a few dozen chunks ([`SNAPSHOT_CHUNK`]).
-// D-128
-const RIGHT_EVERY: Duration = Duration::from_millis(40);
-/// The key the split after the re-seed splits P's left half at: its right half is
-/// `[k0a, k1)`. P's left half and not another range because `x` got it back by a stream,
-/// which carries its descriptor. A range the log rebuilt held none, and its next split
-/// failed state machine safety on `x` until D-138 (#199); [`REPLAYED_RANGE`] is that one's.
-// D-117
-const LEFT_SPLIT_KEY: &str = "k0a";
-/// The range [`run_split_of_a_replayed_range`] splits: the second user range, `[k2, k4)`,
-/// which no writer of the run writes, so its leader never compacts and a re-seeded replica
-/// of it is brought up by its log from the first entry (#199).
-// PROPOSED(D-138)
-pub const REPLAYED_RANGE: u64 = FIRST_RANGE + 1;
-/// The key that run splits it at: its right half is `[k3, k4)`.
-// PROPOSED(D-138)
-pub const REPLAYED_SPLIT_KEY: &str = "k3";
-/// The key the writer of that right half writes.
-// D-117
-const LEFT_RIGHT_KEY: &str = "k0b";
-/// The longest the run waits for `x` to apply the split after its re-seed.
-// D-117
-const SECOND_SPLIT_BUDGET: Duration = Duration::from_secs(4);
-/// How long the new right half is given to elect before the run asks who leads it.
-// D-117
-const SECOND_SPLIT_SETTLE: Duration = Duration::from_millis(600);
-/// How often the run crashes that right half's leader, if it is not `x`, and how long it
-/// gives the next election.
-// D-117
-const LEADER_TRIES: usize = 12;
-// D-117
-const LEADER_TRY: Duration = Duration::from_millis(1200);
-/// How long `x` is written to as that right half's leader: past its threshold several
-/// times over, so that it takes several checkpoints and sweeps the earlier ones.
-// D-117
-const TAKES_FOR: Duration = Duration::from_secs(5);
 
 /// What one run of the re-seed after a split built and traced
 /// ([`run_after_split`]).
@@ -1540,26 +1271,6 @@ pub struct AfterSplit {
     pub split: Option<(u64, u64)>,
     /// What the run could not build, if anything.
     pub unbuilt: Option<String>,
-    /// The user keys of the right half's span in `x`'s engine once the run is over,
-    /// read off its disk with the node stopped (`keys_on_disk`). `None` where the run
-    /// was not built or the read did not finish.
-    // D-128
-    pub right_keys_on_x: Option<BTreeSet<Bytes>>,
-    /// `x`'s engine directory, the one its restart refuses, as an audit found it with
-    /// `x` down just before that restart, or `None` if the audit did not finish.
-    pub refused_before: Option<DirAudit>,
-    /// The same directory at the run's end, `x` crashed so that nothing on it is
-    /// writing, or `None` if the audit did not finish.
-    pub refused_at_end: Option<DirAudit>,
-    /// Whether that directory's marker still says lost at the end.
-    pub still_lost: bool,
-    /// The directory `x`'s re-seed built and the rest of its start runs on, beside the
-    /// refused one, as an audit found it at the end with `x` crashed, or `None` if the
-    /// audit did not finish.
-    pub fresh_at_end: Option<DirAudit>,
-    /// The right half of the split after the re-seed, where this run asked for one and
-    /// `x` applied it ([`run_split_after_reseed`], [`run_split_of_a_replayed_range`]).
-    pub second_right: Option<u64>,
 }
 
 impl AfterSplit {
@@ -1601,19 +1312,8 @@ impl AfterSplit {
 
     /// `x`'s creation of `range` by an install after its refusal: where it stands, and the
     /// generation and span it names.
-    // D-115: reads the one search below.
     #[must_use]
     pub fn installed_after_refusal(&self, range: u64) -> Option<(usize, u64, Bytes, Bytes)> {
-        self.created_by_install_after_refusal(range)
-            .map(|(at, _, held)| (at, held.generation, held.start, held.end))
-    }
-
-    /// `x`'s first creation of `range` by an install after its refusal, its `RangeCreated
-    /// { cause: snapshot }`: where it stands, its floor index, and the descriptor it names,
-    /// as check 7 holds a creation's.
-    // D-115
-    #[must_use]
-    pub fn created_by_install_after_refusal(&self, range: u64) -> Option<(usize, u64, Held)> {
         let refused = self.refused_at()?;
         self.records
             .iter()
@@ -1623,23 +1323,13 @@ impl AfterSplit {
                 TraceEvent::RangeCreated {
                     range: r,
                     cause: RangeCause::Snapshot,
+                    generation,
                     start,
                     end,
-                    generation,
-                    voters,
-                    floor_index,
                     ..
-                } if *r == range && self.on_x(record) => Some((
-                    at,
-                    *floor_index,
-                    Held {
-                        start: start.clone(),
-                        end: end.clone(),
-                        generation: *generation,
-                        voters: voters.clone(),
-                        state: RangeState::Live,
-                    },
-                )),
+                } if *r == range && self.on_x(record) => {
+                    Some((at, *generation, start.clone(), end.clone()))
+                }
                 _ => None,
             })
     }
@@ -1660,30 +1350,55 @@ impl AfterSplit {
         marked && stated
     }
 
-    /// Issue #172's clause, per seed, asked after [`check`](Self::check): `x`'s re-seed
-    /// creates P by an install at the split's generation over P's left half, `[k0, k1)`,
-    /// and the creation equals the value check 7's map holds for P at or below its floor.
-    ///
-    /// The second half makes check 7's comparison again here; it does not show that check
-    /// 7 made it. That check 7 judges an install's creation is held by its own unit test,
-    /// `an_install_must_agree_with_the_descriptor_in_force_at_its_index`, in `ananke-shard`'s
-    /// `invariants.rs`, and [`check`](Self::check) runs check 7 on this trace first. The
-    /// comparison adds the voters, which [`reached`](Self::reached) does not read and only
-    /// check 7 reads of this creation, and a fault check 7 would miss. In this run the
-    /// split's value of P, at generation 2, lies at or below the floor on every seed
-    /// (measured 200 of 200), so neither of check 7's waits arises here.
-    ///
-    /// An install's creation names the descriptor its snapshot put in place
-    /// (D-107 §2). With the first generation put back, whatever the snapshot held, check 7
-    /// fails this run on every seed (D-115).
+    /// `x`'s creation of P by its re-seed's install: the first `RangeCreated { cause:
+    /// snapshot }` of [`SPLIT_PARENT`] on `x` after its refusal, with its floor index and
+    /// the descriptor it names, as check 7 holds a creation.
+    // PROPOSED(D-115)
+    #[must_use]
+    pub fn parent_created_after_refusal(&self) -> Option<(u64, Held)> {
+        let refused = self.refused_at()?;
+        self.records[refused..]
+            .iter()
+            .find_map(|record| match &record.event {
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Snapshot,
+                    start,
+                    end,
+                    generation,
+                    voters,
+                    floor_index,
+                    ..
+                } if *range == SPLIT_PARENT && self.on_x(record) => Some((
+                    *floor_index,
+                    Held {
+                        start: start.clone(),
+                        end: end.clone(),
+                        generation: *generation,
+                        voters: voters.clone(),
+                        state: RangeState::Live,
+                    },
+                )),
+                _ => None,
+            })
+    }
+
+    /// Issue #172's clause, per seed: `x`'s re-seed creates P by an install at the
+    /// split's generation over P's left half, `[k0, k1)`, and check 7 holds that
+    /// creation. Holding it means check 7's map has a value for P at or below the
+    /// creation's floor and the creation equals it, so the creation was judged and
+    /// agreed, not left waiting for a value. An install's creation names the descriptor
+    /// its snapshot put in place (PROPOSED D-107 §2). Before D-107 it named the first
+    /// generation whatever the snapshot held, and with that reading put back check 7
+    /// fails this run (PROPOSED D-115).
     ///
     /// # Errors
     ///
     /// What does not hold, with the seed.
-    // D-115
+    // PROPOSED(D-115)
     pub fn parent_created_at_the_splits_generation(&self) -> Result<(), String> {
         let (seed, x) = (self.seed, self.x);
-        let Some((_, floor, created)) = self.created_by_install_after_refusal(SPLIT_PARENT) else {
+        let Some((floor, created)) = self.parent_created_after_refusal() else {
             return Err(format!(
                 "seed {seed}: node {x}'s re-seed created no replica of range {SPLIT_PARENT} \
                  by an install"
@@ -1706,187 +1421,15 @@ impl AfterSplit {
             ));
         }
         let checker = ananke_shard::invariants::folded(&self.records);
+        if let Err(violation) = checker.verdict_of(Fold::DescriptorAgreement) {
+            return Err(format!("seed {seed}: {violation}"));
+        }
         match checker.descriptors().at(SPLIT_PARENT, floor) {
             Some(value) if *value == created => Ok(()),
             value => Err(format!(
-                "seed {seed}: node {x}'s install creation of range {SPLIT_PARENT} at its floor \
-                 {floor} names {created:?}, and check 7's value there is {value:?}"
-            )),
-        }
-    }
-
-    /// Whether `x`'s install of the right half landed before its install of P: the
-    /// order in which P's install meets a replica that holds keys of the span
-    /// configuration names for P. Both are creations, since `x`'s engine is fresh. It
-    /// reads the creations' records in the trace; a run that has not both reads `false`.
-    // D-128
-    #[must_use]
-    pub fn right_installed_first(&self) -> bool {
-        let Some((_, right)) = self.split else {
-            return false;
-        };
-        match (
-            self.installed_after_refusal(right),
-            self.installed_after_refusal(SPLIT_PARENT),
-        ) {
-            (Some((right_at, ..)), Some((parent_at, ..))) => right_at < parent_at,
-            _ => false,
-        }
-    }
-
-    /// The floor of `x`'s creation of `range` by an install: the snapshot's last index.
-    // D-128
-    #[must_use]
-    pub fn install_floor(&self, range: u64) -> Option<u64> {
-        self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RangeCreated {
-                range: r,
-                cause: RangeCause::Snapshot,
-                floor_index,
-                ..
-            } if *r == range && self.on_x(record) => Some(*floor_index),
-            _ => None,
-        })
-    }
-
-    /// The keys `x`'s install of the right half owes its span: every key of the span a
-    /// replica applied below the split, in P's log, or at or below the install's floor,
-    /// in the right half's own. The snapshot carries each of them, so each is in the
-    /// switch that created the replica, and the writer writes each key once, so nothing
-    /// after the switch can put one back.
-    // D-128
-    #[must_use]
-    pub fn right_keys_owed(&self) -> BTreeSet<Bytes> {
-        let Some((split, right)) = self.split else {
-            return BTreeSet::new();
-        };
-        let Some(floor) = self.install_floor(right) else {
-            return BTreeSet::new();
-        };
-        let span = SPLIT_KEY.as_bytes()..RIGHT_END.as_bytes();
-        self.records
-            .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::RaftApply {
-                    range,
-                    index,
-                    key: Some(key),
-                    effect: ApplyEffect::Applied,
-                    ..
-                } if ((*range == SPLIT_PARENT && *index < split)
-                    || (*range == right && *index <= floor))
-                    && span.contains(&&key[..]) =>
-                {
-                    Some(key.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The right half's keys survive on `x`, whichever of its two installs landed first
-    /// (SHARD.md §5, §11 storage 5): every key its install owes the span is in `x`'s
-    /// engine when the run is over. The traced descriptors say nothing of this: an
-    /// install's switch removes keys, and the only record of which is the engine's.
-    ///
-    /// # Errors
-    ///
-    /// What is missing, with the seed.
-    // D-128
-    pub fn right_keys_survive(&self) -> Result<(), String> {
-        let (seed, x) = (self.seed, self.x);
-        let Some(held) = &self.right_keys_on_x else {
-            return Err(format!(
-                "seed {seed}: node {x}'s engine was not read after the run"
-            ));
-        };
-        let owed = self.right_keys_owed();
-        if owed.is_empty() {
-            return Err(format!(
-                "seed {seed}: node {x}'s install of the right half owed its span no key, so \
-                 this run says nothing of them"
-            ));
-        }
-        let missing: Vec<&Bytes> = owed.difference(held).collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "seed {seed}: node {x} lost {} of the {} keys its install of the right half owes \
-             its span (the right half installed {} P), first {:?}: its engine holds {} keys \
-             of the span",
-            missing.len(),
-            owed.len(),
-            if self.right_installed_first() {
-                "before"
-            } else {
-                "after"
-            },
-            missing[0],
-            held.len()
-        ))
-    }
-
-    /// What `x` read back of `range`'s install holds what the take that fed it held
-    /// (D-083): the state it traced at its switch, paired with another server's take by
-    /// `(range, last_index, last_term)`. P's replica on `x` has no descriptor in the
-    /// host's table until the host handles the switch, and until D-128 its
-    /// read-back found none and traced nothing, so this creation alone went uncompared.
-    /// The read is the snapshot's span and not configuration's: the right half's keys, if
-    /// its install landed first, are no part of what P's take held.
-    ///
-    /// # Errors
-    ///
-    /// What does not hold, with the seed.
-    // D-128
-    pub fn state_read_back_is_the_takes(&self, range: u64) -> Result<(), String> {
-        let (seed, x) = (self.seed, self.x);
-        let Some(floor) = self.install_floor(range) else {
-            return Err(format!(
-                "seed {seed}: node {x} created no replica of range {range} by an install"
-            ));
-        };
-        let state = |record: &TraceRecord| match record.event {
-            TraceEvent::RaftSnapshotState {
-                server,
-                range: r,
-                last_index,
-                last_term,
-                user_keys,
-                user_digest,
-                ..
-            } if r == range => Some((server, last_index, last_term, user_keys, user_digest)),
-            _ => None,
-        };
-        // The install's own state, by its last index: a later take of the range on `x`
-        // traces the same event, and would answer for an install that traced none.
-        let refused = self.refused_at().unwrap_or(0);
-        let Some((_, last_index, last_term, user_keys, user_digest)) = self.records[refused..]
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, ..)| *server == x && *index == floor)
-        else {
-            return Err(format!(
-                "seed {seed}: node {x}'s install of range {range} traced no state read back"
-            ));
-        };
-        let taken = self
-            .records
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, term, ..)| {
-                *server != x && (*index, *term) == (last_index, last_term)
-            });
-        match taken {
-            Some((_, _, _, keys, digest)) if (keys, digest) == (user_keys, user_digest) => Ok(()),
-            Some((server, _, _, keys, digest)) => Err(format!(
-                "seed {seed}: node {x}'s install of range {range} at {last_index} read back \
-                 {user_keys} keys, digest {user_digest:#x}, and server {server}'s take there \
-                 held {keys} keys, digest {digest:#x}"
-            )),
-            None => Err(format!(
-                "seed {seed}: no server's take of range {range} at {last_index} is traced for \
-                 node {x}'s install"
+                "seed {seed}: check 7 does not hold node {x}'s install creation of range \
+                 {SPLIT_PARENT} at its floor {floor}: it names {created:?}, and check 7's \
+                 value there is {value:?}"
             )),
         }
     }
@@ -1989,402 +1532,6 @@ impl AfterSplit {
         }
         Ok(())
     }
-
-    /// D-041 on a node that is re-seeded and runs on: `x`'s refused directory still says
-    /// lost at the end, and not one entry of it, at any depth, changed between the audit
-    /// before `x`'s restart and the one at the end, both with `x` down, other than the
-    /// marker itself, which the refusal writes (D-044).
-    ///
-    /// The re-seed shape's (e) asks the same of its refused directory, from the arm's
-    /// crash on; but the arm restarts the node within milliseconds of its re-seed, and
-    /// from that start on the node opens the new directory (D-066), so the start that
-    /// re-seeded never gets as far as a stream. Here `x` is not restarted after its
-    /// re-seed, and that start receives two streams, its re-seed's of P and its right
-    /// half's to its placeholder. Before D-117 both staged, synced and were
-    /// cleared in the refused directory, and this failed on every seed (#176).
-    ///
-    /// # Errors
-    ///
-    /// Naming every entry that changed, with the seed.
-    // D-117: the start's tasks run on the directory the re-seed built.
-    pub fn refused_untouched(&self) -> Result<(), String> {
-        let seed = self.seed;
-        let x = self.x;
-        if !self.still_lost {
-            return Err(format!(
-                "seed {seed}: node {x}'s refused directory's marker no longer says lost"
-            ));
-        }
-        let Some(changed) = self.refused_changed() else {
-            return Err(format!(
-                "seed {seed}: node {x}'s refused directory could not be read within \
-                 {AUDIT_BUDGET:?}, so the run says nothing about whether it changed"
-            ));
-        };
-        if changed.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "seed {seed}: node {x}'s refused directory changed after its refusal: \
-             {changed:?}. A directory that held a store is marked lost and never written \
-             to again (D-041, D-044)"
-        ))
-    }
-
-    /// Every entry of `x`'s refused directory, at any depth, that differs between the audit
-    /// before its restart and the one at the end, other than the refusal's own marker; or
-    /// `None` if either audit did not finish.
-    // D-117
-    #[must_use]
-    pub fn refused_changed(&self) -> Option<BTreeSet<String>> {
-        let before = self.refused_before.as_ref()?;
-        let at_end = self.refused_at_end.as_ref()?;
-        Some(
-            at_end
-                .keys()
-                .chain(before.keys())
-                .filter(|name| name.as_str() != STORE_MARKER)
-                .filter(|name| at_end.get(*name) != before.get(*name))
-                .cloned()
-                .collect(),
-        )
-    }
-
-    /// Where the start that re-seeded staged its streams and cleared them: the directory
-    /// it runs on. For P's re-seed and for the right half's install, the directory the
-    /// re-seed built holds a staging directory of that range, so
-    /// [`Self::refused_untouched`] is asserted of runs whose streams staged somewhere,
-    /// and the somewhere is named. And that directory is empty: the `snapshot` task's
-    /// `clear_staging` lists the directory it was handed and clears the install's staging
-    /// there, so a task left on the refused directory finds nothing to clear and leaves
-    /// every file here.
-    ///
-    /// Measured on the 200 seeds this runs at the cap: two staging directories and not
-    /// one file in either, on every seed. A stream the run's end cut short, or the
-    /// assembly of a sender its range superseded, would leave files without any bug; if a
-    /// schedule ever reaches that, this says so here and the clause needs to read which
-    /// assembly the install came from.
-    ///
-    /// # Errors
-    ///
-    /// Naming the range with no staging directory there, or the files left in one, with
-    /// the seed.
-    // D-117: the start's tasks run on the directory the re-seed built.
-    pub fn staged_where_it_runs(&self) -> Result<(), String> {
-        let seed = self.seed;
-        let x = self.x;
-        let fresh = fresh_dir();
-        let Some(at_end) = &self.fresh_at_end else {
-            return Err(format!(
-                "seed {seed}: node {x}'s directory {} could not be read within \
-                 {AUDIT_BUDGET:?}",
-                fresh.display()
-            ));
-        };
-        let Some((_, right)) = self.split else {
-            return Err(format!("seed {seed}: no split was traced"));
-        };
-        for range in [SPLIT_PARENT, right] {
-            let prefix = format!("staging-r{range}-s");
-            let staged = at_end
-                .keys()
-                .any(|name| name.starts_with(&prefix) && name.ends_with('/'));
-            if !staged {
-                return Err(format!(
-                    "seed {seed}: node {x} installed range {range} after its re-seed and \
-                     {} holds no staging directory of it, so its stream staged \
-                     somewhere other than the directory the node runs on: {:?}",
-                    fresh.display(),
-                    at_end
-                        .keys()
-                        .filter(|name| name.ends_with('/'))
-                        .collect::<Vec<_>>()
-                ));
-            }
-            let left: Vec<&String> = at_end
-                .keys()
-                .filter(|name| name.starts_with(&prefix) && !name.ends_with('/'))
-                .collect();
-            if !left.is_empty() {
-                return Err(format!(
-                    "seed {seed}: node {x} installed range {range} after its re-seed and left \
-                     {left:?} in {}: an install clears its own staging there",
-                    fresh.display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// `x`'s takes and sweeps after a split of P's left half that followed its re-seed
-    /// ([`run_split_after_reseed`]), in the directory it runs on: `x` led the new right
-    /// half and took at least two checkpoints of it; each take's version directory is in
-    /// the directory the re-seed built, and none is in the refused one; and a sweep has
-    /// emptied an earlier version there.
-    ///
-    /// # Errors
-    ///
-    /// What the run did not reach, or where the versions went, with the seed.
-    // D-117: the start's tasks run on the directory the re-seed built.
-    pub fn took_where_it_runs(&self) -> Result<(), String> {
-        let (seed, x) = (self.seed, self.x);
-        let Some(right) = self.second_right else {
-            return Err(format!(
-                "seed {seed}: node {x} did not apply a split of P's left half after its re-seed"
-            ));
-        };
-        let led = self.records.iter().any(|record| {
-            matches!(record.event, TraceEvent::RaftLeader { server, range, .. }
-                if server == x && range == right)
-        });
-        let takes = self.takes_of(right);
-        if !led || takes < 2 {
-            return Err(format!(
-                "seed {seed}: node {x} led the right half {right} made after its re-seed: {led}, \
-                 and took {takes} checkpoints of it, where this asks for two so that a sweep \
-                 has an earlier one to empty"
-            ));
-        }
-        let (Some(fresh), Some(refused)) = (&self.fresh_at_end, &self.refused_at_end) else {
-            return Err(format!(
-                "seed {seed}: node {x}'s directories could not be read within {AUDIT_BUDGET:?}"
-            ));
-        };
-        let versions = versions_of(fresh, right);
-        let elsewhere = versions_of(refused, right);
-        if versions.len() < takes || !elsewhere.is_empty() {
-            return Err(format!(
-                "seed {seed}: node {x} took {takes} checkpoints of range {right}, and the \
-                 directory it runs on holds {} version directories of it where the one it \
-                 refused holds {elsewhere:?}: a take writes where the node runs (D-041)",
-                versions.len()
-            ));
-        }
-        // The newest is left out: the crash that ends the run may have cut its take short,
-        // which leaves an empty directory no sweep emptied. A task left on the refused
-        // directory passes on 3 seeds of 20 without this.
-        let newest = versions.iter().filter_map(|version| take_in(version)).max();
-        let swept = versions
-            .iter()
-            .filter(|version| take_in(version) != newest)
-            .filter(|version| {
-                !fresh
-                    .keys()
-                    .any(|name| name.len() > version.len() && name.starts_with(version.as_str()))
-            })
-            .count();
-        if swept == 0 {
-            return Err(format!(
-                "seed {seed}: node {x} took {takes} checkpoints of range {right} and none of \
-                 its {} version directories but the newest was swept empty in the directory \
-                 it runs on",
-                versions.len()
-            ));
-        }
-        Ok(())
-    }
-
-    /// The checkpoints `x` took of `range`, by their trace: each a checkpoint written and
-    /// its `RaftSnapshot { taken: true }` ([`crate::raft::snapshot_takes_of`]), so a
-    /// restart restating the record of a take, which says `taken: true` too, is not one.
-    // D-117
-    // PROPOSED(D-118): a restart restating the record of a take is not a take.
-    #[must_use]
-    pub fn takes_of(&self, range: u64) -> usize {
-        crate::raft::snapshot_takes_of(&self.records)
-            .iter()
-            .filter(|take| take.server == self.x && take.range == range)
-            .count()
-    }
-
-    /// The split of [`REPLAYED_RANGE`] the run asked for, as the trace first names it: its
-    /// index and its right half. That range splits nowhere else in the run.
-    // PROPOSED(D-138)
-    #[must_use]
-    pub fn replayed_split(&self) -> Option<(u64, u64)> {
-        self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RangeSplit {
-                range,
-                right,
-                index,
-                ..
-            } if *range == REPLAYED_RANGE => Some((*index, *right)),
-            _ => None,
-        })
-    }
-
-    /// The effect `x` applied entry `index` of `range` to after its refusal, if it did.
-    // PROPOSED(D-138)
-    #[must_use]
-    pub fn applied_after_refusal(&self, range: u64, index: u64) -> Option<ApplyEffect> {
-        let refused = self.refused_at()?;
-        self.records[refused..]
-            .iter()
-            .find_map(|record| match &record.event {
-                TraceEvent::RaftApply {
-                    server,
-                    range: r,
-                    index: i,
-                    effect,
-                    ..
-                } if *server == self.x && *r == range && *i == index => Some(*effect),
-                _ => None,
-            })
-    }
-
-    /// How many snapshots `x` installed of `range` after its refusal.
-    // PROPOSED(D-138)
-    #[must_use]
-    pub fn installs_after_refusal(&self, range: u64) -> usize {
-        let Some(refused) = self.refused_at() else {
-            return 0;
-        };
-        self.records[refused..]
-            .iter()
-            .filter(|record| {
-                matches!(record.event, TraceEvent::RaftSnapshot { server, range: r, taken: false, .. }
-                    if server == self.x && r == range)
-            })
-            .count()
-    }
-
-    /// The case [`run_split_of_a_replayed_range`] is for, per seed: the run was built, `x`
-    /// was refused and re-seeded, `x` installed no snapshot of [`REPLAYED_RANGE`] after its
-    /// refusal, so its replica came back by the log alone and holds no descriptor from a
-    /// stream, the split the run asked for was traced, and `x` applied the split's entry,
-    /// to whatever effect. With that the comparison state machine safety makes of the entry
-    /// includes `x`'s apply of it.
-    ///
-    /// # Errors
-    ///
-    /// What was not built or not reached, with the seed.
-    // PROPOSED(D-138)
-    pub fn replayed_reached(&self) -> Result<(), String> {
-        let seed = self.seed;
-        let x = self.x;
-        let range = REPLAYED_RANGE;
-        if let Some(why) = &self.unbuilt {
-            return Err(format!(
-                "seed {seed}: the re-seed after a split was not built: {why}"
-            ));
-        }
-        if self.refused_at().is_none() {
-            return Err(format!("seed {seed}: node {x} was never refused"));
-        }
-        let installs = self.installs_after_refusal(range);
-        if installs != 0 {
-            return Err(format!(
-                "seed {seed}: node {x} installed {installs} snapshots of range {range} after its \
-                 refusal, so its replica did not come back by the log alone"
-            ));
-        }
-        let Some((index, _)) = self.replayed_split() else {
-            return Err(format!("seed {seed}: no split of range {range} was traced"));
-        };
-        if self.applied_after_refusal(range, index).is_none() {
-            return Err(format!(
-                "seed {seed}: node {x} never applied entry {index} of range {range}, the split"
-            ));
-        }
-        Ok(())
-    }
-
-    /// What D-138 builds, per seed, asked after [`replayed_reached`](Self::replayed_reached):
-    /// `x` applied the split of the range its log rebuilt as a first apply does. Its apply of
-    /// the entry took; it traced the split with the right half the first applier named; it
-    /// traced the range's descriptor at the entry, `[k2, k3)` at the second generation; and
-    /// it created that right half, `[k3, k4)` at the second generation with the entry as its
-    /// floor and every server its voter.
-    ///
-    /// # Errors
-    ///
-    /// What `x` did not do, with the seed.
-    // PROPOSED(D-138)
-    pub fn replayed_split_taken(&self) -> Result<(), String> {
-        let seed = self.seed;
-        let x = self.x;
-        let range = REPLAYED_RANGE;
-        let Some((index, right)) = self.replayed_split() else {
-            return Err(format!("seed {seed}: no split of range {range} was traced"));
-        };
-        let effect = self.applied_after_refusal(range, index);
-        if effect != Some(ApplyEffect::Took) {
-            return Err(format!(
-                "seed {seed}: node {x} applied entry {index} of range {range}, the split, to \
-                 {effect:?} and not took"
-            ));
-        }
-        let refused = self.refused_at().unwrap_or(self.records.len());
-        let mine = || {
-            self.records[refused..]
-                .iter()
-                .filter(|record| self.on_x(record))
-        };
-        let split = mine().find_map(|record| match &record.event {
-            TraceEvent::RangeSplit {
-                range: r,
-                right,
-                index: i,
-                ..
-            } if *r == range => Some((*i, *right)),
-            _ => None,
-        });
-        if split != Some((index, right)) {
-            return Err(format!(
-                "seed {seed}: node {x} traced the split of range {range} as {split:?}, not as \
-                 {:?}",
-                Some((index, right))
-            ));
-        }
-        let start = ananke_raft::apply::user_key(b"k2");
-        let cut = ananke_raft::apply::user_key(REPLAYED_SPLIT_KEY.as_bytes());
-        let end = ananke_raft::apply::user_key(b"k4");
-        let generation = FIRST_GENERATION + 1;
-        let left = mine().any(|record| {
-            matches!(&record.event, TraceEvent::RangeDescriptor {
-                range: r, index: i, start: s, end: e, generation: g, ..
-            } if *r == range && *i == index && *s == start && *e == cut && *g == generation)
-        });
-        if !left {
-            return Err(format!(
-                "seed {seed}: node {x} traced no descriptor of range {range} at {index} over \
-                 its left half at generation {generation}"
-            ));
-        }
-        let voters: Vec<u64> = (1..=SERVERS).collect();
-        let created = mine().any(|record| {
-            matches!(&record.event, TraceEvent::RangeCreated {
-                range: r, cause: RangeCause::Split, parent, start: s, end: e, generation: g,
-                voters: v, floor_index, ..
-            } if *r == right && *parent == Some(range) && *s == cut && *e == end
-                && *g == generation && *v == voters && *floor_index == index)
-        });
-        if !created {
-            return Err(format!(
-                "seed {seed}: node {x} did not create range {right} over [k3, k4) at \
-                 generation {generation} from the split at {index}"
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// The take a version directory's name carries, as an audit lists it.
-// D-117
-fn take_in(version: &str) -> Option<u64> {
-    parse_version(version.trim_end_matches('/')).map(|(_, _, take)| take)
-}
-
-/// The version directories of `range` an audit found, by their names.
-// D-117
-#[must_use]
-pub fn versions_of(audit: &DirAudit, range: u64) -> BTreeSet<String> {
-    let prefix = format!("snap-r{range}-");
-    audit
-        .keys()
-        .filter(|name| name.starts_with(&prefix) && name.ends_with('/'))
-        .cloned()
-        .collect()
 }
 
 /// The run's writer: puts to P's left half's key, routed by the scenario's fixed map,
@@ -2439,152 +1586,21 @@ async fn left_writer<E: Environment>(env: E) {
     }
 }
 
-/// The run's second writer: [`RIGHT_KEYS`] keys of the right half's span, each written
-/// once and in order, each resent until a node answers it. It asks P until a node's
-/// `RangeMismatch` names the range that holds the key, as a client's cache would learn
-/// it (SHARD.md §3), which needs no fixed map for a range the run's split makes.
-// D-128
-async fn right_writer<E: Environment>(env: E) {
-    let Ok(sock) = env.net().bind(client_addr(2)).await else {
-        return;
-    };
-    let mut leader: Option<u64> = None;
-    let mut range = RangeId(SPLIT_PARENT);
-    let mut generation = FIRST_GENERATION;
-    for seq in 1..=RIGHT_KEYS {
-        let key = Bytes::from(format!("{SPLIT_KEY}-{seq:04}"));
-        let encoded = ananke_raft::apply::user_key(&key);
-        loop {
-            let target = leader.unwrap_or_else(|| 1 + env.rng().below(SERVERS));
-            let request = RangedRequest {
-                generation,
-                range,
-                request: Request {
-                    client: 2,
-                    seq,
-                    command: Command::Put {
-                        key: key.clone(),
-                        value: Bytes::from(format!("v{seq}")),
-                    },
-                },
-            };
-            let _ = sock.send(server_addr(target), request.encode()).await;
-            let deadline = env.clock().now() + Duration::from_millis(80);
-            let answered = loop {
-                let recv = pin!(sock.recv());
-                let timer = pin!(env.clock().sleep_until(deadline));
-                let bytes = match race(&env, recv, timer).await {
-                    Either::Left(Ok((_, bytes))) => bytes,
-                    Either::Left(Err(_)) | Either::Right(()) => {
-                        leader = None;
-                        break false;
-                    }
-                };
-                let Ok(response) = RangedResponse::decode(bytes) else {
-                    continue;
-                };
-                if response.response.seq != seq {
-                    continue;
-                }
-                match response.response.reply {
-                    Reply::Outcome(_) => {
-                        leader = Some(target);
-                        break true;
-                    }
-                    Reply::NotLeader { leader: who } => {
-                        leader = who.map(|who| who.0);
-                        break false;
-                    }
-                    Reply::RangeMismatch { descriptors } => {
-                        let holder = descriptors.into_iter().find_map(|bytes| {
-                            RangeDescriptor::decode(bytes).ok().filter(|descriptor| {
-                                descriptor.start <= encoded && encoded < descriptor.end
-                            })
-                        });
-                        if let Some(holder) = holder {
-                            range = holder.range;
-                            generation = holder.generation;
-                        }
-                        leader = None;
-                        break false;
-                    }
-                }
-            };
-            if answered {
-                break;
-            }
-            env.clock().sleep(Duration::from_millis(4)).await;
-        }
-        env.clock().sleep(RIGHT_EVERY).await;
-    }
-}
-
-/// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
-/// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
-// D-128
-fn keys_on_disk(
-    sim: &mut Sim,
-    at: NodeId,
-    dir: &Path,
-    from: Bytes,
-    to: Bytes,
-) -> Option<BTreeSet<Bytes>> {
-    let found: Arc<Mutex<Option<BTreeSet<Bytes>>>> = Arc::new(Mutex::new(None));
-    let out = found.clone();
-    let env = sim.env(at);
-    let inner = env.clone();
-    let dir = dir.to_path_buf();
-    env.spawn("keys-on-disk", async move {
-        let Ok((engine, _)) = Engine::open(inner, EngineConfig::new(dir)).await else {
-            return;
-        };
-        let version = engine.snapshot();
-        if let Ok(scanned) = engine.scan(&from[..]..&to[..], &version).await {
-            *out.lock().expect("the read") = Some(
-                scanned
-                    .into_iter()
-                    .filter_map(|(key, _)| {
-                        ananke_raft::apply::user_key_of(&key).map(Bytes::copy_from_slice)
-                    })
-                    .collect(),
-            );
-        }
-    });
-    let mut waited = Duration::ZERO;
-    while waited < AUDIT_BUDGET && found.lock().expect("the read").is_none() {
-        sim.run_for(AUDIT_STEP);
-        waited += AUDIT_STEP;
-    }
-    found.lock().expect("the read").take()
-}
-
-/// The operator's split of P at `key`, asked of `target` and following `NotLeader`; it
-/// records nothing, since the trace says whether the split took effect.
-///
-/// `operator` says which: each split is asked on an address of its own and by a client of
-/// its own, since a replica does not propose a copy of a request it proposed, by client and
-/// sequence number (`Replica::proposed`).
-// PROPOSED(D-138): the range it splits is its caller's, so a run can split a range other
-// than P.
-async fn split_operator<E: Environment>(
-    env: E,
-    mut target: u64,
-    operator: u64,
-    range: u64,
-    key: &'static str,
-) {
-    let Ok(sock) = env.net().bind(crate::raft::admin_addr(operator)).await else {
+/// The operator's split of P at [`SPLIT_KEY`], asked of `target` and following
+/// `NotLeader`; it records nothing, since the trace says whether the split took effect.
+async fn split_operator<E: Environment>(env: E, mut target: u64) {
+    let Ok(sock) = env.net().bind(crate::raft::admin_addr(1)).await else {
         return;
     };
     for _ in 0..SERVERS * 4 {
         let request = RangedRequest {
             generation: FIRST_GENERATION,
-            range: RangeId(range),
+            range: RangeId(SPLIT_PARENT),
             request: Request {
-                client: (u64::MAX >> 2) - (operator - 1),
+                client: u64::MAX >> 2,
                 seq: 1,
                 command: Command::Split {
-                    key: Bytes::from(key),
+                    key: Bytes::from(SPLIT_KEY),
                     right: 0,
                 },
             },
@@ -2613,34 +1629,6 @@ async fn split_operator<E: Environment>(
             }
             Reply::Outcome(_) | Reply::RangeMismatch { .. } => return,
         }
-    }
-}
-
-/// A writer of one key of `range`, sent straight to `to` and never read back: it exists
-/// to grow that replica's log while it leads. Client 3, on its own address: client 2 is
-/// [`right_writer`], which may still be retrying its last key.
-// D-117
-async fn second_right_writer<E: Environment>(env: E, range: u64, to: u64, key: &'static str) {
-    let Ok(sock) = env.net().bind(client_addr(3)).await else {
-        return;
-    };
-    let mut seq = 0u64;
-    loop {
-        seq += 1;
-        let request = RangedRequest {
-            generation: FIRST_GENERATION,
-            range: RangeId(range),
-            request: Request {
-                client: 3,
-                seq,
-                command: Command::Put {
-                    key: Bytes::from(key),
-                    value: Bytes::from(format!("v{seq}")),
-                },
-            },
-        };
-        let _ = sock.send(server_addr(to), request.encode()).await;
-        env.clock().sleep(Duration::from_millis(4)).await;
     }
 }
 
@@ -2685,85 +1673,14 @@ fn split_of(records: &[TraceRecord]) -> Option<(u64, u64)> {
 /// configuration names. R is not one of them and the fresh engine holds no key of it,
 /// so R comes back to `x` only through its placeholder: R's leader reaches it, and is
 /// told to stream (SHARD.md §5, Q22). `x` may have voted in R before its loss, and the
-/// replica its placeholder's install creates is quarantined (D-109 §2).
-///
-/// A second writer puts keys of the right half's span, one put a key, through the split
-/// and `x`'s loss. Which of `x`'s two installs lands first is the schedule's draw: when
-/// the right half's does, P's install finds a replica holding keys of the span
-/// configuration names for P, and when the run is over `x`'s engine is read off its disk
-/// to say whether they are still there ([`AfterSplit::right_keys_survive`],
-/// D-128).
+/// replica its placeholder's install creates is quarantined (PROPOSED D-109 §2).
 #[must_use]
 pub fn run_after_split(seed: u64) -> AfterSplit {
-    run_after_split_under(seed, NodeVariants::correct())
-}
-
-/// [`run_after_split`] with the node's `node_variants`, on every server.
-// D-128
-#[must_use]
-pub fn run_after_split_under(seed: u64, node_variants: NodeVariants) -> AfterSplit {
-    after_split(seed, node_variants, Again::Nothing)
-}
-
-/// [`run_after_split`], and then a split of P's left half with `x` still in the start that
-/// re-seeded.
-///
-/// Every replica the re-seed rebuilt and every replica a placeholder's install created is
-/// quarantined and never campaigns (D-035, D-109 §2), and since D-130 so is a right
-/// half a split's apply makes on one of them, this one included: the correct node does not
-/// lead it, and nothing on a re-seeded node takes a checkpoint. Under
-/// `NodeVariant::SplitLeavesQuarantineBehind` the split writes it no quarantine, as it did
-/// when this run was built, and `x` can lead it. The run tries: whichever other node leads
-/// that right half is crashed and the last one restarted, until `x` is elected. Then `x`
-/// is written to past the threshold several times over, so under that variant it takes
-/// checkpoints and sweeps the earlier ones, which is the `apply` task's and the `snapshot`
-/// task's use of the directory no other run reaches (D-117; #176).
-///
-/// P's left half, which came back to `x` by a stream, and not a range the log rebuilt:
-/// [`run_split_of_a_replayed_range`] splits one of those.
-// D-117
-#[must_use]
-pub fn run_split_after_reseed(seed: u64, node_variants: NodeVariants) -> AfterSplit {
-    after_split(seed, node_variants, Again::LeftHalf)
-}
-
-/// [`run_after_split`], and then a split of [`REPLAYED_RANGE`] at [`REPLAYED_SPLIT_KEY`] with
-/// `x` still in the start that re-seeded (#199).
-///
-/// No writer writes that range, so its leader never passes its threshold and never compacts,
-/// and `x`'s re-seeded replica of it is brought up by its log from the first entry and never
-/// streamed. The re-seed writes a user range no descriptor (only the system ranges' index-0
-/// state, D-098), so that replica holds none when the split reaches it. Every other replica
-/// holds configuration's descriptor from its bootstrap and takes the split. The run asks for
-/// the split once the re-seed's start has run `SPLIT_AFTER`, waits up to
-/// `SECOND_SPLIT_BUDGET` for `x` to apply it, and gives every replica `SECOND_SPLIT_SETTLE`
-/// more. Before D-138 `x` refused it, `NotLive`, and state machine safety saw the split's
-/// entry applied to `took` on the others and to `refused` on `x`;
-/// `NodeVariant::ReplayedRangeRefusesItsSplit` keeps that.
-// PROPOSED(D-138)
-#[must_use]
-pub fn run_split_of_a_replayed_range(seed: u64, node_variants: NodeVariants) -> AfterSplit {
-    after_split(seed, node_variants, Again::Replayed)
-}
-
-/// What a run of [`after_split`] does once `x` has started again on its lost store.
-// PROPOSED(D-138): the two splits after the re-seed, named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Again {
-    /// Nothing more: [`run_after_split`].
-    Nothing,
-    /// A split of P's left half, which `x` is made to lead: [`run_split_after_reseed`].
-    LeftHalf,
-    /// A split of a range `x` got back by its log: [`run_split_of_a_replayed_range`].
-    Replayed,
-}
-
-/// The runs above; `again` says which.
-fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSplit {
-    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
+    let mut sim = Sim::new(config(seed));
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let variants = Variants::default();
+    let node_variants = NodeVariants::correct();
     for id in 1..=SERVERS {
         spawn(
             &sim,
@@ -2778,8 +1695,6 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         let env = sim.env(client);
         let inner = env.clone();
         env.spawn("writer", left_writer(inner));
-        let inner = env.clone();
-        env.spawn("right-writer", right_writer(inner));
     }
     sim.run_for(SPLIT_SETTLE);
     let leader = leader_of(&sim.trace(), SPLIT_PARENT).unwrap_or(1);
@@ -2792,20 +1707,11 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         x,
         split: None,
         unbuilt: None,
-        right_keys_on_x: None,
-        refused_before: None,
-        refused_at_end: None,
-        still_lost: false,
-        fresh_at_end: None,
-        second_right: None,
     };
     {
         let env = sim.env(client);
         let inner = env.clone();
-        env.spawn(
-            "split",
-            split_operator(inner, leader, 1, SPLIT_PARENT, SPLIT_KEY),
-        );
+        env.spawn("split", split_operator(inner, leader));
     }
     let deadline = sim.now() + SPLIT_BUDGET;
     let applied_by_x = |records: &[TraceRecord]| {
@@ -2862,831 +1768,9 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         }
         sim.run_for(SPLIT_SLICE);
     }
-    // D-041's baseline: the directory the restart refuses, read with `x` down. The
-    // refusal's own marker is written after it, and nothing else may be (D-117).
-    report.refused_before = audit_tree(&mut sim, at, Path::new(DIR));
     sim.restart(at);
     spawn(&sim, at, x, variants, node_variants, true);
     sim.run_for(SPLIT_AFTER);
-    if again == Again::Replayed {
-        // PROPOSED(D-138): a split of a range `x` got back by its log (#199). `x` made no
-        // right half of it before, so its first is this split's.
-        let target = leader_of(&sim.trace(), REPLAYED_RANGE).unwrap_or(1);
-        let env = sim.env(client);
-        let inner = env.clone();
-        env.spawn(
-            "split-replayed",
-            split_operator(inner, target, 2, REPLAYED_RANGE, REPLAYED_SPLIT_KEY),
-        );
-        let deadline = sim.now() + SECOND_SPLIT_BUDGET;
-        while sim.now() < deadline && report.second_right.is_none() {
-            sim.run_for(SPLIT_SLICE);
-            report.second_right = rights_on(&sim.trace(), x, REPLAYED_RANGE).first().copied();
-        }
-        sim.run_for(SECOND_SPLIT_SETTLE);
-    }
-    if again == Again::LeftHalf {
-        // D-117: a right half made after the re-seed, led by `x`, written past
-        // its threshold.
-        let before = rights_on(&sim.trace(), x, SPLIT_PARENT).len();
-        let target = leader_of(&sim.trace(), SPLIT_PARENT).unwrap_or(1);
-        let env = sim.env(client);
-        let inner = env.clone();
-        env.spawn(
-            "split-again",
-            split_operator(inner, target, 2, SPLIT_PARENT, LEFT_SPLIT_KEY),
-        );
-        let deadline = sim.now() + SECOND_SPLIT_BUDGET;
-        while sim.now() < deadline && report.second_right.is_none() {
-            sim.run_for(SPLIT_SLICE);
-            report.second_right = rights_on(&sim.trace(), x, SPLIT_PARENT)
-                .get(before)
-                .copied();
-        }
-        if let Some(right) = report.second_right {
-            sim.run_for(SECOND_SPLIT_SETTLE);
-            let mut down = None;
-            for _ in 0..LEADER_TRIES {
-                let leader = leader_of(&sim.trace(), right);
-                if leader == Some(x) {
-                    break;
-                }
-                if let Some(id) = down.take() {
-                    bring_back(&mut sim, &nodes, id, variants, node_variants);
-                }
-                if let Some(id) = leader {
-                    sim.crash(nodes[id as usize - 1]);
-                    down = Some(id);
-                }
-                sim.run_for(LEADER_TRY);
-            }
-            if let Some(id) = down.take() {
-                bring_back(&mut sim, &nodes, id, variants, node_variants);
-            }
-            let env = sim.env(client);
-            let inner = env.clone();
-            env.spawn(
-                "second-right-writer",
-                second_right_writer(inner, right, x, LEFT_RIGHT_KEY),
-            );
-            sim.run_for(TAKES_FOR);
-        }
-    }
-    // And the directories at the end, `x` crashed so that nothing on it is writing. `x`
-    // was never started again after its re-seed, so everything its re-seed's start did —
-    // both streams' staging, their installs' sweeps, any take — was done by the start
-    // that re-seeded, which is the start that held the wrong directory (#176).
-    sim.crash(at);
-    report.refused_at_end = audit_tree(&mut sim, at, Path::new(DIR));
-    report.still_lost = marked_lost(&mut sim, at, Path::new(DIR));
-    report.fresh_at_end = audit_tree(&mut sim, at, &fresh_dir());
-    report.records = sim.trace();
-    // What `x`'s engine holds, read with the run's trace already taken, so the read moves
-    // nothing the run's checks see. The engine a re-seed built is the first generation
-    // past the refused one (D-041).
-    // D-128
-    sim.crash(at);
-    sim.restart(at);
-    report.right_keys_on_x = keys_on_disk(
-        &mut sim,
-        at,
-        &generation_dir(Path::new(DIR), 1),
-        ananke_raft::apply::user_key(SPLIT_KEY.as_bytes()),
-        ananke_raft::apply::user_key(RIGHT_END.as_bytes()),
-    );
-    report
-}
-
-// A leader that can confirm no read (D-129): the pair on a run that holds one
-// there. `sim/shard.rs` found the state on seeds 128 and 643; this run builds it on every
-// seed from the same two re-seeds, on the scenario main already has.
-
-/// The range whose leader the run holds in the state.
-pub const READS_RANGE: u64 = FIRST_RANGE;
-/// The key the run's readers read: the range's first.
-const READS_KEY: &str = "k0";
-/// The run's readers. Each asks for a fresh get whenever its last one is answered or times
-/// out, as `sim/shard.rs`'s clients do after their operation timeout: the registrations
-/// that seed 128 counted were these, not retries (#125). Two at `READ_WAIT` are about
-/// twenty-four a second, about the rate of the clients of a sweep with four and several
-/// ranges, so a leader that keeps them passes the bound well inside [`READS_HOLD`].
-const READERS: u64 = 2;
-/// How long a reader waits for its answer before it goes on to a fresh get.
-const READ_WAIT: Duration = Duration::from_millis(80);
-/// How long the three run before the first loss: every range elects, and the writer takes
-/// the range's log over its threshold.
-const READS_SETTLE: Duration = Duration::from_secs(2);
-/// How long the first follower is gone at least, so that the leader designates it and
-/// compacts past it and its re-seed is a stream (D-037), as seed 128's were.
-const READS_GONE: Duration = Duration::from_secs(2);
-/// The longest the run waits for a re-seed to count: the leader's compaction, then the
-/// first rise of the follower's match under its new store.
-const READS_BUDGET: Duration = Duration::from_secs(8);
-/// How long the first follower is left after its re-seed before the second is crashed, so
-/// that it is caught up and can commit alone with the leader.
-const READS_MARGIN: Duration = Duration::from_millis(300);
-/// How long the second follower is gone. Short on purpose. This is the transient: a
-/// follower silent since it last confirmed counts as able, the reads wait on it, and the
-/// bound's measured figure covers them (D-076). Its first answer drops them (D-129 §3).
-const READS_DOWN: Duration = Duration::from_millis(300);
-/// How long the leader is held in the state, both its followers re-seeded and its clients
-/// reading: long enough for a leader that kept every read to pass the bound twice.
-pub const READS_HOLD: Duration = Duration::from_secs(4);
-/// The longest frame the leader's path to the second follower carries in the stalled run:
-/// under a chunk's `SNAPSHOT_CHUNK` alone and over a frame of an empty AppendEntries for
-/// each of the node's six ranges, about 400 bytes. A path-MTU black hole, as `sim/quorum.rs`
-/// blocks a stream (D-049).
-const READS_STALL_FRAME: usize = 500;
-/// The slice the run advances in while it waits.
-const READS_SLICE: Duration = Duration::from_millis(10);
-/// How long after the state shows the last read a round confirmed may still be served:
-/// past any lease a follower promised before it was lost, and past any acknowledgement
-/// still on its way back then. The leader's own heartbeats are ten times this close.
-const READS_SETTLED: Duration = Duration::from_secs(1);
-
-/// What the run's readers heard.
-// D-129
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReadersHeard {
-    /// A value: served.
-    pub served: u64,
-    /// `NotLeader`, naming nobody: a read the leader held and dropped. Counted whichever
-    /// get it answers, since a read that waited through the second follower's silence has
-    /// usually been given up on by the time its answer comes.
-    pub not_leader: u64,
-    /// Nothing, within `READ_WAIT`: on the node a read refused at the step is not
-    /// answered (D-076).
-    pub unanswered: u64,
-}
-
-/// One run of the leader held with both followers re-seeded and its clients reading
-/// ([`run_unconfirmable_reads`]).
-// D-129
-#[derive(Clone, Debug)]
-pub struct UnconfirmableReads {
-    /// The seed.
-    pub seed: u64,
-    /// The cores' variants: empty for the correct one, `UnconfirmableReadKept` for the pair.
-    pub variants: Variants,
-    /// The run's trace.
-    pub records: Vec<TraceRecord>,
-    /// The leader of [`READS_RANGE`] the run held, once it had one.
-    pub leader: u64,
-    /// The follower lost and re-seeded first, then the second.
-    pub lost: [u64; 2],
-    /// Whether the second follower's re-seed was stalled, so it stays refused for good
-    /// ([`run_unconfirmable_reads_stalled`]).
-    pub stalled: bool,
-    /// Where the hold starts in the trace: the second re-seed has counted.
-    pub hold_from: usize,
-    /// When the hold starts.
-    pub hold_at: Option<Instant>,
-    /// What the readers heard over the whole run.
-    pub readers: ReadersHeard,
-    /// Writes the writer saw committed, at the hold's start and at the run's end.
-    pub committed: (u64, u64),
-    /// What the run could not build, if anything.
-    pub unbuilt: Option<String>,
-}
-
-impl UnconfirmableReads {
-    /// Where the leader's state first shows in the trace.
-    #[must_use]
-    pub fn state_at(&self) -> Option<usize> {
-        self.records.iter().position(|record| {
-            matches!(record.event, TraceEvent::RaftReadsConfirmable {
-                server, range, confirmable: false, ..
-            } if server == self.leader && range == READS_RANGE)
-        })
-    }
-
-    /// The reads the leader refused at the step, from `at` in the trace on.
-    #[must_use]
-    pub fn refused_from(&self, at: usize) -> usize {
-        self.records[at.min(self.records.len())..]
-            .iter()
-            .filter(|record| {
-                matches!(record.event, TraceEvent::RaftReadRefused { server, range, .. }
-                    if server == self.leader && range == READS_RANGE)
-            })
-            .count()
-    }
-
-    /// The pending reads the leader dropped at answers that showed the state.
-    #[must_use]
-    pub fn dropped(&self) -> u64 {
-        self.records
-            .iter()
-            .filter_map(|record| match record.event {
-                TraceEvent::RaftReadsConfirmable {
-                    server,
-                    range,
-                    dropped,
-                    ..
-                } if server == self.leader && range == READS_RANGE => Some(dropped),
-                _ => None,
-            })
-            .sum()
-    }
-
-    /// The commits the leader traced from `at` in the trace on.
-    #[must_use]
-    pub fn commits_from(&self, at: usize) -> usize {
-        self.records[at.min(self.records.len())..]
-            .iter()
-            .filter(|record| {
-                matches!(record.event, TraceEvent::RaftCommit { server, range, .. }
-                    if server == self.leader && range == READS_RANGE)
-            })
-            .count()
-    }
-
-    /// The most reads any replica of the range held registered at once, as traced.
-    #[must_use]
-    pub fn outstanding(&self) -> u64 {
-        self.records
-            .iter()
-            .filter_map(|record| match record.event {
-                TraceEvent::RaftReadsOutstanding {
-                    range, outstanding, ..
-                } if range == READS_RANGE => Some(outstanding),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The reads of the leader's a round confirmed, `READS_SETTLED` after the hold began.
-    /// None may be: nothing can confirm them there. A rule that counted a quarantined
-    /// acknowledgement for read-index, the one the owner did not take, would fill this.
-    #[must_use]
-    pub fn confirmed_in_the_hold(&self) -> usize {
-        let Some(from) = self.hold_at.map(|at| at + READS_SETTLED) else {
-            return 0;
-        };
-        self.records
-            .iter()
-            .filter(|record| {
-                record.at >= from
-                    && matches!(record.event, TraceEvent::RaftRead {
-                        server, range, lease: false, ..
-                    } if server == self.leader && range == READS_RANGE)
-            })
-            .count()
-    }
-
-    /// The first failure the bound reported of the leader's replica, if it did.
-    #[must_use]
-    pub fn over_the_bound(&self) -> Option<&str> {
-        let named = format!("range {READS_RANGE} holds");
-        self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason }
-                if *server == self.leader
-                    && reason.contains(&named)
-                    && reason.contains("registered reads") =>
-            {
-                Some(reason.as_str())
-            }
-            _ => None,
-        })
-    }
-
-    /// The run's verdict: no node stopped, checks 1 to 4, the commit majority and the range
-    /// layer's folds.
-    ///
-    /// # Errors
-    ///
-    /// The first violation, with the seed.
-    pub fn check(&self) -> Result<(), String> {
-        let seed = self.seed;
-        if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
-            TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
-            _ => None,
-        }) {
-            return Err(format!("seed {seed}: server {server} stopped: {reason}"));
-        }
-        if let Err(violation) = ananke_raft::invariants::all(crate::traced(&self.records)) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_raft::invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_shard::invariants::all(&self.records) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        Ok(())
-    }
-
-    /// The state, per seed. The leader led throughout, both followers were refused and
-    /// re-seeded quarantined with the log in them, so what holds the leader in office is
-    /// their answers; its trace says it can confirm nothing, first at an answer of the
-    /// second follower's, and still says so at the end; and it was the only leader the range
-    /// had from there on. A clause a run did not reach is a run that says nothing about the
-    /// rule, whichever half it is.
-    ///
-    /// # Errors
-    ///
-    /// What was not built or not reached, with the seed.
-    pub fn reached(&self) -> Result<(), String> {
-        let seed = self.seed;
-        if let Some(why) = &self.unbuilt {
-            return Err(format!("seed {seed}: the state was not built: {why}"));
-        }
-        for follower in self.lost {
-            let refused = self.records.iter().position(|record| {
-                matches!(record.event, TraceEvent::RaftRefused { server, .. } if server == follower)
-            });
-            let Some(refused) = refused else {
-                return Err(format!("seed {seed}: node {follower} was never refused"));
-            };
-            let stated = self.records[refused..].iter().any(|record| {
-                matches!(record.event, TraceEvent::RaftReseeded { server, range }
-                    if server == follower && range == READS_RANGE)
-            });
-            let counted = self.records[refused..].iter().any(|record| {
-                matches!(record.event, TraceEvent::RaftMatchStarted { follower: f, range, .. }
-                    if f == follower && range == READS_RANGE)
-            });
-            if self.stalled && follower == self.lost[1] {
-                if counted {
-                    return Err(format!(
-                        "seed {seed}: node {follower}'s stream was meant to be stalled, and its \
-                         match rose: it did not stay refused"
-                    ));
-                }
-                continue;
-            }
-            if !stated || !counted {
-                return Err(format!(
-                    "seed {seed}: node {follower}'s replica of range {READS_RANGE} was not \
-                     re-seeded into counting: stated quarantined {stated}, its match rose \
-                     {counted}"
-                ));
-            }
-        }
-        let Some(state_at) = self.state_at() else {
-            return Err(format!(
-                "seed {seed}: leader {} never traced that it can confirm no read of range \
-                 {READS_RANGE}",
-                self.leader
-            ));
-        };
-        let last_side = self
-            .records
-            .iter()
-            .rev()
-            .find_map(|record| match record.event {
-                TraceEvent::RaftReadsConfirmable {
-                    server,
-                    range,
-                    confirmable,
-                    ..
-                } if server == self.leader && range == READS_RANGE => Some(confirmable),
-                _ => None,
-            });
-        if last_side != Some(false) {
-            return Err(format!(
-                "seed {seed}: the leader's last word on its reads is {last_side:?}, not that \
-                 it can confirm none"
-            ));
-        }
-        let left_office = self.records[state_at..]
-            .iter()
-            .find_map(|record| match &record.event {
-                TraceEvent::RaftQuorumLost { server, range, .. }
-                    if *server == self.leader && *range == READS_RANGE =>
-                {
-                    Some(format!("{:?}", record.event))
-                }
-                TraceEvent::RaftLeader { server, range, .. } if *range == READS_RANGE => {
-                    Some(format!("server {server} took office"))
-                }
-                _ => None,
-            });
-        if let Some(how) = left_office {
-            return Err(format!(
-                "seed {seed}: the leader did not stay in the state: {how}"
-            ));
-        }
-        Ok(())
-    }
-
-    /// What the owner's ruling asks of the correct leader in the state, per seed: every read
-    /// it could not confirm refused or dropped, what it holds bounded, nothing confirmed
-    /// there, and writes committing the whole time. Each clause reads what it asserts off
-    /// the trace, or off what the clients heard, and none only that the run was green.
-    ///
-    /// # Errors
-    ///
-    /// The clause that does not hold, with the seed.
-    pub fn refused_and_committing(&self) -> Result<(), String> {
-        let seed = self.seed;
-        let state_at = self.state_at().unwrap_or(self.records.len());
-        let refused = self.refused_from(self.hold_from);
-        // A reader waits `READ_WAIT` on a refused read and asks again, so the hold has at
-        // least this many in it even if half of it went on one reader.
-        let hold_reads = READS_HOLD.as_millis() / READ_WAIT.as_millis() / 2;
-        if (refused as u128) < hold_reads {
-            return Err(format!(
-                "seed {seed}: the leader refused {refused} reads in a hold of {READS_HOLD:?} \
-                 at {READERS} readers, under {hold_reads}"
-            ));
-        }
-        if self.dropped() == 0 {
-            return Err(format!(
-                "seed {seed}: the leader dropped no read at the answer that showed the state, \
-                 so the reads that waited on the second follower through {READS_DOWN:?} wait \
-                 still"
-            ));
-        }
-        if self.readers.not_leader == 0 {
-            return Err(format!(
-                "seed {seed}: no reader was told `NotLeader` of a dropped read: {:?}",
-                self.readers
-            ));
-        }
-        let outstanding = self.outstanding();
-        if outstanding > READS_HELD_AT_MOST {
-            return Err(format!(
-                "seed {seed}: the replica held {outstanding} reads at once, over the \
-                 {READS_HELD_AT_MOST} {READERS} readers through {READS_DOWN:?} can leave on it"
-            ));
-        }
-        let confirmed = self.confirmed_in_the_hold();
-        if confirmed != 0 {
-            return Err(format!(
-                "seed {seed}: {confirmed} reads were confirmed by a round in a state where \
-                 nothing can confirm one"
-            ));
-        }
-        let commits = self.commits_from(self.hold_from);
-        let written = self.committed.1.saturating_sub(self.committed.0);
-        if commits == 0 || written == 0 {
-            return Err(format!(
-                "seed {seed}: writes stopped in the state: {commits} commits traced, \
-                 {written} answered, from the hold on; {state_at} is where the state began"
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// The most reads the correct node holds on this run, and it is a figure about the run and
-/// not the bound: the two readers through the second follower's silence, and each reader's
-/// read in flight when an install's answer makes a follower able for a moment. Twice the
-/// worst measured over the binary's two hundred seeds in release, 11, by D-076's rule. The
-/// bound itself, 38, is asked by [`UnconfirmableReads::check`].
-// D-129
-pub const READS_HELD_AT_MOST: u64 = 22;
-
-/// A reader of [`READS_RANGE`]: a fresh get whenever the last is answered or times out,
-/// always at the one leader, recording what it hears.
-pub(crate) async fn reader<E: Environment>(
-    env: E,
-    client: u64,
-    target: u64,
-    heard: Arc<Mutex<ReadersHeard>>,
-) {
-    let Ok(sock) = env.net().bind(client_addr(client)).await else {
-        return;
-    };
-    let mut seq = 0u64;
-    loop {
-        seq += 1;
-        let request = RangedRequest {
-            generation: FIRST_GENERATION,
-            range: RangeId(READS_RANGE),
-            request: Request {
-                client,
-                seq,
-                command: Command::Get {
-                    key: Bytes::from(READS_KEY),
-                },
-            },
-        };
-        let _ = sock.send(server_addr(target), request.encode()).await;
-        let deadline = env.clock().now() + READ_WAIT;
-        let reply = loop {
-            let recv = pin!(sock.recv());
-            let timer = pin!(env.clock().sleep_until(deadline));
-            let bytes = match race(&env, recv, timer).await {
-                Either::Left(Ok((_, bytes))) => bytes,
-                Either::Left(Err(_)) | Either::Right(()) => break None,
-            };
-            let Ok(response) = RangedResponse::decode(bytes) else {
-                continue;
-            };
-            if matches!(response.response.reply, Reply::NotLeader { leader: None }) {
-                heard.lock().expect("the readers' tally").not_leader += 1;
-            }
-            if response.response.seq == seq {
-                break Some(response.response.reply);
-            }
-        };
-        {
-            let mut heard = heard.lock().expect("the readers' tally");
-            match reply {
-                Some(Reply::Outcome(_)) => heard.served += 1,
-                Some(_) => {}
-                None => heard.unanswered += 1,
-            }
-        }
-        env.clock().sleep(Duration::from_millis(4)).await;
-    }
-}
-
-/// Advances `sim` until a record from now on satisfies `seen`, or `budget` is spent.
-fn until_traced(
-    sim: &mut Sim,
-    budget: Duration,
-    mut seen: impl FnMut(&TraceRecord) -> bool,
-) -> bool {
-    let deadline = sim.now() + budget;
-    let mut scanned = sim.trace_len();
-    loop {
-        let records = sim.trace_from(scanned);
-        scanned += records.len();
-        if records.iter().any(&mut seen) {
-            return true;
-        }
-        if sim.now() >= deadline {
-            return false;
-        }
-        sim.run_for(READS_SLICE);
-    }
-}
-
-/// [`run_unconfirmable_reads`] with the second follower's re-seed stalled for good: its
-/// stream is lost to a path-MTU black hole, and its heartbeats and rejections pass. It never
-/// gets past refused, and the leader keeps its office on the first follower alone (D-049).
-/// This is the run that decides how a refused follower counts (D-129 §2): under
-/// "echo 0 and no refused mark" the follower counts as able to confirm for as long as its
-/// stream stalls, the reads wait on it, and the bound trips on the correct system.
-// D-129: a refused follower's echo of 0 counts as a quarantined one's.
-#[must_use]
-pub fn run_unconfirmable_reads_stalled(seed: u64) -> UnconfirmableReads {
-    unconfirmable_reads(seed, Variants::default(), true)
-}
-
-/// Holds a leader with both its followers re-seeded and its clients reading, for `seed`.
-///
-/// The three servers of the re-seed shape, a writer of [`READS_RANGE`] and, once the range
-/// has its leader, two readers of it at that leader. No message is dropped at random, as in
-/// `sim/quorum.rs` and for its reason: a leader that lost a whole window of answers from the
-/// one follower it has left would step down into a range that can elect nobody (D-035), and
-/// the state would be a matter of the draw. Duplicates, delays, reordering and the disk's
-/// latency stay.
-///
-/// The one follower is lost as the re-seed shape loses one: crashed, left down until the
-/// leader has compacted past it, and started again on a store marked lost. It is refused,
-/// the leader streams its re-seed, and it comes back quarantined with the log in it, so it
-/// commits and counts for check quorum. Then the other. The leader keeps its office on the
-/// first through the second's absence, which is the state's way in: a read waits on the
-/// silent follower, as D-076's transient may, until its first answer says it never will.
-/// That is a refused server's, and then a quarantined one's after its install, and the
-/// leader stays there for [`READS_HOLD`]. It is seeds 128 and 643 of `sim/shard.rs` with
-/// nothing else going on.
-// D-129: a leader refuses a read it can never confirm.
-#[must_use]
-pub fn run_unconfirmable_reads(seed: u64, variants: impl Into<Variants>) -> UnconfirmableReads {
-    unconfirmable_reads(seed, variants.into(), false)
-}
-
-fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> UnconfirmableReads {
-    let node_variants = NodeVariants::correct();
-    let mut config = config(seed);
-    config.net.p_drop = 0.0;
-    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
-    let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
-    let client = sim.add_node();
-    let committed: Arc<Mutex<u64>> = Arc::default();
-    for id in 1..=SERVERS {
-        spawn(
-            &sim,
-            nodes[id as usize - 1],
-            id,
-            variants,
-            node_variants,
-            false,
-        );
-    }
-    {
-        let env = sim.env(client);
-        let inner = env.clone();
-        env.spawn("writer", writer(inner, 1, READS_RANGE, committed.clone()));
-    }
-    sim.run_for(READS_SETTLE);
-
-    let leader = leader_of(&sim.trace(), READS_RANGE).unwrap_or(1);
-    let mut draw = moirae_sched::stream(seed, "reseed-unconfirmable-reads");
-    let followers: Vec<u64> = (1..=SERVERS).filter(|id| *id != leader).collect();
-    let first = followers[usize::try_from(draw.below(followers.len() as u64)).expect("small")];
-    let second = followers
-        .iter()
-        .copied()
-        .find(|id| *id != first)
-        .expect("three servers");
-    let heard: Arc<Mutex<ReadersHeard>> = Arc::default();
-    for n in 0..READERS {
-        let env = sim.env(client);
-        let inner = env.clone();
-        env.spawn("reader", reader(inner, 2 + n, leader, heard.clone()));
-    }
-    let mut report = UnconfirmableReads {
-        seed,
-        variants,
-        records: Vec::new(),
-        leader,
-        lost: [first, second],
-        stalled: stall,
-        hold_from: 0,
-        hold_at: None,
-        readers: ReadersHeard::default(),
-        committed: (0, 0),
-        unbuilt: None,
-    };
-    let unbuilt = |mut report: UnconfirmableReads, sim: &Sim, why: String| {
-        report.unbuilt = Some(why);
-        report.records = sim.trace();
-        report
-    };
-
-    // The first follower: gone until the leader has compacted past it.
-    let at = nodes[first as usize - 1];
-    sim.crash(at);
-    sim.run_for(READS_GONE);
-    let compacted = |record: &TraceRecord| {
-        matches!(record.event, TraceEvent::RaftCompacted { server, range, .. }
-            if server == leader && range == READS_RANGE)
-    };
-    if !sim.trace().iter().any(compacted) && !until_traced(&mut sim, READS_BUDGET, compacted) {
-        let why = format!("leader {leader} did not compact with node {first} gone");
-        return unbuilt(report, &sim, why);
-    }
-    sim.restart(at);
-    spawn(&sim, at, first, variants, node_variants, true);
-    let counted = |follower: u64| {
-        move |record: &TraceRecord| {
-            matches!(record.event, TraceEvent::RaftMatchStarted { follower: f, range, .. }
-                if f == follower && range == READS_RANGE)
-        }
-    };
-    if !until_traced(&mut sim, READS_BUDGET, counted(first)) {
-        let why = format!("node {first}'s re-seed never counted");
-        return unbuilt(report, &sim, why);
-    }
-    sim.run_for(READS_MARGIN);
-
-    // The second: the state's way in, through a silence D-076's bound covers.
-    let at = nodes[second as usize - 1];
-    sim.crash(at);
-    sim.run_for(READS_DOWN);
-    if stall {
-        sim.limit_frames(nodes[leader as usize - 1], at, READS_STALL_FRAME);
-    }
-    sim.restart(at);
-    spawn(&sim, at, second, variants, node_variants, true);
-    let second_counted = counted(second);
-    let shown = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftRefused { server, .. } if server == second);
-    let hold_begins = if stall {
-        // The stream never ends: the hold starts at the refusal, and the second follower's
-        // answers show the state just after.
-        until_traced(&mut sim, READS_BUDGET, shown)
-    } else {
-        until_traced(&mut sim, READS_BUDGET, second_counted)
-    };
-    if !hold_begins {
-        let why = format!("node {second}'s re-seed never counted or was never refused");
-        return unbuilt(report, &sim, why);
-    }
-
-    // The hold.
-    report.hold_from = sim.trace_len();
-    report.hold_at = Some(sim.now());
-    let before = *committed.lock().expect("the counter");
-    sim.run_for(READS_HOLD);
-    report.committed = (before, *committed.lock().expect("the counter"));
-    report.readers = *heard.lock().expect("the readers' tally");
     report.records = sim.trace();
     report
-}
-
-/// The right halves of `parent`'s splits node `x` applied, in the order it applied them.
-// D-117
-// PROPOSED(D-138): of any parent, so the split of a range the log rebuilt is read too.
-fn rights_on(records: &[TraceRecord], x: u64, parent: u64) -> Vec<u64> {
-    records
-        .iter()
-        .filter_map(|record| match &record.event {
-            TraceEvent::RangeSplit { range, right, .. }
-                if *range == parent && record.node.map(|node| u64::from(node.get())) == Some(x) =>
-            {
-                Some(*right)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Starts node `id` again on its own store, after a crash the run aimed at it.
-// D-117
-fn bring_back(
-    sim: &mut Sim,
-    nodes: &[NodeId],
-    id: u64,
-    variants: Variants,
-    node_variants: NodeVariants,
-) {
-    let node = nodes[id as usize - 1];
-    sim.restart(node);
-    spawn(sim, node, id, variants, node_variants, false);
-}
-
-/// The directory a node of this shape's first re-seed builds: the generation after the
-/// configured one, beside it (D-066, D-077).
-#[must_use]
-pub fn fresh_dir() -> PathBuf {
-    ananke_shard::reseed::generation_dir(Path::new(DIR), ananke_shard::reseed::FIRST_GENERATION + 1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn record(millis: u64, decided: u64, event: TraceEvent) -> TraceRecord {
-        TraceRecord {
-            at: Instant::from_nanos(millis * 1_000_000),
-            decided: Instant::from_nanos(decided * 1_000_000),
-            node: None,
-            event,
-        }
-    }
-
-    fn apply(millis: u64, range: u64, index: u64) -> TraceRecord {
-        record(
-            millis,
-            millis,
-            TraceEvent::RaftApply {
-                server: VICTIM,
-                range,
-                index,
-                entry_term: 2,
-                hash: 0,
-                key: None,
-                effect: ApplyEffect::Applied,
-            },
-        )
-    }
-
-    /// `late_applies` reads a late job from the install's hold to the replica's first
-    /// commit after the switch, on its own range only, and so it can say a run had one.
-    /// The hold is at 20 ms and the switch to 383 is traced at 30 ms, decided at the
-    /// hold. 384 applied at 25 ms, while the switch's read-back was in flight, and 385
-    /// after the record are the late job's; 384 at 15 ms is before the hold and outside
-    /// the window; 390 on range 3 is another replica's; 387 after the commit is the
-    /// replica's own (PROPOSED D-126).
-    // PROPOSED(D-126)
-    #[test]
-    fn a_late_job_is_read_from_the_hold_to_the_first_commit() {
-        let records = vec![
-            apply(10, 2, 380),
-            apply(15, 2, 384),
-            apply(25, 2, 384),
-            apply(25, 3, 390),
-            record(
-                30,
-                20,
-                TraceEvent::RaftSnapshot {
-                    server: VICTIM,
-                    range: 2,
-                    last_index: 383,
-                    last_term: 2,
-                    taken: false,
-                },
-            ),
-            apply(31, 2, 385),
-            record(
-                32,
-                32,
-                TraceEvent::RaftCommit {
-                    server: VICTIM,
-                    range: 2,
-                    term: 2,
-                    index: 389,
-                },
-            ),
-            apply(33, 2, 387),
-        ];
-        assert_eq!(
-            late_applies(&records),
-            vec![(VICTIM, 2, 384), (VICTIM, 2, 385)]
-        );
-        assert!(
-            late_applies(&records[..4]).is_empty(),
-            "no switch, no late job"
-        );
-    }
 }

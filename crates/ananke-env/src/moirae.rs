@@ -36,23 +36,18 @@
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
-//! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
-//! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
-//! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
-//! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
-//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -590,8 +585,6 @@ fn convert(
             number,
             first_seq,
             max_seq,
-            first_key,
-            last_key,
             reason,
         } => log(
             "ananke.sst.dropped",
@@ -599,8 +592,6 @@ fn convert(
                 ("number", int(*number)),
                 ("firstSeq", int(*first_seq)),
                 ("maxSeq", int(*max_seq)),
-                ("firstKey", Json::str(&hex(first_key))),
-                ("lastKey", Json::str(&hex(last_key))),
                 ("reason", Json::str(reason)),
             ])),
         ),
@@ -944,26 +935,6 @@ fn convert(
                 ("applied", int(*applied)),
             ])),
         ),
-        TraceEvent::RangeDescriptorRead {
-            server,
-            range,
-            index,
-            lease,
-            applied,
-            generation,
-            voters,
-        } => log(
-            "ananke.range.descriptor-read",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("index", int(*index)),
-                ("lease", Json::Bool(*lease)),
-                ("applied", int(*applied)),
-                ("generation", generation.map_or(Json::Null, int)),
-                ("voters", ids(voters)),
-            ])),
-        ),
         TraceEvent::RaftLeaseRevoked {
             server,
             range,
@@ -1072,38 +1043,6 @@ fn convert(
                 ("outstanding", int(*outstanding)),
             ])),
         ),
-        // D-129: a leader refuses a read it can never confirm.
-        TraceEvent::RaftReadsConfirmable {
-            server,
-            range,
-            term,
-            confirmable,
-            follower,
-            dropped,
-        } => log(
-            "ananke.raft.reads-confirmable",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-                ("confirmable", Json::Bool(*confirmable)),
-                ("follower", int(*follower)),
-                ("dropped", int(*dropped)),
-            ])),
-        ),
-        // D-129: a leader refuses a read it can never confirm.
-        TraceEvent::RaftReadRefused {
-            server,
-            range,
-            term,
-        } => log(
-            "ananke.raft.read-refused",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-            ])),
-        ),
         TraceEvent::RaftServerFailed { server, reason } => log(
             "ananke.raft.failed",
             Some(Json::obj(vec![
@@ -1159,15 +1098,6 @@ fn convert(
                 ("range", int(*range)),
                 ("to", int(*to)),
                 ("offset", int(*offset)),
-            ])),
-        ),
-        // PROPOSED(D-127): the resend bound's give-up is traced.
-        TraceEvent::RaftSnapshotGaveUp { server, range, to } => log(
-            "ananke.raft.snapshot-gave-up",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("to", int(*to)),
             ])),
         ),
         // D-042: store incarnations.
@@ -1250,15 +1180,7 @@ fn convert(
                 ("log_keys", int(*log_keys)),
             ])),
         ),
-        // PROPOSED(D-134): a hold let go with no switch is traced.
-        TraceEvent::RaftSnapshotReleased { server, range } => log(
-            "ananke.raft.snapshot-released",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-            ])),
-        ),
-        // D-110: the leader's half of the overlap rule.
+        // PROPOSED(D-110): the leader's half of the overlap rule.
         TraceEvent::RaftSnapshotOverlapped {
             server,
             range,
@@ -1273,7 +1195,7 @@ fn convert(
                 ("last_index", int(*last_index)),
             ])),
         ),
-        // D-110: the leader's half of the overlap rule.
+        // PROPOSED(D-110): the leader's half of the overlap rule.
         TraceEvent::RaftSnapshotRestream {
             server,
             range,
@@ -1437,31 +1359,13 @@ fn convert(
                 ("state", Json::str(state.as_str())),
             ])),
         ),
-        // PROPOSED(D-137): the run stated at the node's start.
-        TraceEvent::RangesRestated { ranges, run } => log(
+        TraceEvent::RangesRestated { ranges } => log(
             "ananke.range.restated",
-            Some(Json::obj(vec![("ranges", ids(ranges)), ("run", int(*run))])),
+            Some(Json::obj(vec![("ranges", ids(ranges))])),
         ),
         TraceEvent::RangeReplicaCreated { range } => log(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
-        ),
-        // D-180
-        TraceEvent::PlaceholderRefusalReturned {
-            server,
-            leader,
-            range,
-            term,
-            prev_index,
-        } => log(
-            "ananke.range.refusal-returned",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("leader", int(*leader)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-                ("prev_index", int(*prev_index)),
-            ])),
         ),
         TraceEvent::RangeSplit {
             range,
@@ -1584,35 +1488,6 @@ fn convert(
                 ("client", int(*client)),
                 ("seq", int(*seq)),
                 ("at", Json::str(at.as_str())),
-                (
-                    "descriptors",
-                    Json::Array(
-                        descriptors
-                            .iter()
-                            .map(|(range, generation)| {
-                                Json::obj(vec![
-                                    ("range", int(*range)),
-                                    ("generation", int(*generation)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ])),
-        ),
-        TraceEvent::RangeUnheldAnswered {
-            range,
-            client,
-            seq,
-            creating,
-            descriptors,
-        } => log(
-            "ananke.range.unheld-answered",
-            Some(Json::obj(vec![
-                ("range", int(*range)),
-                ("client", int(*client)),
-                ("seq", int(*seq)),
-                ("creating", Json::Bool(*creating)),
                 (
                     "descriptors",
                     Json::Array(
