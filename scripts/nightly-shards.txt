@@ -62,8 +62,9 @@
 3	shard	0.4	seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound	5
 3	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 3	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 4: 5821.0 cpu s
+# shard 4: 7137.9 cpu s
 4	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
+4	lease	1316.9	a_leader_that_counts_an_answer_to_an_earlier_office_is_caught_on_the_node	6
 4	shard	69.7	a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep	5
 4	parallel	47.2	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	5
 4	reseed	23.6	a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught	5
@@ -75,8 +76,9 @@
 4	shard	0.4	seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it	5
 4	raft	0.2	seed_21_a_refused_followers_zero_opens_no_window	5
 4	ranges	0.1	a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs	2
-# shard 5: 5821.0 cpu s
+# shard 5: 6534.6 cpu s
 5	engine	4128.2	an_install_in_two_switches_is_caught	1
+5	lease	713.6	a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node	2
 5	node	681.0	a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario	3
 5	node	565.1	a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet	6
 5	shard	244.8	a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep	5
@@ -89,10 +91,11 @@
 5	raft	0.4	seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget	6
 5	shard	0.3	seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound	4
 5	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 6: 5821.0 cpu s
+# shard 6: 6220.5 cpu s
 6	shard	3975.6	every_seed_passes_on_the_correct_sharded_sweep	1
 6	split	897.4	a_client_sent_to_a_node_with_no_replica_completes_elsewhere_once_and_never_goes_back	3
 6	node	463.2	a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node	6
+6	lease	399.5	a_group_whose_first_append_comes_late_commits_on_the_node	4
 6	engine	308.7	an_install_that_keeps_its_sources_numbers_is_caught	3
 6	reseed	96.9	a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing	1
 6	node	52.0	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
@@ -103,33 +106,36 @@
 6	raft	0.4	the_seed_42_trace_is_written_for_the_studio	3
 6	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 6	shard	0.2	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
-# shard 7: 5821.0 cpu s
+# shard 7: 6030.2 cpu s
 7	node	3850.1	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	3
 7	split	1083.9	a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once	2
 7	raft	415.2	a_server_that_applies_before_commit_compacts_past_its_commit_index	5
 7	shard	297.8	a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep	5
+7	lease	209.2	a_leader_that_counts_an_answer_to_an_earlier_office_is_caught	4
 7	shard	95.8	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
 7	node	49.5	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves	4
 7	reseed	18.7	a_node_that_serves_before_its_refused_mark_is_caught_by_the_order	4
 7	install	9.5	the_correct_node_installs_on_every_seed	6
 7	raft	0.3	seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	4
 7	shard	0.2	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
-# shard 8: 5821.0 cpu s
+# shard 8: 5942.6 cpu s
 8	engine	3659.7	the_live_install_crash_test_passes_every_seed	2
 8	engine	1156.6	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
 8	node	561.4	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 8	node	235.5	a_placeholder_that_grants_votes_is_caught_by_check_20	5
 8	ranges	206.4	streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots	2
+8	lease	121.6	a_server_that_was_slow_to_write_and_counts_old_ticks_is_caught	4
 8	node	0.5	seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation	5
 8	raft	0.4	seed_164_which_a_local_ten_thousand_seed_run_found_stays_green	1
 8	raft	0.3	seed_385_which_a_local_ten_thousand_seed_run_found_stays_green	3
 8	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 9: 5821.0 cpu s
+# shard 9: 5934.7 cpu s
 9	split	3363.0	a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed	6
 9	engine	1193.9	a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught	2
 9	node	613.0	a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario	1
 9	node	339.1	a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node	5
 9	split	217.6	a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next	5
+9	lease	113.7	a_server_that_stood_still_and_counts_old_ticks_is_caught	2
 9	shard	56.8	a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep	5
 9	reseed	30.3	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
 9	reseed	4.9	a_node_whose_tasks_stay_on_the_refused_directory_is_caught	1
@@ -139,13 +145,14 @@
 9	engine	0.3	seed_44_never_opens_empty_in_either_mode	1
 9	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 9	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 10: 5821.0 cpu s
+# shard 10: 5927.8 cpu s
 10	split	3202.1	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half	3
 10	engine	1222.6	the_seek_crash_test_passes_every_seed	3
 10	split	624.9	after_a_split_a_client_passes_a_node_with_no_replica_of_the_right_half_without_going_below_its_generation	4
 10	node	343.4	a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split	4
 10	shard	233.9	a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep	4
 10	reseed	144.5	the_reseed_shape_holds_on_every_seed	3
+10	lease	106.8	a_group_whose_first_append_comes_late_commits	4
 10	reseed	42.0	a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so	5
 10	node	6.6	a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node	6
 10	node	0.4	a_node_under_the_raft_sweeps_arms_runs_every_range	4
