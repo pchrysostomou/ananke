@@ -12,6 +12,7 @@ use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
 
 use super::*;
 use crate::install::tests::{on_a_node, on_a_node_with_a_disk};
+use crate::invariants::{Fold, folded};
 
 type Sock = <<SimEnv as Environment>::Net as Network>::Socket;
 
@@ -370,6 +371,24 @@ fn operators(trace: &[TraceRecord]) -> usize {
         .count()
 }
 
+fn check_14(trace: &[TraceRecord]) -> Result<(), String> {
+    folded(trace).verdict_of(Fold::RemovalProof)
+}
+
+/// Traces what the `raft` task has traced of `core` before it takes a read, as far as check 14
+/// reads it: the configuration in force and the change in flight.
+fn traced(env: &SimEnv, core: &Raft) {
+    state_membership(env, 1, X, core);
+    if let Some(change) = core.change_in_flight() {
+        env.trace(TraceEvent::RaftChangeAccepted {
+            range: X.get(),
+            voters: change.new_voters.iter().map(|voter| voter.0).collect(),
+            applied: core.applied(),
+            term: core.term(),
+        });
+    }
+}
+
 /// Every answer `host` queued, in order, with whom each goes to.
 fn queued(host: &ServerHost<SimEnv>) -> Vec<(SocketAddr, RangedResponse)> {
     std::iter::from_fn(|| host.answers.remove_first(|_| true))
@@ -596,7 +615,7 @@ fn a_core_that_does_not_lead_refuses_a_collector_at_the_step() {
 /// range dropped earlier while another node catches up, under a joint entry that adds another
 /// and under one that drops another, and while a `C_new` is uncommitted. So a change stuck on
 /// a dead node keeps no other node's removed replica. The trace holds the answer as it was
-/// given.
+/// given, and check 14 passes it.
 #[test]
 fn a_leader_answers_a_collector_that_its_change_does_not_name() {
     /// The state, the leader in it, and the voters X's descriptor names there.
@@ -616,6 +635,7 @@ fn a_leader_answers_a_collector_that_its_change_does_not_name() {
             let under = core.membership().clone();
             apply_committed(&applier, &mut core).await;
             assert!(core.changing(), "{what}");
+            traced(&env, &core);
 
             let through = core.commit();
             let read = asked_by(4, 1, Command::DescribeRange);
@@ -641,6 +661,7 @@ fn a_leader_answers_a_collector_that_its_change_does_not_name() {
         assert_eq!(trace.iter().filter(is_given).count(), 1, "{what}");
         assert_eq!(collectors(&trace), [(4, Ok(1))], "{what}");
         assert_eq!(operators(&trace), 0, "{what}");
+        assert_eq!(check_14(&trace), Ok(()), "{what}");
     }
 }
 
@@ -729,7 +750,8 @@ async fn collected(
 /// The leader answers a node it is dropping once `C_new` is in its log, and until `C_new`
 /// applies the answer still names the node, which proves nothing. From then on it proves the
 /// removal to the replica that missed it, and to the one that applied it and holds that very
-/// descriptor.
+/// descriptor. Check 14 passes the answers, given under a `C_new` that is not committed and
+/// under the one that is.
 #[test]
 fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() {
     let (_, trace) = on_a_node(|env| async move {
@@ -740,6 +762,7 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
         let mut core = dropped();
         apply_committed(&applier, &mut core).await;
         assert_eq!((core.membership_index(), core.applied()), (3, 2));
+        traced(&env, &core);
         assert_eq!(
             collected(&env, &host, &mut core, &before, &sock).await,
             None,
@@ -763,6 +786,7 @@ fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() 
     let [(ASKER, Ok(_)), (ASKER, Ok(_)), (ASKER, Ok(_))] = collectors(&trace)[..] else {
         panic!("the leader answers {ASKER} each time")
     };
+    assert_eq!(check_14(&trace), Ok(()));
 }
 
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
@@ -989,6 +1013,7 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
             (5, Ok(2)),
         ]
     );
+    assert_eq!(check_14(&trace), Ok(()));
 }
 
 /// The proof that server 1's own replica of X was dropped, at the generation after the one it

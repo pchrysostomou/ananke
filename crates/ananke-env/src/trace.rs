@@ -630,7 +630,8 @@ pub enum TraceEvent {
     /// The range leader served its applied descriptor to the collector of node `asker`, which
     /// asks whether the range dropped its replica (SHARD.md §7, Q27). Traced in place of
     /// `RangeDescriptorRead`, where the read is served and before the answer is sent. Voters
-    /// that leave `asker` out are what it can delete that replica on.
+    /// that leave `asker` out are what it can delete that replica on, so check 14 asks of every
+    /// one of these what the leader held then.
     // D-166
     RangeCollectionAnswered {
         /// The serving leader.
@@ -1221,7 +1222,8 @@ pub enum TraceEvent {
         /// The run nonce this start drew (SHARD.md §5, Q17), which every refill the run
         /// sends carries and every `RangeIdsLeased` granted to the run names: check 18
         /// holds a split's right half to a block of the run that led it. The run's collection
-        /// reads are numbered from it too (D-166).
+        /// reads are numbered from it too, and check 14 reads which run an answer is for
+        /// (D-166).
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
     },
