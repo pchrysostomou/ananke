@@ -11,15 +11,19 @@
 //!   cuts short. A world has a leader in the end exactly where the majority rule of the sweeps
 //!   calls a range live (D-186): some server that is up has, on each side of its own
 //!   configuration, a majority of voters that are up and whose logs are not ahead of its own.
-//!   One world in some tens has the dead end, so a seed runs [`WORLDS`] of them. What it
-//!   leaves out: snapshots, lost stores and clocks that differ. The first two have their own
-//!   tests at the core, and the clusters below have clocks.
+//!   Under D-033 as it was one world in about two hundred has the dead end, so a seed runs
+//!   [`WORLDS`] of them. What it leaves out: snapshots, lost stores and clocks that differ.
+//!   The first two have their own tests at the core, and the clusters below have clocks.
 //! - [`unfinished`]: the same dead end built on purpose on every seed, on the one-group server
 //!   and on the node: the last configuration reaches the server that leaves, and no other,
 //!   and then the leader is gone for the hold.
 //! - `Variant::LeftOutNeverStands`, D-033 as it was, has no leader for the whole hold;
 //!   `Variant::LeftOutCountsItself`, a left-out server that counts its own vote, elects two
 //!   leaders of one term in some of the worlds.
+//!
+//! A server that may not stand is still needed for its vote. `Variant::SilentServerKeepsItsLeader`
+//! vouches for the leader it last heard, refuses most pre-votes, and makes a few worlds wait
+//! for longer than [`PATIENCE`].
 //!
 //! **The deposed leader (#353, D-213).** [`handed_over`] hands the lead over and keeps the old
 //! leader from hearing its successor: the third server, which has voted, tells it of the new
@@ -58,9 +62,10 @@ use crate::raft::{Cluster, ELECTION_MIN, admin_addr, leader_of_range, server_add
 pub const WORLDS: u64 = 100;
 /// The servers of a world. The first three are its first voters.
 const MEMBERS: u64 = 6;
-/// How long a world waits for a leader once its faults are over, in ticks: forty maximum
-/// election timeouts.
-pub const PATIENCE: u64 = 800;
+/// How long a world waits for a leader once its faults are over and two windows of check quorum
+/// have passed, in ticks: ten maximum election timeouts, the bound of the sweeps' own liveness
+/// check.
+pub const PATIENCE: u64 = 200;
 /// Two windows of check quorum, in ticks.
 const WINDOWS: u64 = 20;
 /// The most steps a world takes between the change's request and the stop. A change of three

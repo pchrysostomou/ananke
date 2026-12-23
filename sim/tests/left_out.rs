@@ -4,7 +4,8 @@
 //! - A random world gets a leader exactly where the majority rule calls it live (D-186), and
 //!   breaks no check of Raft's. The server that never stands outside its configuration leaves
 //!   some live worlds without a leader, and the one that counts its own vote there elects two
-//!   leaders of one term.
+//!   leaders of one term. A server that may not stand and vouches for a leader it no longer
+//!   hears makes a few of them wait for longer than the bound.
 //! - The dead end built on purpose, on both clusters: the change ends without its leader on
 //!   every seed, and under `LeftOutNeverStands` on no seed.
 //! - The lead handed over with the new leader unheard, on both clusters: it stays where it was
@@ -109,6 +110,21 @@ fn a_left_out_server_that_counts_its_own_vote_breaks_election_safety() {
     let first: Vec<&String> = sums.iter().filter_map(|sum| sum.broken.first()).collect();
     println!("the first: {:?}", first.first());
     assert!(first.iter().any(|why| why.contains("election safety")));
+}
+
+/// A server that may not stand and vouches for the leader it last heard keeps an election
+/// waiting that needs its vote. Few worlds need several such votes at once, so the catch is
+/// asserted from 1000 seeds.
+#[test]
+fn a_silent_server_that_vouches_for_a_dead_leader_makes_an_election_late() {
+    let sums = sweep(seeds(), |seed| {
+        seed_of(seed, Variant::SilentServerKeepsItsLeader)
+    });
+    figures("the one that vouches for a dead leader", &sums);
+    assert!(sums.iter().all(|sum| sum.broken.is_empty()));
+    if seeds() >= 1000 {
+        assert!(sums.iter().any(|sum| !sum.dead.is_empty()));
+    }
 }
 
 /// Writes the trace of a run that did not do what the test asks, and hands the reason on.

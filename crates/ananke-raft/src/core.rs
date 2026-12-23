@@ -204,6 +204,12 @@ pub enum Variant {
     /// before the new leader's first append arrives.
     // D-213: a leader that an answer deposes waits an election timeout.
     DeposedLeaderStandsAtOnce,
+    /// A server that may not stand keeps the name of its leader when its election timer runs
+    /// out, and starts the timer again. So it goes on answering as if it had just heard from
+    /// that leader, and refuses its vote for a minimum election timeout after each time. An
+    /// election that needs several such servers can wait for many timeouts.
+    // D-213: a server that may not stand forgets a leader it no longer hears.
+    SilentServerKeepsItsLeader,
 }
 
 impl Variant {
@@ -236,6 +242,7 @@ impl Variant {
         Variant::LeftOutCountsItself,
         Variant::LeftOutForgetsItsTail,
         Variant::DeposedLeaderStandsAtOnce,
+        Variant::SilentServerKeepsItsLeader,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -269,6 +276,7 @@ impl Variant {
             Variant::LeftOutCountsItself => 1 << 26,
             Variant::LeftOutForgetsItsTail => 1 << 27,
             Variant::DeposedLeaderStandsAtOnce => 1 << 28,
+            Variant::SilentServerKeepsItsLeader => 1 << 29,
         }
     }
 }
@@ -1909,7 +1917,16 @@ impl Raft {
                         // D-033, D-213: nor does a server that is no voter of the
                         // configuration in force once it knows that the range can do
                         // without it. A learner, a server with no configuration yet and
-                        // a server whose removal is committed would only knock.
+                        // a server whose removal is committed would only knock. It has
+                        // heard no leader for a whole timeout and does not vouch for one
+                        // any more: the servers that stand may need its vote.
+                        if !self
+                            .config
+                            .variants
+                            .contains(Variant::SilentServerKeepsItsLeader)
+                        {
+                            self.leader = None;
+                        }
                         self.reset_election_timer();
                     } else if self.config.variants.contains(Variant::NoPreVote) {
                         self.become_candidate();
@@ -2780,8 +2797,8 @@ impl Raft {
                     let leader = matches!(message, Message::AppendEntries { .. }).then_some(from);
                     let led = self.role == Role::Leader;
                     self.become_follower(term, leader);
-                    // An answer in a newer term means that its sender has voted in that term
-                    // or follows its leader: the server that stands there gets the time an
+                    // An answer in a newer term means that some server has stood in that term,
+                    // and the sender may have given it its vote: that server gets the time an
                     // election takes. A leader's own timer ran out long ago. A vote request
                     // is not that: granted, it resets the timer, and refused, this log is the
                     // better one and the range may need this server at once.

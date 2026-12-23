@@ -2120,6 +2120,17 @@ fn a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committ
             assert!(led.is_empty(), "nobody can lead: {led:?}");
         } else {
             assert_eq!(led.first(), Some(&3), "only 3 can win: {led:?}");
+            // 2's joint entry is of the checkpoint's own term, so 2 sends the new leader back
+            // to the start of that term, below what it holds. 3 streams it the checkpoint,
+            // with which 2's log agrees.
+            assert_eq!(group.cores[&s(3)].role(), Role::Leader);
+            let installed = Input::SnapshotInstalled {
+                to: s(2),
+                index: noop,
+                incarnation: 0,
+            };
+            group.step(s(3), installed);
+            group.live(&up, 20 * TIMEOUT);
             assert!(matches!(group.settled_leader(&up), Some(2 | 4)));
         }
     }
@@ -2292,6 +2303,61 @@ fn who_stays_silent_outside_its_configuration() {
         let hurried = core.step(Input::Campaign);
         assert!(!silent || hurried.is_empty(), "{what}: {hurried:?}");
         assert!(!silent || core.role() == before, "{what}");
+    }
+}
+
+/// A server that may not stand does not vouch for a leader it no longer hears. Server 4 is a
+/// learner with the whole log, and no configuration in it names server 4. The leader goes
+/// silent. From the first time that server 4's timer runs out, it says yes to every pre-vote.
+/// A server that keeps the leader's name says no for a minimum election timeout after each
+/// time, which is most of the time.
+#[test]
+fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
+    for variant in [Variant::Correct, Variant::SilentServerKeepsItsLeader] {
+        let mut group = before_the_change(variant);
+        assert!(!rejected(
+            &group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])))
+        ));
+        group.settle_where(|_, _, m| !carries_config(m));
+        let mut learner = group.cores.remove(&s(4)).expect("server 4");
+        assert_eq!(learner.leader(), Some(s(1)));
+        assert!(!learner.membership().is_voter(s(4)), "it is a learner");
+        let ask = Message::PreVote {
+            term: learner.term() + 1,
+            last_index: learner.last_index(),
+            last_term: learner.last_term(),
+        };
+        let mut refused = 0;
+        for tick in 1..=10 * TIMEOUT {
+            let silent = learner.step(Input::Tick);
+            assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
+            let answer = learner.step(Input::Message {
+                from: s(3),
+                message: ask.clone(),
+                now: 0,
+            });
+            let granted = answer.iter().any(|o| {
+                matches!(
+                    o,
+                    Output::Send {
+                        message: Message::PreVoteResponse { granted: true, .. },
+                        ..
+                    }
+                )
+            });
+            if tick >= TIMEOUT && !granted {
+                refused += 1;
+            }
+        }
+        if variant == Variant::SilentServerKeepsItsLeader {
+            assert!(
+                refused > 5 * TIMEOUT,
+                "refused {refused} of {}",
+                9 * TIMEOUT
+            );
+        } else {
+            assert_eq!(refused, 0, "it vouches for nobody");
+        }
     }
 }
 

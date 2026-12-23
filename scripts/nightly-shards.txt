@@ -280,6 +280,7 @@
 20	left_out	10.0	a_left_out_server_that_never_stands_leaves_a_range_without_a_leader	2
 20	left_out	10.0	a_left_out_server_that_counts_its_own_vote_breaks_election_safety	3
 20	left_out	10.0	a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves	4
+20	left_out	10.0	a_silent_server_that_vouches_for_a_dead_leader_makes_an_election_late	6
 20	left_out	10.0	a_leader_that_an_answer_deposes_leaves_the_lead_where_it_was_handed	5
 # shard 21: 5823.1 cpu s
 21	node	2075.6	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
