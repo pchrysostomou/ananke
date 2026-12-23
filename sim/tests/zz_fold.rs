@@ -1,6 +1,6 @@
 // Comparison only, never merged: main's check 8 beside the branch's on the sweeps' traces.
 
-use ananke_env::TraceRecord;
+use ananke_env::sim::TraceRecord;
 use ananke_raft::core::Variant;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::NodeVariants;
@@ -14,6 +14,8 @@ struct Row {
     waits: usize,
     excused: (usize, usize),
     cut: usize,
+    starts: usize,
+    short: Vec<String>,
     differs: Vec<String>,
 }
 
@@ -56,6 +58,13 @@ fn compare(seed: u64, records: &[TraceRecord]) -> Row {
         waits: new.installed_voters().len(),
         excused: (new.excused().len(), old.excused().len()),
         cut: new.crash_cut_installs(),
+        starts: new.cmp_starts.0,
+        short: new
+            .cmp_starts
+            .1
+            .iter()
+            .map(|(node, lost)| format!("seed {seed}: node {node} without {lost:?}"))
+            .collect(),
         differs,
     }
 }
@@ -73,6 +82,13 @@ fn swept(name: &str, of: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send) {
         sum(&|r| r.excused.0),
         sum(&|r| r.excused.1),
         sum(&|r| r.cut),
+    );
+    let short: Vec<&String> = all.iter().flat_map(|r| &r.short).collect();
+    println!(
+        "cmp {name}: {} starts, {} that did not state a replica their node had: {:?}",
+        sum(&|r| r.starts),
+        short.len(),
+        short.iter().take(20).collect::<Vec<_>>()
     );
     let differs: Vec<&String> = all.iter().flat_map(|r| &r.differs).collect();
     println!("cmp {name}: {} differences {differs:#?}", differs.len());

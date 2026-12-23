@@ -80,6 +80,8 @@ pub mod range;
 pub mod range_variant;
 pub mod registry;
 pub mod rev_main;
+pub mod rev_head;
+pub mod rev_fix;
 pub mod reseed;
 pub mod round;
 pub mod server;

@@ -707,9 +707,9 @@ pub struct Excused {
 /// that a crash cut from the trace is read off its restatement as a first one is.
 ///
 /// Each restatement is asked as it stood when it closed, and asked of every split, also of
-/// one that becomes known later. So a removal of P or of R after a restatement hides no loss
-/// that the restatement shows, and an R that comes back after a restatement is not taken for
-/// one lost in it.
+/// one that becomes known later. So nothing that follows a restatement hides a loss that it
+/// shows: no later install or restatement (#256), and no removal of P or of R. And an R that
+/// moved off before a restatement and came back after it is not taken for one lost in it.
 ///
 /// One case the clause gets wrong: a crash after a removal of R is durable and before its
 /// `RangeRemoved` is traced. The restart rightly states no R, and the clause takes it for
@@ -787,6 +787,8 @@ pub struct OneOwnerPerKey {
     /// Every restatement closed so far, in order.
     // D-107
     closed: Vec<Restatement>,
+    /// Comparison only: restatements closed, and each that did not state what its node had.
+    pub cmp_starts: (usize, Vec<(u64, BTreeSet<u64>)>),
     /// Installs read off a restatement, a crash having cut their switch before its
     /// read-back, counted over the fold (PROPOSED D-141).
     // PROPOSED(D-141)
@@ -935,6 +937,10 @@ impl OneOwnerPerKey {
             .map(|((parent, index), (right, voters))| closed.ask(*parent, *index, *right, voters))
             .collect();
         self.answered(answers);
+        self.cmp_starts.0 += 1;
+        if !closed.lost.is_empty() {
+            self.cmp_starts.1.push((node, closed.lost.clone()));
+        }
         self.closed.push(closed);
     }
 
@@ -5793,6 +5799,58 @@ mod tests {
         }
     }
 
+    /// A right half lost before any replica has traced its split is caught once one has, and
+    /// nothing that falls between hides it (#256). A crash cut node 3's apply of the split,
+    /// and its start has no right half. Then a switch of range 2 that never landed, or an
+    /// install, comes before another start. Or an install had put node 3 past the split, the
+    /// right half was made there, and the start has lost it.
+    // D-107
+    #[test]
+    fn a_right_half_lost_before_its_split_is_traced_is_caught_once_it_is() {
+        let restarts = |at: u64, index: u64| {
+            vec![
+                at_ms(at, crashed(3)),
+                at_ms(at, recovered(3, 2, index)),
+                at_ms(at, stated(3, 2, index, b"a", b"m", 2)),
+                at_ms(at, restated(3, &[2])),
+            ]
+        };
+        let switch = at_ms(150, switched(3, vec![raft_span(2), keys(b"a", b"m")]));
+        let landed = vec![
+            switch.clone(),
+            at_ms(151, snapshot_installed(3, 2, 20)),
+            at_ms(151, stated(3, 2, 20, b"a", b"m", 2)),
+        ];
+        let made = at_ms(200, installed_as_created(3, 6, 12, b"m", b"z", 2));
+        for (case, node_3) in [
+            (
+                "a switch that never landed",
+                [restarts(50, 12), vec![switch], restarts(300, 12)],
+            ),
+            ("an install", [restarts(50, 12), landed, restarts(300, 20)]),
+            (
+                "made after an install",
+                [
+                    node_3_installed_past_the_split().to_vec(),
+                    vec![made],
+                    restarts(300, 12),
+                ],
+            ),
+        ] {
+            let mut records = three_voters();
+            records.extend([1, 2, 3].map(|node| restated(node, &[2])));
+            records.extend(node_3.concat());
+            assert_eq!(right_half_verdict_of(&records), Ok(()), "{case}");
+            records.extend(a_split_on(1, true));
+            let why = right_half_verdict_of(&records).expect_err(case);
+            assert!(
+                why.contains("node 3 is a voter")
+                    && why.contains("at its restatement it holds no replica of the right half 6"),
+                "{case}: {why}"
+            );
+        }
+    }
+
     /// A step of one voter of range 2's split at 9 into 6, or of another voter.
     // D-107
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5931,6 +5989,73 @@ mod tests {
             }
         }
         assert_eq!((traces, caught), (12_533, 822));
+    }
+
+    /// Comparison only: every short trace on the older clauses too.
+    #[test]
+    fn cmp_every_short_trace_on_the_older_clauses() {
+        #[derive(Clone, Default)]
+        struct Four {
+            new: OneOwnerPerKey,
+            main: crate::rev_main::OneOwnerPerKey,
+            head: crate::rev_head::OneOwnerPerKey,
+            fix: crate::rev_fix::OneOwnerPerKey,
+        }
+        impl Four {
+            fn push(&mut self, record: &TraceRecord) {
+                self.new.push(record);
+                self.main.push(record);
+                self.head.push(record);
+                self.fix.push(record);
+            }
+            fn holds(&self) -> [bool; 4] {
+                [
+                    self.new.right_half_verdict().is_ok(),
+                    self.main.right_half_verdict().is_ok(),
+                    self.head.right_half_verdict().is_ok(),
+                    self.fix.right_half_verdict().is_ok(),
+                ]
+            }
+        }
+        let mut first = Four::default();
+        for record in traced_by(Step::Restarts(Some(5), false), false) {
+            first.push(&record);
+        }
+        let start = (first, (Some(5), false), true, false, Vec::new());
+        let mut open = std::collections::VecDeque::from([start]);
+        let (mut traces, mut lost) = (0, 0);
+        let (mut catches, mut alarms, mut unseen) = ([0; 4], [0; 4], [0; 4]);
+        while let Some((owners, (parent, right), sound, known, before)) = open.pop_front() {
+            for (step, after, correct) in steps(parent, right) {
+                if known && step == Step::AnotherApplies {
+                    continue;
+                }
+                let mut owners = owners.clone();
+                for record in traced_by(step, parent.is_some()) {
+                    owners.push(&record);
+                }
+                let trace = [before.clone(), vec![step]].concat();
+                let sound = sound && correct;
+                let known = known || matches!(step, Step::Applies | Step::AnotherApplies);
+                let holds = owners.holds();
+                let broken = known && !sound;
+                traces += 1;
+                lost += usize::from(broken);
+                for (i, hold) in holds.into_iter().enumerate() {
+                    catches[i] += usize::from(broken && !hold);
+                    alarms[i] += usize::from(!broken && !hold);
+                    unseen[i] += usize::from(broken && hold && !holds[1]);
+                }
+                if holds[0] && trace.len() < 5 {
+                    open.push_back((owners, after, sound, known, trace));
+                }
+            }
+        }
+        println!("cmp traces: {traces}, a right half lost of a known split in {lost}");
+        println!("cmp catches, by the new clause, main's, the reviewed head's and that with the finding's fix: {catches:?}");
+        println!("cmp fires on sound traces, the same four: {alarms:?}");
+        println!("cmp misses of what main's catches, the same four: {unseen:?}");
+        assert_eq!((catches[0], alarms[0], unseen[0]), (lost, 0, 0));
     }
 
     /// The first index past a split that a replica was seen at says how it came past it.

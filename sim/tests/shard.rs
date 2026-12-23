@@ -688,9 +688,10 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         seen.iter().map(removed).sum::<usize>(),
         seen.iter().filter(|s| removed(s) > 0).count(),
     );
-    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes no
-    // fault. A sweep that moves no range has none. Printed, not asserted: whether the core may
-    // end so is open, and until it is settled no check asks those ranges anything.
+    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes
+    // neither a crash nor a loss. A sweep that moves no range has none. Printed, not asserted:
+    // whether the core may end so is open, and until it is settled no check asks those ranges
+    // anything.
     println!(
         "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
          on {} seeds (D-186, #349)",
