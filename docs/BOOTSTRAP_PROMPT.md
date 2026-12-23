@@ -101,6 +101,13 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, a node without the range answers a client (D-195, #276).** A node
+that holds no replica of a range now answers a client's request for it at receipt, and
+the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
+only at such a refusal. The network's late copy of a send can still have a write applied
+twice, on three schedules the entry records. They wait for client sessions (#21), and the
+directed test of the first goes red the day sessions close it.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
