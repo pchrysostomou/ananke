@@ -1385,7 +1385,8 @@ impl NodeReport {
                 holds.len()
             ));
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
     }
 
     /// The fan-out clause of [`check`](Self::check), the first question its clause 3 asks
@@ -1716,6 +1717,16 @@ impl Report {
         if let Err(violation) = lin::check(&self.history) {
             return fail(violation.to_string());
         }
+        self.half_holds(cast)?;
+        // D-212: last, so a run that breaks another check names that one.
+        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
+    }
+
+    /// What the half is about, over the hold: the leader stepped down, or stayed and
+    /// committed.
+    fn half_holds(&self, cast: Cast) -> Result<(), String> {
+        let (seed, half) = (self.seed, self.half);
+        let fail = |what: String| Err(format!("seed {seed} {half:?}: {what}"));
         let hold = self.hold().expect("a cast has a hold");
         let (cut, _) = self.cut.expect("a cast has a cut");
         let Cast {

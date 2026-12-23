@@ -129,6 +129,26 @@ fn refused(server: u64) -> TraceEvent {
     }
 }
 
+/// `server`'s answer to `candidate`, which asked for its vote in `term`, or, for `pre`,
+/// for its pre-vote.
+fn voted(
+    server: u64,
+    range: u64,
+    term: u64,
+    candidate: u64,
+    granted: bool,
+    pre: bool,
+) -> TraceEvent {
+    TraceEvent::RaftVote {
+        server,
+        range,
+        term,
+        candidate,
+        granted,
+        pre,
+    }
+}
+
 /// The events as a trace with no node: every event here names its server, so this
 /// is every case but the two that fold `RangeCreated` and `RangeRemoved`.
 fn check(events: &[TraceEvent]) -> Result<(), String> {
@@ -717,7 +737,10 @@ fn learner_round(range: u64, learner: u64, ticks: u64, caught_up: bool) -> Trace
 fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
     checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
-    checker.verdict()
+    let whole = checker.verdict();
+    // D-169: nothing else is wrong in these traces, so check 13's own verdict is the same.
+    assert_eq!(checker.incoming_voters(), whole);
+    whole
 }
 
 #[test]
@@ -832,4 +855,70 @@ fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
         (1, joint(1, A, &[1, 2])),
     ])
     .unwrap();
+}
+
+// --- A server that lost its store votes no more ---
+
+/// What a server gave before it lost its store stands, and what it refuses afterwards is
+/// right. Another server's votes are its own affair, and so is a term that another one leads
+/// with an old vote of the lost store.
+// D-212
+#[test]
+fn votes_from_before_the_loss_and_refusals_after_it_are_no_violation() {
+    invariants::no_vote_after_a_loss(&[
+        voted(3, A, 1, 2, true, true),
+        voted(3, A, 1, 2, true, false),
+        refused(3),
+        leader(2, A, 1),
+        voted(3, A, 2, 1, false, true),
+        voted(3, A, 2, 1, false, false),
+        voted(1, A, 2, 2, true, true),
+        voted(1, A, 2, 2, true, false),
+        leader(2, A, 2),
+        role(3, A, 2, "follower"),
+    ])
+    .unwrap();
+}
+
+/// A vote after the loss is a violation, and so is a pre-vote, in every group on the server:
+/// one store holds them all. The verdict is on the first of them.
+// D-212
+#[test]
+fn a_vote_or_a_pre_vote_after_the_loss_is_a_violation_in_any_group() {
+    for (range, pre, what) in [
+        (A, false, "vote"),
+        (B, false, "vote"),
+        (B, true, "pre-vote"),
+    ] {
+        assert_eq!(
+            invariants::no_vote_after_a_loss(&[
+                voted(3, A, 4, 2, true, false),
+                refused(3),
+                refused(1),
+                voted(3, range, 5, 2, true, pre),
+                voted(1, range, 6, 2, true, false),
+            ])
+            .unwrap_err(),
+            format!(
+                "a lost store: server 3 lost its store and then gave server 2 its {what} in term 5 of group {range}"
+            )
+        );
+    }
+}
+
+/// And so is a term that the server leads after its loss, with the votes of the others.
+// D-212
+#[test]
+fn a_server_that_leads_after_its_loss_is_a_violation() {
+    assert_eq!(
+        invariants::no_vote_after_a_loss(&[
+            leader(3, A, 1),
+            refused(3),
+            voted(1, A, 2, 3, true, false),
+            voted(2, A, 2, 3, true, false),
+            leader(3, A, 2),
+        ])
+        .unwrap_err(),
+        "a lost store: server 3 lost its store and then led term 2 of group 2"
+    );
 }
