@@ -17,7 +17,7 @@ use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
     VariantOutcome, assert_decided, released_seeds, sweep, tally, traced, variant_violation,
-    verdict, write_trace,
+    verdict, violations, write_trace,
 };
 use moirae_trace::trace_hash;
 
@@ -4600,25 +4600,19 @@ fn the_incremental_checker_agrees_with_the_fold_over_the_whole_trace() {
 use ananke_sim::quorum::{self, Disk, Half};
 
 /// One half of the re-seed scenario over the sweep's seeds under `variant`: every
-/// seed's violation, if it has one, and the figures the tests print.
-fn quorum_sweep(variant: Variant, half: Half) -> (Vec<String>, QuorumFigures) {
+/// seed's outcome and the figures the tests print.
+fn quorum_sweep(variant: Variant, half: Half) -> (Vec<VariantOutcome>, QuorumFigures) {
     let figures = Mutex::new(QuorumFigures::default());
-    let violations: Vec<String> = sweep(released_seeds(), |seed| {
+    let outcomes = sweep(released_seeds(), |seed| {
         let report = quorum::run(seed, variant, half);
         tally(&figures).add(&report);
         let result = report.check();
-        if variant == Variant::Correct {
-            result
-                .err()
-                .inspect(|_| write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl()))
-        } else {
-            variant_violation(result)
+        if variant == Variant::Correct && result.is_err() {
+            write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl());
         }
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    (violations, figures.into_inner().unwrap())
+        VariantOutcome::reported(result)
+    });
+    (outcomes, figures.into_inner().unwrap())
 }
 
 /// What one half of the re-seed scenario saw over a sweep, in check-quorum windows
@@ -4675,7 +4669,8 @@ impl QuorumFigures {
 #[test]
 fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one() {
     for half in [Half::Blocked, Half::Open] {
-        let (violations, figures) = quorum_sweep(Variant::Correct, half);
+        let (outcomes, figures) = quorum_sweep(Variant::Correct, half);
+        let violations = violations(&outcomes);
         eprintln!(
             "Correct {half:?}: {} of {} seeds failed, {figures:?}, first: {}",
             violations.len(),
@@ -4683,6 +4678,7 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
             violations.first().map_or("", String::as_str)
         );
         assert!(violations.is_empty(), "{}", violations[0]);
+        assert_decided(&outcomes);
         match half {
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
             Half::Open => assert_eq!(figures.commits_after_install, figures.seeds),
@@ -4698,7 +4694,8 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
 /// leader's does not already show, so only the blocked half runs.
 #[test]
 fn a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught() {
-    let (caught, figures) = quorum_sweep(Variant::RefusedCountsForQuorum, Half::Blocked);
+    let (outcomes, figures) = quorum_sweep(Variant::RefusedCountsForQuorum, Half::Blocked);
+    let caught = violations(&outcomes);
     eprintln!(
         "{:?} Blocked: caught on {} of {} seeds, {figures:?}, first: {}",
         Variants::from(Variant::RefusedCountsForQuorum),
@@ -4731,7 +4728,8 @@ fn a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_
 /// steps down as the correct one does.
 #[test]
 fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
-    let (caught, figures) = quorum_sweep(Variant::RefusedNeverCounts, Half::Open);
+    let (outcomes, figures) = quorum_sweep(Variant::RefusedNeverCounts, Half::Open);
+    let caught = violations(&outcomes);
     eprintln!(
         "{:?} Open: caught on {} of {} seeds, {figures:?}, first: {}",
         Variants::from(Variant::RefusedNeverCounts),
