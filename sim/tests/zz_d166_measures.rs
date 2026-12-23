@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RangeCause, RangeRemovedCause, TraceEvent};
+use ananke_raft::apply::Command;
 use ananke_raft::core::Variants;
+use ananke_raft::message::Message;
+use ananke_shard::client::{CollectionRead, is_ranged};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::{self, Cluster};
-use ananke_sim::{membership, seeds, shard, sweep};
+use ananke_sim::{membership, ranges, seeds, shard, sweep};
 
 #[derive(Clone, Debug)]
 struct Replica {
@@ -26,6 +29,14 @@ struct Replica {
 struct Dropped {
     at: Instant,
     led: bool,
+    /// What the node's collector did about it since: its lookups, its reads of the range, and what
+    /// leaders answered and refused.
+    lookups: u64,
+    reads: u64,
+    answers: u64,
+    refusals: u64,
+    /// When a frame of the range that a leader sends last reached it.
+    heard: Option<Instant>,
 }
 
 #[derive(Default, Debug)]
@@ -49,6 +60,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
     let mut plain: BTreeMap<u64, BTreeMap<u64, Vec<u64>>> = BTreeMap::new();
     let mut committed: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
     let mut dropped: BTreeMap<(u64, u64), Dropped> = BTreeMap::new();
+    let mut frames: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
     for record in records {
         let node = record.node.map(|n| u64::from(n.get())).unwrap_or(0);
         match &record.event {
@@ -76,7 +88,9 @@ fn measure(records: &[TraceRecord]) -> Measured {
                     for gone in last.1.iter().filter(|n| !voters.contains(n)) {
                         let led = leaders.get(range).is_some_and(|(_, leader)| leader == gone)
                             && server == gone;
-                        dropped.insert((*range, *gone), Dropped { at: record.at, led });
+                        dropped.insert((*range, *gone), Dropped {
+                            at: record.at, led, lookups: 0, reads: 0, answers: 0, refusals: 0, heard: None,
+                        });
                     }
                     for back in &voters {
                         dropped.remove(&(*range, *back));
@@ -103,11 +117,48 @@ fn measure(records: &[TraceRecord]) -> Measured {
                 replica.voters.clone_from(voters);
                 replica.named |= voters.contains(&node);
             }
+            TraceEvent::MessageSent { id, to, payload, .. } => {
+                if let Ok(read) = CollectionRead::decode(payload.clone()) {
+                    let at = match &read.request.command {
+                        Command::Lookup { key } => ranges::range_of_key(key),
+                        _ => read.range.get(),
+                    };
+                    if let Some(gone) = dropped.get_mut(&(at, node)) {
+                        if at == read.range.get() { gone.reads += 1 } else { gone.lookups += 1 }
+                    }
+                } else if !is_ranged(payload) {
+                    let by: Vec<u64> = raft::messages_of(payload)
+                        .into_iter()
+                        .filter(|(_, message)| matches!(message, Message::AppendEntries { .. } | Message::InstallSnapshot { .. } | Message::TimeoutNow { .. }))
+                        .map(|(range, _)| range)
+                        .collect();
+                    if !by.is_empty()
+                        && let Some(server) = (1..=5_u64).find(|server| raft::server_addr(*server) == *to)
+                    {
+                        frames.insert(id.get(), (server, by));
+                    }
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some((server, by)) = frames.remove(&id.get()) {
+                    for range in by {
+                        if let Some(gone) = dropped.get_mut(&(range, server)) {
+                            gone.heard = Some(record.at);
+                        }
+                    }
+                }
+            }
             TraceEvent::RangeCollectionAnswered { range, asker, generation, .. } => {
+                if let Some(gone) = dropped.get_mut(&(*range, *asker)) {
+                    gone.answers += 1;
+                }
                 out.count("answers");
                 answers.insert((*range, *asker), generation.unwrap_or(0));
             }
-            TraceEvent::RangeCollectionRefused { cause, .. } => {
+            TraceEvent::RangeCollectionRefused { cause, range, asker, .. } => {
+                if let Some(gone) = dropped.get_mut(&(*range, *asker)) {
+                    gone.refusals += 1;
+                }
                 out.count(format!("refused {}", cause.as_str()));
             }
             TraceEvent::RangeRemoved { range, cause, .. } => {
@@ -169,6 +220,23 @@ fn measure(records: &[TraceRecord]) -> Measured {
         };
         let when = if age < Duration::from_millis(2300) { "under 2.3 s" } else { "over 2.3 s" };
         out.count(format!("left at the end, {when} after the drop: {role}"));
+        if age >= Duration::from_millis(2300) {
+            let silent = gone.heard.map_or(age, |heard| end.duration_since(heard));
+            let did = if silent < Duration::from_millis(2050) {
+                "a leader's frame reached it within the last ten timeouts"
+            } else if gone.lookups + gone.reads == 0 {
+                "it asked nobody"
+            } else if gone.reads == 0 {
+                "its lookup got no answer"
+            } else if gone.answers + gone.refusals == 0 {
+                "its read got no answer"
+            } else if gone.answers == 0 {
+                "refused"
+            } else {
+                "a leader answered it"
+            };
+            out.count(format!("left at the end, over 2.3 s after the drop, because: {did}"));
+        }
         if age >= Duration::from_millis(2300) {
             out.latencies.entry(format!("left: {role}")).or_default().push(age.as_millis());
         }
@@ -233,6 +301,7 @@ fn mm_membership() {
 }
 
 #[test]
+#[ignore = "measured already"]
 fn mm_node() {
     report("the raft sweep on the node", |seed| {
         let report = raft::run_on_the_node(seed, Variants::default(), NodeVariants::correct(), RangeVariants::correct());
@@ -242,6 +311,7 @@ fn mm_node() {
 }
 
 #[test]
+#[ignore = "measured already"]
 fn mm_shard() {
     report("the sharded sweep", |seed| {
         let report = shard::run_of(seed, Variants::default(), NodeVariants::correct(), RangeVariants::correct());
