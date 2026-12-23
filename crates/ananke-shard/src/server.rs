@@ -48,7 +48,9 @@ use std::time::Duration;
 use ananke_env::{
     ApplyEffect, FileSystem, MetaDescriptor, MismatchAt, RangeCause, RangeState, RecoveredAs,
 };
-use ananke_env::{Clock, Decision, Either, Environment, Network, Rng, Socket, TraceEvent, race};
+use ananke_env::{
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, race,
+};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
@@ -79,7 +81,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
-use crate::registry::{NodeRecord, PeerLookup};
+use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -441,8 +443,10 @@ struct Replica {
     /// Entries proposed and not yet applied, by index.
     pending: BTreeMap<Index, Waiting>,
     /// Requests this replica proposed, by client and sequence number, with the index
-    /// and term their entry took: a duplicate of one still in the log is not
-    /// proposed again.
+    /// and term their entry took. A copy of a request whose entry is still in the log is
+    /// dropped with no answer: the entry gives the one answer, when it applies (D-026). The
+    /// exception is a refill or a meta update whose entry has applied, which is proposed
+    /// again and takes the new entry's place here ([`asked_until_answered`]; D-210).
     proposed: BTreeMap<(u64, u64), (Index, Term)>,
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, (SocketAddr, Request)>,
@@ -657,6 +661,22 @@ fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
 }
 
+/// Whether `command` is one that a node's `meta` task sends under one number until it hears
+/// an answer: a refill or a meta update. A leader proposes a copy of it again once the copy's
+/// entry has applied ([`Replica::proposed`]), because that entry gave its one answer already
+/// and the network can have lost it.
+///
+/// Both may apply twice. A refill advances range 0's counter at every apply (`ids::grant`),
+/// so a second block shares no id with the first, and the node adopts one of them (SHARD.md
+/// §5, Q17). The meta range stores a descriptor only over an older generation
+/// (`meta::merge`), so a second apply of an update stores nothing (§1). No other command may:
+/// a client's write that applies twice is two writes (D-026), and a copy of an `AddNode`
+/// that applies after a `RemoveNode` undoes the removal.
+// D-210
+fn asked_until_answered(command: &Command) -> bool {
+    matches!(command, Command::Refill { .. } | Command::MetaUpdate { .. })
+}
+
 /// What the node's tasks hand the `raft` task besides its peers' messages.
 pub enum Local {
     /// A client's request, with the range it named.
@@ -839,6 +859,14 @@ impl<E: Environment> ServerHost<E> {
     #[must_use]
     pub fn gaps(&self) -> Gaps {
         *lock(&self.gaps)
+    }
+
+    /// The address this node's frames to `to` go to, and a lookup asked for where it has
+    /// none ([`registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
     }
 
     /// Revalidate the operator's observation before handing the single change to Raft.
@@ -1502,13 +1530,15 @@ impl<E: Environment> Host for ServerHost<E> {
     /// is what asks for the snapshot: it moves the leader's next index for the node to
     /// 1, which feeds it the snapshot once the log is compacted, and otherwise draws the
     /// rejection at previous index 0 that designates it snapshot-fed (D-037). Silence
-    /// would ask nothing (§5).
+    /// would ask nothing (§5), so where this node has no route to the leader the node
+    /// sends the rejection back to the append's own sender (D-180).
     ///
     /// It grants nothing: a vote or pre-vote request, a `TimeoutNow` and every response
     /// go unanswered, as a refused server drops them. It cannot vote twice, because it
     /// never votes, and that is the departure from D-033's usual rules SHARD.md makes
     /// for placeholders (Q22). `UninitialisedReplicaVotes` is the hole: it grants every
     /// vote and pre-vote request, keeping nothing, and traces each grant.
+    /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
     // D-109: the placeholder answers as a refused server does.
     fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
         let mut outputs = Vec::new();
@@ -1529,6 +1559,33 @@ impl<E: Environment> Host for ServerHost<E> {
             outputs.push(Output::Trace(TraceEvent::RangeReplicaCreated {
                 range: range.get(),
             }));
+        }
+        // D-170: the append's entries acknowledged, with nothing here to hold them.
+        if let Message::AppendEntries {
+            term,
+            prev_index,
+            entries,
+            ..
+        } = &message
+            && self
+                .range_variants
+                .contains(RangeVariant::PlaceholderAcknowledges)
+        {
+            outputs.push(Output::Send {
+                to: from,
+                message: Message::AppendEntriesResponse {
+                    term: *term,
+                    success: true,
+                    prev_index: *prev_index,
+                    match_index: entries.last().map_or(*prev_index, |entry| entry.index),
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                },
+            });
+            return outputs;
         }
         let grants = self
             .range_variants
@@ -1905,8 +1962,18 @@ impl<E: Environment> Host for ServerHost<E> {
                     && core.term_at(index) == Some(term)
                 {
                     // A copy of a request whose entry is in the log: it is answered
-                    // when that entry applies, once.
-                    return None;
+                    // when that entry applies, once. After that a copy of a refill or of a
+                    // meta update is proposed again, since the network can have lost the
+                    // one answer and the node that asked waits for it.
+                    // D-210
+                    let again = core.applied() >= index
+                        && asked_until_answered(&request.command)
+                        && !self
+                            .range_variants
+                            .contains(RangeVariant::AppliedCopyDropped);
+                    if !again {
+                        return None;
+                    }
                 }
                 state.in_flight = Some(InFlight::Propose {
                     from,
@@ -2118,16 +2185,23 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
-    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
+    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
         Box::pin(async move {
-            let addr = self.addrs.get(&to).copied().or_else(|| {
-                self.peer_lookup
-                    .as_ref()?
-                    .address(to, self.env.clock().now())
-            });
-            if let Some(addr) = addr {
-                let _ = self.sock.send(addr, frame).await;
-            }
+            let Some(addr) = self.route(to) else {
+                return false;
+            };
+            let _ = self.sock.send(addr, frame).await;
+            true
+        })
+    }
+
+    fn unrouted(&self, to: ServerId) -> bool {
+        self.route(to).is_none()
+    }
+
+    fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()> {
+        Box::pin(async move {
+            let _ = self.sock.send(sender, frame).await;
         })
     }
 
@@ -3571,20 +3645,152 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
     env.clock().now().as_nanos()
 }
 
+/// What the answers to one errand of the `meta` task have said since its last tick
+/// ([`Target`]).
+// D-209
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    /// Nothing: no answer has come.
+    Nothing,
+    /// That the server asked knows no leader: `NotLeader` with no name, or `RangeMismatch`.
+    Nobody,
+    /// Who leads: a `NotLeader` that names the leader, or an outcome, which only a leader
+    /// gives.
+    Leader,
+}
+
+/// Whom one errand of the `meta` task asks: the node's updates of the meta range have one
+/// target and its refill has another, and neither's answers move the other's.
+///
+/// An errand asks the leader an answer last named. While it knows none, it asks the range's
+/// voters in turn. The errand ticks once every resend period, counted from the request that
+/// began it, for as long as a request of it is outstanding. Nothing it sends or hears in
+/// between puts the tick off. A tick sends every outstanding request again, and only a tick
+/// gives a server up:
+///
+/// - Heard who leads since the last tick: the target stays.
+/// - Heard nothing, or an answer that names nobody: a name is dropped, and the turn goes to
+///   the next voter that is not the server just asked.
+///
+/// So a server that answers nothing for a whole period is left, whatever else the task has
+/// to do, and one failed attempt moves the target once. A name counts at once: a request
+/// between two ticks already goes to the leader named.
+// D-209
+#[derive(Debug)]
+struct Target {
+    /// The leader an answer named last, until a tick drops it.
+    hint: Option<ServerId>,
+    /// Which voter is asked while no leader is named, counted over the voters again and
+    /// again. No name changes it, so every voter has its turn whatever names come between.
+    turn: usize,
+    /// What the answers have said since the last tick.
+    heard: Heard,
+    /// When the next tick comes, while a request is outstanding.
+    due: Option<Instant>,
+    /// D-209's two instruments, where they are on.
+    variants: RangeVariants,
+}
+
+impl Target {
+    fn new(variants: RangeVariants) -> Self {
+        Self {
+            hint: None,
+            turn: 0,
+            heard: Heard::Nothing,
+            due: None,
+            variants,
+        }
+    }
+
+    /// The server the next request goes to. `None` only with no voter to ask.
+    fn server(&self, voters: &[ServerId]) -> Option<ServerId> {
+        self.hint
+            .or_else(|| voters.get(self.turn % voters.len().max(1)).copied())
+    }
+
+    /// A request goes out between two ticks. The first one outstanding begins the errand,
+    /// whose first tick is at `due`.
+    fn begin(&mut self, due: Instant) {
+        if self.due.is_none() {
+            self.heard = Heard::Nothing;
+            self.due = Some(due);
+        }
+    }
+
+    /// An answer to one of the errand's requests, a late one too. The last to come counts.
+    fn hear(&mut self, reply: &Reply) {
+        match reply {
+            Reply::Outcome(_) => self.heard = Heard::Leader,
+            Reply::NotLeader {
+                leader: Some(leader),
+            } => {
+                self.hint = Some(*leader);
+                self.heard = Heard::Leader;
+            }
+            Reply::NotLeader { leader: None } | Reply::RangeMismatch { .. } => {
+                self.heard = Heard::Nobody;
+                // `RefillTurnMovesTwice`: the answer moves the turn, and the tick moves it
+                // again.
+                if self.variants.contains(RangeVariant::RefillTurnMovesTwice) {
+                    self.hint = None;
+                    self.turn += 1;
+                }
+            }
+        }
+    }
+
+    /// The errand's tick, and the next one at `due`.
+    fn tick(&mut self, voters: &[ServerId], due: Instant) {
+        self.due = Some(due);
+        let stays = match std::mem::replace(&mut self.heard, Heard::Nothing) {
+            // `RefillTurnMovesTwice`: with no leader named, a tick moves the turn whatever
+            // was heard.
+            Heard::Leader => {
+                self.hint.is_some() || !self.variants.contains(RangeVariant::RefillTurnMovesTwice)
+            }
+            Heard::Nobody => false,
+            // `MetaHintOutlivesItsLeader`: a name stays although its server said nothing.
+            Heard::Nothing => {
+                self.hint.is_some()
+                    && self
+                        .variants
+                        .contains(RangeVariant::MetaHintOutlivesItsLeader)
+            }
+        };
+        if stays {
+            return;
+        }
+        let asked = self.server(voters);
+        self.hint = None;
+        self.turn += 1;
+        if voters.len() > 1 && self.server(voters) == asked {
+            self.turn += 1;
+        }
+    }
+}
+
 /// The node's `meta` task (SHARD.md §1, Q3; D-098): every descriptor the
 /// host hands it goes to the meta range's leader as a `MetaUpdate` under the node's
-/// own client id — the last leader it heard of, or range 1's voters in turn — and is
-/// sent again every `resend`, the minimum election timeout, until that leader answers
-/// `Done`, whether or not the node still leads the range. A `NotLeader` answer moves
-/// the target for the next send and a mismatch moves it on; neither sends at once,
-/// since a range between leaders answers at once too and the two would storm. A
-/// range handed over again before its acknowledgement has the newer descriptor take
-/// the older's place.
+/// own client id, and is sent again every `resend`, the minimum election timeout, until
+/// that leader answers `Done`, whether or not the node still leads the range. A range
+/// handed over again before its acknowledgement has the newer descriptor take the
+/// older's place.
 ///
-/// Its second errand is range 0's (SHARD.md §5, Q17; D-099): a refill of
-/// the node's block of range ids, sent to range 0's leader — hinted apart from the
-/// meta range's — and resent on the same timer until a grant of this run lands, as an
-/// answer or read back from the node's lease record before each resend.
+/// Its second errand is range 0's (SHARD.md §5, Q17; D-099): a refill of the node's block
+/// of range ids goes to range 0's leader, and is sent again as an update is, until a grant
+/// of this run lands, as an answer or read back from the node's lease record before each
+/// resend. A record read back counts only if its block is new to the node: until range 0
+/// has applied the refill here, the record is the last refill's.
+///
+/// Each errand has a [`Target`], whom it asks, and a tick of its own (D-209). The task
+/// sleeps until the earlier of the two ticks. An answer counts for the errand whose range it
+/// is from. No answer makes the task send at once, since a range between leaders answers at
+/// once too and the two would storm.
+///
+/// A request keeps its number at every resend, so its leader drops a copy that comes before
+/// the request's entry has applied. A copy that comes later finds an answer given and lost,
+/// and the leader proposes it again (D-210). So a request is answered in the end, whichever
+/// of its answers the network loses.
 #[allow(clippy::too_many_arguments)]
 async fn meta_sender<E: Environment>(
     env: E,
@@ -3593,16 +3799,26 @@ async fn meta_sender<E: Environment>(
     addrs: BTreeMap<ServerId, SocketAddr>,
     voters: Vec<ServerId>,
     jobs: Queue<MetaJob>,
-    answers: Queue<Response>,
+    answers: Queue<RangedResponse>,
     resend: Duration,
     generation: u64,
     ids: Arc<Mutex<IdBlocks>>,
     root: Option<Arc<RaftStore<E>>>,
     root_generation: u64,
-    resends_refill: bool,
-    peer_lookup: PeerLookup,
+    variants: RangeVariants,
+    root_answers: RootAnswers,
 ) {
     let client = meta_client(id);
+    // D-113: `RefillNotResent` read from the range layer's set.
+    let resends_refill = !variants.contains(RangeVariant::RefillNotResent);
+    // D-209: with both of its instruments on, the task is the one before it, so that a pin
+    // found then runs as it was found. That is the two bugs they name, and four things more
+    // that neither has alone: every job and every answer begins the period of both errands
+    // again; the two tick together, and the updates' turn moves with no update outstanding;
+    // an answer is the refill's by its number alone, so a late one moves the updates' target;
+    // and any grant of this run that is read back ends the refill, an old one too.
+    let before_d209 = variants.contains(RangeVariant::MetaHintOutlivesItsLeader)
+        && variants.contains(RangeVariant::RefillTurnMovesTwice);
     let mut pending: BTreeMap<RangeId, (RangeDescriptor, u64)> = BTreeMap::new();
     // The task's sequence numbers start at the run's nonce, so that no run's request
     // carries a (client, seq) an earlier run's did: a leader answers a copy of a
@@ -3611,30 +3827,32 @@ async fn meta_sender<E: Environment>(
     // dropped until the leader changed or the count passed the old run's (seed 0 of
     // the node sweep, a restarted node without a block for 1.7 s; D-100).
     let mut seq = lock(&ids).run();
-    let mut hint: Option<ServerId> = None;
-    let mut turn = 0usize;
+    let mut updates = Target::new(variants);
     // The refill outstanding, if any: its sequence number and the run it carries,
-    // resent on the timer until a grant of this run lands, as an answer or read back
+    // resent on its tick until a grant of this run lands, as an answer or read back
     // from the node's lease record where the node holds a replica of range 0
-    // (SHARD.md §5, Q17; D-099). Range 0's leader is hinted apart from the
-    // meta range's.
+    // (SHARD.md §5, Q17; D-099).
     let mut refill: Option<(u64, u64)> = None;
-    let mut root_hint: Option<ServerId> = None;
-    let mut root_turn = 0usize;
+    let mut refills = Target::new(variants);
     loop {
+        let due = if before_d209 {
+            (!pending.is_empty() || refill.is_some()).then(|| env.clock().now() + resend)
+        } else {
+            [updates.due, refills.due].into_iter().flatten().min()
+        };
         let event = {
             let job = pin!(jobs.pop());
             let answer = pin!(answers.pop());
             let inner = pin!(race(&env, job, answer));
             let timer = pin!(async {
-                if pending.is_empty() && refill.is_none() {
-                    std::future::pending::<()>().await;
-                } else {
-                    env.clock().sleep(resend).await;
+                match due {
+                    None => std::future::pending::<()>().await,
+                    Some(due) => env.clock().sleep_until(due).await,
                 }
             });
             race(&env, inner, timer).await
         };
+        let now = env.clock().now();
         let mut to_send: Vec<RangeId> = Vec::new();
         let mut send_refill = false;
         match event {
@@ -3656,78 +3874,72 @@ async fn meta_sender<E: Environment>(
                     let _ = sock.send(*addr, request.clone()).await;
                 }
             }
-            Either::Left(Either::Right(Some(response))) if response.client == lookup_client(id) => {
+            Either::Left(Either::Right(Some(RangedResponse { response, .. })))
+                if response.client == lookup_client(id) =>
+            {
                 if let Reply::Outcome(Outcome::Value(Some(bytes))) = response.reply
                     && let Ok(record) = NodeRecord::decode(&bytes)
                 {
-                    peer_lookup.learn(ServerId(response.seq), record.address);
+                    root_answers.learn(ServerId(response.seq), record.address);
                 }
             }
             Either::Left(Either::Left(Some(MetaJob::Send { range, descriptor }))) => {
                 seq = seq.wrapping_add(1);
                 pending.insert(range, (descriptor, seq));
+                updates.begin(now + resend);
                 to_send.push(range);
             }
             Either::Left(Either::Left(Some(MetaJob::Refill { run }))) => {
                 seq = seq.wrapping_add(1);
                 refill = Some((seq, run));
+                refills.begin(now + resend);
                 send_refill = true;
             }
-            // The refill's answers: a grant adopted if it is this run's, and range
-            // 0's leader hinted apart from the meta range's.
-            Either::Left(Either::Right(Some(response)))
-                if refill.is_some_and(|(sent, _)| sent == response.seq) =>
-            {
-                match response.reply {
-                    Reply::Outcome(Outcome::Value(Some(bytes))) => {
-                        if let Ok(record) = LeaseRecord::decode(bytes) {
+            // An outcome ends the request it answers: a grant is adopted if it is this
+            // run's, and an update is acknowledged. Any other answer moves the errand's
+            // target and nothing else: the next send waits for the tick. A resend on the
+            // answer itself was a storm — a range 1 between leaders answers `NotLeader` at
+            // once, the task sent again at once to the next voter, which answered the same,
+            // and one seed traced 585 000 messages in eight simulated seconds where
+            // it traces 12 000.
+            Either::Left(Either::Right(Some(RangedResponse { range, response }))) => {
+                let of_the_refill = refill.is_some_and(|(sent, _)| sent == response.seq);
+                let asked = if before_d209 {
+                    of_the_refill
+                } else {
+                    range == ROOT_RANGE
+                };
+                let errand = if asked { &mut refills } else { &mut updates };
+                errand.hear(&response.reply);
+                if let Reply::Outcome(outcome) = response.reply {
+                    if of_the_refill {
+                        if let Outcome::Value(Some(bytes)) = outcome
+                            && let Ok(record) = LeaseRecord::decode(bytes)
+                        {
                             lock(&ids).adopt(&record, false);
                         }
                         refill = None;
-                    }
-                    Reply::Outcome(_) => refill = None,
-                    Reply::NotLeader { leader } => {
-                        root_hint = leader;
-                        if root_hint.is_none() {
-                            root_turn += 1;
-                        }
-                    }
-                    Reply::RangeMismatch { .. } => {
-                        root_hint = None;
-                        root_turn += 1;
+                    } else {
+                        pending.retain(|_, (_, sent)| *sent != response.seq);
                     }
                 }
             }
-            // An answer that is not the acknowledgement moves the target and nothing
-            // else: the next send waits for the timer. A resend on the answer itself
-            // was a storm — a range 1 between leaders answers `NotLeader` at once,
-            // the task sent again at once to the next voter, which answered the same,
-            // and one seed traced 585 000 messages in eight simulated seconds where
-            // it traces 12 000.
-            Either::Left(Either::Right(Some(response))) => match response.reply {
-                Reply::Outcome(_) => {
-                    pending.retain(|_, (_, sent)| *sent != response.seq);
-                }
-                Reply::NotLeader { leader } => {
-                    hint = leader;
-                    if hint.is_none() {
-                        turn += 1;
-                    }
-                }
-                Reply::RangeMismatch { .. } => {
-                    hint = None;
-                    turn += 1;
-                }
-            },
             Either::Right(()) => {
-                if hint.is_none() {
-                    turn += 1;
+                let ticks =
+                    |errand: &Target| before_d209 || errand.due.is_some_and(|due| due <= now);
+                if ticks(&updates) {
+                    updates.tick(&voters, now + resend);
+                    to_send.extend(pending.keys().copied());
                 }
-                to_send.extend(pending.keys().copied());
-                if let Some((_, run)) = refill {
+                if let Some((_, run)) = refill
+                    && ticks(&refills)
+                {
                     // §5's read-back: a grant whose answer was lost is in the node's
                     // lease record, where this node is a replica of range 0 and has
-                    // applied it; one of this run is adopted and the refill is done.
+                    // applied it; one of this run that the node has not adopted yet is
+                    // adopted, and the refill is done. One it has adopted is the last
+                    // refill's, and this one is still to be answered.
+                    // D-209
                     let read_back = match &root {
                         Some(store) => store
                             .engine()
@@ -3739,45 +3951,45 @@ async fn meta_sender<E: Environment>(
                             .filter(|record| record.run == run),
                         None => None,
                     };
-                    if let Some(record) = read_back {
-                        lock(&ids).adopt(&record, false);
+                    let landed = read_back
+                        .is_some_and(|record| lock(&ids).adopt(&record, false) || before_d209);
+                    if landed {
                         refill = None;
                     } else {
-                        if root_hint.is_none() {
-                            root_turn += 1;
-                        }
-                        // D-113: `RefillNotResent` read from the range layer's
-                        // set.
+                        refills.tick(&voters, now + resend);
                         send_refill = resends_refill;
                     }
                 }
             }
         }
-        if voters.is_empty() {
-            continue;
+        // An errand with no request outstanding has no tick.
+        if pending.is_empty() {
+            updates.due = None;
         }
-        if send_refill && let Some((sent, run)) = refill {
-            let target = root_hint.unwrap_or(voters[root_turn % voters.len()]);
-            if let Some(addr) = addrs.get(&target).copied() {
-                let request = RangedRequest {
-                    range: ROOT_RANGE,
-                    generation: root_generation,
-                    request: Request {
-                        client,
-                        seq: sent,
-                        command: Command::Refill { node: id.0, run },
-                    },
-                };
-                if sock.send(addr, request.encode()).await.is_err() {
-                    return;
-                }
+        if refill.is_none() {
+            refills.due = None;
+        }
+        if send_refill
+            && let Some((sent, run)) = refill
+            && let Some(addr) = refills.server(&voters).and_then(|to| addrs.get(&to))
+        {
+            let request = RangedRequest {
+                range: ROOT_RANGE,
+                generation: root_generation,
+                request: Request {
+                    client,
+                    seq: sent,
+                    command: Command::Refill { node: id.0, run },
+                },
+            };
+            if sock.send(*addr, request.encode()).await.is_err() {
+                return;
             }
         }
         if to_send.is_empty() {
             continue;
         }
-        let target = hint.unwrap_or(voters[turn % voters.len()]);
-        let Some(addr) = addrs.get(&target).copied() else {
+        let Some(addr) = updates.server(&voters).and_then(|to| addrs.get(&to)) else {
             continue;
         };
         for range in to_send {
@@ -3795,7 +4007,7 @@ async fn meta_sender<E: Environment>(
                     },
                 },
             };
-            if sock.send(addr, request.encode()).await.is_err() {
+            if sock.send(*addr, request.encode()).await.is_err() {
                 return;
             }
         }
@@ -3819,7 +4031,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         servers,
         ranges,
         bootstrap,
-        raft,
+        mut raft,
         engine,
         inbox_bytes,
         snapshot_cap,
@@ -3828,6 +4040,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
     } = config;
+    // The control of the audit of D-209 and D-210, never committed: every node of every run
+    // is the one before the two decisions.
+    let range_variants = range_variants
+        .with(RangeVariant::AppliedCopyDropped)
+        .with(RangeVariant::MetaHintOutlivesItsLeader)
+        .with(RangeVariant::RefillTurnMovesTwice);
+    // D-169: every core of this server is built from this configuration, at a start, at an
+    // install and at a split.
+    raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A
@@ -3907,9 +4128,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // several ranges, each tagged with its own (Q10, D-072); a client's packet
     // carries the range its key belongs to.
     let snaps: Queue<SnapJob> = Queue::new();
-    // The answers to the node's own `MetaUpdate`s, for its `meta` task
-    // (D-098).
-    let meta_answers: Queue<Response> = Queue::new();
+    // The answers to the node's own `MetaUpdate`s, refills and lookups, for its `meta` task,
+    // each with the range it is from (D-098, D-209).
+    let meta_answers: Queue<RangedResponse> = Queue::new();
     // Set while the `snapshot` task makes an install, which it answers nothing during.
     // PROPOSED(D-127)
     let installing = install::Installing::default();
@@ -3943,9 +4164,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                                 && answered.response.client == lookup_client(id)
                                 && root_peers.contains(&from)))
                     {
-                        // An answer to the node's own `MetaUpdate`, for the `meta`
+                        // An answer to one of the node's own requests, for the `meta`
                         // task (D-098).
-                        meta_answers.push(answered.response);
+                        meta_answers.push(answered);
                     }
                     continue;
                 }
@@ -4013,7 +4234,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    let admission = inbox.admit(Received::stamped(tagged, received));
+                    // D-180: with the address `recv` gave the frame (D-015), which a
+                    // placeholder's rejection goes back to where the node has no route.
+                    let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
                             server,
@@ -4334,7 +4557,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let meta_jobs = Queue::new();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
-    let peer_lookup = PeerLookup::new(meta_jobs.clone(), resend);
+    let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
     let host = ServerHost {
         env: env.clone(),
         id,
@@ -4403,7 +4626,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let jobs = host.meta.clone();
         let answers = meta_answers.clone();
         let voters: Vec<ServerId> = bootstrap.clone();
-        let peer_lookup = peer_lookup.clone();
         let generation = lock(&descriptors)
             .get(&META_RANGE)
             .map_or(FIRST_GENERATION, |descriptor| descriptor.generation);
@@ -4412,7 +4634,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .map_or(FIRST_GENERATION, |descriptor| descriptor.generation);
         let ids = ids.clone();
         let root = lock(&stores).get(&ROOT_RANGE).cloned();
-        let resends_refill = !range_variants.contains(RangeVariant::RefillNotResent);
         async move {
             meta_sender(
                 env,
@@ -4427,8 +4648,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 ids,
                 root,
                 root_generation,
-                resends_refill,
-                peer_lookup,
+                range_variants,
+                root_answers,
             )
             .await;
         }
@@ -6042,6 +6263,197 @@ mod tests {
         }
     }
 
+    /// Where a placeholder's rejection goes, through the node and its socket (SHARD.md §5;
+    /// D-180). A node that has the leader's address, configured or registered, sends it
+    /// there, configuration first, and nothing goes back to the append's sender. A node
+    /// with neither sends it back to that sender and learns nothing from it: the leader's
+    /// address is as unknown afterwards as before, and range 0 has been asked for it. Once
+    /// range 0 answers, the next append off the same sender is answered at the registered
+    /// address.
+    ///
+    /// The pair: `PlaceholderRefusalDropped` asks range 0 as the correct node does and
+    /// sends nothing until range 0 answers.
+    // D-180
+    #[test]
+    fn a_rejection_sent_back_teaches_the_node_no_address() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const LEADER: ServerId = ServerId(4);
+        const UNHELD: RangeId = RangeId(9);
+        const RETRY: Duration = Duration::from_secs(1);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum At {
+            /// The transport sender of every append here, which the node is told nowhere.
+            Sender,
+            Registered,
+            Configured,
+        }
+        impl At {
+            fn address(self) -> SocketAddr {
+                let port = match self {
+                    At::Sender => 7404,
+                    At::Registered => 7504,
+                    At::Configured => 7604,
+                };
+                SocketAddr::from(([10, 0, 0, 1], port))
+            }
+        }
+        /// The leader's address as the node held it between the two appends, and how often it
+        /// had asked range 0 for it.
+        type Held = (Option<SocketAddr>, usize);
+        /// Where the answer to each of two appends went, the second taken once range 0 has
+        /// answered; what the node held for the leader between them, and what it asked for.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            answered: Vec<(At, Index)>,
+            learned: Option<SocketAddr>,
+            lookups: usize,
+            returned: usize,
+        }
+
+        let run = |variants: NodeVariants, registered: bool, configured: bool| -> Seen {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node_id = sim.add_node();
+            let env = sim.env(node_id);
+            let answered: Arc<Mutex<Vec<(At, Index)>>> = Arc::default();
+            let between: Arc<Mutex<Option<Held>>> = Arc::default();
+            env.clone().spawn("test", {
+                let (env, answered, between) = (env.clone(), answered.clone(), between.clone());
+                async move {
+                    for at in [At::Sender, At::Registered, At::Configured] {
+                        let socket = env.net().bind(at.address()).await.expect("a bind");
+                        let answered = answered.clone();
+                        env.clone().spawn("listen", async move {
+                            while let Ok((_, frame)) = socket.recv().await {
+                                let frame = decode(&frame).expect("a batch frame");
+                                let [tagged] = frame.messages.as_slice() else {
+                                    panic!("one rejection a frame: {frame:?}")
+                                };
+                                let Message::AppendEntriesResponse {
+                                    term: 3,
+                                    success: false,
+                                    prev_index,
+                                    match_index: 0,
+                                    hint: 1,
+                                    echo: 0,
+                                    local: _,
+                                    incarnation: 0,
+                                    refused: true,
+                                } = tagged.frame.message
+                                else {
+                                    panic!("a placeholder's rejection: {tagged:?}")
+                                };
+                                assert_eq!(
+                                    (tagged.range, tagged.frame.from),
+                                    (UNHELD, ServerId(1))
+                                );
+                                lock(&answered).push((at, prev_index));
+                            }
+                        });
+                    }
+                    let mut host = install_host(&env, 0, variants).await;
+                    let jobs = Queue::new();
+                    let (lookup, root) = PeerLookup::new(jobs.clone(), RETRY);
+                    host.peer_lookup = Some(lookup.clone());
+                    if registered {
+                        root.learn(LEADER, At::Registered.address());
+                    }
+                    if configured {
+                        host.addrs.insert(LEADER, At::Configured.address());
+                    }
+                    let task = TaskConfig {
+                        id: host.id,
+                        tick: Duration::from_secs(2),
+                        variants,
+                    };
+                    let cores = Cores::new(variants);
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    let inbox = Inbox::new(1024);
+                    env.clone().spawn("raft", {
+                        let inbox = inbox.clone();
+                        async move {
+                            let _ = node.raft(&inbox, &Queue::new()).await;
+                        }
+                    });
+                    let append = |prev_index| Received {
+                        range: UNHELD,
+                        from: LEADER,
+                        sender: At::Sender.address(),
+                        message: Message::AppendEntries {
+                            term: 3,
+                            prev_index,
+                            prev_term: 2,
+                            entries: Vec::new(),
+                            commit: prev_index,
+                            sent: 0,
+                        },
+                        bytes: 64,
+                        received: env.decision(),
+                    };
+                    assert!(inbox.admit(append(11)).is_admitted());
+                    env.clock().sleep(RETRY / 2).await;
+                    // Asked inside the interval, so this asks range 0 for nothing itself.
+                    let learned = lookup.address(LEADER, env.clock().now());
+                    let lookups = jobs
+                        .count(|job| matches!(job, MetaJob::LookupNode(node) if *node == LEADER));
+                    *lock(&between) = Some((learned, lookups));
+                    root.learn(LEADER, At::Registered.address());
+                    assert!(inbox.admit(append(12)).is_admitted());
+                }
+            });
+            sim.run_for(RETRY * 2);
+            let (learned, lookups) = lock(&between).take().expect("the test ran");
+            let returned = sim
+                .trace()
+                .iter()
+                .filter(|record| {
+                    matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. })
+                })
+                .count();
+            Seen {
+                answered: lock(&answered).clone(),
+                learned,
+                lookups,
+                returned,
+            }
+        };
+
+        let correct = NodeVariants::correct();
+        assert_eq!(
+            run(correct, false, false),
+            Seen {
+                answered: vec![(At::Sender, 11), (At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 1,
+            },
+            "no route, and then the registered one"
+        );
+        for (configured, at) in [(false, At::Registered), (true, At::Configured)] {
+            assert_eq!(
+                run(correct, true, configured),
+                Seen {
+                    answered: vec![(at, 11), (at, 12)],
+                    learned: Some(At::Registered.address()),
+                    lookups: 0,
+                    returned: 0,
+                },
+                "a route from the start: {at:?}"
+            );
+        }
+        let buggy = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+        assert_eq!(
+            run(buggy, false, false),
+            Seen {
+                answered: vec![(At::Registered, 12)],
+                learned: None,
+                lookups: 1,
+                returned: 0,
+            },
+            "silent until range 0 answers"
+        );
+    }
+
     fn client_addr() -> SocketAddr {
         "10.0.0.9:7000".parse().expect("an address")
     }
@@ -7496,5 +7908,706 @@ mod tests {
         );
         assert_eq!(found.added, 1, "R's core is queued");
         assert_eq!(found.table, case.after);
+    }
+
+    /// D-210 at the leader. A copy of a request whose entry is in the log and has not applied is
+    /// dropped, whatever the command (D-026). Once the entry has applied, a copy of a refill and
+    /// one of a meta update are proposed again, and the new entry takes the old one's place: a
+    /// third copy is dropped until that one has applied too. A copy of any other applied command
+    /// is still dropped, a split's among them. `AppliedCopyDropped` drops all of them.
+    // D-210
+    #[test]
+    fn a_copy_of_an_applied_refill_or_meta_update_is_proposed_again_and_of_no_other_command() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R2: RangeId = RangeId(2);
+        /// Whether the host proposed the request, a copy before its entry applied, a copy
+        /// after, a copy before that copy's own entry applied, and one after it.
+        type Proposed = [bool; 5];
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let host = Arc::new(Mutex::new(None));
+        env.clone().spawn("host", {
+            let (env, host) = (env.clone(), host.clone());
+            async move {
+                let built = install_host(&env, 0, NodeVariants::correct()).await;
+                *lock(&host) = Some(built);
+            }
+        });
+        sim.run_for(Duration::from_millis(10));
+        let mut host = lock(&host).take().expect("the host is built");
+        for range in [ROOT_RANGE, META_RANGE, R2] {
+            lock(&host.replicas).insert(range, Arc::new(Mutex::new(Replica::new())));
+        }
+        let span = RangeDescriptor {
+            range: R2,
+            start: user_key(b"k0"),
+            end: user_key(b"kz"),
+            generation: FIRST_GENERATION,
+            voters: vec![ServerId(1)],
+            state: RangeState::Live,
+        };
+        lock(&host.descriptors).insert(R2, span.clone());
+        assert!(lock(&host.ids).adopt(
+            &LeaseRecord {
+                run: 1,
+                first: 10,
+                last: 19,
+            },
+            false
+        ));
+
+        let mut seq = 0;
+        let mut proposed = |variants: &[RangeVariant], range: RangeId, command: &Command| {
+            host.range_variants = RangeVariants::of(variants);
+            seq += 1;
+            let mut core = Raft::new(
+                ServerId(1),
+                Configuration::of(&[ServerId(1)]),
+                RaftConfig {
+                    range: range.get(),
+                    ..RaftConfig::default()
+                },
+                7,
+            );
+            core.step(Input::Campaign);
+            assert_eq!(core.role(), Role::Leader, "a voter of one elects itself");
+            core.step(Input::Applied(core.commit()));
+            let mut ask = |applies: bool| {
+                if applies {
+                    core.step(Input::Applied(core.commit()));
+                }
+                let input = host.local_input(
+                    Local::Request {
+                        range,
+                        from: client_addr(),
+                        request: Request {
+                            client: 1,
+                            seq,
+                            command: command.clone(),
+                        },
+                    },
+                    &core,
+                );
+                let last = core.last_index();
+                let handed = input.is_some();
+                if let Some(input) = input {
+                    core.step(input);
+                    host.local_stepped(range, &core, env.decision());
+                }
+                assert_eq!(
+                    core.last_index(),
+                    last + u64::from(handed),
+                    "a copy handed to the core is an entry of its own"
+                );
+                assert!(host.answers.is_empty(), "nothing is answered here");
+                handed
+            };
+            let asked: Proposed = [ask(false), ask(false), ask(true), ask(false), ask(true)];
+            asked
+        };
+
+        let again = [
+            (ROOT_RANGE, Command::Refill { node: 4, run: 9 }),
+            (
+                META_RANGE,
+                Command::MetaUpdate {
+                    descriptors: vec![span.encode()],
+                },
+            ),
+        ];
+        let once = [
+            (
+                R2,
+                Command::Put {
+                    key: Bytes::from_static(b"k3"),
+                    value: Bytes::from_static(b"v"),
+                },
+            ),
+            (
+                R2,
+                Command::Split {
+                    key: Bytes::from_static(b"k5"),
+                    right: 0,
+                },
+            ),
+            (
+                ROOT_RANGE,
+                Command::AddNode {
+                    node: 4,
+                    address: Bytes::from_static(b"10.0.0.4:7000"),
+                },
+            ),
+            (
+                ROOT_RANGE,
+                Command::RemoveNode {
+                    node: 4,
+                    address: Bytes::from_static(b"10.0.0.4:7000"),
+                },
+            ),
+        ];
+        for (range, command) in &again {
+            assert_eq!(
+                proposed(&[], *range, command),
+                [true, false, true, false, true],
+                "{command:?}: a copy is proposed again once the entry before it applied"
+            );
+        }
+        for (range, command) in &once {
+            assert_eq!(
+                proposed(&[], *range, command),
+                [true, false, false, false, false],
+                "{command:?}: applied once"
+            );
+        }
+        for (range, command) in again.iter().chain(&once) {
+            assert_eq!(
+                proposed(&[RangeVariant::AppliedCopyDropped], *range, command),
+                [true, false, false, false, false],
+                "{command:?}: under the variant the leader drops every copy"
+            );
+        }
+    }
+
+    /// What an errand of the `meta` task can hear or do, one letter of the sequences that the
+    /// two tests below run through [`Target`].
+    // D-209
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        Named(u64),
+        NamedNobody,
+        Mismatch,
+        Outcome,
+        Tick,
+    }
+
+    impl Event {
+        fn on(self, target: &mut Target, voters: &[ServerId]) {
+            match self {
+                Event::Named(leader) => target.hear(&Reply::NotLeader {
+                    leader: Some(ServerId(leader)),
+                }),
+                Event::NamedNobody => target.hear(&Reply::NotLeader { leader: None }),
+                Event::Mismatch => target.hear(&Reply::RangeMismatch {
+                    descriptors: Vec::new(),
+                }),
+                Event::Outcome => target.hear(&Reply::Outcome(Outcome::Done)),
+                Event::Tick => target.tick(voters, Instant::from_nanos(0)),
+            }
+        }
+    }
+
+    /// Every sequence of `length` letters of `alphabet`, one at a time.
+    fn sequences(alphabet: &[Event], length: u32) -> impl Iterator<Item = Vec<Event>> {
+        let letters = alphabet.len();
+        (0..letters.pow(length)).map(move |number| {
+            (0..length)
+                .map(|place| alphabet[number / letters.pow(place) % letters])
+                .collect()
+        })
+    }
+
+    /// With both of D-209's variants on, a target is the server the task before D-209 asked: its
+    /// hint and its turn as they were written there, over every sequence of six events. That
+    /// is what lets a pin found before D-209 run as it was found. Neither variant alone does
+    /// that, and the correct node does not either: each leaves the old task's path in some
+    /// sequence of three events.
+    // D-209
+    #[test]
+    fn with_both_of_d209s_variants_a_target_is_the_one_the_task_before_it_asked() {
+        let voters = [ServerId(1), ServerId(2), ServerId(3)];
+        let alphabet = [
+            Event::Named(1),
+            Event::Named(2),
+            Event::Named(3),
+            Event::NamedNobody,
+            Event::Mismatch,
+            Event::Outcome,
+            Event::Tick,
+        ];
+        // The task before D-209: `hint` and `turn`, and what each event did to them.
+        let before = |events: &[Event]| -> Vec<ServerId> {
+            let (mut hint, mut turn) = (None, 0usize);
+            events
+                .iter()
+                .map(|event| {
+                    match event {
+                        Event::Named(leader) => hint = Some(ServerId(*leader)),
+                        Event::NamedNobody | Event::Mismatch => {
+                            hint = None;
+                            turn += 1;
+                        }
+                        Event::Outcome => {}
+                        Event::Tick => {
+                            if hint.is_none() {
+                                turn += 1;
+                            }
+                        }
+                    }
+                    hint.unwrap_or(voters[turn % voters.len()])
+                })
+                .collect()
+        };
+        let asked = |variants: &[RangeVariant], events: &[Event]| -> Vec<ServerId> {
+            let mut target = Target::new(RangeVariants::of(variants));
+            events
+                .iter()
+                .map(|event| {
+                    event.on(&mut target, &voters);
+                    target.server(&voters).expect("there are voters")
+                })
+                .collect()
+        };
+        let both = [
+            RangeVariant::MetaHintOutlivesItsLeader,
+            RangeVariant::RefillTurnMovesTwice,
+        ];
+        for events in sequences(&alphabet, 6) {
+            assert_eq!(asked(&both, &events), before(&events), "{events:?}");
+        }
+        for variants in [&both[..1], &both[1..], &[]] {
+            assert!(
+                sequences(&alphabet, 3).any(|events| asked(variants, &events) != before(&events)),
+                "{variants:?} asks as the task before D-209 did"
+            );
+        }
+    }
+
+    /// Two properties of a target, over every sequence of seven periods in which the server
+    /// asked says nothing, names nobody or names some voter. A server that said nothing for a
+    /// period is not asked in the next one, by name or by turn. And every voter is asked by
+    /// the period that follows the third tick that moved the target: a name changes no turn,
+    /// so names that keep pointing at a dead server do not hide the one that leads.
+    // D-209
+    #[test]
+    fn a_silent_server_is_not_asked_twice_running_and_names_hide_no_voter() {
+        let voters = [ServerId(1), ServerId(2), ServerId(3)];
+        // `Tick` stands for a period in which nothing was heard.
+        let alphabet = [
+            Event::Tick,
+            Event::NamedNobody,
+            Event::Named(1),
+            Event::Named(2),
+            Event::Named(3),
+        ];
+        for periods in sequences(&alphabet, 7) {
+            let mut target = Target::new(RangeVariants::correct());
+            let mut asked = vec![target.server(&voters).expect("there are voters")];
+            for heard in &periods {
+                if *heard != Event::Tick {
+                    heard.on(&mut target, &voters);
+                }
+                Event::Tick.on(&mut target, &voters);
+                asked.push(target.server(&voters).expect("there are voters"));
+            }
+            for (period, heard) in periods.iter().enumerate() {
+                assert!(
+                    *heard != Event::Tick || asked[period + 1] != asked[period],
+                    "{periods:?} asked {asked:?}: the server of period {period} said nothing"
+                );
+                let third = periods[period..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, heard)| matches!(heard, Event::Tick | Event::NamedNobody))
+                    .nth(voters.len() - 1);
+                if let Some((third, _)) = third {
+                    let window = &asked[period..=period + third + 1];
+                    assert!(
+                        voters.iter().all(|voter| window.contains(voter)),
+                        "{periods:?} asked {asked:?}: from period {period} a voter is not asked"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a test of the `meta` task alone does to it ([`meta_task`]).
+    // D-209
+    enum Does {
+        /// The host hands the task a job.
+        Job(MetaJob),
+        /// The host asks for a refill if it has none outstanding
+        /// ([`ServerHost::refill_if_needed`]).
+        Refill,
+        /// The answer of a range to the task's request of that number reaches the node.
+        Answer(RangeId, u64, Reply),
+        /// The node's own replica of range 0 applies a grant to the node.
+        Grant(LeaseRecord),
+    }
+
+    /// A request that reached a voter: at which millisecond, which server, and the request's
+    /// number.
+    type Asked = (u64, u64, u64);
+
+    /// Node 4's `meta` task alone, for `through` milliseconds. Servers 1 to 3 are the voters of
+    /// both system ranges. Each is a socket that notes what reaches it and answers nothing: the
+    /// answers are the test's, in `script`, each at its millisecond. The resend period is
+    /// 100 ms and a message takes 1. The run's nonce is 1, so the first job's request is
+    /// number 2. The node holds a replica of range 0. Returns every request but the lookups in
+    /// the order they arrived, and the node's block of ids.
+    // D-209
+    fn meta_task(
+        variants: &[RangeVariant],
+        through: u64,
+        script: Vec<(u64, Does)>,
+    ) -> (Vec<Asked>, Arc<Mutex<IdBlocks>>) {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const NODE: ServerId = ServerId(4);
+        const RESEND: Duration = Duration::from_millis(100);
+        let address = |server: u16| SocketAddr::from(([10, 0, 0, 1], 7000 + server));
+        let variants = RangeVariants::of(variants);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
+        let ids = Arc::new(Mutex::new(IdBlocks::new(1)));
+        env.clone().spawn("test", {
+            let (env, asked, ids) = (env.clone(), asked.clone(), ids.clone());
+            async move {
+                let (root, _) = RaftStore::open_dir(
+                    env.clone(),
+                    EngineConfig::new(PathBuf::from("/n4")),
+                    KeyPrefix::group(ROOT_RANGE.get()),
+                )
+                .await
+                .expect("the store opens");
+                let root = Arc::new(root);
+                let start = env.clock().now();
+                for server in 1..=3 {
+                    let socket = env.net().bind(address(server)).await.expect("a bind");
+                    let (clock, asked) = (env.clone(), asked.clone());
+                    env.clone().spawn("voter", async move {
+                        while let Ok((_, bytes)) = socket.recv().await {
+                            let request = RangedRequest::decode(bytes).expect("a request").request;
+                            if request.client == meta_client(NODE) {
+                                let at = clock.clock().now() - start;
+                                let at = u64::try_from(at.as_millis()).expect("a short run");
+                                lock(&asked).push((at, u64::from(server), request.seq));
+                            }
+                        }
+                    });
+                }
+                let sock = env.net().bind(address(4)).await.expect("a bind");
+                let (jobs, answers) = (Queue::new(), Queue::new());
+                let (_, root_answers) = PeerLookup::new(jobs.clone(), RESEND);
+                let addrs = (1..=3)
+                    .map(|server| (ServerId(u64::from(server)), address(server)))
+                    .collect();
+                env.clone().spawn(
+                    "meta",
+                    meta_sender(
+                        env.clone(),
+                        NODE,
+                        Arc::new(sock),
+                        addrs,
+                        (1..=3).map(ServerId).collect(),
+                        jobs.clone(),
+                        answers.clone(),
+                        RESEND,
+                        FIRST_GENERATION,
+                        ids.clone(),
+                        Some(root.clone()),
+                        FIRST_GENERATION,
+                        variants,
+                        root_answers,
+                    ),
+                );
+                let mut applied = 0;
+                for (at, does) in script {
+                    env.clock()
+                        .sleep_until(start + Duration::from_millis(at))
+                        .await;
+                    match does {
+                        Does::Job(job) => jobs.push(job),
+                        Does::Refill => {
+                            if lock(&ids).ask() {
+                                jobs.push(MetaJob::Refill { run: 1 });
+                            }
+                        }
+                        Does::Answer(range, seq, reply) => answers.push(RangedResponse {
+                            range,
+                            response: Response {
+                                client: meta_client(NODE),
+                                seq,
+                                reply,
+                            },
+                        }),
+                        Does::Grant(record) => {
+                            applied += 1;
+                            let mut batch = WriteBatch::new();
+                            batch.put(system::lease_key(NODE), record.encode());
+                            root.apply(applied, batch).await.expect("the grant applies");
+                        }
+                    }
+                }
+            }
+        });
+        sim.run_for(Duration::from_millis(through));
+        let asked = lock(&asked).clone();
+        (asked, ids)
+    }
+
+    /// The node hands its task a descriptor of `range`.
+    fn update(range: u64) -> Does {
+        Does::Job(MetaJob::Send {
+            range: RangeId(range),
+            descriptor: RangeDescriptor {
+                range: RangeId(range),
+                start: user_key(b"k0"),
+                end: user_key(b"kz"),
+                generation: FIRST_GENERATION,
+                voters: vec![ServerId(4)],
+                state: RangeState::Live,
+            },
+        })
+    }
+
+    /// The answer to a request asked of `range`: it does not lead, and names `leader`.
+    fn not_leader(range: RangeId, seq: u64, leader: Option<u64>) -> Does {
+        Does::Answer(
+            range,
+            seq,
+            Reply::NotLeader {
+                leader: leader.map(ServerId),
+            },
+        )
+    }
+
+    const OUTLIVES: RangeVariant = RangeVariant::MetaHintOutlivesItsLeader;
+    const TWICE: RangeVariant = RangeVariant::RefillTurnMovesTwice;
+
+    /// A server that says nothing for one period is left at its end (issue #355). Server 1 names
+    /// 2, the refill goes there at the tick, and 2 says nothing. The next tick drops the name
+    /// and asks 3: not 2 again, although the turn after server 1 is 2's. All that time the task
+    /// looks a peer up every half period, and no lookup puts a tick off.
+    ///
+    /// `MetaHintOutlivesItsLeader` asks 2 for ever. With both variants on, the task as it was
+    /// before D-209, each lookup begins the period again, so there is no tick at all and
+    /// nothing is sent a second time while the lookups last.
+    ///
+    /// A name with no address in the node's configuration is a server that says nothing: the
+    /// tick that follows it sends nothing, and the next one drops it. The variant sends nothing
+    /// ever again.
+    // D-209
+    #[test]
+    fn a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is() {
+        let silent = |variants: &[RangeVariant]| {
+            let mut script = vec![(0, Does::Refill), (10, not_leader(ROOT_RANGE, 2, Some(2)))];
+            script.extend((0..6).map(|n| {
+                let lookup = Does::Job(MetaJob::LookupNode(ServerId(9)));
+                (25 + 50 * n, lookup)
+            }));
+            meta_task(variants, 320, script).0
+        };
+        let left = [(1, 1, 2), (101, 2, 2), (201, 3, 2), (301, 1, 2)];
+        assert_eq!(silent(&[]), left);
+        assert_eq!(silent(&[TWICE]), left);
+        let kept = [(1, 1, 2), (101, 2, 2), (201, 2, 2), (301, 2, 2)];
+        assert_eq!(silent(&[OUTLIVES]), kept);
+        assert_eq!(silent(&[OUTLIVES, TWICE]), [(1, 1, 2)]);
+
+        let no_address = |variants: &[RangeVariant]| {
+            let script = vec![(0, Does::Refill), (10, not_leader(ROOT_RANGE, 2, Some(9)))];
+            meta_task(variants, 320, script).0
+        };
+        assert_eq!(no_address(&[]), [(1, 1, 2), (201, 2, 2), (301, 3, 2)]);
+        assert_eq!(no_address(&[OUTLIVES]), [(1, 1, 2)]);
+    }
+
+    /// An answer that names nobody moves the target once, at the tick (issue #260). It moves
+    /// nothing before: an update handed over between the answer and the tick still goes to the
+    /// server the errand has. `RefillTurnMovesTwice` moves the turn at the answer and again at
+    /// the tick, and passes a server over each time, in both errands.
+    // D-209
+    #[test]
+    fn an_answer_that_names_nobody_moves_the_target_once_and_at_the_tick() {
+        let refused = |variants: &[RangeVariant]| {
+            let script = vec![
+                (0, Does::Refill),
+                (10, not_leader(ROOT_RANGE, 2, None)),
+                (110, not_leader(ROOT_RANGE, 2, None)),
+            ];
+            meta_task(variants, 220, script).0
+        };
+        assert_eq!(refused(&[]), [(1, 1, 2), (101, 2, 2), (201, 3, 2)]);
+        assert_eq!(refused(&[OUTLIVES]), refused(&[]));
+        assert_eq!(refused(&[TWICE]), [(1, 1, 2), (101, 3, 2), (201, 2, 2)]);
+
+        let updates = |variants: &[RangeVariant]| {
+            let script = vec![
+                (0, update(5)),
+                (10, not_leader(META_RANGE, 2, None)),
+                (20, update(6)),
+            ];
+            meta_task(variants, 120, script).0
+        };
+        assert_eq!(
+            updates(&[]),
+            [(1, 1, 2), (21, 1, 3), (101, 2, 2), (101, 2, 3)]
+        );
+        assert_eq!(
+            updates(&[TWICE]),
+            [(1, 1, 2), (21, 2, 3), (101, 3, 2), (101, 3, 3)]
+        );
+    }
+
+    /// Several updates are one errand. They go out together at its tick, one answer to one of
+    /// them is an answer, and a later one begins no period of its own. A name is followed by the
+    /// next request, the tick's or an update handed over before it. An outcome says that its
+    /// server leads, so the updates it left unanswered go there again, once. And a server that
+    /// acknowledged is still the target when the next update comes, however long after: with
+    /// nothing outstanding there is no tick.
+    // D-209
+    #[test]
+    fn updates_share_one_target_and_one_tick() {
+        let named = meta_task(
+            &[],
+            120,
+            vec![
+                (0, update(5)),
+                (10, not_leader(META_RANGE, 2, Some(3))),
+                (20, update(6)),
+            ],
+        );
+        assert_eq!(named.0, [(1, 1, 2), (21, 3, 3), (101, 3, 2), (101, 3, 3)]);
+
+        let one_done = |variants: &[RangeVariant]| {
+            let script = vec![
+                (0, update(5)),
+                (50, update(6)),
+                (
+                    110,
+                    Does::Answer(META_RANGE, 2, Reply::Outcome(Outcome::Done)),
+                ),
+            ];
+            meta_task(variants, 320, script).0
+        };
+        assert_eq!(
+            one_done(&[]),
+            [
+                (1, 1, 2),
+                (51, 1, 3),
+                (101, 2, 2),
+                (101, 2, 3),
+                (201, 2, 3),
+                (301, 3, 3)
+            ]
+        );
+
+        let later = meta_task(
+            &[],
+            420,
+            vec![
+                (0, update(5)),
+                (
+                    110,
+                    Does::Answer(META_RANGE, 2, Reply::Outcome(Outcome::Done)),
+                ),
+                (350, update(6)),
+            ],
+        );
+        assert_eq!(later.0, [(1, 1, 2), (101, 2, 2), (351, 2, 3)]);
+    }
+
+    /// The two errands do not move each other's target, and an errand with nothing outstanding
+    /// has no tick. The refill asks 1, 2 and 3 before 3 grants it. An update handed over then
+    /// goes to server 1, the first of its own turns. A second answer to the refill, late, names
+    /// 3: the update's next tick goes to 2, since nobody answered the update.
+    ///
+    /// With both variants on, the task as it was before D-209, the refill's ticks moved the
+    /// update's turn with nothing of the update's outstanding, and the late answer counts as one
+    /// to the update, since the refill it answers is done.
+    // D-209
+    #[test]
+    fn an_answer_moves_the_target_of_its_own_errand_alone() {
+        let mixed = |variants: &[RangeVariant]| {
+            let grant = LeaseRecord {
+                run: 1,
+                first: 3,
+                last: 10,
+            };
+            let script = vec![
+                (0, Does::Refill),
+                (
+                    210,
+                    Does::Answer(
+                        ROOT_RANGE,
+                        2,
+                        Reply::Outcome(Outcome::Value(Some(grant.encode()))),
+                    ),
+                ),
+                (220, update(5)),
+                (230, not_leader(ROOT_RANGE, 2, Some(3))),
+            ];
+            let (asked, ids) = meta_task(variants, 340, script);
+            assert_eq!(lock(&ids).left(), 8, "the grant is adopted");
+            asked
+        };
+        let refills = [(1, 1, 2), (101, 2, 2), (201, 3, 2)];
+        assert_eq!(mixed(&[])[..3], refills);
+        assert_eq!(mixed(&[])[3..], [(221, 1, 3), (321, 2, 3)]);
+        assert_eq!(mixed(&[OUTLIVES, TWICE])[..3], refills);
+        assert_eq!(
+            mixed(&[OUTLIVES, TWICE])[3..],
+            [(221, 3, 3), (331, 3, 3)],
+            "the update follows the refill's turns and the refill's answer"
+        );
+    }
+
+    /// A node with a replica of range 0 reads its lease record back at a tick, and a record that
+    /// it has adopted already does not end the refill it waits for. The first refill is answered
+    /// and its grant is in the record. The second is not answered within a period: the tick
+    /// finds the first grant and sends the refill again, to the next voter. The second grant,
+    /// applied here and its answer lost, ends the refill at the tick after, and the node can ask
+    /// for a third.
+    ///
+    /// With both variants on, the task as it was before D-209, the first grant read back ends
+    /// the second refill, but the node's block still counts one as outstanding
+    /// ([`IdBlocks::ask`]). So nothing is asked for again, the second grant is never adopted, and
+    /// once its block is spent the node has no id for the rest of the run.
+    // D-209
+    #[test]
+    fn a_grant_read_back_a_second_time_does_not_end_the_refill_that_followed_it() {
+        let read_back = |variants: &[RangeVariant]| {
+            let grant = |first| LeaseRecord {
+                run: 1,
+                first,
+                last: first + 7,
+            };
+            let script = vec![
+                (0, Does::Refill),
+                (5, Does::Grant(grant(3))),
+                (
+                    10,
+                    Does::Answer(
+                        ROOT_RANGE,
+                        2,
+                        Reply::Outcome(Outcome::Value(Some(grant(3).encode()))),
+                    ),
+                ),
+                (20, Does::Refill),
+                (150, Does::Grant(grant(11))),
+                (250, Does::Refill),
+            ];
+            let (asked, ids) = meta_task(variants, 320, script);
+            let next = lock(&ids).take();
+            (asked, next)
+        };
+        assert_eq!(
+            read_back(&[]),
+            (
+                vec![(1, 1, 2), (21, 1, 3), (121, 2, 3), (251, 2, 4)],
+                Some(11)
+            ),
+            "the second refill is asked again until its own grant is read back"
+        );
+        assert_eq!(
+            read_back(&[OUTLIVES, TWICE]),
+            (vec![(1, 1, 2), (21, 1, 3)], Some(3)),
+            "the first grant ends the second refill, and no other follows"
+        );
     }
 }
