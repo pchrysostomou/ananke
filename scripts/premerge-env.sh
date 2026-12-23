@@ -40,8 +40,8 @@
 # rejects, makes it exit nonzero, and the calling script with it. It reads bash's own list
 # of exported variables, not `env`'s output, which a value with a newline in it would split.
 set -euo pipefail
-# In the C locale a character is a byte. In an EUC locale a name that ends in a non-ASCII
-# byte would take the newline after it, and the next name with it.
+# In the C locale a character is a byte. In an EUC locale a name that ends in the first half
+# of a two-byte character would take the newline after it, and the next name with it.
 LC_ALL=C
 
 # Whether $2 is a value that the vocabulary $1 allows.

@@ -31125,14 +31125,12 @@ paraphrase (#266, 7602510311). The body of the PR that adds this entry relays th
 AGENTS.md §1's form.
 
 **Decided** — the owner's, of 2026-12-10, in chat. This entry names the workflow change
-below and assigns it to Claude, in the PR that adds the entry, reviewed by Astra, as D-152
-assigned its CI change. AGENTS.md §5 allows a workflow change only where an owner's entry
-names and assigns it. The number was reserved on the board for this change (#266,
-7602510311) and stayed reserved (D-149 §8). The entry is appended after D-192, the last in
-the file. The footer moves to D-202, one above the highest number reserved on the board
-(AGENTS.md §4): D-195 and D-196 are Claude's (#266, 7889193854), and D-197, D-198, D-199,
-D-200 and D-201 are Astra's (#266, 7890432787, 7890703297, 7890753110, 7891312514 and
-7891478379).
+below and assigns it to Claude, in the PR that adds the entry, as D-152 assigned its CI
+change. Astra reviewed the PR until 2026-12-20, and an independent Claude reviewer since
+(D-202). AGENTS.md §5 allows a workflow change only where an owner's entry names and
+assigns it. The number was reserved on the board for this change (#266, 7602510311) and
+stayed reserved (D-149 §8). The entry is appended last in the file, and every merge
+recomputes the footer (AGENTS.md §4).
 
 ### The design
 
@@ -31239,9 +31237,9 @@ D-200 and D-201 are Astra's (#266, 7890432787, 7890703297, 7890753110, 789131251
     gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
     ```
 
-    After each merge Astra dispatches `tier=premerge` on the new main (AGENTS.md §4). A
-    branch has the input only if it contains this workflow, as every head that contains main
-    does once this entry merges.
+    After each merge, whoever makes the checks after a merge (AGENTS.md §4, D-202) dispatches
+    `tier=premerge` on the new main. A branch has the input only if it contains this
+    workflow, as every head that contains main does once this entry merges.
 
 This amends D-040's 1000-seed tier: "1000 under `scripts/premerge.sh` — release, seeds in
 parallel, catch rates printed, run on a branch before asking for its merge, about a quarter
