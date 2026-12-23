@@ -31086,4 +31086,28 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
+## D-190 — Count live snapshot installs on split halves separately from restart records (#296)
+
+The node sweep asks whether a live snapshot replaced a half's span after a split.
+A reopening replica can trace `RaftSnapshot { taken: false }` for a checkpoint it
+already holds. `SplitCoverage::halves_installed` counts both. For the live-only
+count, `splits_of` uses the existing `Restating` fold over all records in order.
+The sweep reports both counts and how many seeds had a live install. Only a live
+install can satisfy the existing coverage assertion.
+
+On `b8058b7` with the new counter, the correct node sweep at seeds 0–999 counted
+5,447 matching records. Of these, 2,584 were live installs and 2,863 were restart
+records. At least one live install occurred on 850 of the 1,000 seeds, above D-061's
+5% threshold for the gate and CI. The earlier combined total on `b8058b7` was also
+5,447.
+
+Seed 13 had one matching record. Node 1 reopened range 38 at index 33 at
+9.578121406 s, immediately after its own truncation, with no storage switch.
+Seed 1 had four live installs, each with a storage switch in its decision interval.
+For example, node 2 installed range 4 at index 50 between 12.274012229 s and
+12.442619859 s. The regression test exercises both cases and includes a record
+from another node between the truncation and the restatement.
+
+---
+
 _Next entry: D-202. Add one before implementing anything not covered above._
