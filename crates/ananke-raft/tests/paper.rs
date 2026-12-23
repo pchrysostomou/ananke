@@ -748,6 +748,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -784,6 +785,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 entries: Vec::new(),
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
         },
     );
@@ -828,6 +830,7 @@ fn a_replayed_success_response_does_not_move_match_index_back() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -885,6 +888,7 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
                     local: 0,
                     incarnation: 7,
                     refused: false,
+                    reseeded: false,
                 },
             },
         );
@@ -1256,6 +1260,7 @@ fn leader_beside_a_follower_answering_as(
                             local: 0,
                             incarnation,
                             refused,
+                            reseeded: false,
                         },
                         now,
                     },
@@ -1520,6 +1525,7 @@ fn a_refused_server_is_a_quarantined_one_with_nothing_of_this_log_in_it() {
                 entries,
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
         })
         .iter()
@@ -1698,6 +1704,7 @@ fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) 
                 local: 0,
                 incarnation,
                 refused: false,
+                reseeded: false,
             },
         },
     )
@@ -1725,6 +1732,7 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
                 local: 0,
                 incarnation: 0,
                 refused: true,
+                reseeded: false,
             },
         },
     )
@@ -2086,6 +2094,7 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: false,
                 },
             },
         );
