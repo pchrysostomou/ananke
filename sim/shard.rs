@@ -64,8 +64,9 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7, 8, 9, 10, 16, 17, 18, 19 and 20, in one incremental checker that stops the run
-//! at its first violation and again over the whole trace (D-046); linearizability of
+//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! draws none yet (D-168) — in one incremental checker that stops the run at its first
+//! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
 //! safety under drift, as Phase 2 built it; pre-vote's property per (range, server);
 //! and, on uniformly scheduled seeds, the timer check and the write bound, per key and
@@ -1536,9 +1537,10 @@ struct Watch {
 }
 
 impl Watch {
-    /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
-    fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::of_descriptors();
+    /// A watch over a run whose cores carry `variants`. Its checkers stop the run, or, for
+    /// [`run_to_the_end`], fold nothing.
+    fn new(variants: Variants, stops: bool) -> Self {
+        let mut checks = raft::Watch::for_moves(variants);
         checks.stops = stops;
         Self {
             checks,
@@ -1722,13 +1724,12 @@ pub fn run_to_the_end(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
-    run_watched(
+    run_to_the_end_with(
         seed,
         Schedule::draw(seed),
         variants.into(),
         node_variants,
         range_variants,
-        Watch::new(false),
     )
 }
 
@@ -1747,7 +1748,7 @@ pub fn run_to_the_end_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(false),
+        Watch::new(variants, false),
     )
 }
 
@@ -1766,7 +1767,7 @@ pub fn run_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(true),
+        Watch::new(variants, true),
     )
 }
 
@@ -3967,7 +3968,8 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
+    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -3979,7 +3981,8 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
         }
-        self.losses_are_named()
+        self.losses_are_named()?;
+        self.checked.no_vote_after_a_loss()
     }
 }
 
@@ -4041,6 +4044,41 @@ mod tests {
                 }],
             },
         )
+    }
+
+    /// The watch over a run asks check 15 at every look: a leader's three voters let the run go
+    /// on, and two in their place stop it.
+    // D-168
+    #[test]
+    fn the_watch_stops_a_run_whose_leader_is_left_with_two_voters() {
+        let mut sim = Sim::new(SimConfig::new(0));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let holds = |voters: &[u64]| {
+            env.trace(TraceEvent::RaftConfig {
+                server: 1,
+                range: FIRST_RANGE,
+                index: 1,
+                old: voters.to_vec(),
+                new: Vec::new(),
+                joint: false,
+                learners: Vec::new(),
+            });
+        };
+        let mut watch = Watch::new(Variants::default(), true);
+        holds(&[1, 2, 3]);
+        env.trace(TraceEvent::RaftLeader {
+            server: 1,
+            range: FIRST_RANGE,
+            term: 1,
+            last_index: 1,
+        });
+        watch.look(&sim);
+        assert_eq!(watch.checks.stopped, None);
+        holds(&[1, 2]);
+        watch.look(&sim);
+        let why = watch.checks.stopped.expect("two voters are too few");
+        assert!(why.starts_with("replication factor: "), "{why}");
     }
 
     /// D-092's asker read from the last fault's heal, on what #216's review found the check
