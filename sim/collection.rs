@@ -49,12 +49,14 @@
 //! Then it leads X and answers node 4, which it does not name. Check 14 reads what `f`'s
 //! install stated: read off `f`'s log alone, the joint entry would still be in force there.
 //!
-//! **A move given up** ([`Shape::Abandoned`], #309). The move driver moves a replica of X to
-//! node 4, and X's leader loses its office before the change commits. With the joint entry on
-//! the old leader and on node 4 alone, or with none appended and the old leader back in
-//! office, nothing in X names node 4 any more, and it collects what it was given on an answer
-//! equal to its own descriptor. With the joint entry on the next leader the change lives on,
-//! and node 4 is refused.
+//! **An abandoned move** ([`Shape::Abandoned`], #309). The move driver moves a replica of X to
+//! node 4. In three of the runs X's leader loses its office before the change commits. With the
+//! joint entry on the old leader and on node 4 alone, or with none appended and the old leader
+//! back in office, nothing in X names node 4 any more, and it collects what it was given on an
+//! answer equal to its own descriptor. With the joint entry on the next leader the change lives
+//! on, and node 4 is refused. In the fourth X's leader keeps its office and never hears that
+//! node 4 caught up: the driver gives the move up, the change outlives it, and node 4 is
+//! refused.
 //!
 //! **A change that finds a read waiting** ([`Shape::Voided`]). `n`, dropped from X, asks while
 //! X's leader has more committed than applied, so the read waits for its state. The change
@@ -66,8 +68,9 @@
 //! range dropped it. Either way it collects the right half and keeps X.
 //!
 //! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
-//! another while its collection runs, and the sweeps' client is sent there once it is over.
-//! Each gets the refusal of a node with no replica, and the client goes on to the next server.
+//! another, from before its collector asks until after it has deleted the replica, and then the
+//! sweeps' client is sent there. What comes after the deletion gets the refusal of a node with
+//! no replica, and the client goes on to another server.
 //!
 //! **A success of the replica that is gone** ([`Shape::HeldSuccess`]). `n`'s acknowledgement of
 //! the entry that dropped it is lost, `n` collects its replica and is added back by the same
@@ -131,8 +134,9 @@ const CLIENT_KEY: &str = "k0";
 const OPERATOR: u64 = 90;
 /// The client id of the requests [`Shape::Unheld`] sends `n` while its collection runs.
 pub const PROBER: u64 = 91;
-/// The sweeps' client in [`Shape::Unheld`], and the id its first process sends under.
+/// The sweeps' client in [`Shape::Unheld`].
 const CLIENT: u64 = 1;
+/// The id that client's first process sends under.
 pub const CLIENT_PROCESS: u64 = CLIENT << 32;
 
 /// What the driver runs before it looks at the trace again. It is under the network's least
@@ -170,9 +174,11 @@ const BACKLOG_LEAD: Duration = Duration::from_millis(25);
 const AGAIN: u64 = 8;
 /// How long the operator waits for what it asked a leader for before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
-/// How long the prober asks `n` in [`Shape::Unheld`], and how often.
-const PROBE: Duration = Duration::from_millis(60);
+/// How long the prober asks `n` in [`Shape::Unheld`], how often, and how long before `n`'s
+/// collector is due to read it starts: past two reads there and back and the deletion.
+const PROBE: Duration = Duration::from_millis(100);
 const PROBE_EVERY: Duration = Duration::from_micros(500);
+const PROBE_LEAD: Duration = Duration::from_millis(10);
 /// How long the sweeps' client has there: past its longest deadline.
 const CLIENT_RUN: Duration = Duration::from_millis(800);
 
@@ -190,7 +196,7 @@ pub enum Dropped {
     FedPast,
 }
 
-/// How a move is given up in [`Shape::Abandoned`].
+/// What becomes of a move's change in [`Shape::Abandoned`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Abandoned {
     /// The joint entry is on the old leader and on node 4 and on no other when the leader
@@ -201,6 +207,9 @@ pub enum Abandoned {
     /// The old leader loses its office during node 4's round, before it appends the joint
     /// entry, and is elected again.
     OldLeaderAgain,
+    /// The leader keeps its office and does not hear node 4, so node 4's round goes on after
+    /// the driver gave the move up.
+    SameLeader,
 }
 
 /// How `n` comes to hold a right half its range dropped it from in [`Shape::SplitBorn`].
@@ -226,7 +235,7 @@ pub enum Shape {
     Restarted,
     /// A leader an install took past the change that dropped its asker (CE1).
     Installed,
-    /// A move given up (#309).
+    /// A move whose leader loses its office, or does not hear the node it is for (#309).
     Abandoned(Abandoned),
     /// A change that finds a collector's read waiting.
     Voided,
@@ -240,7 +249,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -252,6 +261,7 @@ impl Shape {
         Shape::Abandoned(Abandoned::NewLeader),
         Shape::Abandoned(Abandoned::JointSurvives),
         Shape::Abandoned(Abandoned::OldLeaderAgain),
+        Shape::Abandoned(Abandoned::SameLeader),
         Shape::Voided,
         Shape::SplitBorn(SplitBorn::LedOut),
         Shape::SplitBorn(SplitBorn::CreatedLate),
@@ -274,6 +284,7 @@ impl Shape {
             Shape::Abandoned(Abandoned::NewLeader) => "collection-new-leader",
             Shape::Abandoned(Abandoned::JointSurvives) => "collection-joint-survives",
             Shape::Abandoned(Abandoned::OldLeaderAgain) => "collection-old-leader-again",
+            Shape::Abandoned(Abandoned::SameLeader) => "collection-same-leader",
             Shape::Voided => "collection-voided",
             Shape::SplitBorn(SplitBorn::LedOut) => "collection-led-out",
             Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
@@ -310,6 +321,8 @@ pub enum Mark {
     Asked,
     /// The leader an install took past the change took office.
     Leads,
+    /// The operator's driver gave its move up.
+    GivenUp,
     /// The operator asked for the move again.
     Retried,
     /// The bytes of the lost success were sent again.
@@ -757,7 +770,7 @@ async fn converse<E: Environment>(
             if sock.send(server_addr(to), request.encode()).await.is_err() {
                 return;
             }
-            next = next + every;
+            next += every;
         }
         let until = if requests.peek().is_some() {
             next
@@ -1194,8 +1207,8 @@ impl Bench {
             .ok_or_else(|| format!("range {range} has no leader"))
     }
 
-    /// `server` leads each of `ranges`, with everything it committed there applied, an entry
-    /// of its own term included: a leader takes a change only then.
+    /// `server` leads `range` with everything it committed there applied, an entry of its own
+    /// term included: a leader takes a change only then.
     fn settled(seen: &Seen, server: u64, range: u64) -> bool {
         let at = (server, range);
         seen.leaders.get(&range).is_some_and(|&(term, leader)| {
@@ -1293,39 +1306,48 @@ impl Bench {
     }
 
     /// Asks X's leader for `count` puts at once, each of `bytes` or a few, and waits until it
-    /// proposed them all: the last one's index.
+    /// proposed them all: the last one's index. A leader that has just lost its office proposes
+    /// none of them, and whoever leads by then is asked.
     fn puts(&mut self, count: usize, bytes: usize) -> Result<u64, String> {
-        let leader = self.leader_of(X)?;
-        self.lead(X, leader)?;
-        let from = self.now();
-        let commands = (0..count)
-            .map(|i| {
-                let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
-                value.resize(value.len().max(bytes), b'.');
-                Command::Put {
-                    key: key_of(X),
-                    value: Bytes::from(value),
-                }
-            })
-            .collect();
-        let (first, _) = self.ask(X, leader, commands);
-        let mut asked: BTreeSet<u64> = (first..first + count as u64).collect();
-        let mut last = 0;
-        let what = format!("node {leader} proposes {count} puts");
-        self.until(from, STEP, &what, |record| match record.event {
-            TraceEvent::RaftProposed {
-                range: X,
-                client: OPERATOR,
-                seq,
-                index,
-                ..
-            } if asked.remove(&seq) => {
-                last = last.max(index);
-                asked.is_empty().then_some(())
+        let what = format!("X's leader proposes {count} puts");
+        let deadline = self.sim.now() + STEP;
+        loop {
+            let leader = self.leader_of(X)?;
+            self.lead(X, leader)?;
+            let from = self.now();
+            let commands = (0..count)
+                .map(|i| {
+                    let mut value = format!("v{}", self.seq + 1 + i as u64).into_bytes();
+                    value.resize(value.len().max(bytes), b'.');
+                    Command::Put {
+                        key: key_of(X),
+                        value: Bytes::from(value),
+                    }
+                })
+                .collect();
+            let (first, _) = self.ask(X, leader, commands);
+            let numbers = first..first + count as u64;
+            let proposed = |record: &TraceRecord| match record.event {
+                TraceEvent::RaftProposed {
+                    range: X,
+                    client: OPERATOR,
+                    seq,
+                    index,
+                    ..
+                } if numbers.contains(&seq) => Some(index),
+                _ => None,
+            };
+            if self.until(from, ASK_AGAIN, &what, proposed).is_err() && self.sim.now() < deadline {
+                continue;
             }
-            _ => None,
-        })?;
-        Ok(last)
+            let (mut missing, mut last) = (count, 0);
+            self.until(from, STEP, &what, |record| {
+                last = last.max(proposed(record)?);
+                missing -= 1;
+                (missing == 0).then_some(())
+            })?;
+            return Ok(last);
+        }
     }
 
     fn applied(&self, server: u64, range: u64) -> u64 {
@@ -1822,6 +1844,21 @@ impl Bench {
                 return Ok(());
             }
             Abandoned::OldLeaderAgain => self.old_leader_again([l, m, o], created)?,
+            Abandoned::SameLeader => {
+                // What node 4 says of the checkpoint it installed is lost, and from then on it
+                // hears nothing of the leader, so all it sends is its collector's requests.
+                // Those arrive.
+                self.part(n, &[l]);
+                self.run_for(IN_FLIGHT);
+                self.sim.heal();
+                self.block(l, n);
+                self.moved(&first)?;
+                let given_up = self.now();
+                self.mark(Mark::GivenUp, given_up);
+                self.ruled(given_up)?;
+                self.serves(&[l, m, n], 2)?;
+                return Ok(());
+            }
         }
         // Nothing in X names node 4: it collects, the move is given up, and the operator moves
         // the replica again.
@@ -1922,16 +1959,9 @@ impl Bench {
         self.place(l, m)?;
         self.change(X, &[l, m])?;
         self.reaches(&[l], X, 2)?;
-        self.run_for(IN_FLIGHT);
         // The puts reach the leader just before the read does, commit together and apply one
         // at a time. The read waits for the last of them.
-        let heard = self
-            .last_heard(n)
-            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
-        let early = (heard + silence())
-            .checked_sub(BACKLOG_LEAD)
-            .ok_or("the read is due at once")?;
-        self.sim.run_until(early);
+        self.nearly_silent(n, BACKLOG_LEAD)?;
         let from = self.now();
         let commands = (0..BACKLOG)
             .map(|i| Command::Put {
@@ -1953,6 +1983,20 @@ impl Bench {
         let added = self.change(X, &[l, m, n])?;
         self.mark(Mark::Added, added);
         self.serves(&[l, m, n], 3)?;
+        Ok(())
+    }
+
+    /// Runs until `lead` before node `n`, which X's leader has stopped talking to, has heard
+    /// nothing for as long as its collector waits.
+    fn nearly_silent(&mut self, n: u64, lead: Duration) -> Result<(), String> {
+        self.run_for(IN_FLIGHT * 3);
+        let heard = self
+            .last_heard(n)
+            .ok_or_else(|| format!("node {n} never heard X's leader"))?;
+        let early = (heard + silence())
+            .checked_sub(lead)
+            .ok_or("the read is due at once")?;
+        self.sim.run_until(early);
         Ok(())
     }
 
@@ -2053,11 +2097,12 @@ impl Bench {
         let [l, m, n] = self.bootstrap_drawn();
         self.cast(l, n);
         self.place(l, m)?;
-        let dropped = self.change(X, &[l, m])?;
-        let asked = self.asks(dropped, l)?;
-        self.mark(Mark::Asked, asked);
-        // From the read on, a request every half millisecond: before the collection, while it
-        // holds the replica, and after it.
+        self.change(X, &[l, m])?;
+        self.reaches(&[l], X, 2)?;
+        // A request every half millisecond from before the collector's first read on: they reach
+        // `n` before the collection, while it holds the replica, and after it.
+        self.nearly_silent(n, PROBE_LEAD)?;
+        let from = self.now();
         let probes = Replies::default();
         let count = u64::try_from(PROBE.as_nanos() / PROBE_EVERY.as_nanos()).expect("small");
         let requests: Vec<RangedRequest> = (0..count)
@@ -2087,6 +2132,8 @@ impl Bench {
                 probes.clone(),
             ),
         );
+        let asked = self.asks(from, l)?;
+        self.mark(Mark::Asked, asked);
         let retired = self.collects(asked)?;
         self.mark(Mark::Retired, retired);
         self.run_for(PROBE + IN_FLIGHT * 3);

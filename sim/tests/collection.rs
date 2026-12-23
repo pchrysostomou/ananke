@@ -1,15 +1,16 @@
 //! `sim/collection.rs` under the sweep (SHARD.md §7, §10; D-166): directed runs of the
 //! collector on four nodes.
 //!
-//! The correct node passes every run: Raft's checks under membership changes, the range
-//! layer's folds, check 14 and the re-add window among them. Each test asserts besides what
-//! its shape is for, on every seed: which leader ruled on the asker's read and why it refused,
-//! or on what answer the asker deleted its replica. Under `CollectionAnswersNamedAsker` a
-//! leader answers every collector that asks it, a node it is adding or has added included, and
-//! check 14 catches the answer on every seed of the shapes whose read reaches a leader that
-//! names its asker. Whether the asker then deletes a replica that the change counts on is a
-//! race of the answer against the leader's next append, so that is a rate, which each tier
-//! prints with its seeds.
+//! The correct node passes every run: Raft's checks under membership changes, the range layer's
+//! folds, check 14 and the re-add window among them. One shape makes the use that the re-add
+//! window names, and its test asks for that violation and no other. Each test asserts besides
+//! what its shape is for, on every seed: which leader ruled on the asker's read and why it
+//! refused, or on what answer the asker deleted its replica. Under
+//! `CollectionAnswersNamedAsker` a leader answers every collector that asks it, a node it is
+//! adding or has added included, and check 14 catches the answer on every seed of the shapes
+//! whose read reaches a leader that names its asker. Whether the asker then deletes a replica
+//! that the change counts on is a race of the answer against the leader's next append, so that
+//! is a rate, which each tier prints with its seeds and holds to a floor.
 // D-166
 
 use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
@@ -40,7 +41,10 @@ fn correct<T: Send>(
 ) -> Vec<T> {
     swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
-        report.check()?;
+        // Check 14 is what these runs are for, so a run that fails it among others says so.
+        report
+            .check()
+            .map_err(|why| report.removal_proof().err().unwrap_or(why))?;
         holds(report)
     })
 }
@@ -189,9 +193,10 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
 
 /// The share of the seeds, in percent, on which the answer has to beat the leader's next append
 /// in a race shape, so that a sweep that passes is known to have had an asker delete its
-/// replica. A quarter of the lower of the two rates measured over seeds 0 to 999, @R1@ % in
-/// [`Shape::Replayed`] and @R2@ % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at
-/// every tier. Twenty seeds at the lower rate fall under it about once in 10^4 redraws.
+/// replica. Measured over seeds 0 to 999, it does on 55.9 % of them in [`Shape::Replayed`] and
+/// on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at every tier, at under
+/// a quarter of the lower rate. Twenty seeds drawn at that rate fall short of the floor with a
+/// chance of 1.4 in 10 000.
 // D-061
 const RACE_FLOOR: usize = 10;
 
@@ -247,7 +252,7 @@ fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
             collected.len() - later,
             span_of(collected.iter().filter_map(|(_, latency)| *latency))
         );
-        // The crash as the change commits lands before the leader's own apply is durable on @U@ %
+        // The crash as the change commits lands before the leader's own apply is durable on 99.0 %
         // of seeds 0 to 999. A sweep that never saw that would not have tried the later answer.
         assert!(
             how != Dropped::LeaderUnapplied || later * 2 >= collected.len(),
@@ -608,6 +613,51 @@ fn a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed(
     );
 }
 
+/// The leader keeps its office and never hears that node 4 holds the checkpoint it sent. The
+/// move's driver gives the move up, and nothing ends the change: the leader refuses node 4
+/// `InChange` though the move is over, and node 4 keeps its replica. Once the leader hears node
+/// 4 the change ends as if nobody had given the move up, with node 4 a voter.
+#[test]
+fn a_change_that_outlives_its_move_keeps_the_replica_of_node_4() {
+    let refused = correct(Shape::Abandoned(Abandoned::SameLeader), |report| {
+        collected_nothing(report, 0)?;
+        let given_up = report.at(Mark::GivenUp);
+        let rulings = report.rulings(0);
+        if !rulings.iter().any(|ruling| ruling.at > given_up)
+            || rulings.iter().any(|ruling| {
+                ruling.server != report.leader || ruling.ruled != Err(CollectionRefusal::InChange)
+            })
+        {
+            return Err(format!(
+                "node {} was to refuse node 4 InChange, after record {given_up} too, and the \
+                 rulings are {rulings:?}",
+                report.leader
+            ));
+        }
+        match report.moves[..] {
+            [Moved::Ended(RebalancePhase::Abandoned)] => Ok(rulings.len()),
+            _ => Err(format!("the move ended {:?}", report.moves)),
+        }
+    });
+    println!(
+        "collection-same-leader: {} seeds, refused InChange {} times, on each seed after the \
+         move was given up too, collected nothing",
+        refused.len(),
+        refused.iter().sum::<usize>()
+    );
+}
+
+/// The same under `CollectionAnswersNamedAsker`: the leader answers the node its change is still
+/// adding, and check 14 catches it on every seed. No answer reaches node 4.
+#[test]
+fn a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed() {
+    caught(
+        Shape::Abandoned(Abandoned::SameLeader),
+        Mark::GivenUp,
+        &[CHANGE],
+    );
+}
+
 /// The arm D-166 adds to #309's shapes: the leader that accepted the move loses its office in
 /// node 4's round, with no joint entry appended, and is elected again. It names node 4 in
 /// nothing, so it answers it, and node 4 collects. Check 14 passes, since the leader's change
@@ -736,7 +786,8 @@ fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
 /// a node about to create the range, which a descriptor or a store left behind would give, and
 /// which would keep the client asking there. Requests go to `n` before, during and after its
 /// collection, and each is answered once. Then the sweeps' client, which still holds `n` for
-/// X's leader, writes and reads X with one refusal from it.
+/// X's leader, writes X: `n` refuses the write, it goes on to another server under its number,
+/// and it returns if that takes no longer than a write waits. The read after it returns.
 #[test]
 fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
     let counts = correct(Shape::Unheld, |report| {
@@ -795,8 +846,40 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
                 report.probes_sent
             ));
         }
-        if report.client.completed != 2 || report.client.abandoned != 0 {
-            return Err(format!("the client's counts are {:?}", report.client));
+        let sends: Vec<u64> = report
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::ClientSend {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    to,
+                    ..
+                } => Some(to),
+                _ => None,
+            })
+            .collect();
+        if sends.first() != Some(&n) || sends.len() < 2 || sends[1..].contains(&n) {
+            return Err(format!(
+                "the write that was to meet node {n}'s refusal and go on went to {sends:?}"
+            ));
+        }
+        let returned = report.records.iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::ClientReturn {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    ..
+                }
+            )
+        });
+        let counted = (report.client.completed, report.client.abandoned);
+        if counted != (1 + u64::from(returned), u64::from(!returned)) {
+            return Err(format!(
+                "the write returned: {returned}, and the client's counts are {:?}",
+                report.client
+            ));
         }
         if unheld < refused + 1 {
             return Err(format!(
@@ -804,15 +887,24 @@ fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
                  probes alone had {refused} such answers"
             ));
         }
-        Ok((redirected, refused, unheld - refused))
+        Ok((redirected, refused, returned))
     });
+    let returned = counts.iter().filter(|count| count.2).count();
     println!(
         "collection-unheld: {} seeds; of the probes a seed {} reached the replica and {} were \
-         refused after it was gone; the client was refused {} times a seed and completed",
+         refused after it was gone; the client's write went on from the refusal on every seed \
+         and returned on {returned}",
         counts.len(),
         span_of(counts.iter().map(|count| count.0 as u128)),
-        span_of(counts.iter().map(|count| count.1 as u128)),
-        span_of(counts.iter().map(|count| count.2 as u128))
+        span_of(counts.iter().map(|count| count.1 as u128))
+    );
+    // The write has its deadline for the refusal, for the servers it goes on to and for the
+    // commit, and returned within it on 95.0 % of seeds 0 to 999.
+    // D-061
+    assert!(
+        returned * 2 >= counts.len(),
+        "the refused write returned on {returned} of {} seeds, under a half",
+        counts.len()
     );
 }
 
