@@ -2192,9 +2192,9 @@ impl Raft {
     /// with the vote that store cast: at least half of each voter set in force, without the
     /// follower, will not vote for a log that lacks the entry at its barrier. Those are
     /// this leader, which is in office; the followers that never lost a store and have
-    /// acknowledged that entry; and those that lost one and count already. The new voters
-    /// of a joint entry that this leader appended at the barrier or past it are not asked:
-    /// a candidate that needs them holds that entry, and so the barrier's.
+    /// acknowledged that entry; and those that lost one and count already. While a change
+    /// is joint by an entry of this leader's own, the old set alone is asked: nobody else
+    /// can have a C_new after that entry, so no candidate does without the old set.
     fn clear_lost(&mut self) {
         loop {
             let ready = self.progress.iter().find_map(|(&follower, progress)| {
@@ -2214,7 +2214,7 @@ impl Raft {
                     .collect();
                 past.push(self.id);
                 self.membership
-                    .has_half(&past, self.membership_index >= barrier)
+                    .has_half(&past, self.membership_index >= self.first_of_term)
                     .then_some(follower)
             });
             let Some(follower) = ready else {

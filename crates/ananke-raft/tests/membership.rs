@@ -1728,8 +1728,7 @@ fn reseeded(id: ServerId) -> Raft {
 }
 
 /// A change to {1, 2, 4} goes on while server 2, which stays, is away: servers 1 and 3 hold
-/// the joint entry, which is past the barrier of server 4, and the new voters elect nobody
-/// who lacks it.
+/// the entry at server 4's barrier and are half of the old set, which every candidate needs.
 #[test]
 fn r348_a_change_to_a_reseeded_server_goes_on_while_one_that_stays_is_away() {
     let mut group = beside_a_reseeded_spare();
@@ -1746,6 +1745,33 @@ fn r348_a_change_to_a_reseeded_server_goes_on_while_one_that_stays_is_away() {
         group.cores[&s(1)].last_index(),
         "and C_new on 1 and 4"
     );
+    invariants::all(&group.events).unwrap();
+}
+
+/// The same when server 4 loses its store once the joint entry is in force: its barrier is
+/// past that entry then, and server 3 takes both.
+#[test]
+fn r348_a_new_voter_that_loses_its_store_while_joint_asks_the_old_set_alone() {
+    let mut group = before_the_change(Variant::Correct);
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    group.settle_where(|_, _, m| !carries_config(m));
+    assert!(group.membership(s(1)).new_voters.is_some(), "joint");
+    group
+        .inbox
+        .retain(|(from, to, _)| *from != s(4) && *to != s(4));
+    group.cores.insert(s(4), reseeded(s(4)));
+    *group.incarnations.entry(s(4)).or_insert(0) += 1;
+    for _ in 0..4 {
+        group.tick(s(1), 1);
+        group.settle_where(|from, to, _| from != s(2) && to != s(2));
+    }
+    assert_eq!(
+        group.membership(s(1)),
+        &Configuration::of(&ids(&[1, 2, 4])),
+        "the joint entry committed on 1 and 3, and on 1 and 4"
+    );
+    assert_eq!(group.commit(s(1)), group.cores[&s(1)].last_index());
     invariants::all(&group.events).unwrap();
 }
 
