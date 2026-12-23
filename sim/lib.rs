@@ -69,15 +69,17 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 /// ([`ranges_as_found`]). With all of them on, a run is the one its seed was found on, record
 /// for record. A decision that moves schedules, and whose old behaviour is a variant of the
 /// range layer, adds that variant here. This is the one place.
-// D-211
+// D-211, D-214
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-211
     RangeVariant::LeaseAnswersACollector,
+    // D-214
+    RangeVariant::SplitIgnoresHeldRightHalf,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
-/// as well.
-// D-211
+/// as well. The node set of such a run is the test files' own `as_found` (D-195).
+// D-211, D-214
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
     RANGES_AS_FOUND

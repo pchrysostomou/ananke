@@ -35,7 +35,7 @@
 //!   `TrustStaleDescriptor` and `ClientIgnoresMismatch` side by side.
 //! - **A test instrument outside that count**: a variant built so that a check of
 //!   §8 or a directed test has something that trips it where no protocol mistake of
-//!   §10 does. Nine are built. Two were moved here from the node's set by PROPOSED
+//!   §10 does. Ten are built. Two were moved here from the node's set by PROPOSED
 //!   D-108 because each breaks a rule of the range layer's and not of the node's:
 //!   [`RangeVariant::AnyFreshNodeBootstraps`] breaks §2's rule for which node writes
 //!   the initial state and is check 7's instrument on the membership scenario
@@ -58,8 +58,10 @@
 //!   directed client tests, and [`RangeVariant::ClientKeepsSeqPastPending`] keeps a
 //!   write's number past such a refusal whatever its earlier sends were answered, the
 //!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep.
+//!   [`RangeVariant::SplitIgnoresHeldRightHalf`] keeps a split's apply as it was built, on a
+//!   node that holds the right half already (D-214).
 //!
-//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-six and the nine
+//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-six and the ten
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
@@ -76,6 +78,7 @@
 // D-195: the client as built, for a refusal from a node with no replica.
 // D-166: `CollectionAnswersNamedAsker`, §10's variant for a leader's answer to a collector.
 // D-211: `LeaseAnswersACollector`, §10's variant for what such an answer rests on.
+// D-214: a split's apply as built, on a node that holds the right half.
 
 use std::fmt;
 
@@ -297,6 +300,15 @@ pub enum RangeVariant {
     /// (SHARD.md §8, §10).
     // D-211
     LeaseAnswersACollector,
+    /// A split's apply does not ask whether its node holds the right half already. This is the
+    /// apply as it was built. On a voter it makes the right half a second time, over the votes,
+    /// the log and the applied index of the replica that is there. On a node that was no voter
+    /// at the split it deletes that replica's keys. The install of a right half into its
+    /// placeholder then does not keep the split's apply out of its switch either. D-214 has the
+    /// apply leave such a right half as it is. A test instrument outside §10's count: check 8's
+    /// created-twice clause sees the second creation, and D-214's directed tests both harms.
+    // D-214
+    SplitIgnoresHeldRightHalf,
 }
 
 impl RangeVariant {
@@ -324,6 +336,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderAcknowledges,
         RangeVariant::CollectionAnswersNamedAsker,
         RangeVariant::LeaseAnswersACollector,
+        RangeVariant::SplitIgnoresHeldRightHalf,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -375,7 +388,9 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => 1 << 19,
             // D-166: a leader that answers the collector of a node it names.
             RangeVariant::CollectionAnswersNamedAsker => 1 << 20,
-            // Bits 21 to 26 and 28 are left to branches that this tree does not carry.
+            // Bits 21 to 27 are left to branches that this tree does not carry.
+            // D-214: a split's apply that does not ask for the right half first.
+            RangeVariant::SplitIgnoresHeldRightHalf => 1 << 28,
             // D-211: a lease that answers a collector.
             RangeVariant::LeaseAnswersACollector => 1 << 29,
         }
@@ -408,7 +423,8 @@ impl RangeVariant {
             | RangeVariant::RestartDropsRightHalves
             | RangeVariant::IncarnationFromRangeStream
             | RangeVariant::ClientRetriesRefuser
-            | RangeVariant::ClientKeepsSeqPastPending => false,
+            | RangeVariant::ClientKeepsSeqPastPending
+            | RangeVariant::SplitIgnoresHeldRightHalf => false,
         }
     }
 
@@ -438,6 +454,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => "PlaceholderAcknowledges",
             RangeVariant::CollectionAnswersNamedAsker => "CollectionAnswersNamedAsker",
             RangeVariant::LeaseAnswersACollector => "LeaseAnswersACollector",
+            RangeVariant::SplitIgnoresHeldRightHalf => "SplitIgnoresHeldRightHalf",
         }
     }
 }
@@ -575,9 +592,10 @@ mod tests {
         // all of them §10's; and the two instruments PROPOSED D-108 moved here from the
         // node's set, D-113's one for D-092's refill, PROPOSED D-137's one for its retry,
         // PROPOSED D-140's one for check 19, PROPOSED D-141's one for check 8's right half,
-        // D-165's one for a repeated incarnation and D-195's two, for the client as built
-        // and for K3 as first ruled, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 22);
+        // D-165's one for a repeated incarnation, D-195's two, for the client as built
+        // and for K3 as first ruled, and D-214's one for a split's apply as built, none
+        // of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 23);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -595,8 +613,8 @@ mod tests {
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
-        // (the right halves a restart drops), D-165's repeated incarnation, and D-195's
-        // client as built and K3 as first ruled.
+        // (the right halves a restart drops), D-165's repeated incarnation, D-195's
+        // client as built and K3 as first ruled, and D-214's split as built.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -613,7 +631,8 @@ mod tests {
                 "RestartDropsRightHalves",
                 "IncarnationFromRangeStream",
                 "ClientRetriesRefuser",
-                "ClientKeepsSeqPastPending"
+                "ClientKeepsSeqPastPending",
+                "SplitIgnoresHeldRightHalf"
             ],
             "the range layer's instruments outside §10's count"
         );
