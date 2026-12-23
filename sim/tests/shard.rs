@@ -32,7 +32,9 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
-use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, lin, seeds, sweep, variant_violation, verdict, write_trace,
+};
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
@@ -864,7 +866,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
 /// A variant's run of one seed: what the verdict said, and what each of the range layer's
 /// folds found on its own (D-106), since the verdict names only the first.
 struct Under {
-    why: Option<String>,
+    outcome: VariantOutcome,
     tripped: BTreeSet<Fold>,
     /// Check 18's split clause's own verdict, where it tripped (PROPOSED D-137).
     lineage: Option<String>,
@@ -911,7 +913,7 @@ fn under(
         let report = shard::run_of(seed, cores, node, range);
         let folded = invariants::folded(report.records());
         Under {
-            why: report.check().err(),
+            outcome: VariantOutcome::reported(report.check()),
             tripped: folded
                 .verdicts()
                 .into_iter()
@@ -932,7 +934,7 @@ fn under(
         }
     });
     let mut by: BTreeMap<String, usize> = BTreeMap::new();
-    for why in found.iter().filter_map(|u| u.why.as_deref()) {
+    for why in found.iter().filter_map(|u| u.outcome.violation()) {
         *by.entry(words_of(why)).or_default() += 1;
     }
     let mut folds: BTreeMap<Fold, usize> = BTreeMap::new();
@@ -942,7 +944,10 @@ fn under(
     println!(
         "shard: {name} failed {}/{seeds} seeds, by {by:?}; the folds on their own {folds:?}; a \
          split took effect on {}",
-        found.iter().filter(|u| u.why.is_some()).count(),
+        found
+            .iter()
+            .filter(|u| u.outcome.violation().is_some())
+            .count(),
         found.iter().filter(|u| u.splits > 0).count(),
     );
     found
@@ -977,7 +982,7 @@ fn tripped(found: &[Under], fold: Fold) -> usize {
 fn said(found: &[Under], words: &str) -> usize {
     found
         .iter()
-        .filter_map(|u| u.why.as_deref())
+        .filter_map(|u| u.outcome.violation())
         .filter(|why| why.contains(words))
         .count()
 }
@@ -1099,16 +1104,25 @@ fn a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep() {
         share(),
         RangeVariant::ReadCheckAtReceiptOnly,
     );
-    let failed: Vec<&str> = found.iter().filter_map(|u| u.why.as_deref()).collect();
+    let failed: Vec<&str> = found.iter().filter_map(|u| u.outcome.violation()).collect();
     assert!(
         tripped(&found, Fold::ServingWithinSpan) > 0,
         "no read served past the split that let it in reached check 9: the read burst's window was \
          not reached under the variant"
     );
+    assert_decided(found.iter().map(|u| &u.outcome));
     assert!(
         failed.iter().all(|why| why.contains("at serving")),
         "the variant is caught by check 9 at serving and by nothing else first: {failed:?}"
     );
+}
+
+/// A history counts only when the checker demonstrated a violation.
+fn history_violation(seed: u64, history: &lin::History) -> bool {
+    let result = lin::check(history)
+        .map(|_| ())
+        .map_err(|why| format!("seed {seed}: {why}"));
+    variant_violation(result).is_some()
 }
 
 /// §10's `ApplyIgnoresSpan`, the rest of what its row names: a write P applied out of its span
@@ -1133,7 +1147,7 @@ fn a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep()
         (
             folded.verdict_of(Fold::ServingWithinSpan).is_err(),
             folded.verdict_of(Fold::GenerationsRise).is_err(),
-            ananke_sim::lin::check(&report.checked.history).is_err(),
+            history_violation(seed, &report.checked.history),
         )
     });
     let (nine, ten, lin) = (
@@ -1174,7 +1188,7 @@ fn a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replace
         );
         (
             shard::stale_reads_served_of(report.records()) > 0,
-            ananke_sim::lin::check(&report.checked.history).is_err(),
+            history_violation(seed, &report.checked.history),
         )
     });
     let served = found.iter().filter(|f| f.0).count();
@@ -1445,7 +1459,8 @@ fn a_split_that_leaves_its_key_in_no_range_is_caught_by_check_19_on_the_sharded_
              clause and check 19, and no other"
         );
     }
-    let failed: Vec<&str> = found.iter().filter_map(|u| u.why.as_deref()).collect();
+    let failed: Vec<&str> = found.iter().filter_map(|u| u.outcome.violation()).collect();
+    assert_decided(found.iter().map(|u| &u.outcome));
     assert!(
         failed
             .iter()
@@ -1766,7 +1781,7 @@ fn a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_eff
             .iter()
             .find_map(|retried| retried.took_no_effect(heal, bound, as_first_written(retried)));
         (
-            report.check().err(),
+            variant_violation(report.check()),
             refused_after,
             asked.len(),
             old_reading,
@@ -1824,15 +1839,14 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
     let found = sweep(run, |seed| {
         let mut schedule = shard::Schedule::draw(seed);
         schedule.clients_held_off = Some(held);
-        shard::run_with(
+        let report = shard::run_with(
             seed,
             schedule,
             Variants::default(),
             NodeVariants::correct(),
             RangeVariants::correct(),
-        )
-        .check()
-        .err()
+        );
+        variant_violation(report.check())
     });
     let failed = found.iter().flatten().count();
     let from_the_heal = found
