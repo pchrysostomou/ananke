@@ -35841,9 +35841,15 @@ A leader that a newer term makes a follower counts its election timer from zero,
 was a request for its vote. It keeps the timeout that it had drawn. A candidate that a newer term puts
 back, and a leader that check quorum removes, stay as they are.
 
-- **What else than a vote request brings a newer term.** The answers to an append, to a chunk of a
-  snapshot and to an old vote request, and an append, a chunk or a `TimeoutNow` of the new leader
-  itself. An append started the timer already.
+- **What else than a vote request brings a newer term.** The answers to an append and to an old vote
+  request, and an append of the new leader itself, which starts the timer anyway. In 300 seeds of the
+  raft sweep and of membership on one group, and up to 200 of the same two on the node, of the sharded
+  sweep, of ranges and of installs, 2,346 leaders were deposed by a vote request, 521 by the answer to
+  an append, 103 by an append, and none by anything else
+  ([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664)). A `TimeoutNow` is
+  under the rule too, but it brings no newer term: it goes only to a server that has answered its
+  sender in that term. The messages of a snapshot go to the snapshot task, on both servers, and no
+  core sees their terms.
 - **Why a vote request is different.** If the old leader grants it, the vote starts its timer. If it
   refuses, its own log is the better one, and the range can need it at once. That is so after one
   hand-over in eight, because the leader goes on taking writes and the server that it asked is an
@@ -35853,9 +35859,13 @@ back, and a leader that check quorum removes, stay as they are.
 
 ### Why it is right
 
-It touches no safety: a timer only decides when a server stands. The old leader stands after at most
-one maximum timeout from its step-down, as any follower that has just heard a leader. The timer check
-(D-174) counts from the step-down of a leader and allows two.
+It touches no safety. The timer decides two things: when a server stands, and whether it still refuses
+its vote for the leader that it names, which the leases rest on. A younger timer can only make it
+stand later and refuse for longer, and neither breaks a promise. Here it does not even refuse for
+longer. A leader that an answer deposes names no leader, and an append of the new leader, which names
+one, starts the timer by itself. The old leader stands after at most one maximum timeout from its
+step-down, as any follower that has just heard a leader. The timer check (D-174) counts from the
+step-down of a leader and allows two.
 
 No message, no key on disk and no trace event changes.
 
@@ -35875,18 +35885,20 @@ The sweeps under load, at 1,000 seeds each, with D-213 in both columns
 | nobody was, in that time | 1,036 | 1,029 |
 | time without a leader after a hand-over or a newer term | 213.3 s | 203.9 s |
 
-The old leader goes on taking leads back, and it should: in 690 of the 1,001 cases that are left it
-had refused its vote, so its log was the better one. The cases in which an answer had deposed it went
-from 551 to 274.
+The old leader goes on taking leads back, and it should. The 825 of the table are the hand-overs that
+it won back within half a second. The last row counts more: every stretch without a leader after a
+hand-over or a newer term. The old leader ended 1,001 of those, for 1,343 before. In 690 of the 1,001
+it had refused its vote, so its log was the better one. The ones in which something other than a vote
+request had deposed it went from 551 to 274.
 
 It is not a gain everywhere. The time is less on the node, 83.8 s for 94.1 and 20.6 for 24.6 with
 moves, and on one group with moves, 9.4 for 9.8. It is more on one group, 36.9 s for 35.3, and on the
-sharded sweep, 53.2 for 49.5. After a hand-over in which an answer ended the old leader's office, a
-range is without a leader for 24.6 ms on average, for 11.5 before: where the server that was asked
-does not win, the old one no longer jumps in. That comes back in leads that last. The stretches after
-a newer term, about 130 ms each, went from 672 to 368. No bound was changed. The longest wait for a
-first write after the heal is 1.17 s on the node sweep, for 1.40 before, of 2 s allowed. On the
-sharded sweep it is 0.80 s, as it was.
+sharded sweep, 53.2 for 49.5. After a hand-over in which something other than a vote request ended the
+old leader's office, a range is without a leader for 24.6 ms on average, for 11.5 before: where the
+server that was asked does not win, the old one no longer jumps in. That comes back in leads that
+last. The stretches after a newer term, about 130 ms each, went from 672 to 368. No bound was changed.
+The longest wait for a first write after the heal is 1.17 s on the node sweep, for 1.40 before, of 2 s
+allowed. On the sharded sweep it is 0.80 s, as it was.
 
 ### Not chosen
 
@@ -35899,9 +35911,12 @@ sharded sweep it is 0.80 s, as it was.
   and this one 13. A candidate that draws again can also wait for 390 ms, of the 400 that the timer
   check allows.
 - **A wait after check quorum.** A leader that hears from no majority knows of no newer term, so
-  nobody may be standing at all. The next leader came after 239, 203 and 250 ms on one group, on the
-  node and on the sharded sweep, for 252, 203 and 244 without the wait. That is no gain, for 21 pins
-  more.
+  nobody may be standing at all. The prototype had this wait in one form, beside this rule. The next
+  leader came after 239, 203 and 250 ms on one group, on the node and on the sharded sweep
+  ([51365201107](https://github.com/pchrysostomou/ananke/actions/runs/51365201107)), for 245, 205 and
+  239 with this rule alone, and 252, 203 and 244 with neither
+  ([51361365464](https://github.com/pchrysostomou/ananke/actions/runs/51361365464)). That is no gain,
+  and the wait moves 21 pins more.
 
 ### Checked
 
@@ -35911,12 +35926,16 @@ sharded sweep it is 0.80 s, as it was.
   core as built before, the old leader stands at once and has the lead in the end.
   `a_leader_whose_log_beats_its_successors_stands_at_its_next_tick` holds the exception, and
   `only_a_leader_that_a_newer_term_deposes_waits` holds that a candidate and a leader without its
-  quorum stay as they were.
+  quorum stay as they were. `a_deposed_leader_waits_the_timeout_that_it_had_drawn` measures the wait
+  on 20 core seeds, after each of the three messages that can depose a leader without asking for its
+  vote. It fails if a new timeout is drawn, and if only the answer to an append starts the timer
+  ([51458572332](https://github.com/pchrysostomou/ananke/actions/runs/51458572332)).
 - **On whole clusters** (`left_out::handed_over`, on one group and on the node). The leader hands
   over, and for 30 ms hears nothing of its successor but the answers of the third server. On each of
   1,000 seeds of both the lead stays, and the old leader asks for no vote. With
   `DeposedLeaderStandsAtOnce` it takes the lead back on every seed of both
-  ([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)).
+  ([51436233763](https://github.com/pchrysostomou/ananke/actions/runs/51436233763)). Its row of the
+  shard table was weighed with D-213's.
 - **Each line taken out**
   ([51435638243](https://github.com/pchrysostomou/ananke/actions/runs/51435638243), at 20 seeds).
   Without the rule the first test and the runs on whole clusters fail. If a vote request starts the
@@ -35969,8 +35988,8 @@ at the first binary that fails, so both ran once more without that stop. The sam
 the shard list and the doctests pass
 ([51443436174](https://github.com/pchrysostomou/ananke/actions/runs/51443436174)).
 
-Replay with `cargo test -p ananke-raft --test membership -- deposes stands_at_its_next_tick` and
-`cargo test -p ananke-sim --all-features --test left_out`.
+Replay with `cargo test -p ananke-raft --test membership -- deposes deposed stands_at_its_next_tick`
+and `cargo test -p ananke-sim --all-features --test left_out`.
 
 ### What is left
 
