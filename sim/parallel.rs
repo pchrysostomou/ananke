@@ -1010,7 +1010,9 @@ mod tests {
     #[test]
     fn what_a_sweep_says_is_in_the_output_of_the_test_that_ran_it() {
         if std::env::var_os(SAYING).is_some() {
-            sweep(2, |seed| say(format!("seed {seed} said this")));
+            sweep(2, |seed| {
+                variant_violation(Err(format!("seed {seed}: undecided: key 7")))
+            });
             panic!("libtest prints the output of a test that fails");
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1027,7 +1029,7 @@ mod tests {
         let out = String::from_utf8(output.stdout).unwrap();
         assert!(out.contains("1 passed; 1 failed"), "{out}");
         assert!(
-            out.contains("seed 0 said this\nseed 1 said this\n"),
+            out.contains("seed 0: undecided: key 7\nseed 1: undecided: key 7\n"),
             "{out}"
         );
     }
