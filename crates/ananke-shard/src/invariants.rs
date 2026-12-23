@@ -1,4 +1,4 @@
-//! SHARD.md §8's checks 7 to 10, 14 and 16 to 22 as folds over the trace, in
+//! SHARD.md §8's checks 7 to 10 and 14 to 22 as folds over the trace, in
 //! the range layer where Q40 puts checks 7 to 22: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
@@ -43,17 +43,11 @@
 //! writing a key its right sibling had written would pass.
 //!
 //! **Check 16**: every descriptor a meta apply names — range, start, end, generation
-//! and voters — equals the first value check 7 traces for its range at its generation.
-//! One whose value was traced before the meta apply is judged there. One whose value
-//! was not, but which a replica had stated exactly — a restatement or an install,
-//! traced before the meta apply — waits and is judged on the record that puts that
-//! value; one still waiting where a run ends is a violation there, asked of a whole run
-//! only ([`MetaNeverGoesBack::ended`]). Any other — one with no value traced, which no
-//! replica stated exactly — is a violation at the meta apply (D-192). And per key, over
-//! the sub-intervals each apply won, the generation meta names never falls from one meta
-//! index to the next. A read served by range 0 or range 1 is a lookup, which any key may
-//! ask (Q36), and check 9 holds it to nothing: check 16 and the convergence bound are
-//! what hold meta to account.
+//! and voters — equals the value check 7 holds for its range at its generation, traced
+//! before the meta apply; and per key, over the sub-intervals each apply won, the
+//! generation meta names never falls from one meta index to the next. A read served by
+//! range 0 or range 1 is a lookup, which any key may ask (Q36), and check 9 holds it to
+//! nothing: check 16 and the convergence bound are what hold meta to account.
 //!
 //! **Check 17**: a `ClientSend` for an operation, after a `ClientMismatch` for it that
 //! named a descriptor of generation G whose span contains the operation's key, to a
@@ -83,7 +77,7 @@
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, and check 19, which comes
+//! check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -100,6 +94,7 @@
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
 
+mod factor;
 mod readd;
 pub use readd::{DelayedAnswer, ReaddWindow};
 
@@ -112,7 +107,7 @@ use ananke_raft::apply::user_key;
 use ananke_raft::store::RAFT_TENANT;
 use bytes::Bytes;
 
-use crate::range::RangeId;
+use crate::system::{META_RANGE, ROOT_RANGE};
 
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,19 +226,6 @@ impl Descriptors {
         self.by_generation.get(&(range, generation))
     }
 
-    /// The descriptors replicas have stated for `range` at `generation` so far —
-    /// restatements and installs, which are never values of the map: what check 16 lets
-    /// a meta record wait on when no value of its generation has been traced yet (D-192).
-    // D-192
-    fn stated_at_generation(&self, range: u64, generation: u64) -> impl Iterator<Item = &Held> {
-        self.statements
-            .get(&range)
-            .into_iter()
-            .flatten()
-            .map(|statement| &statement.held)
-            .filter(move |held| held.generation == generation)
-    }
-
     fn put(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &str) {
         let at = self.by_range.entry(range).or_default();
         match at.get(&index) {
@@ -281,10 +263,7 @@ impl Descriptors {
     /// generation past its index. Any other difference is a violation where it is
     /// seen. Until #166's review a statement with no value under it was put as the
     /// value there, judged against nothing, and made the first value of its
-    /// generation, which check 16 reads (D-107). Check 16 reads statements too: a
-    /// descriptor meta names at a (range, generation) of which no value has been traced
-    /// yet, in either case above, waits if a statement there equals it exactly, and is
-    /// held to that generation's first value when it lands (D-192).
+    /// generation, which check 16 reads (D-107).
     // D-107: check 7's restatement clause.
     fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
         self.stated += 1;
@@ -586,9 +565,8 @@ pub struct Excused {
 /// plain configuration at `s`, whichever comes first (check 18 holds the two equal) — so the first voter to
 /// apply it is asked at its own apply, R created or not, and a node that restated P at
 /// or past `s` before any replica traced the split owes R from the moment one does:
-/// one whose restatement closed without R is a violation then. The clause for a node
-/// that is not a voter there, that it traces no creation of R, is Stage D's (SHARD.md
-/// §12).
+/// one whose restatement closed without R is a violation then. [`Fold::NonVoterSplit`]
+/// checks a creation of R against the parent's committed voters at that same index.
 ///
 /// **The install clause** (D-128): the spans an engine's install replaced,
 /// from its `SpanInstalled`, overlap no span the node holds of a replica other than the
@@ -716,11 +694,17 @@ impl OneOwnerPerKey {
     /// Records that `node`'s replica of `parent` applied the split at `index`, and
     /// what it then owes, where the split is known.
     fn applied_split(&mut self, node: u64, parent: u64, index: u64) {
-        self.applied_splits
+        // A restart can restate the same split after a move collected its right half.
+        // Only the first observation starts an obligation. If the split is still
+        // unknown, register() establishes it when the voters become known.
+        if self
+            .applied_splits
             .entry(node)
             .or_default()
-            .insert((parent, index));
-        self.owe(node, parent, index);
+            .insert((parent, index))
+        {
+            self.owe(node, parent, index);
+        }
     }
 
     fn owe(&mut self, node: u64, parent: u64, index: u64) {
@@ -1412,7 +1396,8 @@ impl ServingWithinSpan {
             // A read served by the root or the meta range is a lookup, which any key
             // may ask (SHARD.md §1, §3; Q36): check 16 holds meta to account.
             // D-098
-            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => {}
+            TraceEvent::RaftRead { range, .. }
+                if *range == ROOT_RANGE.get() || *range == META_RANGE.get() => {}
             TraceEvent::RaftRead {
                 server,
                 range,
@@ -1649,6 +1634,142 @@ struct Candidate {
     voters: Vec<u64>,
 }
 
+/// Configuration history shared by the split's lineage and non-voter checks.
+/// Retain the (term, hash) of the applied entry when two candidates at one
+/// index disagree. Bootstrap and split floors have no corresponding log entry.
+#[derive(Clone, Debug, Default)]
+struct CommittedConfigurations {
+    /// Each range's configurations by the index they are in force from, every one
+    /// traced there, with the entry that carried it.
+    configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
+    /// The entry each (range, server)'s last `RaftAppend` traced, until its next
+    /// record of that replica's log or configuration: index, term and hash.
+    appended: BTreeMap<(u64, u64), (u64, u64, u64)>,
+    /// The entry each (range, index) holding a configuration was first applied as:
+    /// its term and hash, the committed entry there (check 4).
+    committed: BTreeMap<(u64, u64), (u64, u64)>,
+}
+
+impl CommittedConfigurations {
+    /// The voters of `range`'s configuration in force at `index`, and whether it is
+    /// joint: the latest at or below it that the range committed — carried by the entry
+    /// the range first applied at its index, or in force by a creation.
+    // D-106: check 18's configuration history keyed on the configuration in force.
+    fn config_at(&self, range: u64, index: u64) -> Option<(bool, Vec<u64>)> {
+        self.configs
+            .get(&range)?
+            .range(..=index)
+            .rev()
+            .find_map(|(at, candidates)| {
+                let committed = self.committed.get(&(range, *at));
+                candidates
+                    .iter()
+                    .find(|candidate| {
+                        candidate.entry.is_none() || candidate.entry.as_ref() == committed
+                    })
+                    .map(|candidate| (candidate.joint, candidate.voters.clone()))
+            })
+    }
+
+    fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
+        let held = self
+            .configs
+            .entry(range)
+            .or_default()
+            .entry(index)
+            .or_default();
+        if !held.contains(&candidate) {
+            held.push(candidate);
+        }
+    }
+
+    fn push(&mut self, event: &TraceEvent) -> Option<(u64, u64, Candidate)> {
+        match event {
+            // D-106: the configuration history keyed on the configuration in
+            // force — each configuration held with the entry its own append traced.
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                hash,
+            } => {
+                self.appended
+                    .insert((*range, *server), (*index, *entry_term, *hash));
+            }
+            TraceEvent::RaftTruncate { server, range, .. } => {
+                self.appended.remove(&(*range, *server));
+            }
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index,
+                old,
+                joint,
+                ..
+            } => {
+                if let Some((appended, term, hash)) = self.appended.remove(&(*range, *server))
+                    && appended == *index
+                {
+                    self.hold(
+                        *range,
+                        *index,
+                        Candidate {
+                            entry: Some((term, hash)),
+                            joint: *joint,
+                            voters: old.clone(),
+                        },
+                    );
+                }
+            }
+            TraceEvent::RangeCreated {
+                range,
+                floor_index,
+                cause,
+                voters,
+                ..
+            } => {
+                // A bootstrap's configuration at index 0 and a right half's at its
+                // floor are in force by the creation, and no entry carries them; an
+                // install's is its snapshot's, whose entries their own appends traced,
+                // and a creation names no joint configuration's other half.
+                // D-106: a right half's history seeded from its creation.
+                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
+                    self.hold(
+                        *range,
+                        *floor_index,
+                        Candidate {
+                            entry: None,
+                            joint: false,
+                            voters: voters.clone(),
+                        },
+                    );
+                }
+            }
+            TraceEvent::RaftApply {
+                range,
+                index,
+                entry_term,
+                hash,
+                ..
+            } => {
+                let candidates = self.configs.get(range)?.get(index)?;
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.committed.entry((*range, *index))
+                {
+                    slot.insert((*entry_term, *hash));
+                    let found = candidates
+                        .iter()
+                        .find(|c| c.entry == Some((*entry_term, *hash)))?;
+                    return Some((*range, *index, found.clone()));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 /// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
 /// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
 /// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
@@ -1677,12 +1798,8 @@ struct Candidate {
 /// configuration is held with the entry that carried it — the term and hash of the
 /// `RaftAppend` its own server traced just before it — and counts at an index only when
 /// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append adds nothing. It can restate the configuration at startup, after
-/// truncation, or after an install. An install replaces the replica's log and
-/// ends any pairing with its previous append. On the correct node the install hold
-/// prevents the old core from appending between snapshot read-back and recovery.
-/// A snapshot take replaces no entry, so the pairing survives it. The configurations
-/// no entry carries are a creation's: a
+/// such append before it is a restatement or a revert to an entry already traced at its
+/// own append, and adds nothing. The configurations no entry carries are a creation's: a
 /// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
 /// P's configuration and traces none (`restore_compacted`), so a split of a right half
 /// reads the configuration its creation names (issue #138).
@@ -1690,15 +1807,8 @@ struct Candidate {
 // D-106: check 18's configuration history keyed on the configuration in force.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
-    /// Each range's configurations by the index they are in force from, every one
-    /// traced there, with the entry that carried it.
-    configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
-    /// The entry each (range, server)'s last `RaftAppend` traced, until its next
-    /// record of that replica's log or configuration: index, term and hash.
-    appended: BTreeMap<(u64, u64), (u64, u64, u64)>,
-    /// The entry each (range, index) holding a configuration was first applied as:
-    /// its term and hash, the committed entry there (check 4).
-    committed: BTreeMap<(u64, u64), (u64, u64)>,
+    history: CommittedConfigurations,
+    nonvoter_creation: Option<String>,
     /// The leader of each (range, term), and the run it was in when it took office, as
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
     /// stated one.
@@ -1726,26 +1836,6 @@ impl SplitLineage {
         }
     }
 
-    /// The voters of `range`'s configuration in force at `index`, and whether it is
-    /// joint: the latest at or below it that the range committed — carried by the entry
-    /// the range first applied at its index, or in force by a creation.
-    // D-106: check 18's configuration history keyed on the configuration in force.
-    fn config_at(&self, range: u64, index: u64) -> Option<(bool, Vec<u64>)> {
-        self.configs
-            .get(&range)?
-            .range(..=index)
-            .rev()
-            .find_map(|(at, candidates)| {
-                let committed = self.committed.get(&(range, *at));
-                candidates
-                    .iter()
-                    .find(|candidate| {
-                        candidate.entry.is_none() || candidate.entry.as_ref() == committed
-                    })
-                    .map(|candidate| (candidate.joint, candidate.voters.clone()))
-            })
-    }
-
     /// Q6: a final plain configuration changes only the generation and voters.
     /// The entry's term and hash must be those of the apply: a candidate may
     /// have been overwritten at the same index before it committed.
@@ -1756,7 +1846,7 @@ impl SplitLineage {
         configuration: &Candidate,
         descriptors: &Descriptors,
     ) {
-        if RangeId(range).is_system() {
+        if range < crate::system::FIRST_USER_RANGE {
             return;
         }
         let previous = descriptors.before(range, index);
@@ -1764,7 +1854,7 @@ impl SplitLineage {
         let follows_joint = !configuration.joint
             && index
                 .checked_sub(1)
-                .and_then(|prior| self.config_at(range, prior))
+                .and_then(|prior| self.history.config_at(range, prior))
                 .is_some_and(|(joint, _)| joint);
         if !follows_joint {
             if at != previous {
@@ -1792,69 +1882,36 @@ impl SplitLineage {
     }
 
     /// Holds `candidate` as one of `range`'s configurations from `index`.
-    fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
-        let held = self
-            .configs
-            .entry(range)
-            .or_default()
-            .entry(index)
-            .or_default();
-        if !held.contains(&candidate) {
-            held.push(candidate);
-        }
-    }
-
     /// Folds one record against check 7's map and check 18's range-id clause as they
     /// stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
+        let applied = self.history.push(&record.event);
+        let node = record.node.map(|node| u64::from(node.get()));
+        if self.nonvoter_creation.is_none()
+            && let (
+                Some(node),
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Split,
+                    parent: Some(parent),
+                    floor_index,
+                    ..
+                },
+            ) = (node, &record.event)
+            && let Some((false, voters)) = self.history.config_at(*parent, *floor_index)
+            && !voters.contains(&node)
+        {
+            self.nonvoter_creation = Some(format!(
+                "one owner per key: node {node} created right half {range} at split {parent}/{floor_index} outside the parent's voters {voters:?}"
+            ));
+        }
         if self.violation.is_some() {
             return;
         }
-        let node = record.node.map(|node| u64::from(node.get()));
+        if let Some((range, index, configuration)) = applied {
+            self.check_configuration(range, index, &configuration, descriptors);
+        }
         match &record.event {
-            // D-106: the configuration history keyed on the configuration in
-            // force — each configuration held with the entry its own append traced.
-            TraceEvent::RaftAppend {
-                server,
-                range,
-                index,
-                entry_term,
-                hash,
-            } => {
-                self.appended
-                    .insert((*range, *server), (*index, *entry_term, *hash));
-            }
-            TraceEvent::RaftTruncate { server, range, .. }
-            | TraceEvent::RaftSnapshot {
-                server,
-                range,
-                taken: false,
-                ..
-            } => {
-                self.appended.remove(&(*range, *server));
-            }
-            TraceEvent::RaftConfig {
-                server,
-                range,
-                index,
-                old,
-                joint,
-                ..
-            } => {
-                if let Some((appended, term, hash)) = self.appended.remove(&(*range, *server))
-                    && appended == *index
-                {
-                    self.hold(
-                        *range,
-                        *index,
-                        Candidate {
-                            entry: Some((term, hash)),
-                            joint: *joint,
-                            voters: old.clone(),
-                        },
-                    );
-                }
-            }
             TraceEvent::RaftLeader {
                 server,
                 range,
@@ -1880,7 +1937,6 @@ impl SplitLineage {
                 range,
                 cause,
                 parent,
-                voters,
                 floor_index,
                 floor_term,
                 ..
@@ -1891,22 +1947,6 @@ impl SplitLineage {
                         .or_insert((*parent, *floor_index, *floor_term));
                 } else {
                     self.named.insert(*range);
-                }
-                // A bootstrap's configuration at index 0 and a right half's at its
-                // floor are in force by the creation, and no entry carries them; an
-                // install's is its snapshot's, whose entries their own appends traced,
-                // and a creation names no joint configuration's other half.
-                // D-106: a right half's history seeded from its creation.
-                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
-                    self.hold(
-                        *range,
-                        *floor_index,
-                        Candidate {
-                            entry: None,
-                            joint: false,
-                            voters: voters.clone(),
-                        },
-                    );
                 }
             }
             TraceEvent::RangeSplit {
@@ -1942,29 +1982,9 @@ impl SplitLineage {
                 range,
                 index,
                 entry_term,
-                hash,
                 effect,
                 ..
             } => {
-                // The entry a range first applied at an index holding a configuration
-                // is the committed one there (check 4 holds every later apply to it).
-                // D-106: the configuration history keyed on the one in force.
-                if let Some(candidates) = self
-                    .configs
-                    .get(range)
-                    .and_then(|history| history.get(index))
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        self.committed.entry((*range, *index))
-                {
-                    slot.insert((*entry_term, *hash));
-                    if let Some(configuration) = candidates
-                        .iter()
-                        .find(|candidate| candidate.entry == Some((*entry_term, *hash)))
-                        .cloned()
-                    {
-                        self.check_configuration(*range, *index, &configuration, descriptors);
-                    }
-                }
                 let Some(right) = self.pending.remove(&(*range, *index)) else {
                     return;
                 };
@@ -2025,6 +2045,7 @@ impl SplitLineage {
             return;
         }
         let Some((plain, voters)) = self
+            .history
             .config_at(parent, index)
             .filter(|(joint, _)| !joint)
             .map(|(joint, voters)| (!joint, voters))
@@ -2143,33 +2164,7 @@ pub struct MetaNeverGoesBack {
     /// the later index as an earlier one, and does not replace what it named
     /// (D-109).
     named: BTreeMap<Bytes, (Bytes, u64, u64)>,
-    /// The descriptors meta named before check 7 traced any value of their (range,
-    /// generation), each equal to a statement a replica had traced before the meta apply:
-    /// waiting for that first value, and judged against it on the record that puts it
-    /// (D-192). A crash between a durable apply and its trace leaves the restatement as
-    /// the only record of a descriptor its holder may send (SHARD.md §1, §5).
-    // D-192
-    waiting: BTreeMap<(u64, u64), Vec<Waiting>>,
-    /// How many named descriptors have waited, and how many of those the first value of
-    /// their generation found equal.
-    // D-192
-    waited: usize,
-    // D-192
-    agreed: usize,
     violation: Option<String>,
-}
-
-/// A descriptor meta named that waits for check 7's first value of its generation.
-// D-192
-#[derive(Clone, Debug)]
-struct Waiting {
-    /// Its place among the descriptors that waited, in trace order.
-    seq: usize,
-    node: Option<u64>,
-    index: u64,
-    start: Bytes,
-    end: Bytes,
-    voters: Vec<u64>,
 }
 
 impl MetaNeverGoesBack {
@@ -2178,58 +2173,22 @@ impl MetaNeverGoesBack {
         if self.violation.is_some() {
             return;
         }
-        let (index, named) = match &record.event {
-            TraceEvent::MetaApplied {
-                index,
-                descriptors: named,
-            } => (index, named),
-            // The records that can put a value at a (range, generation): the first one
-            // judges what waited for it (D-192).
-            TraceEvent::RangeCreated {
-                range, generation, ..
-            }
-            | TraceEvent::RangeDescriptor {
-                range, generation, ..
-            } => {
-                self.judge_waiting(*range, *generation, descriptors);
-                return;
-            }
-            _ => return,
+        let TraceEvent::MetaApplied {
+            index,
+            descriptors: named,
+        } = &record.event
+        else {
+            return;
         };
         let node = record.node.map(|node| u64::from(node.get()));
         for meta in named {
             match descriptors.first_at_generation(meta.range, meta.generation) {
-                // D-192: no value yet, but a replica stated exactly this descriptor
-                // before the meta apply. The record waits for the value and is held to
-                // it; the statement only lets it wait.
-                None if descriptors
-                    .stated_at_generation(meta.range, meta.generation)
-                    .any(|held| {
-                        held.start == meta.start
-                            && held.end == meta.end
-                            && held.voters == meta.voters
-                    }) =>
-                {
-                    self.waiting
-                        .entry((meta.range, meta.generation))
-                        .or_default()
-                        .push(Waiting {
-                            seq: self.waited,
-                            node,
-                            index: *index,
-                            start: meta.start.clone(),
-                            end: meta.end.clone(),
-                            voters: meta.voters.clone(),
-                        });
-                    self.waited += 1;
-                }
                 None => {
                     self.violation = Some(format!(
                         "meta never goes back: node {node:?}'s meta apply of {index} names \
-                         range {} at generation {} as [{:?}, {:?}) with voters {:?}, which \
-                         check 7 had not traced before it and no replica had stated exactly \
+                         range {} at generation {}, which check 7 had not traced before it \
                          (SHARD.md §8, check 16)",
-                        meta.range, meta.generation, meta.start, meta.end, meta.voters
+                        meta.range, meta.generation
                     ));
                     return;
                 }
@@ -2321,100 +2280,6 @@ impl MetaNeverGoesBack {
                 }
             }
         }
-    }
-
-    /// Judges what waited for check 7's first value of (`range`, `generation`), once a
-    /// record has put it: each named descriptor must equal it, as one named after the
-    /// value is judged at once (D-192).
-    // D-192
-    fn judge_waiting(&mut self, range: u64, generation: u64, descriptors: &Descriptors) {
-        if !self.waiting.contains_key(&(range, generation)) {
-            return;
-        }
-        let Some(held) = descriptors.first_at_generation(range, generation) else {
-            return;
-        };
-        let Some(waiting) = self.waiting.remove(&(range, generation)) else {
-            return;
-        };
-        for named in waiting {
-            if held.start != named.start || held.end != named.end || held.voters != named.voters {
-                self.violation = Some(format!(
-                    "meta never goes back: node {:?}'s meta apply of {} names range {range} \
-                     at generation {generation} as [{:?}, {:?}) with voters {:?}, where \
-                     check 7 holds [{:?}, {:?}) with voters {:?}, first traced after the meta \
-                     apply, which had named it on a replica's statement (SHARD.md §8, check 16)",
-                    named.node,
-                    named.index,
-                    named.start,
-                    named.end,
-                    named.voters,
-                    held.start,
-                    held.end,
-                    held.voters
-                ));
-                return;
-            }
-            self.agreed += 1;
-        }
-    }
-
-    /// How many named descriptors waited for the first value of their generation
-    /// (D-192).
-    // D-192
-    #[must_use]
-    pub const fn waited(&self) -> usize {
-        self.waited
-    }
-
-    /// How many of those the first value of their generation found equal (D-192).
-    // D-192
-    #[must_use]
-    pub const fn agreed(&self) -> usize {
-        self.agreed
-    }
-
-    /// How many named descriptors are still waiting (D-192).
-    // D-192
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.waiting.values().map(Vec::len).sum()
-    }
-
-    /// Check 16's verdict on a whole run: [`MetaNeverGoesBack::verdict`], then its clause
-    /// for a run's end — a named descriptor still waiting where the run ends, no value of
-    /// its (range, generation) traced by then, is a violation there (D-192). The clause
-    /// is asked of a whole run that was not stopped, never of a prefix: a prefix that ends
-    /// before the value lands is no evidence either way. So it is in [`all`] and in
-    /// [`Checker::ended`], and not in [`Checker::verdict`] or any fold's own verdict,
-    /// which D-106's prefix equivalence compares. Every run that passed check 16 before
-    /// D-192 has no waiting record: one waits only where that check failed at once.
-    ///
-    /// # Errors
-    ///
-    /// The fold's violation, or else the first meta apply still waiting, in trace
-    /// order, in words naming it.
-    // D-192
-    pub fn ended(&self) -> Result<(), String> {
-        self.verdict()?;
-        let Some((range, generation, named)) = self
-            .waiting
-            .iter()
-            .flat_map(|((range, generation), waiting)| {
-                waiting
-                    .iter()
-                    .map(move |named| (*range, *generation, named))
-            })
-            .min_by_key(|(_, _, named)| named.seq)
-        else {
-            return Ok(());
-        };
-        Err(format!(
-            "meta never goes back: node {:?}'s meta apply of {} names range {range} at \
-             generation {generation}, which no apply traced by the run's end; only a \
-             statement held it (SHARD.md §8, check 16)",
-            named.node, named.index
-        ))
     }
 
     /// The first violation, if one was folded.
@@ -3080,6 +2945,8 @@ pub enum Fold {
     /// by [`Checker::verdict`] after the overlap and install clauses, last.
     // D-116
     CreatedTwice,
+    /// Check 8: only a voter of the parent at the split may create the right half.
+    NonVoterSplit,
     /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
     // D-109
     PlaceholderGrants,
@@ -3092,16 +2959,18 @@ pub enum Fold {
     ChangeAfterFirstApply,
     /// Check 14, committed exclusion or the preceding merge.
     RemovalProof,
+    /// Check 15, every voter set in a move retains the replication factor.
+    ReplicationFactor,
     /// Check 21, a removed replica stays absent until a new creation.
     RemovalDurability,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses, checks 22, 14 and 21, then check 19 — and then check
+    /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, then check 19 — and then check
     /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3113,8 +2982,10 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
+        Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::Tiling,
         Self::RightHalf,
@@ -3133,7 +3004,7 @@ impl Fold {
     // D-107
     // D-116: the created-twice clause, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 15] = [
+    pub const VERDICT: [Self; 17] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3145,18 +3016,24 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
+        Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is four folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
             Self::DescriptorAgreement => 7,
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => 8,
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => 8,
             Self::ServingWithinSpan => 9,
             Self::GenerationsRise => 10,
             Self::MetaNeverGoesBack => 16,
@@ -3166,11 +3043,12 @@ impl Fold {
             Self::PlaceholderGrants => 20,
             Self::ChangeAfterFirstApply => 22,
             Self::RemovalProof => 14,
+            Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
         }
     }
 
-    /// The words every violation of the fold begins with: check 8's four clauses share
+    /// The words every violation of the fold begins with: check 8's five clauses share
     /// theirs, and [`Fold`]'s `Display` tells them apart.
     #[must_use]
     pub const fn words(self) -> &'static str {
@@ -3182,13 +3060,16 @@ impl Fold {
             Self::ClientRefreshes => "client refreshes:",
             Self::RangeIds => "range ids:",
             Self::SplitLineage => "descriptor lineage:",
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => {
-                "one owner per key:"
-            }
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => "one owner per key:",
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
             Self::RemovalProof => "removal proof:",
+            Self::ReplicationFactor => "replication factor:",
             Self::RemovalDurability => "removal durability:",
         }
     }
@@ -3202,6 +3083,7 @@ impl std::fmt::Display for Fold {
             Self::RightHalf => ", the right half's clause",
             Self::InstallSpan => ", the install clause",
             Self::CreatedTwice => ", the created-twice clause",
+            Self::NonVoterSplit => ", the non-voter at split clause",
             _ => "",
         };
         write!(
@@ -3238,6 +3120,7 @@ pub struct Checker {
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
     removals: Removals,
+    factor: Option<factor::ReplicationFactor>,
     readd: ReaddWindow,
 }
 
@@ -3248,6 +3131,16 @@ impl Checker {
         Self {
             active,
             ..Self::default()
+        }
+    }
+
+    /// The range checks for a sharded placement or replica-move scenario.
+    /// Raw Raft membership exercises may intentionally shrink a group.
+    #[must_use]
+    pub fn for_moves() -> Self {
+        Self {
+            factor: Some(factor::ReplicationFactor::default()),
+            ..Self::new(true)
         }
     }
 
@@ -3269,6 +3162,9 @@ impl Checker {
         self.changes.push(record);
         self.removals.push(record, &self.descriptors);
         self.readd.push(record);
+        if let Some(factor) = &mut self.factor {
+            factor.push(record);
+        }
     }
 
     /// The re-add window, including delayed progress resets that the sweep pins.
@@ -3320,6 +3216,7 @@ impl Checker {
             Fold::ClientRefreshes => self.refreshes.verdict(),
             Fold::RangeIds => self.ids.verdict(),
             Fold::SplitLineage => self.lineage.verdict(),
+            Fold::NonVoterSplit => self.lineage.nonvoter_creation.clone().map_or(Ok(()), Err),
             Fold::Overlap => self.owners.overlap_verdict(),
             Fold::RightHalf => self.owners.right_half_verdict(),
             Fold::InstallSpan => self.owners.install_verdict(),
@@ -3328,6 +3225,11 @@ impl Checker {
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
             Fold::RemovalProof => self.removals.proof_error.clone().map_or(Ok(()), Err),
+            Fold::ReplicationFactor => self
+                .factor
+                .as_ref()
+                .and_then(|f| f.error.clone())
+                .map_or(Ok(()), Err),
             Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
         }
     }
@@ -3335,13 +3237,13 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 16] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 18] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install clause and its created-twice clause, so that
-    /// earlier violations keep their order, followed by checks 22, 14 and 21, and check 19 last, for the
+    /// earlier violations keep their order, followed by checks 22, 14, 15 and 21, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -3359,26 +3261,6 @@ impl Checker {
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
     }
-
-    /// Check 16's fold as it stands: how many named descriptors waited on a statement,
-    /// agreed, or still wait (D-192).
-    // D-192
-    #[must_use]
-    pub const fn meta(&self) -> &MetaNeverGoesBack {
-        &self.meta
-    }
-
-    /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
-    /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
-    /// prefix (D-192).
-    ///
-    /// # Errors
-    ///
-    /// The first violation.
-    // D-192
-    pub fn ended(&self) -> Result<(), String> {
-        self.verdict().and_then(|()| self.meta.ended())
-    }
 }
 
 /// The checker folded over `records` from the first: the whole-trace form of
@@ -3392,16 +3274,22 @@ pub fn folded(records: &[TraceRecord]) -> Checker {
     checker
 }
 
-/// The checks folded over `records`, a whole run, from the first: the whole-trace form
-/// of [`Checker::verdict`], and then check 16's clause for a run's end, which only a
-/// whole run can answer ([`Checker::ended`], D-192). Compare a prefix with
-/// [`folded`]'s verdicts.
+/// The whole-trace check for a sharded placement or move (Q32).
+#[must_use]
+pub fn folded_for_moves(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_moves();
+    checker.extend(records);
+    checker
+}
+
+/// The checks folded over `records` from the first: the whole-trace form of
+/// [`Checker::verdict`].
 ///
 /// # Errors
 ///
 /// The first violation, in check order.
 pub fn all(records: &[TraceRecord]) -> Result<(), String> {
-    folded(records).ended()
+    folded(records).verdict()
 }
 
 #[cfg(test)]
@@ -5437,6 +5325,105 @@ mod tests {
     }
 
     #[test]
+    fn restating_the_parent_after_collection_does_not_repeat_the_split() {
+        for (node, range, released) in [(3, 6, true), (2, 6, false), (3, 7, false)] {
+            let mut records = three_voters();
+            records.extend(a_split_on(3, true));
+            records.push(record(
+                node,
+                TraceEvent::RangeRemoved {
+                    range,
+                    generation: 3,
+                    incarnation: 7,
+                    cause: ananke_env::RangeRemovedCause::Collected,
+                },
+            ));
+            records.extend(node_3_restarts(500, false));
+            records.extend(node_3_restarts(700, false));
+            let result = right_half_verdict_of(&records);
+            if released {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("right half 6"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_creation_reads_the_parents_committed_voters_at_the_split_index() {
+        let config = |term, hash, voters: &[u64]| {
+            [
+                record(
+                    1,
+                    TraceEvent::RaftAppend {
+                        server: 1,
+                        range: 2,
+                        index: 8,
+                        entry_term: term,
+                        hash,
+                    },
+                ),
+                record(
+                    1,
+                    TraceEvent::RaftConfig {
+                        server: 1,
+                        range: 2,
+                        index: 8,
+                        old: voters.to_vec(),
+                        new: vec![],
+                        joint: false,
+                        learners: vec![],
+                    },
+                ),
+            ]
+        };
+        let entry = |term, hash| {
+            record(
+                1,
+                TraceEvent::RaftApply {
+                    server: 1,
+                    range: 2,
+                    index: 8,
+                    entry_term: term,
+                    hash,
+                    key: None,
+                    effect: ApplyEffect::Took,
+                },
+            )
+        };
+        let birth = |node| {
+            let mut r = a_split_on(node, true).remove(2);
+            if let TraceEvent::RangeCreated { voters, .. } = &mut r.event {
+                *voters = vec![node]; // The new replica always claims that it belongs.
+            }
+            r
+        };
+        let mut history = three_voters();
+        history.extend(config(2, 17, &[1, 2, 4]));
+        let mut unapplied = folded(&history);
+        unapplied.push(&birth(4));
+        assert!(
+            unapplied
+                .verdict_of(Fold::NonVoterSplit)
+                .unwrap_err()
+                .ends_with("voters [1, 2, 3]")
+        );
+        history.extend(config(3, 18, &[1, 3, 4]));
+        history.push(entry(3, 18));
+        let mut allowed = folded(&history);
+        allowed.push(&birth(4));
+        assert_eq!(allowed.verdict_of(Fold::NonVoterSplit), Ok(()));
+        let mut forbidden = folded(&history);
+        forbidden.push(&birth(2));
+        assert!(
+            forbidden
+                .verdict_of(Fold::NonVoterSplit)
+                .unwrap_err()
+                .ends_with("voters [1, 3, 4]")
+        );
+    }
+
+    #[test]
     fn the_first_voter_to_apply_a_split_without_creating_its_right_half_is_caught_at_its_apply() {
         // #166's review, B2 (a): the first replica to apply the split traces it and
         // creates no right half; nodes 2 and 3 create it after. The split was known only
@@ -5720,85 +5707,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_install_statement_cannot_turn_a_split_append_at_its_floor_into_a_configuration() {
-        let mut checker = Checker::new(true);
-        checker.extend(&before_a_split());
-        checker.push(&record(
-            3,
-            TraceEvent::RaftAppend {
-                server: 3,
-                range: 2,
-                index: 9,
-                entry_term: 2,
-                hash: 0,
-            },
-        ));
-        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-        assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
-
-        // Server 3 installs the split it never applied. Its core restates the
-        // snapshot's voters at the floor, followed by recovery.
-        checker.push(&record(
-            3,
-            TraceEvent::RaftSnapshot {
-                server: 3,
-                range: 2,
-                last_index: 9,
-                last_term: 2,
-                taken: false,
-            },
-        ));
-        checker.push(&record(
-            3,
-            TraceEvent::RaftConfig {
-                server: 3,
-                range: 2,
-                index: 9,
-                old: vec![1, 2, 3],
-                new: vec![],
-                joint: false,
-                learners: vec![],
-            },
-        ));
-        checker.push(&recovered(3, 2, 9));
-        checker.push(&record(
-            2,
-            TraceEvent::RaftApply {
-                server: 2,
-                range: 2,
-                index: 9,
-                entry_term: 2,
-                hash: 0,
-                key: None,
-                effect: ApplyEffect::Took,
-            },
-        ));
-        assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
-    }
-
-    #[test]
-    fn a_take_or_another_replicas_install_keeps_a_real_configuration_append() {
-        let mut checker = Checker::new(true);
-        checker.extend(&before_a_split());
-        let entry = a_committed_configuration(9, 77, &[1, 2, 3], &[1, 2, 4], true);
-        checker.push(&entry[0]);
-        checker.push(&record(
-            1,
-            TraceEvent::RaftSnapshot {
-                server: 1,
-                range: 2,
-                last_index: 5,
-                last_term: 1,
-                taken: true,
-            },
-        ));
-        checker.push(&snapshot_installed(1, 3, 5));
-        checker.push(&snapshot_installed(2, 2, 5));
-        checker.extend(&entry[1..]);
-        assert_eq!(checker.lineage.config_at(2, 9), Some((true, vec![1, 2, 3])));
-    }
-
     /// The records of a configuration entry of range 2 that node 1 appends and applies at
     /// `index` in term 2: its `RaftAppend`, the `RaftConfig` the append traces, and its
     /// first `RaftApply`, which commits it.
@@ -6075,12 +5983,14 @@ mod tests {
         }
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19],
+            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 19],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 21, 19, 8],
+            [
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 19, 8
+            ],
             "every fold, the verdict's first and check 8's right half's clause last"
         );
         assert_eq!(
@@ -6203,440 +6113,6 @@ mod tests {
                 .unwrap_err()
                 .contains("where check 7 holds")
         );
-    }
-
-    /// Meta's apply of `index` on `node`, naming `range` as `[start, end)` at `generation`
-    /// with `voters`, over the whole span.
-    fn meta_naming(
-        node: u64,
-        index: u64,
-        range: u64,
-        (start, end): (&[u8], &[u8]),
-        generation: u64,
-        voters: &[u64],
-    ) -> TraceRecord {
-        let mut named = meta_applied(
-            node,
-            index,
-            vec![(range, start, end, generation, vec![(start, end)])],
-        );
-        if let TraceEvent::MetaApplied { descriptors, .. } = &mut named.event {
-            descriptors[0].voters = voters.to_vec();
-        }
-        named
-    }
-
-    /// [`stated`] with `voters`.
-    fn stated_with(
-        node: u64,
-        range: u64,
-        applied: u64,
-        (start, end): (&[u8], &[u8]),
-        generation: u64,
-        voters: &[u64],
-    ) -> TraceRecord {
-        let mut statement = stated(node, range, applied, start, end, generation);
-        if let TraceEvent::RangeDescriptor { voters: held, .. } = &mut statement.event {
-            *held = voters.to_vec();
-        }
-        statement
-    }
-
-    /// Check 16's counts: how many named descriptors waited, still wait, and agreed.
-    fn waits(meta: &MetaNeverGoesBack) -> (usize, usize, usize) {
-        (meta.waited(), meta.waiting(), meta.agreed())
-    }
-
-    /// Seed 1 of `restart_before_first_split_trace`, by hand (D-192): node 1, range 2's
-    /// leader, applies the split at 9 durably and crashes before tracing it, restates both
-    /// halves at 9, and resends range 2's descriptor, which meta applies before any
-    /// replica has traced the split.
-    fn a_split_restated_before_its_first_trace() -> Vec<TraceRecord> {
-        let mut starts = Vec::new();
-        for node in [1, 2] {
-            starts.push(recovered(node, 2, 0));
-            starts.push(stated(node, 2, 0, b"a", b"z", 1));
-            starts.push(restated(node, &[2]));
-        }
-        let mut records = before_a_split_after(starts);
-        records.extend([
-            crashed(1),
-            recovered(1, 2, 9),
-            stated(1, 2, 9, b"a", b"m", 2),
-            recovered(1, 6, 9),
-            stated(1, 6, 9, b"m", b"z", 2),
-            restated(1, &[2, 6]),
-            meta_naming(3, 4, 2, (b"a", b"m"), 2, &[1, 2, 3]),
-        ]);
-        records
-    }
-
-    /// The never-landing schedule (D-192): node 3, range 2's leader after a crash, restates
-    /// the parent at generation 2 as `[start, end)` with `voters`, and meta applies the
-    /// descriptor it sends; nodes 1 and 2 are fed its snapshot, so generation 2 is only
-    /// ever stated and no apply traces it.
-    fn a_generation_no_apply_traces(start: &[u8], end: &[u8], voters: &[u64]) -> Vec<TraceRecord> {
-        let mut records: Vec<TraceRecord> = [1, 2, 3]
-            .into_iter()
-            .map(|node| created(node, 2, b"a", b"z", 1, &[1, 2, 3]))
-            .collect();
-        records.extend([
-            crashed(3),
-            recovered(3, 2, 9),
-            stated_with(3, 2, 9, (start, end), 2, voters),
-            restated(3, &[2]),
-            meta_naming(1, 4, 2, (start, end), 2, voters),
-        ]);
-        for node in [1, 2] {
-            records.push(recovered(node, 2, 12));
-            records.push(stated_with(node, 2, 12, (start, end), 2, voters));
-        }
-        records
-    }
-
-    // D-192: test 1.
-    #[test]
-    fn a_descriptor_meta_names_on_a_restatement_waits_for_the_split_and_agrees_with_it() {
-        let mut checker = Checker::new(true);
-        checker.extend(&a_split_restated_before_its_first_trace());
-        assert_eq!(checker.verdict(), Ok(()));
-        assert_eq!(waits(checker.meta()), (1, 1, 0));
-        // Were the run to end here, no apply would have traced generation 2.
-        let why = checker.ended().unwrap_err();
-        assert!(
-            why.contains(
-                "node Some(3)'s meta apply of 4 names range 2 at generation 2, which no apply \
-                 traced by the run's end; only a statement held it"
-            ),
-            "{why}"
-        );
-        // Node 2 applies the split: its `RangeSplit` puts no value, and the parent's
-        // `RangeDescriptor` after it puts the first of generation 2, which the record
-        // agrees with.
-        let split = split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6);
-        checker.push(&split[0]);
-        assert_eq!(waits(checker.meta()), (1, 1, 0));
-        checker.push(&split[1]);
-        assert_eq!(waits(checker.meta()), (1, 0, 1));
-        checker.extend(&split[2..]);
-        assert_eq!(checker.verdict(), Ok(()));
-        assert_eq!(checker.ended(), Ok(()));
-    }
-
-    // D-192: test 2.
-    #[test]
-    fn a_descriptor_meta_names_on_a_wrong_restatement_fails_where_check_7_fails_it() {
-        let (statement_first, split_first) =
-            a_wrong_right_half_restated_before_its_split_is_traced();
-        let named = meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]);
-        // Named before node 2's split: it waits on node 1's wrong `[m, y)`, and fails on the
-        // record that puts `[m, z)`, the one on which check 7 fails the statement.
-        let mut records = statement_first;
-        records.insert(9, named.clone());
-        let mut checker = Checker::new(true);
-        let (mut sixteen, mut seven) = (None, None);
-        for (at, record) in records.iter().enumerate() {
-            checker.push(record);
-            if sixteen.is_none() && checker.verdict_of(Fold::MetaNeverGoesBack).is_err() {
-                sixteen = Some(at);
-            }
-            if seven.is_none() && checker.verdict_of(Fold::DescriptorAgreement).is_err() {
-                seven = Some(at);
-            }
-        }
-        // The right half's `RangeCreated`, third of node 2's split records.
-        assert_eq!(sixteen, Some(12));
-        assert_eq!(sixteen, seven);
-        let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-        assert!(why.contains("first traced after the meta apply"), "{why}");
-        assert_eq!(waits(checker.meta()), (1, 0, 0));
-        // Named after it, at once.
-        let mut after = Checker::new(true);
-        after.extend(&split_first);
-        after.push(&named);
-        let why = after.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-        assert!(why.contains("where check 7 holds"), "{why}");
-        assert_eq!(waits(after.meta()), (0, 0, 0));
-        // The same crash restating the true span, named: it waits and agrees.
-        let mut right = Checker::new(true);
-        for node in [1, 2, 3] {
-            right.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
-        }
-        right.extend(&[
-            crashed(1),
-            recovered(1, 2, 12),
-            stated(1, 2, 12, b"a", b"m", 2),
-            recovered(1, 6, 12),
-            stated(1, 6, 12, b"m", b"z", 2),
-            restated(1, &[2, 6]),
-            meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
-        ]);
-        right.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-        assert_eq!(right.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
-        assert_eq!(right.verdict_of(Fold::DescriptorAgreement), Ok(()));
-        assert_eq!(waits(right.meta()), (1, 0, 1));
-        // The value holds the waiting descriptor to its start and its voters as well as
-        // its end: a restatement wrong in either waits, and fails when `[m, z)` lands.
-        for (what, (start, end), voters) in [
-            (
-                "another start",
-                (b"l".as_slice(), b"z".as_slice()),
-                [1, 2, 3],
-            ),
-            (
-                "other voters",
-                (b"m".as_slice(), b"z".as_slice()),
-                [1, 2, 4],
-            ),
-        ] {
-            let mut wrong = Checker::new(true);
-            for node in [1, 2, 3] {
-                wrong.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
-            }
-            wrong.extend(&[
-                crashed(1),
-                recovered(1, 6, 12),
-                stated_with(1, 6, 12, (start, end), 2, &voters),
-                restated(1, &[6]),
-                meta_naming(3, 4, 6, (start, end), 2, &voters),
-            ]);
-            assert_eq!(wrong.verdict_of(Fold::MetaNeverGoesBack), Ok(()), "{what}");
-            assert_eq!(waits(wrong.meta()), (1, 1, 0), "{what}");
-            wrong.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-            let why = wrong.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-            assert!(
-                why.contains("first traced after the meta apply"),
-                "{what}: {why}"
-            );
-        }
-    }
-
-    // D-192: test 3.
-    #[test]
-    fn a_descriptor_meta_names_that_no_statement_holds_fails_at_the_meta_apply() {
-        let (statement_first, _) = a_wrong_right_half_restated_before_its_split_is_traced();
-        // Node 1 has stated range 6 as `[m, y)` at generation 2, with voters 1, 2 and 3.
-        let restatement = &statement_first[..9];
-        for (what, named) in [
-            (
-                "the true span, where only [m, y) was stated",
-                meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
-            ),
-            (
-                "another start",
-                meta_naming(3, 4, 6, (b"l", b"y"), 2, &[1, 2, 3]),
-            ),
-            (
-                "other voters",
-                meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 4]),
-            ),
-            (
-                "another generation",
-                meta_naming(3, 4, 6, (b"m", b"y"), 3, &[1, 2, 3]),
-            ),
-            (
-                "a range nothing stated",
-                meta_naming(3, 4, 7, (b"m", b"y"), 2, &[1, 2, 3]),
-            ),
-        ] {
-            let mut checker = Checker::new(true);
-            checker.extend(restatement);
-            checker.push(&named);
-            let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-            assert!(
-                why.contains(
-                    "which check 7 had not traced before it and no replica had stated exactly"
-                ),
-                "{what}: {why}"
-            );
-            assert_eq!(waits(checker.meta()), (0, 0, 0), "{what}");
-        }
-    }
-
-    // D-192: test 4.
-    #[test]
-    fn a_statement_traced_after_the_meta_apply_does_not_let_it_wait() {
-        let mut checker = Checker::new(true);
-        for node in [1, 2, 3] {
-            checker.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
-        }
-        checker.push(&meta_naming(3, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]));
-        checker.extend(&[
-            crashed(1),
-            recovered(1, 2, 12),
-            stated(1, 2, 12, b"a", b"m", 2),
-            recovered(1, 6, 12),
-            stated(1, 6, 12, b"m", b"z", 2),
-            restated(1, &[2, 6]),
-        ]);
-        checker.extend(&split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-        let why = checker.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-        assert!(
-            why.contains("meta apply of 4 names range 6 at generation 2 as"),
-            "{why}"
-        );
-        assert!(
-            why.contains(
-                "which check 7 had not traced before it and no replica had stated exactly"
-            ),
-            "{why}"
-        );
-        assert_eq!(waits(checker.meta()), (0, 0, 0));
-    }
-
-    // D-192: test 5.
-    #[test]
-    fn an_install_lets_several_descriptors_wait_and_a_waiting_one_counts_in_never_falls() {
-        let mut checker = Checker::new(true);
-        for node in [1, 2, 3] {
-            checker.push(&created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
-        }
-        // Node 4, a learner of the right half, is fed its snapshot at 12 before any replica
-        // has traced the split: an install, a statement at its floor.
-        let mut install = created(4, 6, b"m", b"z", 2, &[1, 2, 3]);
-        if let TraceEvent::RangeCreated {
-            cause, floor_index, ..
-        } = &mut install.event
-        {
-            (*cause, *floor_index) = (RangeCause::Snapshot, 12);
-        }
-        checker.push(&install);
-        // Meta's apply of 4 on two nodes, and of 5 on one, name the right half: each waits.
-        checker.extend(&[
-            meta_naming(1, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
-            meta_naming(2, 4, 6, (b"m", b"z"), 2, &[1, 2, 3]),
-            meta_naming(1, 5, 6, (b"m", b"z"), 2, &[1, 2, 3]),
-        ]);
-        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
-        assert_eq!(waits(checker.meta()), (3, 3, 0));
-        // A later index naming the parent's first generation over the right half's keys: the
-        // waiting descriptors named generation 2 there from index 5, so meta's falls.
-        let mut fallen = checker.clone();
-        fallen.push(&meta_applied(
-            1,
-            6,
-            vec![(2, b"a", b"z", 1, vec![(b"m", b"z")])],
-        ));
-        let why = fallen.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-        assert!(
-            why.contains("at generation 2 before it: the generation meta names never falls"),
-            "{why}"
-        );
-        // The split lands, and every waiting descriptor agrees with it.
-        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
-        assert_eq!(checker.verdict_of(Fold::DescriptorAgreement), Ok(()));
-        assert_eq!(waits(checker.meta()), (3, 0, 3));
-    }
-
-    // D-192: test 6.
-    #[test]
-    fn a_statement_of_a_node_refused_later_only_delays_the_verdict() {
-        let (statement_first, _) = a_wrong_right_half_restated_before_its_split_is_traced();
-        // Node 1 states range 6 as `[m, y)` and is then refused; statements are never pruned
-        // (D-136), so a descriptor meta names on it still waits.
-        let mut checker = Checker::new(true);
-        checker.extend(&statement_first[..9]);
-        checker.push(&refused(1));
-        checker.push(&meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]));
-        assert_eq!(checker.verdict_of(Fold::MetaNeverGoesBack), Ok(()));
-        assert_eq!(waits(checker.meta()), (1, 1, 0));
-        // It is held to the value when one lands,
-        let mut landed = checker.clone();
-        landed.extend(&statement_first[9..]);
-        let why = landed.verdict_of(Fold::MetaNeverGoesBack).unwrap_err();
-        assert!(why.contains("first traced after the meta apply"), "{why}");
-        // and fails where the run ends without one.
-        let why = checker.meta().ended().unwrap_err();
-        assert!(
-            why.contains("which no apply traced by the run's end"),
-            "{why}"
-        );
-    }
-
-    // D-192: test 7.
-    #[test]
-    fn a_descriptor_still_waiting_where_a_run_ends_is_a_violation_there() {
-        for (what, start, end, voters) in [
-            ("wrong voters", b"a", b"m", [1, 2, 4]),
-            ("a gappy span", b"a", b"k", [1, 2, 3]),
-            // The trace cannot tell the true descriptor apart from the two above: no apply
-            // traced it, and check 7 does not read the entries replicated (D-192's (a)).
-            ("the true descriptor", b"a", b"m", [1, 2, 3]),
-        ] {
-            let records = a_generation_no_apply_traces(start, end, &voters);
-            let mut checker = Checker::new(true);
-            for (at, record) in records.iter().enumerate() {
-                checker.push(record);
-                assert_eq!(checker.verdict(), Ok(()), "{what}: at record {at}");
-                assert_eq!(
-                    folded(&records[..=at]).verdict(),
-                    Ok(()),
-                    "{what}: over the records to {at}"
-                );
-            }
-            assert_eq!(waits(checker.meta()), (1, 1, 0), "{what}");
-            let why = checker.ended().unwrap_err();
-            assert_eq!(
-                why,
-                "meta never goes back: node Some(1)'s meta apply of 4 names range 2 at \
-                 generation 2, which no apply traced by the run's end; only a statement held it \
-                 (SHARD.md §8, check 16)",
-                "{what}"
-            );
-            assert_eq!(all(&records), Err(why), "{what}");
-        }
-    }
-
-    // D-192: test 8, beside `a_meta_apply_names_only_descriptors_check_7_traced_before_it`,
-    // whose assertions stand. A prefix's verdict never asks the clause for a run's end:
-    // over seed 1's shape the verdict is `Ok` at every prefix, and `ended` is `Err` on
-    // exactly the prefixes where the descriptor waits. A checker fed in pieces carries
-    // the waiting set across them, and says at each what the fold over the prefix says.
-    #[test]
-    fn check_16_and_its_waiting_set_hold_under_the_prefix_equivalence() {
-        let mut agreed = a_split_restated_before_its_first_trace();
-        // The meta apply is the last of those records. Node 2's split puts generation 2's
-        // first value on its second record, the parent's `RangeDescriptor`.
-        let (named, landed) = (agreed.len(), agreed.len() + 2);
-        agreed.extend(split_records(2, 2, 9, 2, b"m", b"a", b"z", 1, 6));
-        for n in 1..=agreed.len() {
-            let whole = folded(&agreed[..n]);
-            let waiting = (named..landed).contains(&n);
-            assert_eq!(whole.verdict(), Ok(()), "over the first {n}");
-            assert_eq!(
-                whole.meta().waiting(),
-                usize::from(waiting),
-                "over the first {n}"
-            );
-            assert_eq!(whole.ended().is_err(), waiting, "over the first {n}");
-        }
-        let (mut wrong, _) = a_wrong_right_half_restated_before_its_split_is_traced();
-        wrong.insert(9, meta_naming(3, 4, 6, (b"m", b"y"), 2, &[1, 2, 3]));
-        for records in [
-            agreed,
-            wrong,
-            a_generation_no_apply_traces(b"a", b"m", &[1, 2, 3]),
-        ] {
-            for piece in 1..=3 {
-                let mut checker = Checker::new(true);
-                let mut fed = 0;
-                for chunk in records.chunks(piece) {
-                    checker.extend(chunk);
-                    fed += chunk.len();
-                    let whole = folded(&records[..fed]);
-                    let at = format!("in pieces of {piece}, at {fed}");
-                    assert_eq!(
-                        checker.verdict_of(Fold::MetaNeverGoesBack),
-                        whole.verdict_of(Fold::MetaNeverGoesBack),
-                        "{at}"
-                    );
-                    assert_eq!(checker.verdict(), whole.verdict(), "{at}");
-                    assert_eq!(checker.ended(), whole.ended(), "{at}");
-                    assert_eq!(waits(checker.meta()), waits(whole.meta()), "{at}");
-                }
-            }
-        }
     }
 
     #[test]
@@ -6835,6 +6311,57 @@ mod tests {
                 last_index: 7,
             },
         )
+    }
+
+    #[test]
+    fn only_a_leaders_configuration_in_force_must_retain_the_factor_on_both_sides() {
+        let config = |server, range, old: &[u64], new: Option<&[u64]>| {
+            record(
+                server,
+                TraceEvent::RaftConfig {
+                    server,
+                    range,
+                    index: 8,
+                    old: old.to_vec(),
+                    new: new.unwrap_or(&[]).to_vec(),
+                    joint: new.is_some(),
+                    learners: vec![5],
+                },
+            )
+        };
+        let full = [1, 2, 3];
+        let short = [1, 2];
+        let mut good = Checker::for_moves();
+        good.extend(&[
+            created(1, 2, b"a", b"b", 1, &full),
+            readd_leader(1, 2, 3),
+            config(1, 2, &full, Some(&[1, 2, 4])),
+            config(2, 2, &full, Some(&short)), // logged only by a follower
+            config(1, 9, &short, None),        // a different range
+        ]);
+        assert_eq!(good.verdict_of(Fold::ReplicationFactor), Ok(()));
+        for change in [
+            config(1, 2, &full, Some(&short)),
+            config(1, 2, &full, Some(&[1, 2, 2])),
+            config(1, 2, &short, Some(&full)),
+            config(1, 2, &short, None),
+            readd_leader(2, 2, 4), // the follower now leads with its undersized joint
+        ] {
+            let mut observed = good.clone();
+            observed.push(&change);
+            let error = observed.verdict_of(Fold::ReplicationFactor).unwrap_err();
+            assert!(error.contains("of range 2"));
+            observed.push(&config(1, 2, &full, None));
+            assert_eq!(observed.verdict_of(Fold::ReplicationFactor), Err(error));
+        }
+        let mut growing = Checker::for_moves();
+        growing.extend(&[
+            config(1, 7, &short, None),
+            readd_leader(1, 7, 1),
+            config(1, 7, &short, Some(&full)),
+            config(1, 7, &full, None),
+        ]);
+        assert_eq!(growing.verdict_of(Fold::ReplicationFactor), Ok(()));
     }
 
     fn match_on(server: u64, range: u64, incarnation: u64) -> TraceRecord {

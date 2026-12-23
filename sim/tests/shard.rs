@@ -1,5 +1,5 @@
 //! `sim/shard.rs`, the sharded sweep (SHARD.md §10; §12, Stage C): five nodes, three of
-//! them the bootstrap nodes, ranges made by the splits the driver draws on stream
+//! them the bootstrap nodes, seeded replica replacements, and ranges made by splits on stream
 //! `shard`, leadership transfers, four clients over sixteen keys, and Phase 2's network
 //! and disk faults.
 //!
@@ -8,8 +8,8 @@
 //! layer's folds (7, 8, 9, 10, 16, 17, 18, 19, 20), linearizability of every key across every
 //! split, pre-vote's property, on uniform seeds the timer check, the write bound per key
 //! and per range the run ended with and the meta convergence bound — and, beside them, check
-//! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that nodes 4
-//! and 5 hold nothing, that each of the workload's shapes reached its window (D-131),
+//! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that joining
+//! nodes acquire only placements traced to a move or a split of a moved range, that each of the workload's shapes reached its window (D-131),
 //! and that `Fault::MetaReorder` fired and reordered meta's updates (PROPOSED D-135); over the
 //! thousand, that it reordered more than half the seeds meta applied its second split's update
 //! on. It prints the driver's work, the refusals by the loss that made them (#45), the empty
@@ -34,8 +34,203 @@ use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{lin, seeds, sweep, verdict, write_trace};
 
+/// A former leader reopens its own exclusion at index 58 above snapshot 54.
+/// Only a later generation can authorize collecting the recovered replica.
+#[test]
+fn seed_20_a_recovered_applied_index_above_the_snapshot_allows_proven_collection() {
+    use ananke_env::RangeRemovedCause;
+    use ananke_raft::ServerId;
+    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::client::Reply;
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::descriptor::RangeDescriptor;
+
+    let report = shard::run(20);
+    let records = report.records();
+    let crash = records
+        .iter()
+        .position(|r| {
+            matches!(r.event,
+                TraceEvent::NodeCrashed { node } if node.get() == 3
+            )
+        })
+        .expect("the departing leader crashes");
+    let mut resumed = records[crash + 1..].iter();
+    assert!(resumed.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftSnapshot {
+            server: 3,
+            range: 2,
+            last_index: 54,
+            taken: true,
+            ..
+        }
+    )));
+    assert!(resumed.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftRecovered {
+            server: 3,
+            range: 2,
+            applied: 58,
+            last_index: 58,
+            incarnation: 1,
+            ..
+        }
+    )));
+    assert!(resumed.any(|r| r.node == node_id(3)
+        && matches!(&r.event,
+            TraceEvent::RangeDescriptor { range: 2, applied: 58, generation: 3, voters, .. }
+            if voters == &[1, 2, 5]
+        )));
+
+    let local = raft::server_addr(3);
+    let mut asks = BTreeSet::new();
+    let mut replies = BTreeMap::new();
+    let mut generations = BTreeSet::new();
+    let mut removed = false;
+    for r in resumed {
+        match &r.event {
+            TraceEvent::MessageSent {
+                from, to, payload, ..
+            } if *from == local => {
+                if let Ok(q) = RangedRequest::decode(payload.clone())
+                    && q.range.get() == 2
+                    && q.request.command == Command::DescribeRange
+                {
+                    asks.insert((*to, q.request.client, q.request.seq));
+                }
+            }
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+                ..
+            } if *to == local => {
+                if let Ok(reply) = RangedResponse::decode(payload.clone())
+                    && reply.range.get() == 2
+                    && asks.contains(&(*from, reply.response.client, reply.response.seq))
+                    && let Reply::Outcome(Outcome::Value(Some(bytes))) = reply.response.reply
+                    && let Ok(d) = RangeDescriptor::decode(bytes)
+                    && d.range.get() == 2
+                    && d.voters == [ServerId(1), ServerId(2), ServerId(5)]
+                {
+                    replies.insert(*id, d.generation);
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(generation) = replies.remove(id) {
+                    generations.insert(generation);
+                }
+            }
+            TraceEvent::RangeRemoved {
+                range: 2,
+                generation: 3,
+                incarnation: 1,
+                cause: RangeRemovedCause::Collected,
+            } if r.node == node_id(3) => {
+                assert_eq!(generations, BTreeSet::from([3, 4]));
+                removed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        removed,
+        "the recovered replica received generations {generations:?} and stayed on disk"
+    );
+    assert!(
+        report
+            .replica_readds()
+            .iter()
+            .any(|r| { (r.range, r.node, r.retired) == (2, 3, 1) && r.created != r.retired }),
+        "the operator returned range 2 to node 3 with a fresh incarnation"
+    );
+    report.check().unwrap();
+    report.checked.right_half_held().unwrap();
+}
+
+/// The move finishes before the old voter's store is refused. When the current
+/// voter on node 3 is re-seeded, nodes 2 and 4 can still elect for range 35.
+#[test]
+fn seed_0_a_former_voters_refusal_does_not_exempt_the_moved_range() {
+    let report = shard::run(0);
+    assert!(report.checked.uniform());
+    let mut trace = report.records().iter();
+    assert!(
+        trace.any(|r| matches!(&r.event, TraceEvent::RangeDescriptor {
+        range: 35, generation: 3, voters, ..
+    } if voters == &[2, 3, 4]))
+    );
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RebalanceMove {
+            range: 35,
+            from: 1,
+            to: 4,
+            phase: ananke_env::RebalancePhase::Done
+        }
+    )));
+    assert!(trace.any(|r| matches!(r.event, TraceEvent::RaftRefused { server: 1, .. })));
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RaftReseeded {
+            server: 3,
+            range: 35
+        }
+    )));
+    assert_eq!(report.checked.impaired_voters()[&35], BTreeSet::from([3]));
+    assert!(report.checked.ranges_with_a_majority_up().contains(&35));
+    report.check().unwrap();
+    report.checked.right_half_held().unwrap();
+}
+
+/// A range bootstrapped on nodes 1 to 3 reaches node 4 by a move. Its
+/// store refusal leaves no replica on 4, while node 2 is quarantined.
+#[test]
+fn seed_14_the_moved_replica_is_down_after_the_joiner_loses_its_store() {
+    let report = shard::run(14);
+    let mut trace = report.records().iter();
+    assert!(trace.any(|r| r.node == node_id(4)
+        && matches!(
+            r.event,
+            TraceEvent::RangeCreated {
+                range: 2,
+                cause: RangeCause::Snapshot,
+                ..
+            }
+        )));
+    assert!(trace.any(|r| matches!(
+        r.event,
+        TraceEvent::RebalanceMove {
+            range: 2,
+            from: 3,
+            to: 4,
+            phase: ananke_env::RebalancePhase::Done
+        }
+    )));
+    assert!(trace.any(|r| matches!(r.event, TraceEvent::RaftRefused { server: 4, .. })));
+    let restarted = trace
+        .find(|r| r.node == node_id(4) && matches!(r.event, TraceEvent::RangesRestated { .. }))
+        .expect("the joiner restated its inventory after losing its store");
+    assert!(
+        matches!(&restarted.event, TraceEvent::RangesRestated { ranges, .. } if ranges.is_empty())
+    );
+    assert!(
+        !trace.any(|r| r.node == node_id(4)
+            && matches!(r.event, TraceEvent::RangeCreated { range: 2, .. }))
+    );
+    assert_eq!(report.spans().latest()[&2].voters, [1, 2, 4]);
+    assert_eq!(report.checked.impaired_voters()[&2], BTreeSet::from([2, 4]));
+    assert!(!report.checked.ranges_with_a_majority_up().contains(&2));
+    report.check().unwrap();
+}
+
 /// What one seed of the sweep hands back: its verdict and its coverage.
 struct Seen {
+    /// Driver splits explicitly refused during an accepted move's learner round.
+    catchup_refusals: usize,
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
     verdict: Result<(), String>,
@@ -45,6 +240,10 @@ struct Seen {
     splits_of_halves: usize,
     ranges_at_end: usize,
     driver: DriverStats,
+    readds: usize,
+    learner_replays: usize,
+    replay_costs: Vec<shard::LearnerSplitCost>,
+    delayed_readd_answer: Option<invariants::DelayedAnswer>,
     refusals: BTreeMap<Loss, usize>,
     refused: usize,
     dropped: Vec<DroppedTable>,
@@ -216,10 +415,23 @@ fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
 
 fn seen_of(seed: u64) -> Seen {
     let report = shard::run(seed);
+    let replays = report.learner_split_replays();
     // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the correct
     // system beside the sweep's own checks.
     let verdict = report
         .check()
+        .and_then(|()| {
+            replays.iter().find(|r| r.created_right || !r.deleted_right).map_or(Ok(()), |r| {
+                Err(format!("seed {seed}: split replay without the learner's atomic right-span deletion: {r:?}"))
+            })
+        })
+        .and_then(|()| {
+            report
+                .driver
+                .catchup_crashes
+                .iter()
+                .try_for_each(|crash| crash.verify(report.records()))
+        })
         .and_then(|()| report.checked.right_half_held());
     if verdict.is_err() {
         write_trace(&format!("shard-{seed}"), &report.jsonl());
@@ -287,6 +499,11 @@ fn seen_of(seed: u64) -> Seen {
         splits_of_halves: report.splits_of_halves(),
         ranges_at_end: report.spans().user().count(),
         driver: report.driver.clone(),
+        catchup_refusals: report.catchup_split_refusals().len(),
+        readds: report.replica_readds().len(),
+        learner_replays: replays.len(),
+        replay_costs: replays.iter().filter_map(|r| r.cost).collect(),
+        delayed_readd_answer: folded.readd_window().first_delayed(),
         refusals: report.refusals_by_loss(),
         refused: report.refusals().len(),
         dropped: report.dropped_tables(),
@@ -398,6 +615,33 @@ fn seen_of(seed: u64) -> Seen {
     }
 }
 
+fn print_replay_costs(seen: &[Seen], replays: usize) {
+    let mut elapsed = Vec::new();
+    let mut tables = BTreeMap::<(usize, usize), usize>::new();
+    let mut possible = 0;
+    for cost in seen.iter().flat_map(|s| &s.replay_costs) {
+        elapsed.push(cost.apply);
+        *tables
+            .entry((cost.removed_tables, cost.rewritten_tables))
+            .or_default() += 1;
+        possible += usize::from(cost.possible_other_restart);
+    }
+    elapsed.sort_unstable();
+    let measured = elapsed.len();
+    let percentile = |p: usize| elapsed[..(measured * p).div_ceil(100)].last();
+    println!(
+        "shard: {measured}/{replays} learner split replays had a completed apply and matching \
+         span delete, apply time min {:?}, median {:?}, p95 {:?}, max {:?}, \
+         counts by (tables removed, tables rewritten) {tables:?}; \
+         {possible}/{measured} had an Unusable reply for another range on that node \
+         between the apply start and the end of the run",
+        elapsed.first(),
+        percentile(50),
+        percentile(95),
+        elapsed.last()
+    );
+}
+
 /// The correct system, under every check, at every tier. Seeds 3870 and 5303, the two the nightly
 /// failed on with a committed entry lost (#175), pass since a right half made on a quarantined
 /// parent takes the quarantine (D-130), and are pinned below on that mechanism.
@@ -421,6 +665,54 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let unanswered: u64 = seen.iter().map(|s| s.driver.splits_unanswered).sum();
     let transfers: u64 = seen.iter().map(|s| s.driver.transfers_asked).sum();
     let transferred: u64 = seen.iter().map(|s| s.driver.transfers_done).sum();
+    let begun: u64 = seen.iter().map(|s| s.driver.moves_begun).sum();
+    let moved: u64 = seen.iter().map(|s| s.driver.moves_done).sum();
+    let abandoned: u64 = seen.iter().map(|s| s.driver.moves_abandoned).sum();
+    println!("shard: {begun} replica moves begun, {moved} confirmed, {abandoned} abandoned");
+    let crashes: usize = seen.iter().map(|s| s.driver.catchup_crashes.len()).sum();
+    println!("shard: {crashes} leaders crashed during an incoming learner's catch-up");
+    let catchup_refusals: usize = seen.iter().map(|s| s.catchup_refusals).sum();
+    let refusing_seeds = seen.iter().filter(|s| s.catchup_refusals > 0).count();
+    println!(
+        "shard: {catchup_refusals} splits refused at proposal during learner catch-up on {refusing_seeds}/{count} seeds"
+    );
+    let readds: usize = seen.iter().map(|s| s.readds).sum();
+    let replays: usize = seen.iter().map(|s| s.learner_replays).sum();
+    println!("shard: {replays} incoming learners applied a split and deleted its right span");
+    print_replay_costs(&seen, replays);
+    let delayed: Vec<_> = seen
+        .iter()
+        .filter_map(|s| Some((s.seed, s.delayed_readd_answer?)))
+        .collect();
+    println!(
+        "shard: {readds} replicas re-created by a move after collection, {} seeds received a collected incarnation after re-admission, first {:?}",
+        delayed.len(),
+        delayed.first()
+    );
+    if count >= 100 {
+        assert!(
+            catchup_refusals > 0,
+            "no split was refused at proposal during learner catch-up on {count} seeds"
+        );
+        assert!(
+            replays > 0,
+            "no learner replayed a split below its incoming move on {count} seeds"
+        );
+        assert!(
+            readds > 0,
+            "no collected replica was re-created by a move on {count} seeds"
+        );
+        assert!(
+            crashes > 0,
+            "no move lost its leader during catch-up on {count} seeds"
+        );
+    }
+    if count >= 100 {
+        assert!(
+            moved > 0,
+            "the ordinary sharded workload completed no replacement"
+        );
+    }
     let mut refused: BTreeMap<&str, u64> = BTreeMap::new();
     for s in &seen {
         for (reason, n) in &s.driver.refused {
@@ -2355,13 +2647,42 @@ fn node_of(record: &TraceRecord) -> Option<u64> {
 /// its restart before any node has traced the split, and grants 51's pre-vote. The fold without
 /// `RangesRestated` flags two other seeds there, 1006 and 7319, and on both a node traced the
 /// split before the restatement.
-// PROPOSED(D-127): re-pinned from seed 3291, whose schedule D-127 moved.
+///
+/// Reproposing an applied refill under Q17 moved the ordinary schedule off this window.
+/// Keep the original run and reproduce the window by crashing node 3 just before the sync
+/// of its split batch on directed seed 4. Its surviving disk and its real pre-vote supply
+/// both readings below.
 #[test]
-fn seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant() {
-    let (seed, node, parent, right, split) = (9699, 3, 2, 51, 84);
-    let report = pinned(seed);
-    report.check().unwrap();
-    let records = report.records();
+fn a_replica_restated_before_any_node_traced_its_split_may_grant() {
+    let ordinary = pinned(9699);
+    ordinary.check().unwrap();
+    let without_inventory = |records: &[TraceRecord]| {
+        let without: Vec<_> = records
+            .iter()
+            .filter(|record| !matches!(record.event, TraceEvent::RangesRestated { .. }))
+            .cloned()
+            .collect();
+        invariants::folded(&without).verdict_of(Fold::PlaceholderGrants)
+    };
+    without_inventory(ordinary.records())
+        .expect("ordinary seed 9699 no longer needs the restatement for a grant");
+    let (seed, node, parent) = (4, 3, 2);
+    let (split, records) = ananke_sim::split::restart_before_first_split_trace(seed);
+    ananke_raft::invariants::all(ananke_sim::traced(&records)).unwrap();
+    ananke_raft::invariants::commit_majority(ananke_sim::traced(&records), 3).unwrap();
+    invariants::all(&records).unwrap();
+    let right = records
+        .iter()
+        .find_map(|r| match r.event {
+            TraceEvent::RangeSplit {
+                range,
+                index,
+                right,
+                ..
+            } if range == parent && index == split => Some(right),
+            _ => None,
+        })
+        .expect("a follower traced the committed split");
     let on_node = |record: &TraceRecord| node_of(record) == Some(node);
     let after = |from: usize, what: &str, want: &dyn Fn(&TraceRecord) -> bool| {
         records[from..]
@@ -2417,13 +2738,7 @@ fn seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant() {
         "node {node} traced the split, a creation or a placeholder of range {right} before the \
          grant: the window is gone from this seed"
     );
-    let without: Vec<TraceRecord> = records
-        .iter()
-        .filter(|record| !matches!(record.event, TraceEvent::RangesRestated { .. }))
-        .cloned()
-        .collect();
-    let old_reading = invariants::folded(&without)
-        .verdict_of(Fold::PlaceholderGrants)
+    let old_reading = without_inventory(&records)
         .expect_err("the restatement is what check 20 holds this grant by");
     assert!(
         old_reading.contains(&format!("node {node} granted range {right}'s pre-vote"))
@@ -3485,13 +3800,50 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// unable to vote, since D-130's rule quarantined it, and nodes 1 and 2 could elect were #220
 /// fixed. With the same replica made by an install instead, quarantined by another route, and with
 /// its quarantine ended, by a restatement saying the disk carries no mark, the bound trips on
-/// range 51 again.
+/// range 51 again. With Q27's wire reads, the drawn final crash loses a table on node 2.
+/// Both impaired voters are pinned there. Delaying that same crash by 100 ms restores
+/// the one-impaired-voter case above and makes the update due at 8.257 s.
 // D-142
 #[test]
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
     let (seed, range, parent, split) = (1137, 51, 2, 215);
-    let mut report = shard::run(seed);
+    // Q27's extra reads move the final crash onto a lost table on node 2.
+    // The drawn run therefore ends with two impaired voters. Keep that finding
+    // and repeat the same faults with the final crash 100 ms later to isolate
+    // the original case, in which node 2 can still vote.
+    let moving = shard::run(seed);
+    moving.check().unwrap();
+    assert_eq!(
+        moving.checked.impaired_voters().get(&range),
+        Some(&BTreeSet::from([1, 3]))
+    );
+    let drawn = shard::run_with(
+        seed,
+        shard::Schedule::with_meta_reorder(seed),
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
+    drawn.check().unwrap();
+    assert_eq!(
+        drawn.checked.impaired_voters().get(&range),
+        Some(&BTreeSet::from([2, 3]))
+    );
+    let mut schedule = drawn.schedule.clone();
+    assert!(matches!(
+        schedule.faults.last(),
+        Some(shard::Fault::CrashLeader { .. })
+    ));
+    let before_last = schedule.gaps.len() - 2;
+    schedule.gaps[before_last] += Duration::from_millis(100);
+    let mut report = shard::run_with(
+        seed,
+        schedule,
+        Variants::correct(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     assert!(
         report
             .schedule
@@ -3792,7 +4144,17 @@ fn seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_
 #[test]
 fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound() {
     let seed = 448;
-    let report = shard::run(seed);
+    let moving = shard::run(seed);
+    moving.check().unwrap();
+    assert!(!restart_arms_answer_lost_and_asked_anew(&moving));
+    assert!(moving.driver.retried.is_empty());
+    let report = shard::run_with(
+        seed,
+        shard::Schedule::with_meta_reorder(seed),
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     report.check().unwrap();
     assert!(
         restart_arms_answer_lost_and_asked_anew(&report),
@@ -3904,37 +4266,39 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
     }
 }
 
-/// Seed 992 under `RefusedAfterRefill`, the instrument's pair at every tier (PROPOSED D-137, issue
-/// #222): the restart arm's split, refused `NoRangeId` on node 1's new run, is retried after the
-/// last fault's heal, and once the refill lands the variant refuses it `NotLive`. The asker stops on
-/// that answer and the split never applies. D-092's check names it as taking no effect, and the
-/// reading as first written, which took any answer but `NoRangeId` for one, passes the same asker.
-/// The correct half is asserted here too, on the same seed and schedule: on the correct node the
-/// same asker's retry is proposed and applied, and the split had applied when it was answered.
-/// Until the Stage C integration it was the pin above on the same seed; PROPOSED D-127 moved that
-/// pin's lost answer to seed 1314, where the variant's asker is never asked of, and this seed
-/// keeps the variant's catch. D-143 moved the lost answer again, to seed 448 on the sweep's
-/// schedule, and this pin holds on its tree unchanged.
-///
-/// Both halves run the schedule the pin was found on, `shard::Schedule::shaped`: on the sweep's,
-/// `Fault::MetaReorder` moved the restart arm's split off its `NoRangeId` (PROPOSED D-135; the Stage
-/// C integration, D-137 beside D-135), and under the variant no asker is asked of there. The pin
-/// asserts that absence ([`absent_from_the_sweep_of`], the variant on the sweep's schedule).
-// PROPOSED(D-137)
-// PROPOSED(D-135): on the shaped schedule, as the correct half; the situation absent from the sweep's.
+/// Q17's refill retries moved the paired refusal from shaped seed 992 to shaped seed 1248.
+/// Range 35's split at `k10` is refused `NoRangeId`. On the correct node it applies by the
+/// answer. Under `RefusedAfterRefill` the same split is answered `NotLive` and never applies.
+/// D-092 catches it, while the original any-answer reading passes it. The ordinary schedule
+/// draws no such refusal (D-135).
 #[test]
-fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
+fn seed_1248_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
     let refill = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
-    let report = shard::run_with(
+    let former = shard::run_with(
         992,
         shard::Schedule::shaped(992),
         Variants::default(),
         NodeVariants::correct(),
         refill,
     );
+    former.check().unwrap();
+    assert!(
+        !former
+            .retries_asked()
+            .iter()
+            .any(|asker| asker.refusal == Some(SplitRefusal::NotLive)),
+        "seed 992 again reaches the refusal on its original schedule"
+    );
+    let report = shard::run_with(
+        1248,
+        shard::Schedule::shaped(1248),
+        Variants::default(),
+        NodeVariants::correct(),
+        refill,
+    );
     absent_from_the_sweep_of(
         &report,
-        &shard::run_of(992, Variants::default(), NodeVariants::correct(), refill),
+        &shard::run_of(1248, Variants::default(), NodeVariants::correct(), refill),
         "an asker asked of under `RefusedAfterRefill` and refused `NotLive`",
         |report| {
             report
@@ -3947,10 +4311,14 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     assert_eq!(
         asked.len(),
         1,
-        "seed 992's asker is asked of under the variant: {:?}",
+        "seed 1248's asker is asked of under the variant: {:?}",
         report.driver.retried
     );
     let retried = &asked[0];
+    assert_eq!(
+        (retried.range, retried.key.as_ref()),
+        (35, b"k10".as_slice())
+    );
     assert_eq!(
         retried.refusal,
         Some(SplitRefusal::NotLive),
@@ -3964,7 +4332,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     let why = report.check().expect_err("the retry took no effect");
     assert!(
         why.contains("was answered `not-live`") && why.contains("and took no effect"),
-        "seed 992's catch under the variant is the retry's effect: {why}"
+        "seed 1248's catch under the variant is the retry's effect: {why}"
     );
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     assert_eq!(
@@ -3974,7 +4342,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, NodeVariants::correct());
+    let correct = shaped_of(1248, NodeVariants::correct());
     correct.check().unwrap();
     assert!(
         correct.retries_asked().iter().any(|asker| {
@@ -3984,7 +4352,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
                     .applied
                     .is_some_and(|at| at <= asker.ended)
         }),
-        "seed 992: on the correct node the same split's asker is not asked of, or its retry took \
+        "seed 1248: on the correct node the same split's asker is not asked of, or its retry took \
          no effect: {:?}",
         correct.retries_asked()
     );
@@ -4471,4 +4839,385 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+#[test]
+fn seed_14_an_incoming_learner_replays_the_parent_split_under_the_client_load() {
+    let creates = RangeVariants::of(&[RangeVariant::SplitCreatesRightOnNonVoter]);
+    for variants in [RangeVariants::correct(), creates] {
+        let report = shard::run_of(14, Variants::default(), NodeVariants::correct(), variants);
+        assert!(report.schedule.split_move_pick.is_some());
+        let [replay] = &report.learner_split_replays()[..] else {
+            panic!("seed 14 must replay the split on the incoming learner");
+        };
+        assert_eq!(
+            (
+                replay.parent,
+                replay.right,
+                replay.learner,
+                replay.floor,
+                replay.index
+            ),
+            (2, 35, 4, 172, 180)
+        );
+        let checker = invariants::folded_for_moves(report.records());
+        if variants == creates {
+            assert!(replay.created_right && !replay.deleted_right);
+            assert_eq!(replay.cost, None);
+            let why = checker.verdict_of(Fold::NonVoterSplit).unwrap_err();
+            assert!(why.contains("created right half 35 at split 2/180"));
+            assert!(report.check().unwrap_err().contains(&why));
+        } else {
+            assert!(replay.deleted_right && !replay.created_right);
+            let cost = replay
+                .cost
+                .expect("the incoming learner finished its split apply");
+            let apply = report.records().iter().find(|r| {
+                r.node == node_id(replay.learner)
+                    && matches!(r.event, TraceEvent::RaftApply { range, index, effect: ananke_env::ApplyEffect::Took, .. }
+                        if (range, index) == (replay.parent, replay.index))
+            }).expect("the learner's completed entry");
+            assert_eq!(cost.apply, apply.at.duration_since(apply.decided));
+            assert!(!cost.apply.is_zero());
+            assert_eq!((cost.removed_tables, cost.rewritten_tables), (3, 3));
+            assert!(!cost.possible_other_restart);
+            assert_eq!(checker.verdict_of(Fold::NonVoterSplit), Ok(()));
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
+}
+
+/// Compare the named Q26 assertion at the standard eight prefixes and on each
+/// side of the records that retire, re-admit and recreate this replica.
+fn compare_readd_prefixes(
+    records: &[TraceRecord],
+    readd: &shard::ReplicaReadd,
+) -> invariants::Checker {
+    let node = node_id(readd.node);
+    let next = |start: usize, event: &dyn Fn(&TraceRecord) -> bool| {
+        records[start..].iter().position(event).map(|p| start + p)
+    };
+    let removed = next(0, &|r| {
+        r.node == node
+            && matches!(
+                r.event,
+                TraceEvent::RangeRemoved {
+                    range, incarnation, cause: ananke_env::RangeRemovedCause::Collected, ..
+                } if (range, incarnation) == (readd.range, readd.retired)
+            )
+    })
+    .expect("the collected replica");
+    let (admitted, leader, term) = records
+        .iter()
+        .enumerate()
+        .skip(removed + 1)
+        .find_map(|(i, r)| match &r.event {
+            TraceEvent::RaftChangeAccepted {
+                range,
+                voters,
+                term,
+                ..
+            } if *range == readd.range && voters.contains(&readd.node) => {
+                Some((i, u64::from(r.node?.get()), *term))
+            }
+            _ => None,
+        })
+        .expect("the leader admitted the returning replica");
+    let created = next(admitted + 1, &|r| {
+        r.node == node
+            && matches!(
+                r.event,
+                TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, incarnation, .. }
+                    if (range, incarnation) == (readd.range, readd.created)
+            )
+    })
+    .expect("the returning replica's snapshot");
+    let reset = next(admitted + 1, &|r| {
+        r.node == node_id(leader)
+            && matches!(
+                r.event,
+                TraceEvent::RaftProgressReset { server, range, follower, incarnation }
+                    if (server, range, follower, incarnation) == (leader, readd.range, readd.node, readd.retired)
+            )
+    });
+    let reused = readd.created == readd.retired;
+    assert_eq!(reset.is_some(), reused);
+
+    let mut stops: BTreeSet<_> = (1..=8).map(|p| records.len() * p / 8).collect();
+    for i in [removed, admitted, created].into_iter().chain(reset) {
+        stops.extend([i, i + 1]);
+    }
+    let mut checker = invariants::Checker::for_moves();
+    let mut fed = 0;
+    let mut before_removal = None;
+    for stop in stops {
+        for chunk in records[fed..stop].chunks(37) {
+            checker.extend(chunk);
+        }
+        fed = stop;
+        let current = checker.readd_window();
+        let prefix = invariants::folded_for_moves(&records[..stop]);
+        let batch = prefix.readd_window();
+        if stop == removed {
+            before_removal = Some(current.collections());
+        } else if stop == removed + 1 {
+            let (all, drawn) = before_removal.expect("compared the prefix before collection");
+            assert_eq!(current.collections(), (all + 1, drawn + 1));
+        }
+        assert_eq!(current.collections(), batch.collections(), "prefix {stop}");
+        assert_eq!(current.verdict(), batch.verdict(), "prefix {stop}");
+        assert_eq!(
+            current.first_delayed(),
+            batch.first_delayed(),
+            "prefix {stop}"
+        );
+        assert_eq!(
+            current.verdict().is_err(),
+            reused && stop > created,
+            "prefix {stop}"
+        );
+        let expected = reset
+            .filter(|&i| i < stop)
+            .map(|_| invariants::DelayedAnswer {
+                range: readd.range,
+                leader,
+                term,
+                follower: readd.node,
+                incarnation: readd.retired,
+                reset: true,
+            });
+        assert_eq!(current.first_delayed(), expected, "prefix {stop}");
+    }
+    checker
+}
+
+#[test]
+fn seed_5_a_collected_replica_rejoins_with_a_fresh_incarnation() {
+    use ananke_env::RebalancePhase;
+    let reused = RangeVariants::of(&[RangeVariant::IncarnationFromRangeStream]);
+    for variants in [RangeVariants::correct(), reused] {
+        let report = shard::run_of(5, Variants::default(), NodeVariants::correct(), variants);
+        let [readd] = &report.replica_readds()[..] else {
+            panic!("seed 5 must admit and recreate the collected replica");
+        };
+        assert_eq!((readd.range, readd.node), (30, 3));
+        assert!(readd.retired > ananke_raft::store::FIRST_INCARNATION);
+        let checker = compare_readd_prefixes(report.records(), readd);
+        let window = checker.readd_window();
+        if variants == reused {
+            assert_eq!(readd.retired, readd.created);
+            assert!(
+                window
+                    .verdict()
+                    .unwrap_err()
+                    .contains("was created with collected incarnation")
+            );
+            let answer = window
+                .first_delayed()
+                .expect("a reset carrying the reused number");
+            assert!(answer.reset);
+            assert_eq!(
+                (answer.range, answer.follower, answer.incarnation),
+                (readd.range, readd.node, readd.retired)
+            );
+            assert!(report.check().unwrap_err().contains("re-add window:"));
+        } else {
+            assert_ne!(readd.retired, readd.created);
+            assert_eq!(window.first_delayed(), None);
+            let returned = report
+                .move_windows()
+                .unwrap()
+                .into_iter()
+                .find(|w| (w.range, w.from, w.to) == (30, 5, 3))
+                .expect("the return move");
+            assert_eq!(
+                returned.terminal.map(|(p, _)| p),
+                Some(RebalancePhase::Done)
+            );
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
+}
+
+/// Read the operator's delivered DescribeRange replies on both sides of the
+/// donor crash. The new leader must confirm the same old descriptor while the
+/// original attempt is still open.
+fn replacement_leader_confirmed_old_voters(
+    report: &shard::Report,
+    crash: &shard::CatchupCrash,
+    through: Instant,
+) -> bool {
+    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::client::Reply;
+    use ananke_shard::client::RangedResponse;
+    use ananke_shard::descriptor::RangeDescriptor;
+
+    let operator = raft::admin_addr(240);
+    let mut offices = BTreeMap::new();
+    let mut asks = BTreeSet::new();
+    let mut replies = BTreeMap::new();
+    let mut old = None;
+    for r in report.records().iter().take_while(|r| r.at <= through) {
+        match &r.event {
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                role,
+                ..
+            } if *range == crash.range => {
+                offices.insert(*server, (*term, *role));
+            }
+            TraceEvent::MessageSent {
+                from, to, payload, ..
+            } if *from == operator => {
+                if let Ok(req) = RangedRequest::decode(payload.clone())
+                    && req.range.get() == crash.range
+                    && req.request.command == Command::DescribeRange
+                {
+                    asks.insert((*to, req.request.client, req.request.seq));
+                }
+            }
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            } if *to == operator => {
+                if let Some(server) = raft::server_of(*from)
+                    && let Some(&(term, "leader")) = offices.get(&server)
+                    && let Ok(ans) = RangedResponse::decode(payload.clone())
+                    && ans.range.get() == crash.range
+                    && asks.contains(&(*from, ans.response.client, ans.response.seq))
+                    && let Reply::Outcome(Outcome::Value(Some(bytes))) = ans.response.reply
+                    && let Ok(d) = RangeDescriptor::decode(bytes)
+                    && d.range.get() == crash.range
+                    && d.voters.iter().any(|id| id.0 == crash.from)
+                    && d.voters.iter().all(|id| id.0 != crash.to)
+                {
+                    replies.insert(*id, (server, term, d));
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some((server, term, d)) = replies.remove(id) {
+                    if r.at < crash.at && (server, term) == (crash.leader, crash.term) {
+                        old = Some(d);
+                    } else if r.at > crash.at
+                        && server != crash.leader
+                        && term > crash.term
+                        && old.as_ref() == Some(&d)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn a_move_left_waiting_after_its_learner_loses_the_leader_trips_the_move_bound() {
+    use ananke_env::RebalancePhase::{Abandoned, Done};
+    let variant = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let bound = shard::move_observation_bound();
+    // Both runs lose the same leader before joint consensus. The correct
+    // operator releases its attempt and retries the learner it already admitted.
+    for variants in [RangeVariants::correct(), variant] {
+        let report = shard::run_of(4, Variants::default(), NodeVariants::correct(), variants);
+        let [crash] = report.driver.catchup_crashes.as_slice() else {
+            panic!("seed 4 must crash the donor");
+        };
+        crash.verify(report.records()).unwrap();
+        let pair = (crash.range, crash.from, crash.to);
+        let windows: Vec<_> = report
+            .move_windows()
+            .unwrap()
+            .into_iter()
+            .filter(|w| (w.range, w.from, w.to) == pair)
+            .collect();
+        let first = windows.first().expect("a begun replacement");
+        let through = first.terminal.map_or(report.checked.ended, |(_, at)| at);
+        assert!(first.began < crash.at && crash.at < through);
+        assert!(replacement_leader_confirmed_old_voters(
+            &report, crash, through
+        ));
+        if variants == variant {
+            assert_eq!(report.overdue_moves(bound).unwrap(), vec![*first]);
+            assert_eq!(first.terminal, None);
+            assert!(report.check().unwrap_err().contains("move bound:"));
+        } else {
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|w| w.terminal.map(|(p, _)| p))
+                    .collect::<Vec<_>>(),
+                [Some(Abandoned), Some(Done)]
+            );
+            assert_eq!(report.check(), Ok(()));
+        }
+    }
+    let count = (seeds() / 10).max(seeds().min(100));
+    let cases = sweep(count, |seed| {
+        let report = shard::run_of(seed, Variants::default(), NodeVariants::correct(), variant);
+        let overdue = report.overdue_moves(bound).unwrap();
+        for crash in &report.driver.catchup_crashes {
+            crash.verify(report.records()).unwrap();
+        }
+        let stranded = report.driver.catchup_crashes.iter().any(|crash| {
+            overdue.iter().any(|w| {
+                (w.range, w.from, w.to) == (crash.range, crash.from, crash.to)
+                    && w.began <= crash.at
+                    && w.terminal.is_none()
+            })
+        });
+        (
+            seed,
+            !overdue.is_empty(),
+            !report.driver.catchup_crashes.is_empty(),
+            stranded,
+        )
+    });
+    let caught = cases.iter().filter(|x| x.1).count();
+    let crashed = cases.iter().filter(|x| x.2).count();
+    let stranded: Vec<_> = cases.iter().filter(|x| x.3).map(|x| x.0).collect();
+    println!(
+        "shard: MoveNeverRetried over {count} seeds: {caught} missed the move bound, {crashed} donor crashes, {} unfinished crashed attempts, first {:?}",
+        stranded.len(),
+        stranded.first()
+    );
+    if seeds() >= 1000 {
+        assert!(
+            !stranded.is_empty(),
+            "the move bound missed every abandoned learner round"
+        );
+    }
+}
+
+/// Seed 833, where Stage D's driver of replica moves found D-180: a voter lost its store while
+/// range 0 had no leader, and its placeholder held no address for the node that led its range.
+/// The placeholder was silent, and the leader kept reads no round could confirm until its node
+/// stopped. That driver is not on main. This sweep moves no replica, so nodes 4 and 5 hold
+/// nothing, and every node has every other's address in its configuration. So no placeholder
+/// is without a route, and none sends its rejection back to an append's sender. The situation
+/// is absent, asserted, with that reason.
+///
+/// The PR that brings the driver brings the situation, and this fails there. The test is then
+/// upgraded to the pin the ruling asks for. D-180 lists what that pin asserts, under "For the PR
+/// that brings the moves".
+// D-180
+#[test]
+fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas() {
+    let report = shard::run(833);
+    report.check().unwrap();
+    let returned = report
+        .records()
+        .iter()
+        .find(|record| matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. }));
+    assert!(
+        returned.is_none(),
+        "seed 833 reaches a placeholder without a route: pin it on its mechanism, as D-180 lists \
+         it for the PR that brings the moves (CLAUDE.md): {returned:?}"
+    );
 }

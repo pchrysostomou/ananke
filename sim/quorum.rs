@@ -56,7 +56,6 @@ use ananke_raft::core::Variants;
 use ananke_raft::message::{self, Frame, Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
 use ananke_raft::{invariants, run as run_server};
-use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use moirae_sched::Policy;
@@ -1324,7 +1323,7 @@ impl NodeReport {
                 // a system range the run itself gave an entry to commit: nothing in this
                 // scenario writes one (Q4).
                 // D-119: the hold clauses ask the system ranges too.
-                let owed = !RangeId(range).is_system() || hold.entry_to_commit;
+                let owed = !system_range(range) || hold.entry_to_commit;
                 if owed && hold.commit_after_cut.is_none() {
                     return fail(format!(
                         "range {range}: keeper {keeper} of term {} committed nothing past index {} \
@@ -1427,6 +1426,14 @@ fn fan_out_of(seed: u64, victim: u64, hold: &RangeHold) -> Result<(), String> {
          refused the node but not this range's replica, where D-077 refuses every replica the \
          node held"
     ))
+}
+
+/// Whether `range` is the root or the meta range (SHARD.md §1, Q4): the two whose
+/// keeper's commit the hold asks only where the run gave it an entry to commit, since
+/// nothing in this scenario writes them.
+// D-119: the hold clauses ask the system ranges too.
+fn system_range(range: u64) -> bool {
+    range == crate::ranges::ROOT_RANGE || range == crate::ranges::META_RANGE
 }
 
 /// Runs one half of the scenario on `seed` under `variants`, on the instant disk.
