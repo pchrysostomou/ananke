@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::Variants;
+use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::{ranges, seeds, sweep, verdict, write_trace};
@@ -581,7 +582,7 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
         // system ranges' draws are two more, read beside them (D-096).
         let user_at: BTreeSet<_> = first
             .iter()
-            .filter(|(range, _)| **range >= ranges::FIRST_RANGE)
+            .filter(|(range, _)| !RangeId(**range).is_system())
             .map(|(_, at)| *at)
             .collect();
         all_four += usize::from(user_at.len() == ranges::RANGES as usize);
