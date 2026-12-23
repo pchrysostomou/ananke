@@ -41,6 +41,10 @@ pub enum Back {
     Restarted,
     /// Its node loses its store between them.
     StoreLost,
+    /// The node leaves X and comes back, and leaves it and comes back once more. It restarts after
+    /// each return and once between the second removal and the second return. At the end it loses
+    /// its store, as a voter that has a mark beside it.
+    Twice,
     /// The range is the right half of X. The node leaves it, and loses its store. X comes back to
     /// the node from a checkpoint of before the split, and X's log splits it again.
     SplitAgain,
@@ -69,6 +73,7 @@ impl Back {
             Back::LateAppend => "collection-back-late-append",
             Back::Restarted => "collection-back-restarted",
             Back::StoreLost => "collection-back-store-lost",
+            Back::Twice => "collection-back-twice",
             Back::SplitAgain => "collection-back-split-again",
             Back::LaterTerm => "collection-back-later-term",
             Back::SlowLeader => "collection-back-slow-leader",
@@ -84,7 +89,7 @@ impl Back {
 
     /// Whether the asker loses its store on the way.
     pub(super) fn loses_the_store(self) -> bool {
-        matches!(self, Back::StoreLost | Back::SplitAgain)
+        matches!(self, Back::StoreLost | Back::Twice | Back::SplitAgain)
     }
 }
 
@@ -96,6 +101,7 @@ impl Bench {
                 self.claimed(how)
             }
             Back::Restarted | Back::StoreLost => self.restarted_between(how == Back::StoreLost),
+            Back::Twice => self.twice(),
             Back::SplitAgain => self.split_again(),
             Back::LaterTerm => self.later_term(),
             Back::SlowLeader => self.slow_leader(),
@@ -374,8 +380,41 @@ impl Bench {
         Ok(())
     }
 
+    /// See [`Back::Twice`]. The marks of the schedule are those of the first return.
+    fn twice(&mut self) -> Result<(), String> {
+        let [l, m, n] = self.bootstrap_drawn();
+        self.cast(l, n);
+        self.place(l, m)?;
+        let checkpoint = self.checkpoint(l)?;
+        let dropped = self.change(X, &[l, m])?;
+        let retired = self.collects(dropped)?;
+        self.mark(Mark::Retired, retired);
+        let added = self.change(X, &[l, m, n])?;
+        self.mark(Mark::Added, added);
+        self.returns(added, n, Some(checkpoint))?;
+        self.serves(&[l, m, n], 3)?;
+        self.starts_again(n, false)?;
+        self.serves(&[l, m, n], 3)?;
+        let dropped = self.change(X, &[l, m])?;
+        self.collects(dropped)?;
+        self.starts_again(n, false)?;
+        let added = self.change(X, &[l, m, n])?;
+        self.created(added, n, None)?;
+        self.serves(&[l, m, n], 5)?;
+        // No start makes a range that has a mark. So the store comes back without X, and X's
+        // leader feeds it.
+        let lost = self.starts_again(n, true)?;
+        self.mark(Mark::Lost, lost);
+        self.created(lost, n, None)?;
+        self.serves(&[l, m, n], 5)?;
+        self.starts_again(n, false)?;
+        self.serves(&[l, m, n], 5)?;
+        Ok(())
+    }
+
     /// Node `n` crashes, loses its store where `lost` says so, and comes back: the record at
-    /// which it states what it holds.
+    /// which it states what it holds. A run loses it once, since the loss is written in the
+    /// directory of the node's first store.
     fn starts_again(&mut self, n: u64, lost: bool) -> Result<usize, String> {
         let from = self.now();
         self.sim.crash(self.node(n));
@@ -505,6 +544,10 @@ impl Bench {
         self.writes(X, &[SLOW, m, n])?;
         self.change(X, &[SLOW, m, JOINER])?;
         self.reaches(&[SLOW, m, JOINER], X, 2)?;
+        // A leader feeds a server that it has dropped for as long as that answers and there is
+        // something new. `n` is to be behind the next checkpoint, so `m` hears its last answer, to
+        // the commit of the change, before it writes on.
+        self.run_for(IN_FLIGHT * 3);
         // `m` fed node 4 a checkpoint of before the change. It takes one more, of the generation
         // that the slow leader will answer with.
         self.takes_another(m)?;
