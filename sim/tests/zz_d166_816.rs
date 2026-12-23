@@ -16,7 +16,7 @@ fn seed_816() {
     let (asker, range) = (5_u64, 3_u64);
     let mut frames: BTreeMap<u64, String> = BTreeMap::new();
     for record in &report.records {
-        let at = record.at.as_nanos() as f64 / 1e9;
+        let at = record.at.duration_since(ananke_env::Instant::ZERO).as_secs_f64();
         let node = record.node.map(|n| u64::from(n.get())).unwrap_or(0);
         if let TraceEvent::MessageSent { id, to, payload, .. } = &record.event
             && *to == raft::server_addr(asker)
