@@ -4,15 +4,10 @@
 # to it, binary by binary. `scripts/nightly.sh rest` runs every other test in the workspace,
 # skipping the table's by exact name, so all jobs together run each test once. The
 # seed counts come from the environment as at every tier: the workflow sets ANANKE_SEEDS to
-# 10 000 and ANANKE_DEEP_SEEDS to 1 000 for its nightly tier, and 1 000 and none for its
-# premerge tier (D-154), and the same command runs a shard at any count here.
+# 10 000 and ANANKE_DEEP_SEEDS to 1 000, and the same command runs a shard at any count here.
 # Anything after the shard goes to the test harness: `scripts/nightly.sh 3 --list` names the
 # tests shard 3 runs without running them. CI (D-152) selects the same whole tests with
-# `--ci` before the shard, using the CI shard in column five and ordinary test output capture.
-#
-# Every shard builds in the sweep profile (D-197, D-205) except CI's `rest`, which builds in
-# the dev profile: once on each head every test target is built, and the tests outside the
-# table are run, unoptimized.
+# `--ci` before the shard, using the CI shard in column five, its debug profile and ordinary test output capture.
 #
 # PROPOSED(D-156): the nightly and CI group columns select the same whole tests.
 # Each numbered shard runs every selected binary and reports failures at the end. In
@@ -22,19 +17,18 @@
 # otherwise run its test nowhere on a green night.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test_command=(cargo test --profile sweep)
+test_command=(cargo test)
 workspace=(--workspace --all-features --all-targets)
 harness=(--exact)
 if [[ ${1:-} == --ci ]]; then
     tier=ci
     group_column=5
+    workspace+=(--no-fail-fast)
     shift
-    if [[ ${1:-} == rest ]]; then
-        test_command=(cargo test)
-    fi
 else
     tier=nightly
     group_column=1
+    test_command+=(--release)
     workspace+=(--no-fail-fast)
     harness+=(--nocapture)
 fi
