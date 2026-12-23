@@ -4,9 +4,10 @@
 # a row has an invalid nightly or CI shard, names a binary outside sim/tests, or a test it does
 # not have; when a row appears twice; when a test of sim/tests/*.rs is in no row; and when
 # a name in the table also names a test outside the table, which the `rest` job's
-# `--skip`, matching by name alone, would then skip. It lists tests from the binaries the
-# gate's `cargo test` has just built, so it builds nothing new; if listing fails, it prints
-# cargo's own errors rather than failing silently.
+# `--skip`, matching by name alone, would then skip. Its arguments go to `cargo test`: the
+# caller names the profile it has just built the tests in (`--profile sweep` in the gate, none
+# in CI's workspace job, D-205), so listing them builds nothing new; if listing fails, it
+# prints cargo's own errors rather than failing silently.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 table=scripts/nightly-shards.txt
@@ -57,7 +58,7 @@ fi
 : > "$work/exists"
 for file in sim/tests/*.rs; do
     binary=$(basename "$file" .rs)
-    cargo test -q -p ananke-sim --all-features --test "$binary" -- --list 2> "$work/err" |
+    cargo test -q "$@" -p ananke-sim --all-features --test "$binary" -- --list 2> "$work/err" |
         sed -n 's/: test$//p' | awk -v binary="$binary" '{ print binary "\t" $0 }' >> "$work/exists" ||
         { echo "check-nightly-shards: could not list the tests of sim/tests/$binary.rs:" >&2; cat "$work/err" >&2; exit 1; }
 done
@@ -75,7 +76,7 @@ if [ -s "$work/missing" ]; then
     fail=1
 fi
 
-cargo test -q --workspace --all-features --all-targets -- --list 2> "$work/err" |
+cargo test -q "$@" --workspace --all-features --all-targets -- --list 2> "$work/err" |
     sed -n 's/: test$//p' | sort > "$work/everywhere" ||
     { echo "check-nightly-shards: could not list the workspace's tests:" >&2; cat "$work/err" >&2; exit 1; }
 cut -f2 "$work/table" | sort > "$work/names"
