@@ -1,0 +1,69 @@
+
+running 4 tests
+test the_seed_42_trace_is_written_for_the_studio ... ok
+test a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught ... ok
+test a_checkpoint_that_copies_each_span_at_its_own_version_is_caught has been running for over 60 seconds
+test an_install_in_two_switches_is_caught has been running for over 60 seconds
+test a_checkpoint_that_copies_each_span_at_its_own_version_is_caught ... ok
+test an_install_in_two_switches_is_caught ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 75.06s
+
+
+running 3 tests
+node: TrustStaleDescriptor caught on 100/100 seeds by {"serving within span": 100}, 100 of them at a read; the apply check refused a write on 72/100; a write was applied in the wrong range on 0/100; the split landed on 0/100; first: seed 0: serving within span: server 1 served a read of b"k5" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k0", end: b"\0\0\0\0\0\0\0\
+node: TrustStaleDescriptor not caught on seeds []
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node ... ok
+test seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it ... ok
+seed 189: range 5 and its right half 22: from the starting map {2: Some(96.001656ms), 3: Some(270.363772ms), 4: Some(158.573553ms), 5: Some(1.038407789s)}
+test seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 1.06s
+
+
+running 2 tests
+test seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant ... ok
+test a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 5.07s
+
+
+running 2 tests
+test a_seed_replays_to_the_same_trace ... ok
+ranges: 1000 seeds, 18000 bootstrap creations, leaders by range {0: 2556, 1: 2562, 2: 2709, 3: 2737, 4: 2688, 5: 2765}, applies by range {0: 20450, 1: 40737, 2: 121505, 3: 122249, 4: 122599, 5: 121280}, 43586605 records in all, at most 2165 trace records per virtual second per range and 136 of the busiest range's own; 1888980 peer frames carried messages of more than one range; the slowest post-heal write to a key of a live range took 104.280672ms from its own call of the 2s bound on a run the bound is asked of, a margin of 1.895719328s, and 104.280672ms on any run; the worst live range took 1.027083814s after the heal to complete a write, a margin of 972.916186ms
+test every_seed_passes_on_the_correct_node ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 16.61s
+
+
+running 2 tests
+reseed shape, a leader that can confirm no read: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, ServeBeforeRefusedMark: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+ServeBeforeRefusedMark: caught by (c) on 20/20 seeds
+the correct leader: over 200 seeds a replica held at most 10 registered reads; the leader refused 20405 reads (at least 100 on a seed) and dropped 1589
+test a_node_that_serves_before_its_refused_mark_is_caught_by_the_order ... ok
+test a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 18.82s
+
+
+running 1 test
+test seed_1068_a_leader_refuses_the_reads_it_can_never_confirm ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.24s
+
+
+running 2 tests
+test a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why ... ok
+split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 9 to 13; proposals of W's (client, seq) 3 to 3; entries W's operation took effect at 3 to 3; node 4 answered copy (iv) on 0 seeds; the run's checks tripped on 1000 seeds, first Some("seed 0: serving within span: server 1 applied index 3 of range 2 for key b\"k1-q10\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", end: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", generation: 2, voters: [1, 2, 3], state: Live }) does not serve (SHARD.md §3, at apply)"); the history on 1000, first Some("seed 0: linearizability: key \"k1-q10\": 2 of 3 operations placed; could not place [4294967296/14 get Instant(3.118s)..Some(Instant(3.168598854s)) -> Some(Value(Some(b\"v1\")))]")
+test a_late_copy_where_the_apply_ignores_span_takes_effect_again ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 5.40s
+
+
+running 1 test
+test a_log_that_acknowledges_before_syncing_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.21s
+
+nightly: shard 8 green at 1000 seeds

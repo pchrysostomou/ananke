@@ -1,0 +1,63 @@
+
+running 2 tests
+test seed_44_never_opens_empty_in_either_mode ... ok
+test the_seek_crash_test_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 37.10s
+
+
+running 5 tests
+test seed_1817_a_placeholders_install_straddles_an_isolation_and_keeps_its_term ... ok
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split has been running for over 60 seconds
+test the_node_folds_agree_with_their_whole_trace_readings has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span has been running for over 60 seconds
+test the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node has been running for over 60 seconds
+test the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node ... ok
+node folds: 100 seeds compared at 8 prefixes each; the apply-lag verdict in violation, per variant as (seeds, at some prefix, over the whole run): {"ApplyWaitsForEveryRange": (25, 25, 25), "ChunksToTheInbox": (25, 21, 21), "Correct": (25, 21, 19), "PersistsOneAtATime": (25, 22, 19)}
+range folds: InstallReplacesHostedSpan on the re-seed after a split: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 22/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {InstallSpan: "one owner per key: an install of range 2 on node 2 replaced [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\"), which overlaps i"}
+node: MetaOverwritesByArrival caught on 33/1000 seeds by {"something else": 33}, 0 of them at a read; the apply check refused a write on 95/1000; a write was applied in the wrong range on 0/1000; the split landed on 999/1000; first: seed 12: meta never goes back: node Some(1)'s meta apply of 44 names [b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k0", b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k2") for range 2 at generation 1, where meta named [b
+test the_node_folds_agree_with_their_whole_trace_readings ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span ... ok
+node: MetaOverwritesByArrival on seed 1: 107 meta applies after the bootstrap, 107 of them winning their span, against 12 of 107 on the correct node, whose 2 split is what they are
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 210.17s
+
+
+running 2 tests
+test a_server_that_installs_without_current_last_is_caught ... ok
+test a_follower_that_truncates_on_every_append_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 5.15s
+
+
+running 2 tests
+ranges: seed 1 first campaigned per range at {0: Instant(146.023859ms), 1: Instant(196.023859ms), 2: Instant(206.023859ms), 3: Instant(226.023859ms), 4: Instant(216.023859ms), 5: Instant(146.023859ms)} — 5 distinct instants
+ranges: seed 2 first campaigned per range at {0: Instant(192.211753ms), 1: Instant(162.211753ms), 2: Instant(172.211753ms), 3: Instant(212.211753ms), 4: Instant(222.211753ms), 5: Instant(172.211753ms)} — 5 distinct instants
+ranges: seed 3 first campaigned per range at {0: Instant(233.024397ms), 1: Instant(233.024397ms), 2: Instant(163.024397ms), 3: Instant(153.024397ms), 4: Instant(163.024397ms), 5: Instant(183.024397ms)} — 4 distinct instants
+ranges: seed 4 first campaigned per range at {0: Instant(189.790411ms), 1: Instant(209.790411ms), 2: Instant(229.790411ms), 3: Instant(219.790411ms), 4: Instant(139.790411ms), 5: Instant(179.790411ms)} — 6 distinct instants
+test the_ranges_of_one_node_draw_their_own_election_timeouts ... ok
+ranges: a core reaching the snapshot threshold gives: seed 1: server 1 took or restated a snapshot of range 3: this scenario asserts that path absent, and its own `snapshot_threshold` is what keeps it so
+test a_core_that_asks_for_a_snapshot_action_fails_the_run ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.16s
+
+
+running 2 tests
+reseed shape, the split after a re-seed, SplitLeavesQuarantineBehind: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, the re-seed after a split, InstallReplacesHostedSpan: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed: InstallReplacesHostedSpan lost the right half's keys and tripped check 8's install clause on 54 of 200 seeds, and on the others neither
+test a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so ... ok
+reseed shape, the split after a re-seed, TasksOnTheRefusedDir: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+test a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 21.12s
+
+
+running 2 tests
+test seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice ... ok
+test seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_entries ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.68s
+
+nightly: shard 7 green at 1000 seeds

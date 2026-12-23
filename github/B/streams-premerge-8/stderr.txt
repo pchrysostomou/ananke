@@ -1,0 +1,22 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+DeleteBeforeManifest: caught on 59 of 100 seeds, first: seed 0 DeleteBeforeManifest epoch 6: CURRENT named manifest 35 and recovery used 1, but the last switch was to 35: manifest 34 was passed over as TableMissing(37) and no fault explains it
+CheckpointVersionPerSpan: caught on 47 of 100 seeds, first: seed 2 CheckpointVersionPerSpan epoch 0: checkpoint /stage/0001 at version 260: key k02 holds Some(b"n\x90\x17wX") but the model has None
+InstallInTwoSwitches: caught on 580 of 1000 seeds, first: seed 1 InstallInTwoSwitches epoch 3: the write of k11 at record 536 is in no table manifest 54 lists, no compaction dropped it, and no fault explains it
+CheckpointVersionPerSpan: 25 of those caught by the span checkpoint's check
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+lease safety: drift beyond 1000 ppm on 52 of 100 seeds; of those, the guard revoked on 52, a stale read was caught without the guard on 8, neither on 0; the slowest clock led 153 of the trials; 15215 lease reads on the seeds within the bound; first stale: seed 7: linearizability: key "k1": 70 of 515 operations placed; could not place [4294967299/89 get Instant(2.531752754s)..Some(Instant(2.540791828s)) -> Some(Value(Some(b"2.7.67")))]
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-125436cedc67b2d7)
+AckBeforeSync { interval: 2ms }: caught on 100 of 100 seeds, first: seed 0 AckBeforeSync { interval: 2ms } epoch 0: record 241 was acknowledged with no sync attempted before the crash

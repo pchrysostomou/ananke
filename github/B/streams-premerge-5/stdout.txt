@@ -1,0 +1,72 @@
+
+running 2 tests
+test seed_420_which_the_first_nightly_found_stays_green ... ok
+test the_live_install_crash_test_passes_every_seed has been running for over 60 seconds
+test the_live_install_crash_test_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 81.42s
+
+
+running 1 test
+install: TakeCheckpointsTheWholeNode caught on 3/3 seeds; first: seed 0: 8 of 8 installs did not complete on the node: [(4, 2), (4, 3), (4, 4), (4, 5), (5, 2), (5, 3), (5, 4), (5, 5)]. A stream that flows and an install that lands are two different claims, and this is the second
+install: CapStreamsSent caught on 3/3 seeds; first: seed 0: no leader ever had two streams running at once, so a leader that fed its designated followers one at a time would have looked exactly like this one (Q14, D-043)
+install: ChunksToTheInbox caught on 3/3 seeds; first: seed 0: 8 of 8 installs did not complete on the node: [(4, 2), (4, 3), (4, 4), (4, 5), (5, 2), (5, 3), (5, 4), (5, 5)]. A stream that flows and an install that lands are two different claims, and this is the second
+install: TakeSkipsTheUserKeys caught on 3/3 seeds; first: seed 0: server 4's range 2 installed the snapshot server 1 took at (48, 1) and holds 0 user keys (digest 0) where the take held 1 (digest 711480243767040335): the bytes that landed are not the bytes that were taken
+install: TakeStreamsTheLogToo caught on 3/3 seeds; first: seed 0: server 4's range 3 holds 13 log keys after installing at 72, more than the 6 its kept tail can account for: the stream carried log keys the repair does not tombstone
+test every_wiring_variant_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 3.63s
+
+
+running 4 tests
+seed 145: last heal Instant(11.699s), stopped at Instant(15.312s); range 2's last completed post-heal write at Some(Instant(11.940216281s)); k1's 3 writes called from Instant(13.50565013s)
+test seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse ... ok
+test seed_358_takes_a_term_received_before_its_isolation_and_stepped_inside_it_and_is_not_flagged ... ok
+seed 633: no stretch held by a live install (PROPOSED D-127 moved the schedule off its hold); 23 live installs on the run, every one traced at one instant
+test seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+AnyFreshNodeBootstraps: check 7 caught it on 100 of 100 membership seeds, the run's other checks on 100; check 18's grants (`range ids:`), read fold by fold, on 4; first: descriptor agreement: node Some(5)'s replica of range 0 was created at index 0 with Held { start: b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0", end: b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x01", generation: 1, voters: [1, 2, 3, 4, 5], state: Live }, where the range's descriptor there is Held { start: b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0", end: b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x01", generation: 1, voters: [1, 2, 3], state: Live }; first by the grants: range ids: index 2 of range 0 granted node 3's run 4958909494129857126 the block 6..=13 at its first apply and node 2's run 5862121891553794752 the block 6..=13 on Some(5)
+test a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 12.22s
+
+
+running 4 tests
+test the_membership_scenario_has_byte_identical_traces_for_one_seed ... ok
+test seed_687_which_the_premerge_found_stays_green ... ok
+test the_correct_server_passes_the_membership_scenario_on_every_seed ... ok
+test a_leader_that_counts_nothing_from_a_refused_follower_is_caught ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 5.70s
+
+
+running 1 test
+ranges: seed 3 sent 4010 peer frames, messages per frame {1: 2391, 2: 820, 3: 724, 4: 75}, ranges per frame {1: 2488, 2: 726, 3: 722, 4: 74}
+test every_frame_between_two_nodes_may_carry_several_ranges ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.05s
+
+
+running 2 tests
+shard: ResetTimerOnAnyRpc failed 34/100 seeds, by {"liveness": 4, "timers": 30}; the folds on their own {}; a split took effect on 97
+shard: ResetTimerOnAnyRpc: 9 holds an install let go with no replica restored, on 8/100 seeds (PROPOSED D-134), 9 of them abandoned and 0 at a switch that rebuilt no replica; the timer check's gaps differ in number with D-134's arm and without it on seeds []
+shard: TrustStaleDescriptor failed 100/100 seeds, by {"serving within span": 100}; the folds on their own {ServingWithinSpan: 100}; a split took effect on 100
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep ... ok
+test a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 9.12s
+
+
+running 1 test
+test a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape has been running for over 60 seconds
+split (i) under SnapshotOverlapsReplica: 1000 seeds, check 8 caught 1000 of them at the install's RangeCreated
+test a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 64.13s
+
+
+running 1 test
+test a_log_that_skips_sync_dir_on_rotation_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.51s
+
+nightly: shard 5 green at 1000 seeds

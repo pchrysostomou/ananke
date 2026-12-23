@@ -1,0 +1,69 @@
+
+running 2 tests
+test seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment ... ok
+test the_correct_engine_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 2.04s
+
+
+running 5 tests
+node: seed 1 leaders by range {0: 4, 1: 5, 2: 7, 3: 6, 4: 8, 5: 10, 22: 2, 62: 1}, applies by range {0: 36, 1: 119, 2: 288, 3: 207, 4: 199, 5: 298, 22: 28, 62: 33}
+test a_node_under_the_raft_sweeps_arms_runs_every_range ... ok
+test a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_installs_without_current_last_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_sends_before_it_persists_is_caught_on_the_node has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica has been running for over 60 seconds
+range folds: SnapshotOverlapsReplica on split (i): 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 100/100, check 8 (one owner per key, the install clause) 100/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {Overlap: "one owner per key: node 3's replica of range 22 over [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\") overlaps its replica of ", InstallSpan: "one owner per key: an install of range 22 on node 3 replaced [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\"), which overlaps "}
+node: SendBeforePersist caught on 100/100 seeds (100.0%) by ["commit by majority", "leader completeness"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"commit by majority": 100}, first of its own: seed 0: commit majority: leader 3 committed index 1 of group 5 (term 1) in term 1 with it durable on [3] of voters [1, 2, 3] (at Instant(500ms))
+test a_server_that_sends_before_it_persists_is_caught_on_the_node ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica ... ok
+node: SnapshotWithoutCurrentLast caught on 26/1000 seeds (2.6%) by state machine safety, its own check, on seeds [12, 17, 68, 157, 208, 223, 257, 287, 288, 445, 457, 465, 552, 584, 624, 765, 766, 813, 815, 850, 860, 865, 911, 929, 948, 983], 26 of them a recovered applied index the restated log does not hold; 0 more violations came from other checks and are not its catch; every violation by {"state machine safety": 26}; the install crash reached the final chunk of the range it aimed at and crashed there on 173/1000 seeds, 81133 snapshot actions asked for; first of its own: seed 12: state machine safety: server 2 recovered an applied index of 59 in group 22 but its log does not hold index 51 (at Instant(13.492s))
+test a_server_that_installs_without_current_last_is_caught_on_the_node ... ok
+node: SharedSnapshotDir failed a check on 25/100 seeds (tier 1000) and wedged 20 of them by the liveness check's own reading, which is its catch; the read bound fired downstream of a wedge the fold reports on 5 runs, 3 of them on schedules the check does not ask liveness of, and with no wedge on 2 runs the correct node passes — the variant's load, not a catch (every violation by {"liveness": 18, "the node failed": 7}), re-took at an index already taken of one range on 100 seeds, scrambled a live stream the follower never installed after on 39 seeds (0 duplicate-chunk loops after those), the aimed re-take arm reached its stream on 5 seeds, first: seed 1: liveness: no client write to k5 completed after the last heal at Instant(12.818s)
+node: SharedSnapshotDir's liveness catch is 20/100 over a tier of 1000, asserted from ten thousand as Phase 2 asserts it and no stronger
+node: SharedSnapshotDir failed `liveness`'s per-range answer through a half alone, the starting map's reading from the heal passing, on 1/100 seeds
+test a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 122.41s
+
+
+running 5 tests
+test seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge ... ok
+test seed_7381_which_the_first_nightly_found_stays_green ... ok
+test a_server_that_applies_before_commit_compacts_past_its_commit_index ... ok
+test a_server_that_resets_its_timer_on_any_message_is_caught ... ok
+test a_server_that_sends_before_it_persists_is_caught ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 3.87s
+
+
+running 1 test
+ranges: seed 1 campaign ticks with four ranges {0: 14, 1: 19, 2: 20, 3: 22, 4: 21, 5: 14}, with three {0: 14, 1: 19, 3: 22, 4: 21, 5: 14}
+ranges: seed 1 under OneSeedForEveryCore {0: 19, 1: 21, 2: 18, 3: 21, 4: 20, 5: 21} then {0: 19, 1: 21, 3: 18, 4: 21, 5: 20}
+ranges: seed 2 campaign ticks with four ranges {0: 19, 1: 16, 2: 17, 3: 21, 4: 22, 5: 17}, with three {0: 18, 1: 15, 3: 20, 4: 21, 5: 16}
+ranges: seed 2 under OneSeedForEveryCore {0: 22, 1: 14, 2: 18, 3: 16, 4: 16, 5: 23} then {0: 21, 1: 13, 3: 17, 4: 15, 5: 15}
+ranges: seed 3 campaign ticks with four ranges {0: 23, 1: 23, 2: 16, 3: 15, 4: 16, 5: 18}, with three {0: 23, 1: 23, 3: 15, 4: 16, 5: 18}
+ranges: seed 3 under OneSeedForEveryCore {0: 16, 1: 19, 2: 21, 3: 17, 4: 19, 5: 19} then {0: 16, 1: 19, 3: 21, 4: 17, 5: 19}
+ranges: seed 4 campaign ticks with four ranges {0: 18, 1: 20, 2: 22, 3: 21, 4: 13, 5: 17}, with three {0: 18, 1: 20, 3: 21, 4: 13, 5: 17}
+ranges: seed 4 under OneSeedForEveryCore {0: 15, 1: 22, 2: 15, 3: 22, 4: 20, 5: 14} then {0: 15, 1: 22, 3: 15, 4: 22, 5: 20}
+test each_range_draws_its_election_timer_from_its_own_stream ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+
+running 1 test
+reseed shape, RecordNeverQueued: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+RecordNeverQueued: caught on 18 of 20 seeds (90.0 %); first catch Some((0, "seed 0: (a) 3 of 4 ranges never traced `RangeCreated { cause: snapshot }` on node 3: [3, 4, 5]. A replica the re-seed left empty and marked "))
+test a_node_that_queues_no_compaction_record_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 2.33s
+
+
+running 2 tests
+test seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split ... ok
+shard: ReadCheckAtReceiptOnly failed 66/100 seeds, by {"serving within span": 66}; the folds on their own {ServingWithinSpan: 66}; a split took effect on 100
+test a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 3.00s
+
+nightly: shard 4 green at 1000 seeds

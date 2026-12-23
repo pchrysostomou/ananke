@@ -1,0 +1,61 @@
+
+running 1 test
+test trace_hash_matches_the_pinned_golden ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+
+
+running 1 test
+test an_install_whose_repair_follows_its_switch_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 12.04s
+
+
+running 3 tests
+range folds: AnyFreshNodeBootstraps on the membership scenario: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 100/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 100/100, check 17 (client refreshes) 0/100, check 18 (range ids) 4/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {DescriptorAgreement: "descriptor agreement: node Some(5)'s replica of range 0 was created at index 0 with Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x01\\0\\0\\0\\0\\0\\0\\0\\0\", end: b\"\\0\\0\\0\\0\\0\\0\\0\\x", MetaNeverGoesBack: "meta never goes back: node Some(5)'s meta apply of 0 names range 2 at generation 1 as [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0", RangeIds: "range ids: index 2 of range 0 granted node 3's run 4958909494129857126 the block 6..=13 at its first apply and node 2's run 5862121891553794752 the block 6..=13"}
+test a_leader_that_trusts_the_clock_is_caught_on_the_node has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_on_the_correct_node has been running for over 60 seconds
+range folds: AnyFreshNodeBootstraps: check 18's grants clause compared in violation on the pinned seeds [41, 74, 81, 82], each the agreement branch at index 2 of range 0
+range folds: the correct membership node: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {}
+test the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps ... ok
+range folds: the correct node: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 99/100; first of each: {}
+range folds: the correct node: check 8's right half's clause under reading R (PROPOSED D-141), asserted absent, in violation on seeds [] of the 100 compared
+node: LeaseTrustsTheClock caught on 7/1000 seeds (0.7%) by the linearizability search, its own check; 0 more violations came from other checks and are not its catch, first of its own: seed 13: linearizability: key "k6": 14 of 60 operations placed; could not place [4294967302/86 get Instant(4.369228154s)..Some(Instant(4.380302667s)) -> Some(Value(Some(b"2.9.91")))]
+test a_leader_that_trusts_the_clock_is_caught_on_the_node ... ok
+range folds: the correct node: check 8's right half's clause compared in violation on the pinned seed 2388 planted, at every tier
+test the_range_layers_folds_agree_one_by_one_on_the_correct_node ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 196.05s
+
+
+running 3 tests
+test seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation ... ok
+test the_nightlies_removed_catches_meet_the_sweeps_assertions ... ok
+test on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 4.12s
+
+
+running 1 test
+test a_ranges_replicas_are_created_with_one_descriptor_and_created_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.08s
+
+
+running 1 test
+reseed shape, a leader that keeps the reads it can never confirm: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+UnconfirmableReadKept: over 20 seeds a replica held at most 113 registered reads; the leader refused 0 reads (at least 0 on a seed) and dropped 0
+UnconfirmableReadKept: caught by the bound on 20 of 20 seeds
+test a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 2.18s
+
+
+running 1 test
+shard: the clients cut off for 2.05s past the heal failed 44/100 seeds, 35 of them first by the reading from the heal
+test clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 7.53s
+
+nightly: shard 2 green at 1000 seeds

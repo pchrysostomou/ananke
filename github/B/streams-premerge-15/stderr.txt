@@ -1,0 +1,20 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/echo.rs (target/release/deps/echo-bd73fef4e9872d68)
+
+thread 'a_busy_looping_task_fails_the_scenario_instead_of_hanging' (2800) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 1001 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 1000)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.04s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+range delete, Correct: 19746 deletes asked for, 14923 resolved, 322592 reads left unjudged while a delete ran; after the crashes: InstallOutcomes { aimed: 7425, kept: 13042, crashed_after_switch: 487, crashed_before_record_durable: 142, crashed_between_replacement_and_switch: 621, crashed_otherwise_before_switch: 3477, lost_to_a_fault: 1511, keys_written_after: 388264, spans_judged: 3599, repairs_present: 0, repairs_absent: 0 }; seeds with one or more of each: InstallOutcomes { aimed: 1000, kept: 983, crashed_after_switch: 396, crashed_before_record_durable: 131, crashed_between_replacement_and_switch: 468, crashed_otherwise_before_switch: 966, lost_to_a_fault: 489, keys_written_after: 983, spans_judged: 965, repairs_present: 0, repairs_absent: 0 }
+RepairBeforeSwitch: caught on 52 of 100 seeds, first: seed 1 RepairBeforeSwitch epoch 2: the install at record 204 is not in force (manifest 17) but a table in service holds its repair's write of k26 at record 205: a repair without its tables
+RepairBeforeSwitch: 52 of those caught by the repair's own check
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+Incremental checker: 100 seeds compared at 8 prefixes each, 65 of them with a violation to agree on
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)

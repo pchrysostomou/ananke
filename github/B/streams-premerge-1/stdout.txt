@@ -1,0 +1,78 @@
+
+running 1 test
+test same_seed_gives_byte_identical_trace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+
+
+running 6 tests
+seed 137: range 4 and its right half 30: from the starting map Some(Some(1.057354404s)); by the range serving each write Some(Recovery { first_call: Instant(10.977420741s), first_completed: None }) and Some(Recovery { first_call: Instant(11.762561908s), first_completed: Some(Instant(11.836354404s)) })
+seed 32: range 3: 2.535166564s from the heal, 30.732476ms from the first write asked of it, 30.732476ms from its first write in the history
+test seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling ... ok
+test seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is ... ok
+test every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_19_trips_under_split_leaves_gap has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_descriptor has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep has been running for over 60 seconds
+range folds: TrustStaleDescriptor: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 100/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ServingWithinSpan: "serving within span: server 1 served a read of b\"k5\" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\"}
+test the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_descriptor ... ok
+range folds: ApplyIgnoresSpan on the sharded sweep: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 83/100, check 10 (owners' generations) 78/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {ServingWithinSpan: "serving within span: server 1 applied index 67 of range 35 for key b\"k14\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0", GenerationsRise: "owners' generations: range 37 wrote b\"k14\" at index 68 at generation 3, after range 35 wrote it at generation 3: along the ownership of a key generations strict"}
+range folds: ApplyIgnoresSpan on the sharded sweep: check 9 at an apply on 83/100, check 10 on 78/100
+range folds: SplitLeavesGap: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 99/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 99/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 99/100; first of each: {SplitLineage: "descriptor lineage: right half 14's creation at index 31 is Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k5\\0\", end: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k6", Tiling: "ranges tile the keyspace: after node Some(1)'s apply of range 4's index 31, a range command that applied as took, no range's latest span holds b\"\\0\\0\\0\\0\\0\\0\\0\\"}
+range folds: SplitLeavesGap: a split took effect on 99/100 compared seeds and check 19 tripped on 99/100
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_19_trips_under_split_leaves_gap ... ok
+node: 1000 seeds, leaders by range {0: 4928, 1: 4960, 2: 8696, 3: 8510, 4: 8492, 5: 8444, 6: 787, 14: 802, 22: 511, 30: 635, 38: 616, 46: 454, 54: 275, 62: 142, 70: 42, 78: 3}, applies by range {0: 35262, 1: 136974, 2: 370591, 3: 394645, 4: 399179, 5: 376641, 6: 18506, 14: 19975, 22: 13421, 30: 17287, 38: 17105, 46: 13327, 54: 8930, 62: 4665, 70: 1406, 78: 156}, 170773009 records in all; at most 1606 trace records per virtual second per range and 239 of the busiest range's own, against TRACE_CAP of 400000; 7067638 peer frames carried messages of more than one range
+node: coverage Coverage { seeds: 1000, uniform_seeds: 500, partitions: 5167, one_way_blocks: 548, crashes: 3906, isolate_leader_faults: 600, leader_crashes: 535, stale_sender_faults: 538, figure_eight_faults: 1143, burst_puts: 164767, drift_exceeded_seeds: 503, lease_reads: 144331, read_index_reads: 277086, lease_revokes: 245644, quorum_losses: 17760, duplicates: 824904, drops: 888240, leaders: 48297, terms_above_one: 1000, truncations: 45183, commits: 1399628, applies: 1828070, inbox_drops: {}, snapshot_actions: 82445, least_actions: Some(33), took_an_index_twice: 631, retook_into_one_directory: 0, refusals: 0, refused: [], reads_outstanding_worst: Some((673, 2, 5, 21)), highest_index: 685, puts: 443871, gets: 395034, deletes: 79906, cas: 123164, completed: 677949, abandoned: 123857, redirected: 75870, mismatched: 6270, mismatches_at: {Receipt: 7041, Read: 67, Apply: 96}, client_mismatches: 6270, lookups_served: 5502, client_lookups: 4631, meta_applies: 123584, meta_took: 9796, ids_granted: 6902, ids_granted_fewest: Some(3), live_install_holds: 3, live_install_holds_first: Some(89), splits: SplitStats { asked: 1949, done: 1554, refused: {"key-outside-span": 22, "no-range-id": 157}, unanswered: 351, proposer: None, range: None, from_restarted: 949, from_restarted_done: 604 }, split_coverage: SplitCoverage { applied: 1635, right_replicas: 4892, right_leaders: 4267, right_writes: 103182, right_reopened: 3939, halves_installed: 5447, refused_at_apply: 96 }, leaders_by_range: {0: 4928, 1: 4960, 2: 8696, 3: 8510, 4: 8492, 5: 8444, 6: 787, 14: 802, 22: 511, 30: 635, 38: 616, 46: 454, 54: 275, 62: 142, 70: 42, 78: 3}, applies_by_range: {0: 35262, 1: 136974, 2: 370591, 3: 394645, 4: 399179, 5: 376641, 6: 18506, 14: 19975, 22: 13421, 30: 17287, 38: 17105, 46: 13327, 54: 8930, 62: 4665, 70: 1406, 78: 156}, multi_range_frames: 7067638, arms_hit: 2816, arms_fired: 2816, install_aims_by_range: {2: 120, 3: 142, 4: 147, 5: 108}, stream_aims_by_range: {2: 60, 3: 66, 4: 66, 5: 54}, installs_fired: 177, aims_kept_the_draw: 577, aims: 763, apply_lag_samples: 1828070, apply_lag_median: Some(4.460997ms), apply_lag_median_per_range: {0: 2.745763ms, 1: 5.973982ms, 2: 4.339036ms, 3: 4.664566ms, 4: 4.895911ms, 5: 4.509491ms, 6: 3.489528ms, 14: 3.49694ms, 22: 3.468926ms, 30: 3.455632ms, 38: 3.460956ms, 46: 3.38412ms, 54: 3.398895ms, 62: 3.353024ms, 70: 3.239075ms, 78: 3.471456ms}, holds: 139508, hold_median: Some(3.06177ms), hold_max: Some(524.482901ms), holds_dropped_for_a_crash: 71, records: 170773009, per_range_per_second: 1606.3381435315491, busiest_range_per_second: 239.36337144138085, largest_follower_log: 338, follower_log_multiples: {1: 214, 2: 15, 3: 33, 4: 27, 5: 24, 6: 9, 7: 13, 8: 22, 9: 74, 10: 135, 11: 140, 12: 121, 13: 79, 14: 18, 15: 5, 16: 4, 17: 9, 18: 2, 19: 5, 20: 9, 21: 10, 22: 13, 23: 3, 24: 5, 25: 2, 26: 3, 27: 5, 28: 1}, restatements: 6906, descriptors_stated: 44192, takes_restated: 13138, takes_restated_seeds: 995, right_half_not_restated: [], right_half_excused: 0, right_half_excused_seeds: [], right_half_excused_unheld: 0, right_half_excused_unheld_seeds: [], crash_cut_installs: 30, crash_cut_install_seeds: 30, installed_waits: 13, installed_wait_max: Some(2.333200815s), installed_restated: 0, installed_refused: 0, installed_open: [], installed_seeds: 13, installed_late: 0, placeholders_made: 2145, placeholders_by_split: 2127, placeholders_installed: 13, placeholders_forgotten: 5, placeholders_open_at_end: 0, placeholder_refused_for_overlap: 8, installed_voters_waited: 13, installed_voters_never: 0, placeholder_seeds: 905, placeholder_install_seeds: 13, overlap_refusal_seeds: 7 }
+node: the inbox dropped {} under its byte bound
+node: apply lag, median over every range Some(4.460997ms), per range {0: 2.745763ms, 1: 5.973982ms, 2: 4.339036ms, 3: 4.664566ms, 4: 4.895911ms, 5: 4.509491ms, 6: 3.489528ms, 14: 3.49694ms, 22: 3.468926ms, 30: 3.455632ms, 38: 3.460956ms, 46: 3.38412ms, 54: 3.398895ms, 62: 3.353024ms, 70: 3.239075ms, 78: 3.471456ms}, worst range Some(5.973982ms), against SHARD.md §4's threshold of 20ms; 1828070 applies measured
+node: one range's applies held another's for a median of Some(3.06177ms) and at most Some(524.482901ms), over 139508 waits that crossed a range, with 71 windows dropped for holding a crash or a restart of their node
+node: the largest follower log was 338 entries, distribution by multiple of 12 {1: 214, 2: 15, 3: 33, 4: 27, 5: 24, 6: 9, 7: 13, 8: 22, 9: 74, 10: 135, 11: 140, 12: 121, 13: 79, 14: 18, 15: 5, 16: 4, 17: 9, 18: 2, 19: 5, 20: 9, 21: 10, 22: 13, 23: 3, 24: 5, 25: 2, 26: 3, 27: 5, 28: 1} — printed, not asserted: this node has no follower compaction to bound it
+node: 2816/2816 leader-relative arms (100.0%) hit the leader of the range they drew
+node: the correct node refused 67 keys at a read's serving and 96 at apply over 1000 seeds, under the split arm
+node: splits over 1000 seeds: SplitStats { asked: 1949, done: 1554, refused: {"key-outside-span": 22, "no-range-id": 157}, unanswered: 351, proposer: None, range: None, from_restarted: 949, from_restarted_done: 604 }; SplitCoverage { applied: 1635, right_replicas: 4892, right_leaders: 4267, right_writes: 103182, right_reopened: 3939, halves_installed: 5447, refused_at_apply: 96 }
+node: 0 store refusals over 1000 seeds, each re-seeded whole (D-077): []
+node: the most registered reads one replica held at once over 1000 seeds was Some((673, 2, 5, 21)) as (seed, server, range, reads)
+node: 6906 restatements and 44192 descriptors stated at an applied index an apply did not reach, over 1000 seeds
+node: 13138 snapshots restated as the replica's own take, on 995/1000 seeds
+node: check 8's right-half clause under reading R (PROPOSED D-141), asserted, tripped on 0/1000 seeds: []; it excused 0 restatements past a split by a voter that had not applied it, on 0/1000 seeds [], 0 of them without the right half, on 0/1000 seeds []; installs read off a restatement, their switch cut by a crash: 30 on 30/1000 seeds
+node: installed voters (PROPOSED D-141), measured and not asserted: 13 on 13/1000 seeds, 13 given their right half by its creation, median Some(294.105212ms), worst Some(2.333200815s); 0 at a restatement holding it, the longest None; 0 refused first; 0 still waiting at the run's end, the longest None; late against the candidate bound of 5.632s on 0/1000 seeds, first: none
+node: placeholders made on 905/1000 seeds, 2145 in all: 2127 ended by their node's apply of the split, 13 by an install into them on 13/1000 seeds, 5 forgotten by a crash, 0 open when the run ended; 8 installs refused as overlapping a replica, on 7/1000 seeds; 13 voters of a parent installed past its split without the right half waited at most Some(2.2701937s) for it, and 0 never got it (#170)
+node: the least-applied range took 370591 entries against the busiest range's 399179, a spread of 0.93
+node: 82445 snapshot actions over 1000 seeds, 82.4 a seed, fewest on any one seed 33
+node: the correct node re-took a range at an index it had already taken it at on 631/1000 seeds — which is legitimate after an install — and into the **same directory** on 0/1000
+test every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 267.44s
+
+
+running 2 tests
+test seed_21_a_refused_followers_zero_opens_no_window ... ok
+test seed_385_which_a_local_ten_thousand_seed_run_found_stays_green ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.23s
+
+
+running 1 test
+test a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.08s
+
+
+running 2 tests
+reseed shape, the re-seed after a split: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-115)
+reseed shape: on a run with 1 of 4 streamed ranges installed, answers after the mark {0, 1, 2, 3, 4, 5}, answers after the install {2}
+test an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer ... ok
+test a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 14.34s
+
+
+running 1 test
+shard: SplitLeavesGap failed 100/100 seeds, by {"descriptor lineage": 100}; the folds on their own {SplitLineage: 100, Tiling: 100}; a split took effect on 100
+shard: SplitLeavesGap: a split took effect on 100/100 seeds, check 19 tripped on 100
+test a_split_that_leaves_its_key_in_no_range_is_caught_by_check_19_on_the_sharded_sweep ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 1.75s
+
+nightly: shard 1 green at 1000 seeds

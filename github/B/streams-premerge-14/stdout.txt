@@ -1,0 +1,67 @@
+
+running 1 test
+test same_seed_gives_byte_identical_trace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.29s
+
+
+running 3 tests
+test a_seed_replays_to_the_same_trace_on_the_node ... ok
+test a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node has been running for over 60 seconds
+test a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet has been running for over 60 seconds
+node: RefusalNotDurable is not re-asserted here; over 100 seeds it was caught 0 times by ["match starts", "state machine safety", "a store refused"], its own checks, and 0 runs failed some other check; it waits on a refusal rate a tier supports, or the rot (`Cluster::bitrot`), which is the owner's
+test a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet ... ok
+test a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 73.34s
+
+
+running 2 tests
+test a_seed_inside_the_driver_gives_the_sequential_trace ... ok
+test a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.47s
+
+
+running 1 test
+test same_seed_gives_byte_identical_trace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.59s
+
+
+running 2 tests
+reseed shape, a refused follower whose stream stalls: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, the correct system: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+a stalled refused follower: over 20 seeds a replica held at most 10 registered reads; the leader refused 1917 reads (at least 94 on a seed) and dropped 164
+test a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm ... ok
+reseed shape: the cap of 2 held a stream back on 200 of 200 seeds          (100.0 %); held-back chunks median 4, most 9
+test the_reseed_shape_holds_on_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 41.25s
+
+
+running 6 tests
+test seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly ... ok
+test seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote ... ok
+test seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant ... ok
+test a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep has been running for over 60 seconds
+test a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replaced has been running for over 60 seconds
+shard: TrustStaleDescriptor, each run to its end over 1000: the stale reader served by the parent on 384, linearizability on 65
+shard: RefuseOneRangeOnly failed 35/100 seeds, by {"leader completeness": 1, "liveness": 1, "placeholder grants nothing": 20, "state machine safety": 13}; the folds on their own {PlaceholderGrants: 30}; a split took effect on 95
+shard: ApplyIgnoresSpan, each run to its end over 100: check 9 on 83, check 10 on 78, linearizability on 0 (measured, not asserted: PROPOSED D-131)
+test a_server_that_trusts_a_stale_descriptor_serves_what_a_write_through_r_replaced ... ok
+test a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep ... ok
+test a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 82.35s
+
+
+running 1 test
+test a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed has been running for over 60 seconds
+split (i) with R split again: 1000 seeds; waits before the split 1 to 1; waits ending in a fresh take 1 to 1; waits ending in none after it 5 to 6; x made R over [k1, k15) 194 to 525 ms after the lift
+test a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 97.42s
+
+nightly: shard 14 green at 1000 seeds

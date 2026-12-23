@@ -1,0 +1,27 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-857bbafc94b1502b)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+seed 1252 under IgnoreIncarnation: None
+seed 2509 under IgnoreIncarnation: None
+seed 3087 under IgnoreIncarnation: None
+seed 5990 under IgnoreIncarnation: None
+seed 1176 under SharedSnapshotDir: None
+seed 2407 under SharedSnapshotDir: None
+seed 3863 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 5203 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+seed 9670 under SharedSnapshotDir: None
+{NoPreVote}: caught on 100 of 100 seeds, 100 by the pre-vote check, first: seed 0: pre-vote: server 2 raised its term from 2 to 5 while isolated from Instant(2.332s) to Instant(2.847s)
+NoPreVote: decision time (D-047) removed 0 catches and added 0
+NoPreVote on the term-raise schedule: caught by the pre-vote check on 100 of 100 seeds; 21 windows mixed a change received before the isolation with one that was not, each flagged
+NoPreVote on the term-raise schedule: decision time (D-047) removed 0 catches and added 0
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)

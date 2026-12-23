@@ -1,0 +1,66 @@
+
+running 1 test
+test a_span_checkpoint_without_syncs_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 10.98s
+
+
+running 1 test
+install: SilentWhileInstalling caught on 19/32 seeds, 24 streams given up
+test a_receiver_silent_while_it_installs_has_its_streams_given_up ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.90s
+
+
+running 7 tests
+node membership: node 4 was jointly configured on ranges 2 and 3 at Instant(3.871797668s)
+test a_node_changes_two_of_its_ranges_at_once ... ok
+seed 2994: server 1's empty, unmarked replica of group 4 granted the one vote that elected server 2 in term 3 with index 15 as its last, so holding index 14; the correct node refused it and it voted 14 times, granting none
+test seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry ... ok
+seed 493: no stretch held by a live install (PROPOSED D-100 moved the schedule off D-099's hold); 20 live installs on the run, every one traced at one instant
+test seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+seed 272: no stretch held by a live install (PROPOSED D-096 moved the schedule off D-091's hold); 33 live installs on the run
+seed 516: no stretch held by a live install (PROPOSED D-096 moved the schedule off D-091's hold); 23 live installs on the run
+test seeds_272_and_516_are_a_live_installs_hold_and_the_fourth_arm_answers_for_them ... ok
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node has been running for over 60 seconds
+test a_placeholder_that_grants_votes_is_caught_by_check_20 has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival has been running for over 60 seconds
+node: RefusedReadLeft caught on 117/1000 seeds (11.7%), 117 of them by the outstanding-reads bound; the most reads a leaking replica held at once was Some(59)
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node ... ok
+range folds: MetaOverwritesByArrival: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 3/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 99/100; first of each: {MetaNeverGoesBack: "meta never goes back: node Some(1)'s meta apply of 44 names [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k0\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k2\") for range 2 at ge"}
+range folds: MetaOverwritesByArrival: check 16 tripped on seeds [12, 20, 30] of the 100 compared
+node: UninitialisedReplicaVotes caught on 93/100 seeds by {"placeholder grants nothing": 93}, 0 of them at a read; the apply check refused a write on 3/100; a write was applied in the wrong range on 0/100; the split landed on 99/100; first: seed 0: placeholder grants nothing: node 3 granted range 14's pre-vote in term 2 to node 1 from its placeholder, having traced no `RangeCreated` of range 14 and no `RangesRestated` naming it since its
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival ... ok
+test a_placeholder_that_grants_votes_is_caught_by_check_20 ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 189.66s
+
+
+running 1 test
+test a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 3.00s
+
+
+running 1 test
+test a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+
+running 1 test
+reseed shape, the re-seed after a split, the right half's keys: ANANKE_SEEDS=1000 ran 200 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed: the right half's install landed before P's on 54 of 200 seeds: [2, 5, 25, 29, 37, 39, 40, 42, 46, 47, 58, 59, 61, 63, 64, 70, 71, 72, 75, 83, 96, 99, 101, 102, 104, 107, 111, 116, 126, 127, 130, 131, 132, 133, 134, 135, 139, 143, 146, 148, 151, 156, 158, 160, 161, 167, 170, 172, 177, 180, 185, 189, 194, 198]
+test a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 13.31s
+
+
+running 3 tests
+test seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it ... ok
+test seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound ... ok
+test seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 1.35s
+
+nightly: shard 3 green at 1000 seeds

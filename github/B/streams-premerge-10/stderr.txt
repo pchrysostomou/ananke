@@ -1,0 +1,21 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+SeekCountsTombstones: caught on 98 of 100 seeds, first: seed 0 SeekCountsTombstones epoch 0: seek of 1 of k15..k30 at version 17 saw 0 keys but the model has 1: [] against ["k23"]
+NoWalBeforeMemtable: caught on 98 of 100 seeds, first: seed 0 NoWalBeforeMemtable epoch 0: record 254 was acknowledged with no sync attempted before the crash
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+sharded quorum, {ReseededRootReplicaVotes}: caught on 491 of 1000 seeds (491 by the hold's election clause on range 0); the cut left its leader on the far side on 523 seeds and the victim's replica granted a vote in the hold on 493, first: seed 0: range 0: {3} became leader of it in the hold, where the keeper 3 alone is no majority and node 2's re-seeded replica neither votes nor campaigns (D-035)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+{ApplyBeforeCommit}: caught on 100 of 100 seeds, first: seed 0: state machine safety: index 79 of group 2 was applied as term 3 payload 0x95a4aa4d92d8b22e on one server and term 4 payload 0xaf63bd4c8601b7df on server 3 (at Instant(2.482s))
+{ApplyBeforeCommit}: decision time (D-047) removed 0 catches and added 0
+{CountOlderTermForCommit}: caught on 56 of 100 seeds, first: seed 0: commit by current term: leader 3 of term 8 committed index 230 of group 2, whose entry has term Some(7) (at Instant(9.217s))
+{CountOlderTermForCommit}: decision time (D-047) removed 0 catches and added 0
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-125436cedc67b2d7)

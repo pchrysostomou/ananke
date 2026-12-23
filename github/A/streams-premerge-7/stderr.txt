@@ -1,0 +1,19 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+seek, Correct: 196904 live seeks, 132680 of them stopped at their limit, 80402 seeks walking a recovered engine
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+sharded quorum, correct: 0 of 1000 seeds failed, QuorumNodeFigures { seeds: 1000, ranges_refused: 6000, ranges_reseeded: 6000, ranges_on_the_keepers_majority: 2615, ranges_on_the_cut_off_leader: 1385, commits_through_a_reseeded_replica: 2615, step_downs: 2403, refused_rejections: 353, store_less_answers: 0, marked_after_fitted: 0, unmarked_before_fitted: 0, store_rejections: 6539, fitted: 331340, step_downs_naming_anyone_uncounted: 5, streams: 0, seeds_carrying_both_outcomes: 963, system_ranges_on_the_keepers_majority: 982, system_ranges_with_an_entry_to_commit: 396, system_commits_in_the_hold: 396, system_ranges_on_the_cut_off_leader: 1018, seeds_a_cut_off_root_was_refused_a_vote: 521, seeds_a_cut_off_meta_range_was_refused_a_vote: 497, votes_granted_by_the_victim: 0, seeds_the_fan_out_fell_short: 0 }, first: 
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+{SnapshotWithoutCurrentLast}: caught on 33 of 100 seeds, first: seed 3: state machine safety: server 1 recovered an applied index of 253 in group 2 but its log does not hold index 229 (at Instant(12.281s))
+{SnapshotWithoutCurrentLast}: decision time (D-047) removed 1 catches and added 0
+  removed: seed 7: pre-vote: server 3 raised its term from 10 to 11 while isolated from Instant(20.7s) to Instant(22.645s) [server 3 10->11 (follower) decided 297.775µs before, traced 3.359312ms after, 0 in-window deliveries, at the decision [(2, "request-vote", 11)]]
+{TruncateOnEveryAppend}: caught on 100 of 100 seeds, first: seed 0: committed entries stay: server 2 truncated group 2 from index 28 with commit index 28 (at Instant(1.5s))
+{TruncateOnEveryAppend}: decision time (D-047) removed 0 catches and added 0
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)

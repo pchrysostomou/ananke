@@ -8,6 +8,8 @@ The report is on PR #339.
 - `local/`: the laptop's run of `scripts/premerge.sh` on `6c06b0b`: its two streams, exit
   status, commit and tree, and environment record. In `stderr` the checkout's path is
   written `/path/to/ananke`, in the seven lines where cargo prints it.
+- `github/`: the streams of the two GitHub runs, `A` (51283107065) and `B` (51283123646), as
+  `gh run download` gives them. GitHub deletes its own copies on 2027-03-23.
 - `reports/`: the three comparisons, and the time of each premerge step on GitHub.
 - `selftest/`: the tool's own test. It changes a copy of real output in one place at a time
   and checks that the tool sees it.
@@ -15,10 +17,8 @@ The report is on PR #339.
 To repeat the comparison, from this directory:
 
 ```
-gh run download 51283107065 -R pchrysostomou/ananke -D A
-gh run download 51283123646 -R pchrysostomou/ananke -D B
-python3 -I d154_compare.py --two-tier A B
-python3 -I d154_compare.py A local/stdout local/stderr --local-status local/status \
+python3 -I d154_compare.py --two-tier github/A github/B
+python3 -I d154_compare.py github/A local/stdout local/stderr --local-status local/status \
     --local-head local/head --local-env local/env
 ```
 

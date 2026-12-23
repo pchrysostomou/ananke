@@ -1,0 +1,73 @@
+
+running 1 test
+test an_engine_that_releases_a_memtable_before_the_manifest_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 2.36s
+
+
+running 5 tests
+test the_first_violation_print_cuts_a_verdict_on_a_character_boundary ... ok
+seed 522: under SnapshotOverlapsReplica node 1 made a placeholder of 14 at Instant(15.777594515s), created it by the split at Instant(16.333981511s) and by the install at Instant(16.418974653s), which check 8's created-twice clause trips at and the run's verdict names; the correct node created 14 once and refused the install for overlap at Some(Instant(16.339987696s))
+test seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second ... ok
+range folds: IdBlockResumed: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 1/100, check 9 (serving within span) 2/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 84/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 43/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 37/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {DescriptorAgreement: "descriptor agreement: node Some(2)'s replica of range 6 was created at index 60 with Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k1\", end: b\"\\0\\0\\0\\0\\0\\0\\", ServingWithinSpan: "serving within span: server 3 refused index 97 of range 14 for key b\"k5\" as out of span, which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02", SplitLineage: "descriptor lineage: range 2's split at index 69 names right half 14, which a creation or a split had named before it (SHARD.md §5, Q17: the right half's id is f", CreatedTwice: "one owner per key: node 2 traced a `RangeCreated { cause: split }` of range 14 at floor index 69 while it holds range 14 initialised, stated at applied index 36", Tiling: "ranges tile the keyspace: after node Some(3)'s apply of range 2's index 69, a range command that applied as took, no range's latest span holds b\"\\0\\0\\0\\0\\0\\0\\0\\"}
+range folds: IdBlockResumed: check 18's range-id clause on 84/100
+range folds: IdBlockResumed: check 18's split clause by the run compared on 41/100, by an id taken twice on 43
+range folds: IdBlockResumed: check 8's created-twice clause on 43/100
+range folds: IdBlockResumed: check 8's created-twice clause over a restatement on 40 of those
+test a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+test the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed ... ok
+node: CountOlderTermForCommit caught on 30/100 seeds (30.0%) by ["commit by current term", "leader completeness"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"commit by current term": 30}, first of its own: seed 2: commit by current term: leader 3 of term 9 committed index 153 of group 4, whose entry has term Some(8) (at Instant(10.594s))
+test a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 31.58s
+
+
+running 4 tests
+test seed_5909_which_the_nightly_found_stays_green ... ok
+test seed_6325_which_the_nightly_found_stays_green ... ok
+test a_replica_that_never_compacts_outgrows_the_follower_log_bound ... ok
+test the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 4.95s
+
+
+running 1 test
+test no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.06s
+
+
+running 2 tests
+reseed shape, seed 1: 1 refusal, 6 replicas refused, 6 refused marks, 8 streams opened toward the node ({2: 2, 3: 2, 4: 2, 5: 2}), 4 chunks held back by the cap ({2: 3, 4: 1}), 4 re-seeds in flight at once against a cap of 2, 4 installs, 4 replicas created by their install, 4 replicas answered after their own install, 1 node starts between the refusal and the last install, 0 adoptions, 268275 trace records
+reseed shape, seed 1: the arm crashed the node on range Some(2)'s refused mark at Some(Instant(9.076s)) and restarted it at Some(Instant(9.476s))
+test the_shape_reaches_its_situation_and_says_what_it_saw ... ok
+seed 26, second restart: 341925 trace records, of the runaway cap's 400000; late applies []
+test seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.05s
+
+
+running 2 tests
+test a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep has been running for over 60 seconds
+shard: RefusedAfterRefill over 1000: an asker refused `NoRangeId` and then `NotLive` on 45, one D-092's check asks of on 7; failed 7, 7 by the retry taking no effect, 7 of them where the reading as first written passes; that reading trips 0
+shard: ApplyIgnoresSpan failed 83/100 seeds, by {"serving within span": 83}; the folds on their own {ServingWithinSpan: 83, GenerationsRise: 9}; a split took effect on 100
+test a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect ... ok
+test a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 75.24s
+
+
+running 1 test
+split's late copy: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 10 to 14; proposals of W's (client, seq) 1 to 1; entries W's operation took effect at 1 to 1; node 4 answered copy (iv) on 0 seeds
+test a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 6.83s
+
+
+running 1 test
+test a_log_that_skips_the_checksum_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.41s
+
+nightly: shard 6 green at 1000 seeds

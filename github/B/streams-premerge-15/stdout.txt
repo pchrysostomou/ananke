@@ -1,0 +1,84 @@
+
+running 1 test
+test a_busy_looping_task_fails_the_scenario_instead_of_hanging - should panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+
+running 2 tests
+test an_install_whose_repair_precedes_its_switch_is_caught has been running for over 60 seconds
+test the_range_delete_crash_test_passes_every_seed has been running for over 60 seconds
+test the_range_delete_crash_test_passes_every_seed ... ok
+test an_install_whose_repair_precedes_its_switch_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 81.00s
+
+
+running 8 tests
+test a_membership_seed_replays_to_the_same_trace_on_the_node ... ok
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node has been running for over 60 seconds
+test a_follower_that_truncates_on_every_append_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone has been running for over 60 seconds
+test an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node has been running for over 60 seconds
+ApplyWaitsForEveryRange: the apply-lag verdict caught it on 1000 of 1000 seeds; the run's other checks failed it on 831; the worst range median lag was Some(9.826870323s) against 20ms; the hold fold read a median hold of Some(2.887818ms) over the seeds' medians and a longest of Some(14.428592765s); first by lag: apply lag: range 0's median apply lag is 1.024519609s, past the threshold of 20ms
+node: {TrustStaleDescriptor, ApplyIgnoresSpan} caught on 100/100 seeds by {"serving within span": 100}, 91 of them at a read; the apply check refused a write on 0/100; a write was applied in the wrong range on 72/100; the split landed on 0/100; first: seed 0: serving within span: server 1 served a read of b"k5" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k0", end: b"\0\0\0\0\0\0\0\
+node: ClientIgnoresMismatch caught on 100/100 seeds by {"client refreshes": 100}, 0 of them at a read; the apply check refused a write on 0/100; a write was applied in the wrong range on 0/100; the split landed on 0/100; first: seed 0: client refreshes: client 4294967296 sent operation 1 again as 2 to range 2 at generation 0, after a mismatch named its key's owner at generation 1 (SHARD.md §3) (at Instant(500ms))
+test a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node ... ok
+test an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node ... ok
+node: over 64 seeds the arms aimed at ranges {2, 3, 4, 5}
+test the_nodes_arms_aim_at_every_range_and_not_at_one ... ok
+test seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes ... ok
+range folds: {TrustStaleDescriptor, ApplyIgnoresSpan}: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 100/100, check 10 (owners' generations) 25/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ServingWithinSpan: "serving within span: server 1 served a read of b\"k5\" from range 2 at applied index 1, whose descriptor there (Some(Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\", GenerationsRise: "owners' generations: range 4 wrote b\"k4\" at index 2 at generation 1, after range 2 wrote it at generation 1: along the ownership of a key generations strictly r"}
+range folds: {TrustStaleDescriptor, ApplyIgnoresSpan}: check 9 at an apply on 9/100
+range folds: ApplyIgnoresSpan: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 12/100, check 10 (owners' generations) 5/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {ServingWithinSpan: "serving within span: server 2 applied index 209 of range 5 for key b\"k7\", which its descriptor in force there (Held { start: b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\", GenerationsRise: "owners' generations: range 54 wrote b\"k7\" at index 210 at generation 2, after range 5 wrote it at generation 2: along the ownership of a key generations strictl"}
+test the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span ... ok
+node: ApplyIgnoresSpan caught on 12/100 seeds by {"serving within span": 12}, 0 of them at a read; the apply check refused a write on 0/100; a write was applied in the wrong range on 12/100; the split landed on 100/100; first: seed 2: serving within span: server 2 applied index 209 of range 5 for key b"k7", which its descriptor in force there (Held { start: b"\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0k6", end: b"\0\0\0\0\0\0\0\x02\
+node: ApplyIgnoresSpan alone: check 10 in violation on 5/100 seeds, read fold by fold
+test a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone ... ok
+node: TruncateOnEveryAppend caught on 100/100 seeds (100.0%) by ["committed entries stay"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"committed entries stay": 100}, first of its own: seed 0: committed entries stay: server 2 truncated group 5 from index 7 with commit index 8 (at Instant(2.947s))
+test a_follower_that_truncates_on_every_append_is_caught_on_the_node ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 110.09s
+
+
+running 1 test
+test the_incremental_checker_agrees_with_the_fold_over_the_whole_trace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 2.95s
+
+
+running 4 tests
+test seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split ... ok
+test seed_1248_a_retry_answered_done_is_read_on_the_askers_clock ... ok
+test a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep has been running for over 60 seconds
+test every_seed_passes_on_the_correct_sharded_sweep has been running for over 60 seconds
+shard: 1000 seeds, 500 uniform, 475 past the lease's drift bound; 4906 splits took effect, 2508 of them of a range a split made, on all but 4 seeds; at most 8 user ranges at a run's end; the driver asked 5177 splits, 4645 done, refused {"key-outside-span": 436, "no-range-id": 64}, 96 unanswered, 220 with no span to split; 3142/3615 transfers done
+shard: 2231 partitions, 1572 one-way blocks, 2999 crashes, 95260 lease reads, 1909 of them on seeds past the drift bound, 8553 placeholders made
+shard: 557 store refusals on 452/1000 seeds, by the loss that made them (#45): {DroppedTable: 229, LostLogRecords: 179, Manifest: 149}; 254 dropped tables, 231 of them touching every replica on their node; by replicas touched {1: 21, 3: 17, 4: 20, 5: 25, 6: 28, 7: 43, 8: 45, 9: 52, 10: 3}
+shard: `NoRangeId` 64 times on 45/1000 seeds at a block of 8 and a threshold of 2 (PROPOSED D-092): 54 on a node with no block granted since its restart, 33 with a grant within a minimum election timeout, at most 0 ids taken from the block in force; the most ids any one block gave splits was 7
+shard: meta convergence (SHARD.md §8) asked of 2701 descriptors: 0 never named, median Some(0ns), p99 Some(89.028205ms), worst Some(340.227309ms), against the bound of 2s
+shard: meta convergence excused 6 descriptors, a right half with no possible majority (#220; PROPOSED D-113 §6), 0 of them never named; as (seed, range, generation): [(208, 28, 3), (429, 35, 2), (628, 35, 3), (640, 21, 3), (828, 35, 3), (941, 43, 4)]
+shard: of those, 0 descriptors on 0 seeds excused only because a voter's replica quarantined under D-130 counts as one that cannot vote (D-142), 0 of them never named; as (seed, range, generation): []
+shard: the write bound of 2s: slowest post-heal write Some(209.414412ms); a range's first completion from the heal at worst Some(1.799046579s), from its own first call at worst Some(209.414412ms); the keyspace's first completion from the heal, asserted, asked of 460 seeds, at worst Some(499.081051ms)
+shard: D-092's asker: 48 askers refused `NoRangeId`, 7 of them still asking at the last fault's heal on a uniform seed with their ranges live; the slowest of those took Some(543.239354ms); their answers, with whether the split had applied by then and whether its key was outside its range by then (PROPOSED D-137): {("done", true, true): 6, ("key-outside-span", true, true): 1}; 0 of the askers refused stopped with no answer, each at its window's close (D-143)
+shard: check 8's right-half clause under reading R (PROPOSED D-141), asserted, trips on 0/1000 seeds; it excused 354 restatements past a split by a voter that had not applied it, on 181/1000 seeds (below seeds 20, 100, 1000: [3, 21, 181]), 30 of them without the right half, on 24/1000 seeds (below 20, 100, 1000: [1, 2, 24]); installs read off a restatement, their switch cut by a crash: 25 on 25/1000 seeds
+shard: installed voters (PROPOSED D-141), measured and not asserted: 1366 on 598 seeds, 1279 given their right half by its creation, median Some(305.78978ms), p99 Some(1.370242783s), worst Some(2.1551109s); 0 at a restatement holding it, the longest None; 11 refused first; 76 still waiting at the run's end, the longest Some(12.613031259s); late against the candidate bound of 5.632s on 13/1000 seeds [90, 208, 250, 303, 428, 429, 560, 566, 640, 654, 748, 828, 898], first: right half's arrival: node 3 is a voter of range 27's configuration at its split at index 146, an install put its replica of range 27 at index 161 at Instant(11.241928415s), and no replica of the right half 28 was created on it within 5.632s: none was when the run ended at Instant(17.396s) (SHARD.md §8, check 8; PROPOSED D-141)
+shard: the correct node: 133 holds an install let go with no replica restored, on 108/1000 seeds (PROPOSED D-134), 133 of them abandoned and 0 at a switch that rebuilt no replica; the timer check's gaps differ in number with D-134's arm and without it on seeds []
+shard: the workload's shapes over 1000 seeds, drew it -> reached its window: a split under a right-half write burst 549 -> 491; under right-half gets 554 -> 378; while a client's cache names the parent 564 -> 436; a restart, then a split from that node 861 -> 275; any split with load -> 996 (a sweep client answered `RangeMismatch` by a range that had split); no shape drawn on 139
+shard: `Fault::MetaReorder` over 1000 seeds: drew it 861 -> fired 478 -> the left half handed on 412 -> the second split asked 388 -> meta applied the second split's update 380 -> and an update of the first split after it on 299 seeds
+shard: `Fault::MetaReorder`: meta applied the second split's update before the first's on seeds [2, 6, 8, 13, 17, 18, 35, 39, 40, 42, 48, 49, 60, 61, 62, 63, 66, 70, 71, 72, 73, 77, 81, 85, 88, 92, 96, 99, 101, 105, 112, 113, 138, 142, 151, 152, 154, 156, 157, 165, 166, 167, 170, 171, 176, 177, 179, 182, 183, 186, 190, 197, 198, 199, 206, 207, 214, 219, 221, 223, 224, 226, 228, 231, 233, 239, 242, 245, 246, 249, 250, 260, 266, 270, 272, 274, 278, 282, 285, 291, 292, 295, 299, 307, 310, 316, 325, 327, 330, 332, 337, 340, 341, 348, 349, 353, 355, 356, 357, 361, 363, 364, 366, 374, 376, 380, 381, 391, 393, 396, 397, 398, 399, 402, 409, 410, 414, 419, 423, 427, 428, 433, 436, 446, 447, 451, 452, 453, 455, 457, 460, 464, 470, 474, 475, 478, 480, 483, 486, 490, 494, 495, 496, 499, 501, 502, 503, 506, 508, 509, 516, 517, 522, 523, 534, 547, 548, 550, 554, 557, 573, 575, 578, 583, 586, 590, 591, 593, 594, 598, 599, 600, 606, 607, 617, 618, 619, 621, 627, 633, 636, 637, 641, 655, 656, 664, 667, 668, 679, 682, 683, 685, 689, 694, 695, 700, 703, 711, 714, 715, 718, 723, 728, 731, 735, 745, 747, 752, 754, 755, 758, 759, 760, 764, 766, 769, 770, 771, 773, 775, 779, 786, 790, 791, 792, 799, 800, 802, 803, 807, 816, 819, 823, 826, 828, 834, 835, 837, 846, 850, 852, 857, 861, 863, 864, 866, 867, 868, 869, 872, 873, 877, 878, 884, 888, 891, 892, 893, 894, 895, 896, 899, 903, 905, 908, 918, 919, 920, 927, 928, 930, 932, 933, 936, 937, 941, 943, 944, 946, 949, 953, 954, 958, 959, 960, 962, 964, 965, 967, 969, 977, 978, 982, 984, 985, 990, 991, 995, 998]
+shard: `Fault::MetaReorder`'s hold of 700ms: meta applied the second split's update 380 times, 302 of them within the hold, from the block at median Some(365.841926ms), p75 Some(430.057599ms), p90 Some(849.711074ms), p99 Some(3.137332302s), worst Some(4.888991562s)
+shard: SnapshotOverlapsReplica failed 32/100 seeds, by {"one owner per key": 32}; the folds on their own {Overlap: 29, InstallSpan: 30, CreatedTwice: 4}; a split took effect on 100
+test a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep ... ok
+test every_seed_passes_on_the_correct_sharded_sweep ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 117.66s
+
+
+running 1 test
+split (ii): 1000 seeds, x created the right half on 969 of them, 2159 to 2437 ms after the heal
+test every_seed_of_the_vote_shape_passes_on_the_correct_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 48.88s
+
+nightly: shard 15 green at 1000 seeds

@@ -1,0 +1,15 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+SingleMajorityInJointConsensus on the node: caught on 214 of 1000 seeds, the changes overlapped on 856, first: seed 5: state machine safety: index 6 of group 3 was applied as term 2 payload 0xaf63bd4c8601b7df on one server and term 1 payload 0x94d71065d528aac5 on server 3 (at Instant(1.392s))
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/parallel.rs (target/release/deps/parallel-bdbf2c6f7012fa09)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)

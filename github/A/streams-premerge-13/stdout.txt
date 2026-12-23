@@ -1,0 +1,57 @@
+
+running 5 tests
+test seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation ... ok
+seed 89: server 1's replica of range 3 held by its live install, the window Instant(16.007434509s) to Instant(16.407357894s), the install decided at Instant(16.119608283s) and switched at Instant(16.43178056s); the fourth arm answers for it
+test seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+seed 204: range 2, serving ["k0", "k1"], last committed 9.243220408s before the end
+seed 8: range 3, serving ["k2"], last committed 6.749630754s before the end
+test seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse ... ok
+node: AdoptionAsBuilt is not re-asserted here; over 100 seeds it was caught 0 times by ["committed entries stay"], its own checks, and 0 runs failed some other check; it waits on a translation of its rules onto the node's live install (PROPOSED D-083) and re-seed (D-077), and a refusal rate a tier supports
+test a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet ... ok
+test d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 30.74s
+
+
+running 5 tests
+test seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time ... ok
+test seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget ... ok
+test seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges ... ok
+test the_correct_server_passes_every_seed ... ok
+test a_leader_that_ignores_incarnations_never_forgets ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 8.43s
+
+
+running 1 test
+ranges: StepWhilePersisting caught on 663/1000 seeds (66.3%)
+test a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 13.62s
+
+
+running 2 tests
+reseed shape, ReseedMarkNotSynced: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed shape, the split after a re-seed, correct: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+ReseedMarkNotSynced: caught on 11 of 20 seeds (55.0 %); first catch Some((0, "seed 0: (d) range 5 of a node refused whole restated as Neither: every replica of such a node restates refused or quarantined until its node"))
+test a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes ... ok
+test a_refused_mark_written_unsynced_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 4.52s
+
+
+running 2 tests
+test seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh ... ok
+shard: NoPreVote failed 78/100 seeds, by {"pre-vote": 78}; the folds on their own {}; a split took effect on 99
+test a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 4.93s
+
+
+running 1 test
+split (ii) under UninitialisedReplicaVotes: 1000 seeds, 3039 grants by x's placeholder in all
+test a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 28.54s
+
+nightly: shard 13 green at 1000 seeds

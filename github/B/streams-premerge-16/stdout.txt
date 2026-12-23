@@ -1,0 +1,67 @@
+
+running 1 test
+test different_seeds_give_different_traces ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+
+running 1 test
+test an_install_that_keeps_its_sources_numbers_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 9.38s
+
+
+running 5 tests
+test a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused has been running for over 60 seconds
+test a_server_that_applies_before_commit_is_caught_on_the_node has been running for over 60 seconds
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node has been running for over 60 seconds
+test a_server_without_pre_vote_is_caught_on_the_node has been running for over 60 seconds
+node: ApplyBeforeCommit caught on 88/100 seeds (88.0%) by ["state machine safety", "linearizability", "the node failed"], its own checks; 12 more violations came from other checks and are not its catch; every violation by {"log matching": 3, "something else": 9, "state machine safety": 81, "the node failed": 7}, first of its own: seed 0: state machine safety: index 185 of group 5 was applied as term 9 payload 0xaf63bd4c8601b7df on one server and term 8 payload 0xa18ae492a2d0129e on server 1 (at Instant(11.663s))
+test a_server_that_applies_before_commit_is_caught_on_the_node ... ok
+node: ResetTimerOnAnyRpc caught on 49/100 seeds (49.0%) by ["timers"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"timers": 49}, first of its own: seed 0: timers: server 1's replica of range 3 heard from no leader of its term and granted no vote since Instant(2.317515245s) and had not campaigned by Instant(2.719794723s)
+test a_server_that_resets_its_timer_on_any_message_is_caught_on_the_node ... ok
+node: NoPreVote caught on 100/100 seeds (100.0%) by ["pre-vote"], its own checks; 0 more violations came from other checks and are not its catch; every violation by {"pre-vote": 100}, first of its own: seed 0: pre-vote: server 2 raised its term from 1 to 4 while isolated from Instant(2.332s) to Instant(2.847s)
+test a_server_without_pre_vote_is_caught_on_the_node ... ok
+node: IgnoreIncarnation over 100 seeds — the correct node reset a follower's progress 0 times past the 17 its placeholders explain, and the variant 0, over 0 store refusals (seeds and the correct node's resets on them: []) and 8138 snapshot actions. A leader resets on a *change* of store incarnation: a re-seed rebuilds a store with a fresh one (D-077), a live install keeps it (D-042), and a replica made where its node kept a placeholder answers with a fresh one where the placeholder answered with none (PROPOSED D-109). So the leader has something to forget past a placeholder only where a store was refused
+range folds: ClientIgnoresMismatch: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 100/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 0/100; first of each: {ClientRefreshes: "client refreshes: client 4294967296 sent operation 1 again as 2 to range 2 at generation 0, after a mismatch named its key's owner at generation 1 (SHARD.md §3)"}
+test a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_store_is_refused ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignores_mismatch ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 60.89s
+
+
+running 5 tests
+test seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing ... ok
+test the_seed_42_trace_is_written_for_the_studio ... ok
+test a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught ... ok
+test a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_is_excused ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 12.24s
+
+
+running 1 test
+test a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+
+running 2 tests
+reseed shape, the split of a range the log rebuilt, ReplayedRangeRefusesItsSplit: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-138)
+reseed shape, TasksOnTheRefusedDir: ANANKE_SEEDS=1000 ran 20 seeds (TIER_CAP=200, PROPOSED — see D-081)
+reseed: ReplayedRangeRefusesItsSplit failed state machine safety at the split of range 3 on 20 of 20 seeds
+TasksOnTheRefusedDir: caught on 20 of 20 seeds, by its staging in the refused directory
+test a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught ... ok
+test a_node_whose_tasks_stay_on_the_refused_directory_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 8.65s
+
+
+running 2 tests
+test seed_13283_a_split_inside_an_install_waits_for_switched_and_nothing_is_applied_twice ... ok
+shard: ClientIgnoresMismatch, each run to its end: the write bound on 23/500 uniform seeds of 1000, 17 with no write completed after the heal and 6 with the first completion later than the bound from the heal
+test a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 48.86s
+
+nightly: shard 16 green at 1000 seeds

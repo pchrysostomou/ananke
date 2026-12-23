@@ -1,0 +1,46 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/echo.rs (target/release/deps/echo-bd73fef4e9872d68)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+RepairAfterSwitch: caught on 61 of 100 seeds, first: seed 1 RepairAfterSwitch epoch 2: the install at record 204 is in force (manifest 17) but its repair's write of k26 at record 205 is in no table in service and no fault explains it: the installed tables without their repair
+RepairAfterSwitch: 61 of those caught by the repair's own check
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+seed 1885 under Correct: None
+seed 2023 under Correct: None
+seed 1252 under IgnoreIncarnation: None
+seed 2509 under IgnoreIncarnation: None
+seed 3087 under IgnoreIncarnation: None
+seed 5990 under IgnoreIncarnation: None
+seed 1176 under SharedSnapshotDir: None
+seed 2407 under SharedSnapshotDir: None
+seed 3863 under SharedSnapshotDir: None
+seed 4713 under SharedSnapshotDir: None
+seed 5203 under SharedSnapshotDir: None
+seed 6691 under SharedSnapshotDir: None
+seed 9670 under SharedSnapshotDir: None
+seed 2627 under ResetTimerOnAnyRpc: None
+seed 4426 under ResetTimerOnAnyRpc: None
+seed 4814 under ResetTimerOnAnyRpc: None
+seed 5051 under ResetTimerOnAnyRpc: None
+seed 5153 under ResetTimerOnAnyRpc: Some("seed 5153: timers: server 3's replica of range 2 heard from no leader of its term and granted no vote since Instant(2.184906554s) and had not campaigned by Instant(2.585015833s)")
+seed 5879 under ResetTimerOnAnyRpc: None
+seed 5918 under ResetTimerOnAnyRpc: None
+seed 6717 under ResetTimerOnAnyRpc: Some("seed 6717: timers: server 1's replica of range 2 heard from no leader of its term and granted no vote since Instant(1.992451251s) and had not campaigned by Instant(2.392781988s)")
+seed 1929 under AdoptionAsBuilt: None
+seed 2578 under AdoptionAsBuilt: None
+seed 2698 under AdoptionAsBuilt: None
+seed 5859 under AdoptionAsBuilt: None
+seed 9557 under AdoptionAsBuilt: None
+seed 2305 under SnapshotWithoutCurrentLast: Some("seed 2305: state machine safety: server 3 recovered an applied index of 327 in group 2 but its log does not hold index 322 (at Instant(13.203s))")
+seed 6366 under ApplyBeforeCommit: Some("seed 6366: state machine safety: index 60 of group 2 was applied as term 2 payload 0x7eed89c74e606ebf on one server and term 3 payload 0xaf63bd4c8601b7df on server 1 (at Instant(2.457s))")
+{RefusedCountsForQuorum} Open on the sweep's disk: failed on 94 of 100 seeds, 93 by a step-down with nothing uncounted, 0 by one naming the refused follower, 1 with no step-down [60]
+Correct Open on the sweep's disk: failed on 94 of 100 seeds, 91 by a step-down with nothing uncounted, 2 by one naming the refused follower, 1 with no step-down [60]
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.02s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)

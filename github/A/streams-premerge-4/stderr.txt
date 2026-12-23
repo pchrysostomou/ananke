@@ -1,0 +1,18 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+Correct: Coverage { seeds: 100, epochs: 739, ops: 82317, reads: 73402, scans: 19524, rotations: 4215, flushes: 3164, crashes_mid_flush: 624, recoveries_with_records: 619, excused: 714, lost_fsyncs: 100, bit_rot: 100, torn_writes: 100, tables_written: 7007, segments_deleted: 3880, orphans_removed: 2266, tables_dropped: 217, manifest_fallbacks: 188, head_gaps: 116, flusher_failures: 0, refusals: 17, batches: 15625, unsynced_writes: 20833, checkpoints_verified: 181, checkpoints_damaged: 875, compactions: 1484, compactions_below_level_0: 723, tables_deleted: 5760, versions_dropped: 65844, tombstones_dropped: 9099, crashes_mid_compaction: 161, installs: 544, range_deletes: 393, span_checkpoints: 787, seeks: 19364, recovery_seeks: 7714 }
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+{ResetTimerOnAnyRpc}: caught on 31 of 100 seeds, first: seed 1: timers: server 1's replica of range 2 heard from no leader of its term and granted no vote since Instant(1.914642037s) and had not campaigned by Instant(2.315s)
+{ResetTimerOnAnyRpc}: decision time (D-047) removed 0 catches and added 0
+{SendBeforePersist}: caught on 100 of 100 seeds, first: seed 0: commit majority: leader 1 committed index 7 of group 2 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3] (at Instant(500ms))
+{SendBeforePersist}: decision time (D-047) removed 0 catches and added 0
+ApplyBeforeCommit: the compaction fold caught it on 100 of 100 seeds, first: seed 0: compaction: server 2 compacted through 13, past the 12 it knew committed
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)

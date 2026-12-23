@@ -1,0 +1,16 @@
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+SpanCheckpointUnsynced: caught on 77 of 100 seeds, first: seed 1 SpanCheckpointUnsynced epoch 0: checkpoint /stage/0002 at version 354 opened with 1 tables dropped and 0 records replayed
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-857bbafc94b1502b)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+{RefusedCountsForQuorum} Blocked: caught on 100 of 100 seeds, QuorumFigures { seeds: 100, step_downs: 0, step_downs_naming_the_refused: 0, slowest_step_down_windows: 0.0, reseeded: 0, slowest_reseed_windows: 0.0, commits_after_install: 0, slowest_commit_windows: 0.0, chunk_acks: 446, refused_rejections: 10095, oversized: 2953 }, first: seed 0 Blocked: check quorum: leader 1 of term 1 kept its office through the 1.5s after the cut at Instant(2.24s), with server 3 cut off and the re-seed stream to refused follower 2 blocked (101 of its rejections and 4 chunk acknowledgements delivered)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 0.03s
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)

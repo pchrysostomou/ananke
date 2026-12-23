@@ -1,0 +1,90 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m ananke-env v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-env)
+[1m[92m   Compiling[0m ananke v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke)
+[1m[92m   Compiling[0m ananke-storage v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-storage)
+[1m[92m   Compiling[0m ananke-server v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-server)
+[1m[92m   Compiling[0m ananke-raft v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-raft)
+[1m[92m   Compiling[0m ananke-shard v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-shard)
+[1m[92m   Compiling[0m ananke-sim v0.3.0 (/home/runner/work/ananke/ananke/sim)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3m 12s
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke-cbaecd7f8850da20)
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke_env-3ec0cdc17e2f19a3)
+
+thread 'rng::tests::below_zero_panics' (4185) panicked at crates/ananke-env/src/rng.rs:30:9:
+Rng::below called with bound 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sim::tests::a_busy_loop_fails_the_run_instead_of_hanging' (4187) panicked at crates/ananke-env/src/sim/mod.rs:699:17:
+task#1 (spinner) on n1 was polled 501 times at virtual time Instant(0ns) without time advancing: busy loop (SimConfig::poll_budget = 500)
+[1m[92m     Running[0m tests/real_env.rs (target/release/deps/real_env-c86151d87455b645)
+[1m[92m     Running[0m tests/sim_env.rs (target/release/deps/sim_env-02a829cb3d187b99)
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke_raft-a9a4ac94ede4ce43)
+[1m[92m     Running[0m tests/campaign.rs (target/release/deps/campaign-11413931e860ce1f)
+[1m[92m     Running[0m tests/format.rs (target/release/deps/format-cb12275a42e4a919)
+[1m[92m     Running[0m tests/invariants.rs (target/release/deps/invariants-0c0423a297a1dea1)
+[1m[92m     Running[0m tests/membership.rs (target/release/deps/membership-3aa757e8e187d8bd)
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-25cd7ea4765f7a34)
+[1m[92m     Running[0m tests/paper.rs (target/release/deps/paper-5472d4445c72b50c)
+[1m[92m     Running[0m tests/snapshot.rs (target/release/deps/snapshot-6bd70447f3f4ffb9)
+[1m[92m     Running[0m tests/store.rs (target/release/deps/store-bdec57245f623c1b)
+[1m[92m     Running[0m tests/v030_store.rs (target/release/deps/v030_store-049a9dad559e5f44)
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke_server-3e1525b15f22ae81)
+[1m[92m     Running[0m unittests src/main.rs (target/release/deps/ananke_server-7770b5806b635f8d)
+[1m[92m     Running[0m tests/echo_cluster.rs (target/release/deps/echo_cluster-aee2cc5ea99a170c)
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke_shard-be7bb988243cd40d)
+
+thread 'frame::tests::an_empty_message_is_refused_by_the_builder' (4560) panicked at crates/ananke-shard/src/frame.rs:135:9:
+an empty message is one no reader of the frame can decode
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'snapshot::tests::a_chunk_is_not_routed_to_a_follower_no_stream_is_running_to' (4754) panicked at crates/ananke-shard/src/snapshot.rs:779:9:
+a chunk of r1 routed to s2, which no stream is running to
+
+thread 'snapshot::tests::a_chunk_of_no_bytes_is_not_routed_and_is_not_an_oversized_one' (4757) panicked at crates/ananke-shard/src/snapshot.rs:783:9:
+a chunk of r1 for s2 carries no bytes
+
+thread 'snapshot::tests::a_directory_a_range_installed_into_is_not_adopted_as_fresh' (4760) panicked at crates/ananke-shard/src/snapshot.rs:996:9:
+assertion `left == right` failed: /n1 has taken 1 install(s): a fresh directory is adopted before any range installs into it
+  left: 1
+ right: 0
+
+thread 'snapshot::tests::a_range_hosted_with_no_spans_is_refused_where_it_is_hosted' (4763) panicked at crates/ananke-shard/src/snapshot.rs:598:9:
+r7 is hosted with no spans: every install of it would be refused
+
+thread 'snapshot::tests::a_range_the_task_does_not_host_is_never_streamed' (4764) panicked at crates/ananke-shard/src/snapshot.rs:708:9:
+r7 is streamed to s2 but is not hosted here
+
+thread 'snapshot::tests::an_admitted_unhosted_range_still_installs_nothing' (4770) panicked at crates/ananke-shard/src/snapshot.rs:914:17:
+r7 completed a stream from s2 but is not hosted here
+
+thread 'snapshot::tests::an_empty_span_is_refused_where_the_range_is_hosted' (4772) panicked at crates/ananke-shard/src/snapshot.rs:606:9:
+r7 has an empty span
+
+thread 'snapshot::tests::overlapping_spans_are_refused_where_the_range_is_hosted' (4776) panicked at crates/ananke-shard/src/snapshot.rs:602:9:
+r7's spans are not sorted and disjoint
+[1m[92m     Running[0m unittests examples/step-cost.rs (target/release/examples/step_cost-c3d3ecea46174172)
+[1m[92m     Running[0m unittests lib.rs (target/release/deps/ananke_sim-587a90f564120961)
+[1m[92m     Running[0m tests/echo.rs (target/release/deps/echo-bd73fef4e9872d68)
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-5eeb2c08fd703202)
+[1m[92m     Running[0m tests/install.rs (target/release/deps/install-857bbafc94b1502b)
+[1m[92m     Running[0m tests/node.rs (target/release/deps/node-5f58e239f1d316f9)
+[1m[92m     Running[0m tests/parallel.rs (target/release/deps/parallel-bdbf2c6f7012fa09)
+[1m[92m     Running[0m tests/raft.rs (target/release/deps/raft-e4ccf57089132410)
+[1m[92m     Running[0m tests/ranges.rs (target/release/deps/ranges-d837bce9f98157ca)
+[1m[92m     Running[0m tests/reseed.rs (target/release/deps/reseed-f6be3455dc4468a6)
+[1m[92m     Running[0m tests/shard.rs (target/release/deps/shard-cd1e4ba2a2e800e4)
+[1m[92m     Running[0m tests/split.rs (target/release/deps/split-c8fa94ba8bac1cb6)
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-125436cedc67b2d7)
+[1m[92m     Running[0m unittests src/lib.rs (target/release/deps/ananke_storage-231a6dfb9240e82a)
+
+thread 'sst::tests::keys_must_increase' (4967) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'sst::tests::versions_of_one_key_must_come_newest_first' (4969) panicked at crates/ananke-storage/src/sst.rs:205:9:
+SSTable writes must be added in internal-key order
+[1m[92m     Running[0m tests/engine.rs (target/release/deps/engine-2e78c1abb9ed6a97)
+[1m[92m     Running[0m tests/real_wal.rs (target/release/deps/real_wal-22023192d2cf02bc)
+[1m[92m     Running[0m tests/sst.rs (target/release/deps/sst-d2053cc5c10b712f)
+[1m[92m     Running[0m tests/wal.rs (target/release/deps/wal-5ce9286197269191)
+[1m[92m     Running[0m unittests examples/bench.rs (target/release/examples/bench-ec310dc85396afc9)

@@ -1,0 +1,65 @@
+
+running 1 test
+test the_correct_node_installs_on_every_seed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.35s
+
+
+running 6 tests
+seed 2388: node 1 waited 204.643973ms for 30, from its install's switch at Instant(9.932149718s) (PROPOSED D-141, measured and not asserted)
+seed 2388: node 1's replica of range 5 installed past the split at 35 at Instant(9.984578489s), made a placeholder of 30 at Instant(8.641134576s), installed it at Instant(10.136793691s), crashed at Instant(11.331s), and restated [0, 1, 2, 3, 4, 5, 6, 30]
+test seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder ... ok
+test the_node_names_the_same_tied_read_peak_with_one_worker_and_four ... ok
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split has been running for over 60 seconds
+test the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes has been running for over 60 seconds
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves has been running for over 60 seconds
+range folds: RestartDropsRightHalves: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 44/100; a split took effect on 100/100; first of each: {RightHalf: "one owner per key: node 1 is a voter of range 4's configuration at its split at index 31, its replica of range 4 has applied it, and at its restatement it holds"}
+node: RestartDropsRightHalves caught by check 8's right half's clause under reading R on 44/100 seeds
+range folds: UninitialisedReplicaVotes: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 0/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 93/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 99/100; first of each: {PlaceholderGrants: "placeholder grants nothing: node 3 granted range 14's pre-vote in term 2 to node 1 from its placeholder, having traced no `RangeCreated` of range 14 and no `Ran"}
+range folds: UninitialisedReplicaVotes: check 20 tripped on 93/100 compared seeds
+test the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves ... ok
+test the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes ... ok
+node: the pair caught on 25/100 seeds {1, 4, 5, 6, 12, 16, 25, 32, 33, 37, 41, 44, 48, 58, 60, 64, 71, 72, 74, 76, 77, 87, 92, 93, 96}, `SharedSnapshotDir` alone on 23 {1, 4, 5, 8, 12, 16, 25, 32, 33, 37, 41, 44, 48, 58, 60, 64, 72, 74, 77, 87, 92, 93, 96}, `IgnoreIncarnation` alone on 0 {}, and on 3 seeds {6, 71, 76} the pair is caught where neither half alone is — which is the wedge D-045 pinned; the wedge is read from the liveness fold, and on 13 runs the read bound fired downstream of it first; on 2 seeds {76, 91} the read bound fired under a variant with no wedge, where the correct node passes — the variant's load on a bound that counts retries, not a catch and not the node's failure; a store was refused on 0 seeds {}, the only ones the incarnation half had a re-seed to ignore on; and on 20 seeds {2, 6, 8, 15, 24, 40, 49, 55, 65, 68, 70, 71, 73, 76, 79, 82, 85, 86, 92, 99} the stream half's leader reset a follower's progress past its placeholder, which the incarnation half ignores (PROPOSED D-111)
+test the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset ... ok
+node: IdBlockResumed caught on 84/100 seeds by {"commit by current term": 1, "descriptor agreement": 1, "serving within span": 1, "something else": 80, "state machine safety": 1}, 0 of them at a read; the apply check refused a write on 4/100; a write was applied in the wrong range on 1/100; the split landed on 100/100; first: seed 0: descriptor lineage: range 2's split at index 69 names right half 14, which a creation or a split had named before it (SHARD.md §5, Q17: the right half's id is fresh) (at Instant(14.548s))
+node: IdBlockResumed: a restarted proposer's second split was done on 34/100 seeds
+node: IdBlockResumed: caught by check 18's range-id clause on 80/100, by any check on 84
+node: IdBlockResumed over 20 seeds: range 0 granted 60 blocks to the variant's nodes against 138 to the correct node's, over 78 crashes
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 84.03s
+
+
+running 5 tests
+test seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation ... ok
+test seed_5909_passes_under_both_bugs_together_which_is_the_finding ... ok
+test a_server_without_pre_vote_is_caught ... ok
+test the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches ... ok
+test a_server_without_pre_vote_is_caught_on_the_term_raise_schedule ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 10.28s
+
+
+running 1 test
+ranges: RefusedReadLeft caught on 0/1000 seeds (0.0%), 0 of them by the outstanding-reads bound; the leaking node held at most 17 reads at once against the correct node's 4, and held more than it on 1000 seeds
+test a_node_that_leaves_a_refused_reads_registration_behind_is_caught ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 42.44s
+
+
+running 3 tests
+test seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge ... ok
+test seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_the_log_view ... ok
+test seed_16725_a_hold_let_go_with_no_switch_is_held_to_its_release_by_the_timer_check ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.88s
+
+
+running 1 test
+split's late copy under TrustStaleDescriptor: 1000 seeds; the hold 4 to 8 ms; writes to the left half before L compacted past W 10 to 14; proposals of W's (client, seq) 3 to 3; entries W's operation took effect at 1 to 1; node 4 answered copy (iv) on 0 seeds
+test under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.59s
+
+nightly: shard 12 green at 1000 seeds

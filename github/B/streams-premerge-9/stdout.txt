@@ -1,0 +1,72 @@
+
+running 1 test
+test every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.07s
+
+
+running 2 tests
+test the_correct_engine_passes_every_seed_with_deep_levels ... ok
+test an_install_that_switches_one_span_at_a_time_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 9.35s
+
+
+running 2 tests
+install: the joiner's re-seed: ANANKE_SEEDS=1000 ran 200 seeds (JOINER_TIER_CAP=200, PROPOSED D-109)
+install: 8 streams opened, 8 installs completed, 8 replicas created by their install, 33 states read back, 323 writes committed before the late nodes joined, 6 streams at once on one leader; 8 owed
+install: start-overs by reason: {}
+test a_stream_flows_and_an_install_completes_on_every_range_and_every_follower ... ok
+install: a re-seeded joiner over 200 seeds answered vote or pre-vote requests after its re-seed, per seed: [6, 8, 5, 8, 6, 4, 15, 4, 4, 5, 13, 3, 6, 4, 14, 8, 5, 5, 4, 11, 4, 20, 11, 8, 7, 5, 18, 12, 5, 7, 12, 10, 19, 5, 10, 5, 5, 5, 18, 10, 10, 9, 7, 10, 4, 8, 8, 11, 12, 4, 11, 10, 9, 13, 9, 11, 4, 15, 6, 5, 9, 7, 17, 6, 17, 12, 7, 9, 7, 4, 11, 4, 11, 4, 8, 8, 12, 7, 9, 7, 12, 4, 6, 6, 5, 4, 6, 12, 5, 5, 5, 6, 8, 8, 14, 9, 9, 10, 6, 6, 15, 12, 9, 8, 8, 9, 7, 5, 11, 18, 6, 6, 5, 4, 10, 5, 5, 9, 12, 8, 6, 5, 8, 5, 8, 11, 4, 13, 13, 6, 8, 13, 9, 6, 8, 6, 8, 7, 6, 9, 10, 4, 11, 7, 15, 8, 6, 11, 5, 5, 7, 9, 7, 8, 9, 13, 5, 9, 5, 12, 5, 5, 4, 8, 6, 5, 13, 5, 6, 10, 8, 6, 10, 24, 6, 6, 4, 7, 7, 20, 4, 6, 6, 10, 9, 5, 6, 4, 10, 8, 7, 6, 4, 6, 11, 13, 16, 10, 4, 11]
+test a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 19.29s
+
+
+running 2 tests
+seed 368: no stretch held by a live install (PROPOSED D-099 moved the schedule off D-098's hold); 13 live installs on the run, every one traced at one instant
+test seed_368_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it ... ok
+seed 57: the stream half resets 0 progresses past a placeholder's answer, and the pair passes
+test seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_moved ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 0.96s
+
+
+running 2 tests
+test a_server_whose_adoption_is_as_built_is_caught ... ok
+test a_server_that_counts_one_majority_in_joint_consensus_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 6.34s
+
+
+running 5 tests
+test seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound ... ok
+test seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first_no_range_id ... ok
+test seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so ... ok
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep has been running for over 60 seconds
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep has been running for over 60 seconds
+shard: IdBlockResumed failed 52/100 seeds, by {"commit by current term": 4, "descriptor lineage": 38, "leader completeness": 1, "log matching": 3, "state machine safety": 6}; the folds on their own {DescriptorAgreement: 11, ServingWithinSpan: 7, SplitLineage: 52, CreatedTwice: 35, Tiling: 33}; a split took effect on 100
+shard: IdBlockResumed: a split took an id from a block of an earlier run of its node on 53/100 seeds
+shard: IdBlockResumed: check 18's split clause by the run compared on 17/100, by an id taken twice on 35
+shard: MetaOverwritesByArrival, each run to its end: a split's update stored over a key meta named at its generation or a newer one on 995/1000 seeds, check 16 on 357/1000, the meta convergence bound on 27/1000; `Fault::MetaReorder` reordered meta's updates on 298/1000, and of those check 16 tripped on 298 and the bound on 19
+test a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep ... ok
+test a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 63.39s
+
+
+running 1 test
+test every_seed_of_the_overlap_shape_passes_on_the_correct_node has been running for over 60 seconds
+split (i): 1000 seeds under a limit of 8192 bytes toward x: R's largest chunk frame 731 to 732 bytes, P's 16469 to 16469 bytes; across the limit R's chunks delivered 24 to 29 and P's dropped as oversized 17 to 20; x's refusals for overlap 6 to 8; R's leader's waits 6 to 8; x made R 181 to 408 ms after the lift
+test every_seed_of_the_overlap_shape_passes_on_the_correct_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 64.24s
+
+
+running 2 tests
+test same_seed_gives_byte_identical_trace ... ok
+test the_correct_log_passes_every_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.54s
+
+nightly: shard 9 green at 1000 seeds

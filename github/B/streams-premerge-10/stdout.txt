@@ -1,0 +1,62 @@
+
+running 2 tests
+test a_seek_that_counts_tombstones_is_caught ... ok
+test an_engine_that_acknowledges_before_the_log_is_caught ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 5.70s
+
+
+running 4 tests
+seed 8885: last heal Instant(22.566s), stopped at Instant(25.268s), the schedule's total Instant(31.157s), 5.889s early
+test seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail ... ok
+node: IncarnationPerRangeStream: right halves created by a split on 99/100 seeds, 468 in all, by which draw of their node's stream for them {Some(1): 468}; the correct node's on 99/100 seeds, 500 in all, 0 of them a draw of that stream
+test a_splits_right_half_draws_its_incarnation_from_its_ranges_stream_under_the_instrument ... ok
+range folds: MetaOverwritesByArrival, sharded: 100 seeds compared fold by fold at 8 prefixes; in violation over the run: check 7 (descriptor agreement) 0/100, check 9 (serving within span) 0/100, check 10 (owners' generations) 0/100, check 16 (meta never goes back) 33/100, check 17 (client refreshes) 0/100, check 18 (range ids) 0/100, check 18 (descriptor lineage) 0/100, check 20 (placeholder grants nothing) 0/100, check 8 (one owner per key, the overlap clause) 0/100, check 8 (one owner per key, the install clause) 0/100, check 8 (one owner per key, the created-twice clause) 0/100, check 22 (membership change before first apply) 0/100, check 14 (removal proof) 0/100, check 21 (removal durability) 0/100, check 19 (ranges tile the keyspace) 0/100, check 8 (one owner per key, the right half's clause) 0/100; a split took effect on 100/100; first of each: {MetaNeverGoesBack: "meta never goes back: node Some(2)'s meta apply of 8 names [b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k\", b\"\\0\\0\\0\\0\\0\\0\\0\\x02\\0\\0\\0\\0\\0\\0\\0\\0k12\") for range 2 at gen"}
+range folds: MetaOverwritesByArrival on the sharded sweep: check 16 tripped on 33 of the 100 compared
+test the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder ... ok
+test a_reseeded_root_replica_that_votes_is_caught_on_the_sharded_quorum_scenario ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 40.10s
+
+
+running 3 tests
+test seed_102_no_longer_reaches_a_lost_state_refusal ... ok
+test a_server_that_applies_before_commit_is_caught ... ok
+test a_leader_that_commits_an_older_terms_entry_by_count_is_caught ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 3.57s
+
+
+running 1 test
+reseed shape, seed 1: 4 chunks held back by the cap of 2, across ranges          [2, 4]
+test seed_1_pins_the_cap_holding_a_re_seed_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.39s
+
+
+running 4 tests
+test seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken ... ok
+test seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound ... ok
+test seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_half_its_keys ... ok
+shard: RefillNotResent failed 46/100 seeds, by {"NoRangeId": 46}; the folds on their own {}; a split took effect on 8
+shard: RefillNotResent: an asker with no answer on 46, a retry answered with no effect on 0
+shard: RefillNotResent: 403 askers refused `NoRangeId` stopped with no answer, 0 of them before their window closed (D-143)
+test a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 8.22s
+
+
+running 1 test
+test a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half has been running for over 60 seconds
+split (i) with R split again under RetakeNeverAfterOverlap: 1000 seeds; x never made R on 595 of them: [1, 2, 5, 6, 7, 9, 12, 14, 17, 19, 20, 21, 23, 24, 25, 26, 29, 30, 33, 34, 35, 40, 41, 42, 43, 48, 49, 52, 53, 55, 57, 58, 61, 62, 63, 64, 65, 66, 68, 69]
+test a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 71.17s
+
+
+running 1 test
+test the_seed_42_trace_is_written_for_the_studio ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.02s
+
+nightly: shard 10 green at 1000 seeds
