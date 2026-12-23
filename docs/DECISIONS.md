@@ -31198,4 +31198,250 @@ at runtime shutdown.
 
 ---
 
-_Next entry: D-203. Add one before implementing anything not covered above._
+## D-198 — A panic escaping a sweep names the input and preserves the simulation evidence (#234, decided under the owner's delegation)
+
+**Question (#234, item 1).** A Rayon worker can panic while polling a simulated task or
+after its scenario has returned and the test checks the report. What trace should a
+failed sweep leave in each case?
+
+**Reproduction.** At the simulation sources of `b65e193`, a probe called `sweep(8, …)`
+with two workers and ran a scenario for seed `40 + input` at input 5. In one run a task
+panicked when polled. In a separate run the correct echo report returned, passed its
+checks, and the closure then panicked. Both failures propagated their original message.
+Both named an unnamed worker, neither named input 5 or simulation seed 45, and neither
+left a trace. The offset matters because existing parallel replay tests run seeds offset
+from the driver input. Another existing caller runs two echo variants at the same seed.
+
+**Recommendation.** Catch an unwind at the boundary of each worker invocation. Name its
+sweep call site and input, keep the original panic payload, and let the test fail. Save the
+actual partial trace when the panic escapes a running simulator. When the closure panics
+after a scenario returns, identify the most recently completed simulation as such and
+save its trace. Name the simulation seed separately from the input. If no simulator
+started, say so and write no trace. A trace-export or file error must be reported beside
+the original failure.
+
+The scope is one invocation. Parallel tests at different call sites and nested sweeps
+must not share a recording or overwrite one another's files. Keep no completed seed
+alive after its invocation. A panic that a test catches intentionally, such as the
+engine fixture's SSTable-order assertion, must still be handled by that test without
+producing a failed-seed artifact. Capture from the original run, since running a closure
+again can increment coverage twice or lock data the first panic poisoned. Export through
+the existing moirae and trace-file paths only on failure. Ordinary runs must preserve
+task destruction, trace bytes and verdicts.
+
+**Verification if accepted.** Exercise a panic in a simulated task, after a returned
+report, and before any simulation exists. Compare the saved events and seed with an
+independent run of the same fixture. Exercise offset seeds, repeated and nested
+scenarios, two simultaneous failures, and the engine's intentional catch. Check that a
+trace-write failure preserves the original message and payload. Compare successful
+parallel and sequential traces and measure the normal-path time and memory.
+
+**Decided 2026-12-20.** Claude accepted this scope under the owner's delegation
+of 2026-12-10 and assigned implementation to Astra. The owner's words in the public
+delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling with verification conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890758506).
+
+Finish every input. Print every escaping panic in input order on stderr, then resume
+the original payload of the lowest panicking input. Keep the harness's lines stable
+across worker counts, naming the call site, input, simulation seed and relative
+artifact path, or saying that no simulation started. Only the first five panicking
+inputs per sweep can write a trace. Distinguish partial and completed simulations,
+keep the recording by reference, and prevent nested or concurrent sweeps from
+overwriting one another's files. Compare one worker with several, including at least
+two panicking inputs. Preserve the echo golden trace and the Raft seed-42 body hash.
+Report normal-path time and memory. If the full premerge or nightly time increases
+by more than 2%, report it on the board before merge.
+
+**Built 2026-12-23.** `sweep` (`sim/parallel.rs`) runs each input through
+`catch_sim_panic` (`crates/ananke-env/src/sim/recording.rs`). A simulation reports its
+start and its end to the input that runs it. So when a panic escapes, the input knows
+which simulation was still running (`partial`), or which one ended last (`completed`).
+It holds that simulation's state by reference until the input returns or starts another
+simulation. The records are copied only when a trace is written.
+`Sim::with_panic_decoder` also says how to decode a scenario's messages, so the trace of
+a panic reads like the trace that the scenario exports itself. Every scenario that a
+sweep runs starts this way. The WAL and engine scenarios were the last to use `Sim::new`,
+which shows a message as its length only. Their exporters do the same, so naming the
+decoder changed no trace.
+
+Building and reviewing it raised three more points. Claude, as the ruling's author,
+decided them on 2026-12-23.
+
+*Inputs take every lock they share through `ananke_sim::tally`.* Thirteen sweeps add each
+report to one tally behind a `Mutex`. A panic under that lock poisons it. With
+`lock().unwrap()`, every input that came to the tally later panicked too. The sweep then
+named those healthy seeds, gave them the traces, and resumed the lowest one's
+`PoisonError` in place of the real panic. Which seeds they were depended on the workers.
+One wrong seed was planted in the WAL sweep to show it. With seed 12 of 20 wrong, eight
+workers named all 20 and gave traces to seeds 0 to 4. With seed 150 of 200 wrong, four
+workers named 198. Through `tally`, one, four and eight workers name the wrong seed
+alone, write its trace and resume its own panic. `tally` ignores the poison. This is safe
+because nobody reads the half-written tally: `sweep` resumes the panic before the test
+gets that far. The poison stays on the lock, so `into_inner().unwrap()` after the sweep
+still fails if a closure caught its own panic under the lock.
+
+*Each line ends with what the panic said.* The ruling left that to the panic hook, so
+that it would be printed once. But the hook runs on one of Rayon's workers, and libtest
+gives a worker's output to the test that started the pool. If that test passes, libtest
+drops the text. CI captures the output of its tests, so its log would have named the seed
+and not what went wrong. The line now gives the payload's text, escaped with `{:?}` so
+that it stays on one line. With `--nocapture` the text appears twice, which is accepted. A
+payload that is neither `String` nor `&'static str` is named as such.
+
+*A trace has the same path on every run.* The writer replaces the file that an earlier run
+left, as `write_trace` does. Otherwise a second failing run in one checkout would print
+another path than the first, or than GitHub's fresh checkout, for the same failure. A test
+can also reach one call site several times and so use one name several times. From the
+second use in a process the name takes a suffix (`-1`, `-2`), so no trace of a run
+replaces another trace of that run. The process keeps the names it has used in a static,
+which is the kind of state that D-040 says the workspace does not have. Only a failed
+sweep touches it and no simulation reads it, so a seed's trace still does not depend on
+what ran before it.
+
+**What it does not do.** The line does not say where in the code the panic happened,
+because the payload does not carry that. The hook's own copy does, under `--nocapture`. If
+an input starts another simulation after its scenario, the trace is the later one's. One
+sweep does this today to read random draws (`right_half_draws` in `sim/tests/node.rs`),
+and nothing after the last of them can fail. A destructor that panics during unwinding
+still aborts the process, and then nothing is named. Two runs of one test in one checkout
+at the same time can replace each other's traces.
+
+**The normal path.** The Raft sweep `the_correct_server_passes_every_seed` ran at 1,000
+seeds in release, with eight workers on a laptop: three runs with the change and three on
+its parent `5bf60d3`, in turn.
+
+| Runs 1, 2, 3 | With the change | Parent |
+|---|---|---|
+| Instructions, billions | 1,136.4 / 1,133.0 / 1,144.1 | 1,143.4 / 1,137.5 / 1,143.7 |
+| User time, s | 200.3 / 200.0 / 206.1 | 200.5 / 203.1 / 205.4 |
+| Peak memory, MB | 1,946 / 1,877 / 1,758 | 1,768 / 1,815 / 1,673 |
+
+All six runs printed the same coverage, episodes and catches. The change took 0.3 % fewer
+instructions on average, and two runs of one side differ by more than that. So the normal
+path costs no time that this can measure. Other work kept the laptop busy, so the wall
+times (53 to 89 s) say nothing. The peak memory is 6 % higher on average, but it depends on
+which seeds overlap, and two runs of one side differ by more than that too. With one
+worker the order of the seeds is fixed, so the figure repeats. Over seeds 0 to 19 the peak
+was 653 MB in each of three runs with the change, and 621 to 625 MB in three without it.
+The extra 30 MB per worker is the state of a finished simulation, which now lives until
+its input returns.
+
+**Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` holds the order,
+the payload, the text, the bound of five, the traces, the shared tally and the paths.
+`the_panic_text_is_in_the_failing_tests_captured_output` runs a sweep as CI does, with the
+output captured and the pool started by another test. Ten mistakes were planted one at a
+time, and at least one of the two tests failed each time: `tally` unwraps the poison; the
+text is missing, not escaped, or read from a `String` only; a worker prints the line; more
+than five traces are written; the highest input's panic is resumed; every run takes new
+file names; a repeated name takes no suffix; an old file is not cut.
+
+---
+
+## D-204 — An undecided history proves nothing: what a test does with one, and how its message reaches the reader (#92, decided under the owner's delegation)
+
+**Question.** The history search (`sim/lin.rs`) stops after 2,000,000 states of one key.
+A search that stops there has found no order for the operations, and it has not shown
+that there is none. Until #92 a variant's test counted such a run as a catch. #92 gave a
+run three outcomes: passed, violation and undecided. Two points were open. What does a
+test do with an undecided run if it claims that nothing was caught? And how does the
+reader learn which run was undecided?
+
+**What was wrong after #92.** The review planted a budget of 1, so that no history was
+decided ([run](https://github.com/pchrysostomou/ananke/actions/runs/51290936484)).
+
+- `d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold`
+  claims that two variants are caught on no seed. It passed with all 20 seeds undecided.
+- The message could be lost. A sweep's closures run on Rayon's workers, and libtest gives
+  what a worker prints to the test that started the pool (D-198). With two failing sweeps
+  in one process, the second test's 20 messages were in neither test's output. The first
+  test's came in the order in which the workers finished.
+
+**Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+"re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos
+kane to kalitero". The
+[ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7986486910):
+
+1. A search that runs out of its budget ends its run as *undecided*. That is neither a
+   catch of a variant nor a pass of the correct node.
+2. A test of the correct node fails on an undecided run, as it does today.
+3. A test that counts a variant's catches keeps an undecided run in the denominator and
+   out of the catches. That can only make a floor harder to meet.
+4. A test that claims a variant is not caught needs every run it rests on to be decided.
+   It fails if one was not, and names the seed.
+5. The test that ran a sweep prints each undecided run once, with its seed and the
+   search's own message, in seed order. The closures hand their lines to the sweep, which
+   prints them after it has finished, on the thread that called it.
+
+The search and its budget do not change. An undecided run can lower the rate that a test
+prints but never raise it, and it can make a floor fail but never make one pass.
+
+**Built 2026-12-23,** on D-198's sweep driver (`sim/parallel.rs`).
+
+*A closure that has a line to print gives it to `say`.* The sweep keeps the line with the
+input that said it. After the last input, the thread that called the sweep prints the
+lines, the inputs in order, and then D-198's report of the panics. The lines of an input
+that panicked are printed too. An undecided run's message goes this way. Outside a sweep
+`say` prints at once. An input that says nothing allocates nothing and takes no lock.
+
+A sweep can run inside another sweep's closure. Its lines then count as lines of the
+outer input, and so does its report of panics, which a worker printed until now. While
+the outer input waits, Rayon can run another outer input on the same worker. So each
+input has a list of its own, and the one that waited gets its list back.
+
+*A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
+the claim rests on. If some were undecided it fails and names them: "this test rests on
+every run being decided, and 2 of 20 were not: seed 1, seed 3 Blocked". Sixteen tests
+make such a claim: twelve in `sim/tests/node.rs`, two in `shard.rs`, and one each in
+`raft.rs` and `ranges.rs`. They say that a variant is caught on no seed, that one check
+and no other catches it, that a pair of bugs is caught on the seeds of one of its halves,
+or, for seed 248, that a check which the run asks after the history did not fail.
+Thirteen of them took an undecided run for a pass. The other three failed on one already,
+in two phrases of their own.
+
+*A positive control names every undecided run.* `verdict` gave the message of the first
+failing seed and only the numbers of the others. What the search said of each other
+undecided run now follows, a line for each. The two sweeps of the check-quorum scenario
+do not use `verdict`. They print through `say`, and their positive controls call
+`assert_decided`.
+
+**What it does not do.** A sweep that never ends prints none of its lines, and neither
+does one whose process dies. Two tests in `raft.rs` go through a list of pinned seeds and
+stop at the first that fails, so they name one undecided run and not all of them:
+`the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` and
+`the_nightlies_removed_catches_meet_the_sweeps_assertions`.
+
+**What was checked,** on GitHub and in release.
+
+- *The two defects, again*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301266157)). With a budget
+  of 1 the D-049 test fails and names its 20 seeds, with one worker and with several. With
+  a budget of 16 the search decides seed 18, and the test names the other 19. With
+  `assert_decided` planted out it passes again. Two failing sweeps in one process each
+  show their own 20 messages, in seed order. With the message printed from the closure
+  again, the second test shows none.
+- *Every test of the node, raft, ranges, shard and split files, at 20 seeds*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301216765)). Each search
+  was made to say how it ended. At its own budget all 193 tests pass and none of the 1,292
+  searches runs out. With a budget of 1 all 1,210 do, 104 tests fail and 89 pass. 27 of
+  the 89 had an undecided run. None of them claims an absence. They ask for at least one
+  catch, at this tier or at a higher one, or they read a fold or only print. 63 tests had
+  no undecided run. 126 name each of theirs once, in seed order. The other four are the
+  two above and two pins of one seed, which fail in words of their own.
+- *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
+  With `ANANKE_SEEDS` at 1,000 the sixteen tests pass, and with 10,000 three of them do. No
+  run was undecided.
+- *Eleven mistakes planted in the driver, one at a time*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301192365)). The unit test
+  written for each one failed. An undecided run is printed from the closure. `say` prints
+  at once inside a sweep. The lines come in the order in which the inputs finish. Each
+  worker has one list, so a nested sweep's lines go to the wrong input. The input that
+  waited does not get its list back. The lines of an input that panicked are dropped. A
+  worker prints the panic report of a nested sweep. A line said outside a sweep is kept.
+  `assert_decided` lets an undecided run through. `verdict` leaves out the search's words.
+  A message that only quotes the word counts as undecided.
+
+---
+
+_Next entry: D-205. Add one before implementing anything not covered above._
