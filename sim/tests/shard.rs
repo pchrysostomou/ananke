@@ -88,6 +88,8 @@ struct Seen {
     /// The installs check 8's fold read off a restatement, a crash having cut the switch
     /// before its read-back (PROPOSED D-141, review F5).
     crash_cut_installs: usize,
+    /// The splits a node applied while it held their right half already (D-214).
+    splits_beside_right: usize,
     /// The installed voters, measured and not asserted (PROPOSED D-141): how long each given
     /// its right half by its creation waited, how long each whose wait a restatement holding
     /// R ended had waited (round 3), how many were refused first, how long each still open
@@ -376,6 +378,7 @@ fn seen_of(seed: u64) -> Seen {
             owners.excused().iter().filter(|e| !e.held).count(),
         ),
         crash_cut_installs: owners.crash_cut_installs(),
+        splits_beside_right: owners.splits_beside_their_right_half(),
         installed_waits,
         installed_restated,
         installed_refused,
@@ -688,6 +691,13 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         below(&unheld_seeds),
         seen.iter().map(|s| s.crash_cut_installs).sum::<usize>(),
         seen.iter().filter(|s| s.crash_cut_installs > 0).count(),
+    );
+    // D-214. Printed and not asserted, as in the node sweep and for its reason.
+    println!(
+        "shard: splits that found their right half on their node already (D-214): {} on \
+         {}/{count} seeds",
+        seen.iter().map(|s| s.splits_beside_right).sum::<usize>(),
+        seen.iter().filter(|s| s.splits_beside_right > 0).count(),
     );
     println!(
         "shard: installed voters (PROPOSED D-141), measured and not asserted: {} on {} seeds, {} \

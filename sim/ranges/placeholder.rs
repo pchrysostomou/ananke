@@ -68,47 +68,67 @@ fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
     });
 }
 
-/// The five nodes, driven step by step. A step that does not come about ends the run with
-/// an error naming the seed.
-struct Run {
+/// The nodes, driven step by step. A step that does not come about ends the run with an error
+/// naming the seed. `super::held` drives its runs with it too.
+pub(super) struct Run {
     seed: u64,
-    cluster: Cluster,
+    pub(super) cluster: Cluster,
+    /// The right half [`split`](Self::split) made, and its first key.
+    // D-214
+    right: Option<(u64, &'static str)>,
 }
 
 impl Run {
     /// The five nodes up, and nodes 4 and 5 registered.
     fn new(seed: u64) -> Result<Self, String> {
-        let mut sim = reseed::config(seed);
-        sim.net.p_drop = 0.0;
-        let configs = (1..=HOLDER).map(|id| {
-            let mut config = fixture::config(id);
-            if id <= NODES {
+        Self::of(seed, HOLDER, |config| {
+            if config.id.0 <= NODES {
                 config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
             }
+        })
+    }
+
+    /// Nodes 1 to `last` up, each on its configuration as `tune` leaves it, and those that
+    /// are no bootstrap nodes registered.
+    // D-214
+    pub(super) fn of(
+        seed: u64,
+        last: u64,
+        tune: impl Fn(&mut ServerConfig),
+    ) -> Result<Self, String> {
+        let mut sim = reseed::config(seed);
+        sim.net.p_drop = 0.0;
+        let configs = (1..=last).map(|id| {
+            let mut config = fixture::config(id);
+            tune(&mut config);
             config
         });
         let cluster = Cluster::with_sim(sim, configs, start);
-        let mut run = Self { seed, cluster };
-        for id in [LEADER, HOLDER] {
+        let mut run = Self {
+            seed,
+            cluster,
+            right: None,
+        };
+        for id in NODES + 1..=last {
             run.done(ROOT_RANGE, fixture::add(id, server_addr(id)))?;
         }
         Ok(run)
     }
 
-    fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
+    pub(super) fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
         Err(format!("seed {}: the run was not built: {what}", self.seed))
     }
 
-    fn sim(&mut self) -> &mut Sim {
+    pub(super) fn sim(&mut self) -> &mut Sim {
         &mut self.cluster.sim
     }
 
-    fn node(&self, id: u64) -> NodeId {
+    pub(super) fn node(&self, id: u64) -> NodeId {
         self.cluster.nodes[usize::try_from(id - 1).expect("small")].0
     }
 
     /// Runs on until a record from `from` on satisfies `seen`, and returns where it is.
-    fn until(
+    pub(super) fn until(
         &mut self,
         from: usize,
         what: &str,
@@ -131,7 +151,7 @@ impl Run {
 
     /// Has `range`'s leader carry out `command`, and returns where the trace stood when it
     /// was asked.
-    fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
+    pub(super) fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
         let from = self.sim().trace_len();
         let target = server_addr(raft::leader_of_range(&self.cluster.sim, range));
         let (_, answer) = self.cluster.send_at(range, command.clone(), target);
@@ -156,7 +176,10 @@ impl Run {
     /// has applied an entry of its own term and all before it, which a change and a
     /// transfer wait for.
     fn write(&mut self, range: u64, times: u8) -> Result<(), String> {
-        let key = Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2));
+        let key = match self.right {
+            Some((right, key)) if right == range => Bytes::from(key),
+            _ => Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2)),
+        };
         for value in 0..times {
             let (key, value) = (key.clone(), Bytes::from(vec![value]));
             self.done(range, Command::Put { key, value })?;
@@ -164,8 +187,46 @@ impl Run {
         Ok(())
     }
 
+    /// Splits `range` at `key`. Returns the right half's id and the split's index, once each of
+    /// `voters` has applied the split and the right half has a leader.
+    // D-214
+    pub(super) fn split(
+        &mut self,
+        range: u64,
+        key: &'static str,
+        voters: [u64; 3],
+    ) -> Result<(u64, u64), String> {
+        self.write(range, 1)?;
+        let split = Command::Split {
+            key: Bytes::from(key),
+            right: 0,
+        };
+        let from = self.done(range, split)?;
+        let mut waits = BTreeSet::from(voters);
+        let mut made = (0, 0);
+        self.until(from, "a voter did not apply the split", |record| {
+            if let TraceEvent::RangeSplit {
+                range: of,
+                right,
+                index,
+                ..
+            } = record.event
+                && of == range
+            {
+                made = (right, index);
+                waits.retain(|voter| !on(record, *voter));
+            }
+            waits.is_empty()
+        })?;
+        self.until(from, "the right half elected no leader", |record| {
+            matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == made.0)
+        })?;
+        self.right = Some((made.0, key));
+        Ok(made)
+    }
+
     /// Changes `range`'s voters, and waits for its leader to be on them alone.
-    fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
         self.write(range, 1)?;
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let wanted = BTreeSet::from(voters);
@@ -192,7 +253,7 @@ impl Run {
     /// of the new term from an answer, before the vote request reaches it, campaigns at its
     /// next tick, because its election timer ran through all of its own term. It may then
     /// lead again.
-    fn lead(&mut self, range: u64, server: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn lead(&mut self, range: u64, server: u64, voters: [u64; 3]) -> Result<(), String> {
         let deadline = self.sim().now() + BUDGET;
         let mut ask = self.sim().now();
         let mut read = 0;
@@ -253,7 +314,7 @@ impl Run {
         self.lead(range, leader, [stay, LEADER, HOLDER])
     }
 
-    fn crash(&mut self, id: u64) {
+    pub(super) fn crash(&mut self, id: u64) {
         let node = self.node(id);
         self.sim().crash(node);
     }
@@ -268,7 +329,12 @@ impl Run {
 
     /// Starts `id` again, on the configuration `change` leaves it, and returns where the
     /// trace stood. `lost` marks its store lost first: the node starts over on an empty one.
-    fn restart(&mut self, id: u64, lost: bool, change: impl FnOnce(&mut ServerConfig)) -> usize {
+    pub(super) fn restart(
+        &mut self,
+        id: u64,
+        lost: bool,
+        change: impl FnOnce(&mut ServerConfig),
+    ) -> usize {
         let (node, mut config) =
             self.cluster.nodes[usize::try_from(id - 1).expect("small")].clone();
         change(&mut config);
@@ -293,7 +359,7 @@ impl Run {
 /// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
 /// payload well formed. The runs place replicas, so check 15 is asked among the folds.
 // D-168
-fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+pub(super) fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
         TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
         _ => None,
@@ -345,7 +411,7 @@ fn installed(records: &[TraceRecord], range: u64) -> Option<usize> {
 }
 
 /// Whether `record` is node `id`'s.
-fn on(record: &TraceRecord, id: u64) -> bool {
+pub(super) fn on(record: &TraceRecord, id: u64) -> bool {
     record.node.is_some_and(|node| u64::from(node.get()) == id)
 }
 

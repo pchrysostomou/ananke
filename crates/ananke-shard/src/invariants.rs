@@ -750,14 +750,18 @@ pub struct Excused {
 /// hold R — created there, or restated there since its last crash, with no
 /// `RangeRemoved` of R and no `RaftRefused` of the node between — is a violation,
 /// whatever made either creation: a split's apply, an install or a bootstrap. It is
-/// SHARD.md §5's "the apply asserts" that R is not "already initialised here", which
-/// the overlap rule and a fresh right half's id make unreachable, asked of the trace
-/// rather than of the node: as a node failure it stopped every voter of a split whose
+/// SHARD.md §5's "the apply asserts" that R is not "already initialised here", asked of the
+/// trace rather than of the node: as a node failure it stopped every voter of a split whose
 /// id was taken twice before check 18 could read the reused id (D-109 §2),
 /// and a fold stops nothing (D-116). It reads the spans the overlap clause
 /// folds, which a crash forgets and the node's restatement states again: what the node
 /// holds is what its trace has said since its last start, and a node that restates no R
 /// holds none, which for a voter of R's split is the right half's clause's to see.
+///
+/// The overlap rule and a fresh right half's id do not keep every node from it. A node that
+/// lost its store can get R by an install before its parent's log brings it to the split. The
+/// split's apply makes no R beside that one (D-214), and the fold counts how often it finds
+/// one ([`OneOwnerPerKey::splits_beside_their_right_half`]).
 ///
 /// Each clause keeps its own verdict ([`OneOwnerPerKey::overlap_verdict`],
 /// [`OneOwnerPerKey::right_half_verdict`], [`OneOwnerPerKey::install_verdict`],
@@ -812,6 +816,9 @@ pub struct OneOwnerPerKey {
     /// read-back, counted over the fold (PROPOSED D-141).
     // PROPOSED(D-141)
     crash_cut_installs: usize,
+    /// Splits that a node applied while it held their right half, counted over the fold.
+    // D-214
+    beside: usize,
     /// Per (node, range), an install whose switch the node traced (`SpanInstalled`) and
     /// whose read-back (`RaftSnapshot { taken: false }`) it has not traced yet: the
     /// switch's instant.
@@ -1212,6 +1219,9 @@ impl OneOwnerPerKey {
                 index,
                 ..
             } => {
+                // D-214
+                let held = self.spans.get(&node);
+                self.beside += usize::from(held.is_some_and(|held| held.contains_key(right)));
                 self.applied_split(node, *range, *index, *right);
                 self.splitting.insert(node, (*range, *index, *right));
                 // PROPOSED(D-141): a non-voter's step switches P's keys with the right
@@ -1376,6 +1386,17 @@ impl OneOwnerPerKey {
     #[must_use]
     pub fn crash_cut_installs(&self) -> usize {
         self.crash_cut_installs
+    }
+
+    /// How many splits a node applied while it held their right half already (D-214): an
+    /// install gave it R before its parent's log brought it to the split. The apply leaves such
+    /// an R as it is. Under `SplitIgnoresHeldRightHalf` it makes R again, which the
+    /// created-twice clause names, or, where the node was no voter of the parent, removes R's
+    /// keys, which the install clause names.
+    // D-214
+    #[must_use]
+    pub fn splits_beside_their_right_half(&self) -> usize {
+        self.beside
     }
 
     /// The overlap clause's first violation.
@@ -4774,6 +4795,46 @@ mod tests {
         }
         apart.push(&installed_as_created(3, 6, 14, b"m", b"z", 2));
         assert!(apart.verdict().is_ok(), "{:?}", apart.verdict());
+    }
+
+    /// A split on a node that holds its right half already is counted, and where its apply
+    /// makes nothing no clause is broken (D-214). Node 3 starts with neither half and gets R by
+    /// an install at 12. Then its parent's log brings it to the split at 9. The statement of R at
+    /// a restart in between counts as its creation does. An apply that makes R again is counted
+    /// too, and is the created-twice clause's. A split that finds no R is not counted.
+    // D-214
+    #[test]
+    fn a_split_beside_its_right_half_is_counted_and_breaks_no_clause() {
+        let after = |of_node_3: &[&[TraceRecord]]| {
+            let mut records = a_split_applied();
+            records.extend(of_node_3.concat());
+            folded_owners(&records)
+        };
+        let installed = [
+            restated(3, &[]),
+            installed_as_created(3, 6, 12, b"m", b"z", 2),
+        ];
+        let started_again = [
+            crashed(3),
+            recovered(3, 6, 12),
+            stated(3, 6, 12, b"m", b"z", 2),
+            restated(3, &[6]),
+        ];
+        let (leaves_it, makes_it) = (a_split_on(3, false), a_split_on(3, true));
+        for before in [
+            vec![&installed[..]],
+            vec![&installed[..], &started_again[..]],
+        ] {
+            let left = after(&[&before[..], &[&leaves_it[..]]].concat());
+            assert_eq!(left.splits_beside_their_right_half(), 1);
+            assert_eq!(left.verdict(), Ok(()));
+            let made = after(&[&before[..], &[&makes_it[..]]].concat());
+            assert_eq!(made.splits_beside_their_right_half(), 1);
+            assert!(made.created_twice_verdict().is_err());
+        }
+        let alone = after(&[&makes_it[..]]);
+        assert_eq!(alone.splits_beside_their_right_half(), 0);
+        assert_eq!(alone.verdict(), Ok(()));
     }
 
     /// The created-twice clause in the checker (D-116): asked last, after the

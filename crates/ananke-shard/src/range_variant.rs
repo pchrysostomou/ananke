@@ -279,12 +279,14 @@ pub enum RangeVariant {
     // D-170
     PlaceholderAcknowledges,
     /// A split's apply does not ask whether its node holds the right half already. This is the
-    /// apply as it was built. On a voter it makes the right half a second time, over the votes,
-    /// the log and the applied index of the replica that is there. On a node that was no voter
-    /// at the split it deletes that replica's keys. The install of a right half into its
-    /// placeholder then does not keep the split's apply out of its switch either. D-214 has the
-    /// apply leave such a right half as it is. A test instrument outside §10's count: check 8's
-    /// created-twice clause sees the second creation, and D-214's directed tests both harms.
+    /// apply as it was built. On a voter it makes the right half a second time: it writes a new
+    /// one's term, vote, floor and applied index over those of the replica that is there. That
+    /// replica's core stays, ahead of its store, so the node refuses the next entry the right
+    /// half commits. On a node that was no voter at the split it deletes that replica's keys.
+    /// The install of a right half into its placeholder then does not keep the split's apply out
+    /// of its switch either. D-214 has the apply leave such a right half as it is. A test
+    /// instrument outside §10's count: check 8's created-twice clause sees the second creation,
+    /// its install clause the keys deleted, and D-214's directed tests both harms.
     // D-214
     SplitIgnoresHeldRightHalf,
 }
