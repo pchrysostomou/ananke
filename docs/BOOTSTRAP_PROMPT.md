@@ -101,13 +101,82 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. The sweeps print how many ranges it
+excused at the dead end of #349. Check 8 no longer asks a node for a right half
+it removed, and asks again for one that a move put back. It asks each start as it
+stood, of every split, also of one that is traced later. No run on main reaches
+any of this yet. The sharded sweep will have non-voters once it draws moves, and
+removals with #312. Check 21 still fails a start that states a replica whose
+creation a crash cut, and has to be settled first.
+
+**2026-12-23, Stage D, the acknowledging placeholder (D-170).**
+`PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
+On every seed of shape (a) the hold's write is then answered with one voter's
+log behind it, check 3 fails at the first commit that counts node 4, and
+check 13 at the joint entry before it. The arm shares the correct run of
+D-168's test. SHARD.md §12 no longer asks for a dropped chunk beside a
+delivered append in this variant's run. `JointBeforeCaughtUp`'s run is the one
+that reaches it, and §10 says so.
+
+**2026-12-23, Stage D, the early joint entry (D-169).** `JointBeforeCaughtUp`
+appends the joint entry in the step that accepts a change, before the new
+server has caught up. It is a field of the core's configuration, set in one
+place, and only the vote is early: the leader feeds the new voter as any
+other. On every seed of shape (a) check 13 fails on it, the hold keeps X's
+snapshot from node 4, and the hold's write stays unanswered. The Raft checks
+are compared over the move's runs as the range layer's are, in pieces against
+whole. Check 13 can fail a correct run in which a leader that was replaced ends
+its round late. No run here reaches that. It has to be settled before moves join
+the sharded sweep.
+
+**2026-12-23, Stage D, the replication factor through a move (D-168).**
+`sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
+moment node 3 is out, and on every seed the range still takes a write through
+node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
+write unanswered on every seed. The sharded sweep folds check 15 too, but it
+draws no move yet, so shape (a) is where the check is exercised. D-168, D-169
+and D-170 land before #312 is rebuilt.
+
+**2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
+a range and no address for its leader sends its rejection back to the sender of the
+append. The leader then stops registering reads that the node could never confirm, and
+opens a snapshot stream to it. Nothing is learned from the rejection, and the stream takes
+no receive slot until range 0 has named the leader. Where a route exists nothing moves:
+21 scenarios gave the same traces on 1,000 seeds each. Seed 833 of the ordinary sharded
+sweep passes with this on the Stage D stack, and its pin lands with that sweep.
+
+**2026-12-23, undecided histories (D-204, #92).** A run whose history search ran out of
+its budget is neither a catch nor a pass. A test that claims that a variant is not caught
+now fails if one of its runs was undecided, and names it. What a sweep's inputs say is
+printed after the last of them, in input order, from the thread that ran the sweep.
+
+**2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
+input, its simulation's seed and what it said, in input order. The first five leave
+their traces, and the lowest input's panic reaches the test. Inputs take the locks they
+share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
+`ANANKE_DEEP_SEEDS` stops the run instead of selecting another count.
+
+**2026-12-23, Stage D, a node without the range answers a client (D-195, #276).** A node
+that holds no replica of a range now answers a client's request for it at receipt, and
+the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
+only at such a refusal. The network's late copy of a send can still have a write applied
+twice, on three schedules the entry records. They wait for client sessions (#21), and the
+directed test of the first goes red the day sessions close it.
+
+**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
 premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
-(`nightly.yml`, `tier=both`, D-154). Every sweep builds in the `sweep` profile, release with
-debug assertions and overflow checks on (D-197, D-205). CI's test groups run at once, and one
-CI run is 6 to 10 minutes of work instead of 33 to 45 (D-205). The linearizability checker
-verifies each order that its search finds (D-199).
+(`nightly.yml`, `tier=both`, D-154). The tests are divided over its jobs by their measured time,
+and all the jobs run at once. The first such run took 46 minutes, and the last one before it took
+60 (D-206). Every sweep builds in the `sweep` profile, release with debug assertions and overflow
+checks on (D-197, D-205). CI's test groups run at once, and one CI run is 6 to 10 minutes of work
+instead of 33 to 45 (D-205). The linearizability checker verifies each order that its search finds
+(D-199).
 
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
