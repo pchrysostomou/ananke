@@ -183,6 +183,30 @@ pub enum Variant {
     /// other: the second of the two ranges where the cluster's routing lives.
     // D-119: the hold clauses ask the system ranges too.
     ReseededMetaReplicaVotes,
+    /// A server that its latest configuration leaves out never starts an election, whether
+    /// that entry is committed or not: the core as built before D-213. After a change that
+    /// did not finish, such a server can have the best log. The voters lose to that log and
+    /// the server may not stand, so the range has no leader, although a majority of each side
+    /// of the change is up (#349).
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
+    LeftOutNeverStands,
+    /// A server that its latest configuration leaves out counts its own vote on each side of
+    /// that configuration. The thesis has it count no vote of its own (§4.2.2). With one, two
+    /// servers can win the same term.
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
+    LeftOutCountsItself,
+    /// A server that its latest configuration leaves out stops standing once it knows that
+    /// entry to be committed, whatever follows it in its log. A tail of a newer term, which no
+    /// voter has, then beats every voter's log, and the one server that has it may not stand.
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
+    LeftOutForgetsItsTail,
+    /// A server that may not stand keeps the name of its leader when its election timer runs
+    /// out: the core as built before D-213. The timer starts again, so the server answers as
+    /// if it had just heard from that leader, and refuses its vote for one more minimum
+    /// election timeout. An election that needs several such servers can wait for many
+    /// timeouts (#368).
+    // D-213: a server that may not stand forgets a leader that it no longer hears.
+    SilentServerKeepsItsLeader,
 }
 
 impl Variant {
@@ -211,6 +235,10 @@ impl Variant {
         Variant::UnconfirmableReadKept,
         Variant::ReseededRootReplicaVotes,
         Variant::ReseededMetaReplicaVotes,
+        Variant::LeftOutNeverStands,
+        Variant::LeftOutCountsItself,
+        Variant::LeftOutForgetsItsTail,
+        Variant::SilentServerKeepsItsLeader,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -240,6 +268,10 @@ impl Variant {
             Variant::UnconfirmableReadKept => 1 << 17,
             Variant::ReseededRootReplicaVotes => 1 << 18,
             Variant::ReseededMetaReplicaVotes => 1 << 19,
+            Variant::LeftOutNeverStands => 1 << 26,
+            Variant::LeftOutCountsItself => 1 << 27,
+            Variant::LeftOutForgetsItsTail => 1 << 28,
+            Variant::SilentServerKeepsItsLeader => 1 << 30,
         }
     }
 }
@@ -521,9 +553,9 @@ pub enum Input {
     /// rather than at its timer, and to repeat it every heartbeat interval until it
     /// hears from a leader or its own timer fires (SHARD.md §5, Q21): the right
     /// half's replica on the node whose parent led at the split's apply. A pre-vote
-    /// changes no term, so a repeat disturbs nothing; a quarantined server, a
-    /// non-voter and a server that knows a leader do nothing with it.
-    // D-100
+    /// changes no term, so a repeat disturbs nothing; a server that may not stand
+    /// (RAFT.md §1) and a server that knows a leader do nothing with it.
+    // D-100, D-213
     Campaign,
     /// The snapshot task completed a [`SnapshotAction::Take`]: a checkpoint at
     /// `index`, whose entry has `term`, is on disk and recorded (RAFT.md §1).
@@ -1540,7 +1572,9 @@ impl Raft {
 
     /// The leader asked this server to take over: an election now, no pre-vote,
     /// with vote requests marked as the leader's wish. A server that is not a
-    /// voter of the configuration in force cannot win and does not try; a
+    /// voter of the configuration in force does not try, also where it would
+    /// stand at its own timer (D-213): the leader that asks is in office, and the
+    /// lead would not stay with a server that the configuration leaves out. A
     /// quarantined server never campaigns (RAFT.md §3).
     fn on_timeout_now(&mut self, from: ServerId) {
         if self.quarantined
@@ -1696,12 +1730,47 @@ impl Raft {
             let count = merged.iter().filter(|s| granted.contains(s)).count();
             return count * 2 > merged.len();
         }
+        if self.config.variants.contains(Variant::LeftOutCountsItself)
+            && matches!(self.role, Role::PreCandidate | Role::Candidate)
+            && !self.membership.is_voter(self.id)
+        {
+            let side = |set: &[ServerId]| {
+                (set.iter().filter(|s| granted.contains(s)).count() + 1) * 2 > set.len()
+            };
+            let new = self.membership.new_voters.as_deref();
+            return side(&self.membership.voters) && new.is_none_or(side);
+        }
         self.membership.has_majority(granted)
     }
 
-    /// Whether this server may start an election: a voter, not quarantined.
+    /// Whether this server starts an election when its timer fires, or when the range layer
+    /// asks for one. Not on a re-seeded store (D-035). A voter of its latest configuration
+    /// does. So does a server that this configuration leaves out, until it knows that the
+    /// range can do without it (thesis §4.2.2). Its own vote counts only in a set that names
+    /// it ([`Configuration::has_majority`]).
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
     fn may_campaign(&self) -> bool {
-        !self.quarantined && self.membership.is_voter(self.id)
+        !self.quarantined
+            && (self.membership.is_voter(self.id)
+                || (!self.config.variants.contains(Variant::LeftOutNeverStands)
+                    && !self.knows_it_is_out()))
+    }
+
+    /// Whether this server knows two entries of its log to be committed: the one of its
+    /// latest configuration, and one of the last term in its log. Then the range can do
+    /// without it. A majority that would elect this server has a voter that holds both
+    /// entries. The voter with the best log in that majority has the same configuration, and
+    /// wins with the same votes. A restart forgets the commit index and keeps the applied one,
+    /// so the larger of the two is what a server knows.
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
+    fn knows_it_is_out(&self) -> bool {
+        let known = self.commit.max(self.applied);
+        self.membership_index <= known
+            && (self
+                .config
+                .variants
+                .contains(Variant::LeftOutForgetsItsTail)
+                || self.term_at(known) == Some(self.last_term()))
     }
 
     /// [`Input::Campaign`]: the pre-vote now, and the hurry set until a leader is
@@ -1842,11 +1911,23 @@ impl Raft {
                     self.hurry = false;
                     // A quarantined server never campaigns: leading takes a vote
                     // for itself, and it grants none (RAFT.md §3).
-                    if self.quarantined || !self.membership.is_voter(self.id) {
-                        // D-033: a server that is not a voter of the
-                        // configuration in force does not campaign. A learner, a
-                        // server with no configuration yet, and a removed server
-                        // cannot win (thesis §4.2.1) and would only knock.
+                    if !self.may_campaign() {
+                        // D-033, D-213: nor does a server that its configuration
+                        // leaves out, once it knows that the range can do without it. A
+                        // learner, a server with no configuration yet and a server whose
+                        // removal is committed would only knock. Such a server has heard
+                        // no leader for a whole timeout, so it no longer answers for
+                        // one: a server that stands can need its vote. A quarantined
+                        // server keeps the name, since nobody needs a vote that it never
+                        // gives.
+                        if !self.quarantined
+                            && !self
+                                .config
+                                .variants
+                                .contains(Variant::SilentServerKeepsItsLeader)
+                        {
+                            self.leader = None;
+                        }
                         self.reset_election_timer();
                     } else if self.config.variants.contains(Variant::NoPreVote) {
                         self.become_candidate();

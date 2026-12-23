@@ -443,14 +443,11 @@ struct Coverage {
     /// takes the pinned seed off the hold (D-099, after seed 368).
     live_install_holds: usize,
     live_install_holds_first: Option<u64>,
-    /// Replicas the timer check asked no election of, since they may hold none: non-voters
-    /// of their own configuration in force, and replicas their node removed (D-174). This
-    /// scenario moves no range, so it has none of either.
+    /// Replicas the timer check asked no election of, since they may hold none: those that
+    /// know that their own configuration in force leaves them out, and those their node
+    /// removed (D-174, D-213). This scenario moves no range, so it has none of either.
     timer_skipped_non_voters: usize,
     timer_skipped_removed: usize,
-    /// Ranges the majority rule excused with a majority of voters able on each side (D-186,
-    /// #349). This scenario moves no range, so it has none.
-    dead_ends: usize,
     /// The split arm (SHARD.md §5; D-100): splits the admins asked, answered
     /// done, refused by reason and unanswered; and, read off the trace, splits that
     /// took effect, right halves' replicas created, terms a right half led in and
@@ -617,7 +614,6 @@ impl std::fmt::Debug for Coverage {
             .field("live_install_holds_first", &self.live_install_holds_first)
             .field("timer_skipped_non_voters", &self.timer_skipped_non_voters)
             .field("timer_skipped_removed", &self.timer_skipped_removed)
-            .field("dead_ends", &self.dead_ends)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
             .field("live_half_install_seeds", &self.live_half_install_seeds)
@@ -910,7 +906,6 @@ impl Coverage {
         let skips = report.timer_skips();
         self.timer_skipped_non_voters += skips.non_voters.len();
         self.timer_skipped_removed += skips.removed.len();
-        self.dead_ends += report.dead_ends().len();
         self.multi_range_frames += report.frames_of_several_ranges();
         let (hit, fired) = report.arms_hit_their_ranges();
         self.arms_hit += hit;
@@ -1027,7 +1022,6 @@ impl Coverage {
             live_install_holds_first,
             timer_skipped_non_voters,
             timer_skipped_removed,
-            dead_ends,
             splits,
             split_coverage,
             live_half_install_seeds,
@@ -1133,7 +1127,6 @@ impl Coverage {
             least(self.live_install_holds_first, live_install_holds_first);
         self.timer_skipped_non_voters += timer_skipped_non_voters;
         self.timer_skipped_removed += timer_skipped_removed;
-        self.dead_ends += dead_ends;
         let raft::SplitStats {
             asked,
             done,
@@ -1619,7 +1612,7 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             let mut mine = Coverage::default();
             mine.add(&report);
             // No node without the range answers a client on these two seeds (D-195), and this
-            // scenario moves no range (D-174, D-186). Give each count a value of its own, so
+            // scenario moves no range (D-174). Give each count a value of its own, so
             // that one `merge` drops or mixes up is seen.
             mine.unheld_answers = raft::UnheldAnswers {
                 empty: 1,
@@ -1634,7 +1627,6 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             mine.returned_waiting = 9;
             mine.timer_skipped_non_voters = 10;
             mine.timer_skipped_removed = 11;
-            mine.dead_ends = 12;
             reversed.merge(mine);
         }
         let merged = format!("{reversed:?}");
@@ -1647,8 +1639,7 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             "{merged}"
         );
         assert!(
-            merged
-                .contains("timer_skipped_non_voters: 20, timer_skipped_removed: 22, dead_ends: 24"),
+            merged.contains("timer_skipped_non_voters: 20, timer_skipped_removed: 22"),
             "{merged}"
         );
         reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
