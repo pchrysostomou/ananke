@@ -124,8 +124,8 @@ pub struct Found {
 /// The split beside its right half, for `seed`, every node under `range`.
 ///
 /// Where the node was a voter of P, P's leader is cut off from it from its loss until the range
-/// that it is to hold is installed. That range's leader is the third node. Where it was none,
-/// node 4 has its place in P, and after the loss that range takes the node in first and P
+/// that it is to hold is installed and runs. That range's leader is the third node. Where it was
+/// none, node 4 has its place in P, and after the loss that range takes the node in first and P
 /// second. The first of P's leaders took a checkpoint for node 4 and compacted its log, so
 /// another leads P from then on. Where the node holds a part of R alone, node 4 has its place
 /// in R before R splits.
@@ -179,6 +179,11 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
             && matches!(record.event, TraceEvent::RangeCreated {
                 range: of, cause: RangeCause::Snapshot, ..
             } if of == held)
+    })?;
+    // The creation is traced at the switch. The replica runs once its store is open.
+    run.until(installed, "the range did not start there", |record| {
+        on(record, node)
+            && matches!(record.event, TraceEvent::RaftRecovered { range: of, .. } if of == held)
     })?;
     if case == Case::Restarted {
         run.crash(node);
