@@ -5602,8 +5602,7 @@ mod tests {
     ///   the state no reader may find;
     /// - the apply acquires the table twice, and finds P's descriptor alone each time. The
     ///   first only reads: it asks whether another range holds a key of R's span (D-214). The
-    ///   second puts both halves in.
-    ///   Before D-214 the second was the only one.
+    ///   second puts both halves in, and was the only one before D-214.
     ///
     /// **What fails it.** A return to one acquisition for each half, in either order, under
     /// the helper or not, with or without an event traced between them, and whichever of them
