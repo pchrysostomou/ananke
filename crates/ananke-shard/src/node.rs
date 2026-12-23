@@ -123,9 +123,9 @@ pub trait Host {
     fn unrouted(&self, to: ServerId) -> bool;
 
     /// Puts one frame of placeholders' rejections on the socket, back to `sender`, the
-    /// transport sender of the appends they answer (SHARD.md §5; D-180). It is the only
-    /// send a node addresses by a socket address. The address is used once, for a node
-    /// with no route to the leader, and kept nowhere.
+    /// transport sender of the appends they answer (SHARD.md §5; D-180). Every other Raft
+    /// message the `raft` task sends is addressed by a server id ([`Host::ship`]). The
+    /// address is used once, for a node with no route to the leader, and kept nowhere.
     // D-180
     fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()>;
 
@@ -870,8 +870,8 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// What a placeholder does with one message (SHARD.md §5, Q22), executed as a core's
     /// early outputs are. `true` if it answered.
     ///
-    /// An answer goes through the outbox like every message a node sends, unless it is
-    /// the placeholder's rejection of the append it was handed and the node holds no
+    /// An answer goes through the outbox like every Raft message this task sends, unless it
+    /// is the placeholder's rejection of the append it was handed and the node holds no
     /// route to the leader. That one goes in `returns`, back to the sender of the frame
     /// the append came in. The path is chosen on the message as it leaves and not on this
     /// call ([`Taken::rejection`]). A placeholder that wrongly acknowledged, or granted a
@@ -3812,7 +3812,7 @@ mod tests {
         let frames = neither.frames;
         assert_eq!((frames.returned, frames.frames, frames.unrouted), (2, 2, 2));
 
-        // A route to server 2 alone: its two rejections go that way.
+        // A route to server 2 alone: its three rejections go that way.
         let one = run(correct, &[OTHER]);
         assert_eq!(one.returned, [to_other]);
         assert_eq!(traced(&one), [(4, 8, 5, 7)]);

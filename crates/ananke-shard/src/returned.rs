@@ -1,7 +1,7 @@
 //! A placeholder's rejection where the node holds no route to the leader it answers
 //! (SHARD.md §5, D-180).
 //!
-//! What a node sends goes to a server id, through the per-peer
+//! A Raft message that the `raft` task sends goes to a server id, through the per-peer
 //! [`Outbox`](crate::outbox::Outbox), to the address configuration names or the one range
 //! 0 registered (§2, Q8; D-159). A node can be reached by a leader it holds neither for:
 //! it restarted or lost its store while range 0 had no leader to answer its lookup, or it
