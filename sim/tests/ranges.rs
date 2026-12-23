@@ -36,7 +36,9 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, lease, ranges, seeds, sweep, verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -95,7 +97,10 @@ fn every_seed_passes_on_the_correct_node() {
     let mut multi_range_frames = 0usize;
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
-        let outcome = report.check();
+        // D-215: no replica votes while a lease can count on its promise. No clock drifts here.
+        let outcome = report
+            .check()
+            .and_then(|()| lease::promises_kept(seed, report.records(), &[]));
         if outcome.is_err() {
             write_trace(&format!("ranges-{seed}"), &report.checked.jsonl());
         }
@@ -918,9 +923,9 @@ fn each_range_draws_its_election_timer_from_its_own_stream() {
 ///
 /// The re-seed's own choice is made in the run above. This one is made in
 /// `server::run`, before any store opens, over the listing beside the node, and until
-/// this test nothing in the simulator asked it — `newest_not_lost` was driven only by
-/// `reseed::tests` calling it directly, so a `run` that ignored it and opened the
-/// directory configuration names every time passed the whole tree. That is the defect
+/// this test nothing in the simulator asked it — the choice (`start_dir` since D-212) was
+/// driven only by `reseed::tests` calling it directly, so a `run` that ignored it and opened
+/// the directory configuration names every time passed the whole tree. That is the defect
 /// a check that drives the helper instead of the thing under test leaves behind.
 ///
 /// The evidence is what a wrong answer would cost: the configured directory is marked
