@@ -39,7 +39,7 @@ struct Dropped {
     heard: Option<Instant>,
     /// The last answer: its number, whether it is a proof for the replica as it was, and whether
     /// it arrived, and when.
-    answer: Option<(u64, &'static str, Option<Instant>)>,
+    answer: Option<(u64, &'static str, Option<Instant>, u64)>,
 }
 
 #[derive(Default, Debug)]
@@ -134,7 +134,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
                     if let Some(asker) = (1..=5_u64).find(|server| raft::server_addr(*server) == *to) {
                         let range = answer.range.get();
                         if let Some(gone) = dropped.get(&(range, asker))
-                            && gone.answer.as_ref().is_some_and(|(seq, ..)| *seq == answer.response.seq)
+                            && gone.answer.as_ref().is_some_and(|(seq, .., by)| *seq == answer.response.seq && *by == node)
                         {
                             answered.insert(id.get(), (range, asker, answer.response.seq));
                         }
@@ -155,7 +155,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
             TraceEvent::MessageDelivered { id, .. } => {
                 if let Some((range, asker, seq)) = answered.remove(&id.get())
                     && let Some(gone) = dropped.get_mut(&(range, asker))
-                    && let Some((of, _, arrived)) = gone.answer.as_mut()
+                    && let Some((of, _, arrived, _)) = gone.answer.as_mut()
                     && *of == seq
                 {
                     *arrived = Some(record.at);
@@ -171,7 +171,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
             TraceEvent::RangeCollectionAnswered { range, asker, generation, .. } => {
                 if let Some(gone) = dropped.get_mut(&(*range, *asker)) {
                     gone.answers += 1;
-                    let TraceEvent::RangeCollectionAnswered { seq, voters, .. } = &record.event else { unreachable!() };
+                    let TraceEvent::RangeCollectionAnswered { server, seq, voters, .. } = &record.event else { unreachable!() };
                     let own = held.get(&(*range, *asker));
                     let generation = generation.unwrap_or(0);
                     let proof = match own {
@@ -180,7 +180,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
                         Some(own) if generation < own.generation => "it is earlier than the replica's",
                         Some(_) => "it is a proof",
                     };
-                    gone.answer = Some((*seq, proof, None));
+                    gone.answer = Some((*seq, proof, None, *server));
                 }
                 out.count("answers");
                 answers.insert((*range, *asker), generation.unwrap_or(0));
@@ -267,7 +267,7 @@ fn measure(records: &[TraceRecord]) -> Measured {
             };
             out.count(format!("left at the end, over 2.3 s after the drop, because: {did}"));
             if did == "a leader answered it"
-                && let Some((_, proof, arrived)) = &gone.answer
+                && let Some((_, proof, arrived, _)) = &gone.answer
             {
                 let arrived = match arrived {
                     None => "it never arrived".to_owned(),
@@ -326,6 +326,21 @@ fn report(name: &str, run: impl Fn(u64) -> (Vec<TraceRecord>, bool) + Sync + Sen
         println!(
             "MEASURE   ms after the drop, {role}: {} of them, least {}, 5 % {}, median {}, 95 % {}, 99 % {}, most {}",
             took.len(), took[0], at(5), at(50), at(95), at(99), took[took.len() - 1]
+        );
+    }
+    for (seed, (one, _)) in all.iter().enumerate().take(20) {
+        let of = |what: &str| one.counts.iter().filter(|(k, _)| k.starts_with(what)).map(|(_, n)| n).sum::<u64>();
+        println!(
+            "MEASURE   seed {seed}: {} collected ({} equal, {} strict; leaders {}, followers fed past {}, learners never named {}, still named by their own {}), refused {}, left over 2.3 s after the drop {}",
+            one.counts.get("collected").copied().unwrap_or(0),
+            one.counts.get("collected equal").copied().unwrap_or(0),
+            one.counts.get("collected strict").copied().unwrap_or(0),
+            of("collected equal: leader") + of("collected strict: leader"),
+            of("collected equal: follower") + of("collected strict: follower"),
+            of("collected equal: learner") + of("collected strict: learner"),
+            of("collected equal: still") + of("collected strict: still"),
+            of("refused"),
+            of("left at the end, over 2.3 s after the drop: "),
         );
     }
     for (what, seeds) in late {
