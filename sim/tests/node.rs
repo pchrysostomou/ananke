@@ -363,6 +363,11 @@ struct Coverage {
     /// takes the pinned seed off the hold (D-099, after seed 368).
     live_install_holds: usize,
     live_install_holds_first: Option<u64>,
+    /// Replicas the timer check asked no election of, since they may hold none: non-voters
+    /// of their own configuration in force, and replicas their node removed (D-174). This
+    /// scenario moves no range, so it has none of either.
+    timer_skipped_non_voters: usize,
+    timer_skipped_removed: usize,
     /// The split arm (SHARD.md §5; D-100): splits the admins asked, answered
     /// done, refused by reason and unanswered; and, read off the trace, splits that
     /// took effect, right halves' replicas created, terms a right half led in and
@@ -520,6 +525,8 @@ impl std::fmt::Debug for Coverage {
             .field("ids_granted_fewest", &self.ids_granted_fewest)
             .field("live_install_holds", &self.live_install_holds)
             .field("live_install_holds_first", &self.live_install_holds_first)
+            .field("timer_skipped_non_voters", &self.timer_skipped_non_voters)
+            .field("timer_skipped_removed", &self.timer_skipped_removed)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
             .field("live_half_install_seeds", &self.live_half_install_seeds)
@@ -801,6 +808,9 @@ impl Coverage {
                     .map_or(report.seed, |first| first.min(report.seed)),
             );
         }
+        let skips = report.timer_skips();
+        self.timer_skipped_non_voters += skips.non_voters.len();
+        self.timer_skipped_removed += skips.removed.len();
         self.multi_range_frames += report.frames_of_several_ranges();
         let (hit, fired) = report.arms_hit_their_ranges();
         self.arms_hit += hit;
