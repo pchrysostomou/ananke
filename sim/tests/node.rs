@@ -2877,13 +2877,21 @@ fn range_folds_compared() -> u64 {
 }
 
 /// What one seed's comparison found: the folds in violation over the whole run, each
-/// with its own words, and whether a split took effect on the run — the shape the
-/// split's variants need before any of them has anything to break.
+/// with its own words, the folds its checker asks, and whether a split took effect on the
+/// run — the shape the split's variants need before any of them has anything to break.
 #[derive(Debug, Default)]
 struct FoldsFound {
     tripped: BTreeMap<Fold, String>,
+    /// A fold the checker does not ask says `Ok` having judged nothing, and is printed as
+    /// not asked ([`invariants::Checker::asks`], D-168).
+    asked: BTreeSet<Fold>,
     split: bool,
 }
+
+/// A checker folded over a prefix of a run from its first record: [`invariants::folded`],
+/// or [`invariants::folded_for_moves`] where the run places or moves replicas, which asks
+/// check 15 too (D-168).
+type WholeFold = fn(&[TraceRecord]) -> invariants::Checker;
 
 /// One run's comparison, **fold by fold**: at eight prefixes, a checker fed the
 /// records thirty-seven at a time against the checker folded over the whole prefix from
@@ -2901,9 +2909,25 @@ fn compare_range_folds(
     system: &str,
     records: &[TraceRecord],
 ) -> Result<FoldsFound, String> {
-    let mut incremental = invariants::Checker::new(true);
+    compare_range_folds_with(seed, system, records, invariants::folded)
+}
+
+/// [`compare_range_folds`] with `whole_fold` as the fold over a prefix. Over no record it is
+/// the checker fed in chunks, so the two ask the same folds.
+// D-168
+fn compare_range_folds_with(
+    seed: u64,
+    system: &str,
+    records: &[TraceRecord],
+    whole_fold: WholeFold,
+) -> Result<FoldsFound, String> {
+    let mut incremental = whole_fold(&[]);
     let mut fed = 0;
     let mut found = FoldsFound {
+        asked: Fold::ALL
+            .into_iter()
+            .filter(|fold| incremental.asks(*fold))
+            .collect(),
         split: raft::splits_of(records).applied > 0,
         ..FoldsFound::default()
     };
@@ -2914,7 +2938,7 @@ fn compare_range_folds(
             incremental.extend(&records[fed..next]);
             fed = next;
         }
-        let whole = invariants::folded(&records[..stop]);
+        let whole = whole_fold(&records[..stop]);
         let at = |what: String| {
             format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, {what}",
@@ -2968,15 +2992,38 @@ fn compare_range_folds(
 /// Runs `system` over `seeds` seeds, compares the range layer's folds fold by fold on
 /// every run, fails on any disagreement, and prints each fold's trip count over the
 /// seeds compared, with the first violation of each, so a comparison that saw only
-/// `Ok` of a fold is visible at every tier.
+/// `Ok` of a fold is visible at every tier. A fold the checker does not ask is printed as
+/// not asked, and not as `Ok` on every seed (D-168).
 // D-106: the range layer's folds compared fold by fold, per pair.
 fn range_folds_under(
     system: &str,
     seeds: u64,
     run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
 ) -> Vec<FoldsFound> {
-    let outcomes: Vec<Result<FoldsFound, String>> =
-        sweep(seeds, |seed| compare_range_folds(seed, system, &run(seed)));
+    range_folds_with(system, seeds, invariants::folded, run)
+}
+
+/// [`range_folds_under`] with check 15 asked too, for a scenario whose driver places or
+/// moves replicas: the sharded sweep.
+// D-168
+fn range_folds_for_moves(
+    system: &str,
+    seeds: u64,
+    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+) -> Vec<FoldsFound> {
+    range_folds_with(system, seeds, invariants::folded_for_moves, run)
+}
+
+/// [`range_folds_under`] and [`range_folds_for_moves`], by the fold over a prefix.
+fn range_folds_with(
+    system: &str,
+    seeds: u64,
+    whole_fold: WholeFold,
+    run: impl Fn(u64) -> Vec<TraceRecord> + Sync + Send,
+) -> Vec<FoldsFound> {
+    let outcomes: Vec<Result<FoldsFound, String>> = sweep(seeds, |seed| {
+        compare_range_folds_with(seed, system, &run(seed), whole_fold)
+    });
     let mismatches: Vec<Result<(), String>> = outcomes
         .iter()
         .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
@@ -2988,11 +3035,10 @@ fn range_folds_under(
     let tripped: Vec<String> = Fold::ALL
         .iter()
         .map(|fold| {
-            let on = found
-                .iter()
-                .filter(|seed| seed.tripped.contains_key(fold))
-                .count();
-            format!("{fold} {on}/{seeds}")
+            if !found.iter().any(|seed| seed.asked.contains(fold)) {
+                return format!("{fold} not asked");
+            }
+            format!("{fold} {}/{seeds}", tripped_on(&found, *fold))
         })
         .collect();
     let first: BTreeMap<Fold, &str> = Fold::ALL
@@ -3295,7 +3341,7 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_
 fn the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep()
  {
     let compared = range_folds_compared();
-    let found = range_folds_under("ApplyIgnoresSpan on the sharded sweep", compared, |seed| {
+    let found = range_folds_for_moves("ApplyIgnoresSpan on the sharded sweep", compared, |seed| {
         ananke_sim::shard::run_to_the_end(
             seed,
             Variants::default(),
@@ -3377,7 +3423,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_trust_stale_d
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at_receipt_only() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("ReadCheckAtReceiptOnly", seeds, |seed| {
+    let found = range_folds_for_moves("ReadCheckAtReceiptOnly", seeds, |seed| {
         ananke_sim::shard::run_of(
             seed,
             Variants::default(),
@@ -3403,7 +3449,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_9_trips_under_read_check_at
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder() {
     let seeds = range_folds_compared();
-    let found = range_folds_under("MetaOverwritesByArrival, sharded", seeds, |seed| {
+    let found = range_folds_for_moves("MetaOverwritesByArrival, sharded", seeds, |seed| {
         ananke_sim::shard::run_of(
             seed,
             Variants::default(),

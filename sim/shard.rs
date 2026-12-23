@@ -1538,7 +1538,7 @@ struct Watch {
 impl Watch {
     /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
     fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::of_descriptors();
+        let mut checks = raft::Watch::for_moves();
         checks.stops = stops;
         Self {
             checks,

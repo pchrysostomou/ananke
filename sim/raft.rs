@@ -4373,19 +4373,23 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
-        self.check_with(Self::liveness)
+        self.check_with(ananke_shard::invariants::all, Self::liveness)
     }
 
     /// [`Report::check`] for a run whose ranges are made by splits, its write bound asked
-    /// per range the run ended with ([`Report::liveness_by_final_range`]); every other
-    /// check is the same, in the same order.
+    /// per range the run ended with ([`Report::liveness_by_final_range`]) and check 15 asked
+    /// among the range layer's (Q32); every other check is the same, in the same order.
     ///
     /// # Errors
     ///
     /// A message naming the seed and the violation.
     // D-113: the write bound per range the run ended with.
+    // D-168: and check 15, for the sharded sweep, whose driver places the replicas.
     pub fn check_by_final_range(&self) -> Result<(), String> {
-        self.check_with(Self::liveness_by_final_range)
+        self.check_with(
+            ananke_shard::invariants::all_for_moves,
+            Self::liveness_by_final_range,
+        )
     }
 
     /// Check 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141):
@@ -4423,8 +4427,15 @@ impl Report {
             .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
-    /// The checks, with `liveness` as the reading of the write bound.
-    fn check_with(&self, liveness: fn(&Self) -> Result<(), String>) -> Result<(), String> {
+    /// The checks, with `range_layer` as the range layer's over the whole run and `liveness`
+    /// as the reading of the write bound. Each of the two answers with a verdict, so a
+    /// caller chooses which checks are asked and never how much of a checker's verdict is
+    /// read: the clause for a run's end is part of both forms (D-192, D-168).
+    fn check_with(
+        &self,
+        range_layer: fn(&[TraceRecord]) -> Result<(), String>,
+        liveness: fn(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         if let Some(why) = &self.stopped {
@@ -4442,7 +4453,7 @@ impl Report {
         // of a run that traces descriptors: the node's. One group traces none (Q40).
         // D-097
         if self.traces_descriptors()
-            && let Err(violation) = ananke_shard::invariants::all(&self.records)
+            && let Err(violation) = range_layer(&self.records)
         {
             return fail(violation);
         }
@@ -10560,10 +10571,12 @@ impl Default for Watch {
 }
 
 impl Watch {
-    /// A watch whose range layer's checks fold, as the node's traces need.
-    pub(crate) fn of_descriptors() -> Self {
+    /// A watch whose range layer's checks fold, as the node's traces need, check 15 among
+    /// them: the sharded sweep's.
+    // D-168
+    pub(crate) fn for_moves() -> Self {
         Self {
-            shard: ananke_shard::invariants::Checker::new(true),
+            shard: ananke_shard::invariants::Checker::for_moves(),
             ..Self::default()
         }
     }
@@ -15755,6 +15768,104 @@ mod right_half_arrival {
         )
         .expect("the second is late");
         assert!(first.starts_with("right half's arrival: node 3"), "{first}");
+    }
+}
+
+/// Check 16's clause for a run's end (D-192), planted in a run that passed: what every
+/// check of a whole run must ask, and a [`ananke_shard::invariants::Checker::verdict`] does
+/// not.
+// D-168
+#[cfg(test)]
+pub(crate) mod run_end {
+    use ananke_env::{MetaDescriptor, RangeCause};
+
+    use super::*;
+
+    /// The clause's words.
+    pub(crate) const STILL_WAITS: &str =
+        "which no apply traced by the run's end; only a statement held it";
+
+    /// `records` with a descriptor left waiting at their end. A node that never held the
+    /// first range installs it one generation past the run's last, and meta applies that
+    /// descriptor. No apply traces the generation, so nothing but a statement holds it.
+    pub(crate) fn left_waiting(records: &[TraceRecord]) -> Vec<TraceRecord> {
+        let range = ananke_shard::system::FIRST_USER_RANGE;
+        let checker = ananke_shard::invariants::folded(records);
+        let last = checker
+            .descriptors()
+            .at(range, u64::MAX)
+            .expect("the range has a descriptor");
+        let generation = last.generation + 1;
+        let index = records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::MetaApplied { index, .. } => Some(index),
+                _ => None,
+            })
+            .max()
+            .expect("the bootstrap's meta apply");
+        let at = records.last().expect("a run").at;
+        let of = |node: u32, event: TraceEvent| TraceRecord {
+            at,
+            decided: at,
+            node: Some(NodeId::new(node)),
+            event,
+        };
+        let mut waiting = records.to_vec();
+        waiting.push(of(
+            9,
+            TraceEvent::RangeCreated {
+                range,
+                cause: RangeCause::Snapshot,
+                parent: None,
+                start: last.start.clone(),
+                end: last.end.clone(),
+                generation,
+                voters: last.voters.clone(),
+                floor_index: u64::MAX - 1,
+                floor_term: 1,
+                incarnation: u64::MAX,
+            },
+        ));
+        waiting.push(of(
+            1,
+            TraceEvent::MetaApplied {
+                index: index + 1,
+                descriptors: vec![MetaDescriptor {
+                    range,
+                    start: last.start.clone(),
+                    end: last.end.clone(),
+                    generation,
+                    voters: last.voters.clone(),
+                    won: vec![(last.start.clone(), last.end.clone())],
+                }],
+            },
+        ));
+        waiting
+    }
+
+    /// The node sweep's check and the sharded sweep's both ask the clause: each passes its
+    /// own run, and fails it with a descriptor left waiting, in the clause's words.
+    #[test]
+    fn both_checks_of_a_report_ask_the_clause_for_a_runs_end() {
+        let mut node = run_on_the_node(
+            0,
+            Variants::default(),
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        );
+        let mut sharded = crate::shard::run(0).checked;
+        assert_eq!(node.check(), Ok(()));
+        assert_eq!(sharded.check_by_final_range(), Ok(()));
+        node.records = left_waiting(&node.records);
+        sharded.records = left_waiting(&sharded.records);
+        for why in [node.check(), sharded.check_by_final_range()] {
+            let why = why.expect_err("a descriptor still waits");
+            assert!(
+                why.starts_with("seed 0: ") && why.contains(STILL_WAITS),
+                "{why}"
+            );
+        }
     }
 }
 
