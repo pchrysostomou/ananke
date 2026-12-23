@@ -62,8 +62,9 @@
 3	shard	0.4	seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound	5
 3	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 3	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 4: 5821.0 cpu s
+# shard 4: 6248.6 cpu s
 4	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
+4	left_out	427.6	a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart	2
 4	shard	69.7	a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep	5
 4	parallel	47.2	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	5
 4	reseed	23.6	a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught	5
