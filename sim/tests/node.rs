@@ -79,8 +79,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
 use ananke_sim::{
-    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
-    write_trace,
+    VariantOutcome, assert_decided, node_as_found, raft_as_found, seeds, sweep, tally,
+    variant_violation, verdict, violations, write_trace,
 };
 
 /// The correct node, on the seeds this tier runs.
@@ -107,10 +107,12 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the run on the node as it stands ([`moved_by_d195`]).
-// D-195
+/// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
+/// changed is off as well: [`node_as_found`] for the node, and [`raft_as_found`] for the cores
+/// that such a run takes.
+// D-195, D-212
 fn as_found(node: NodeVariants) -> NodeVariants {
-    node.with(NodeVariant::UnheldLocalDropped)
+    node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
 
 /// [`correct`] as its seed was found ([`as_found`]).
@@ -118,7 +120,7 @@ fn as_found(node: NodeVariants) -> NodeVariants {
 fn correct_as_found(seed: u64) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         RangeVariants::correct(),
     )
@@ -129,7 +131,7 @@ fn correct_as_found(seed: u64) -> raft::Report {
 fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     raft::run_on_the_node(
         seed,
-        variants,
+        raft_as_found(variants),
         as_found(NodeVariants::correct()),
         RangeVariants::correct(),
     )
@@ -4767,7 +4769,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     let on = |record: &TraceRecord| record.node.is_some_and(|n| n.get() == node);
     let variant = raft::run_on_the_node(
         seed,
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]),
     );

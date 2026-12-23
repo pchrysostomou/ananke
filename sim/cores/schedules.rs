@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use ananke_raft::core::{Input, Variants};
-use ananke_raft::types::{Index, Payload, ServerId};
+use ananke_raft::types::{Payload, ServerId};
 
 use super::{Group, TICK, WINDOW, ids};
 
@@ -406,9 +406,10 @@ pub fn run(world: World, variants: Variants, numbers: Range<u64>) -> (Tally, Vec
 #[must_use]
 pub fn replay(world: World, variants: Variants, number: u64) -> String {
     let mut lines = format!("{}, schedule {number}, {variants:?}\n", world.name);
-    schedule(world, variants, number, |what, group| {
+    let (.., verdict) = schedule(world, variants, number, |what, group| {
         lines.push_str(&format!("{what}\n{}", group.show()));
     });
+    lines.push_str(&format!("{verdict:?}"));
     lines
 }
 

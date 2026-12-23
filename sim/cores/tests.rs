@@ -7,7 +7,10 @@ use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Payload, ServerId};
 
-use super::{Group, HEARTBEAT, TICK, WINDOW, ids};
+use super::{Group, Store, TICK, WINDOW, ids};
+
+/// A leader's heartbeat is due every this many ticks.
+const HEARTBEAT: u64 = 2;
 
 /// The leader before D-212.
 fn before() -> Variants {
@@ -24,11 +27,51 @@ fn election(message: &Message) -> bool {
 }
 
 impl Group {
+    fn new(voters: &[u64], spares: &[u64], variants: Variants) -> Self {
+        Self::numbered(voters, spares, variants, 1)
+    }
+
+    /// Whether `id` leads and has committed its whole log.
+    fn has_committed_all(&self, id: u64) -> bool {
+        self.leads(id) && self.core(id).commit() == self.core(id).last_index()
+    }
+
+    /// Delivers what is under way between these servers, and what that brings about, until
+    /// none is left. The rest stays under way.
+    fn settle(&mut self, among: &[u64]) {
+        self.settle_where(|from, to, _| among.contains(&from) && among.contains(&to));
+    }
+
+    /// Delivers what `lets` lets through until none of it is left.
+    ///
+    /// # Panics
+    ///
+    /// Panics on servers that answer each other without end, and shows the last of it.
+    fn settle_where(&mut self, lets: impl Fn(u64, u64, &Message) -> bool) {
+        const ENDLESS: usize = 5_000;
+        let mut last = Vec::new();
+        for delivered in 0.. {
+            let Some(at) = self
+                .wire
+                .iter()
+                .position(|(from, to, message)| lets(*from, *to, message))
+            else {
+                return;
+            };
+            let (from, to, message) = self.wire.remove(at);
+            if delivered >= ENDLESS {
+                last.push(format!("{from} to {to}: {message:?}"));
+            }
+            assert!(delivered < ENDLESS + 12, "no end: {last:#?}");
+            self.deliver(from, to, message);
+        }
+    }
+
     /// An operator empties the disk of a server that the group has removed, and starts it
     /// under its old id to be added again. The texts forbid it: such a server comes back
     /// under a new id (D-212).
     fn wipe(&mut self, id: u64) {
-        self.stores.insert(id, super::Store::fresh(&[]));
+        self.stores.insert(id, Store::fresh(&[]));
         self.restart(id);
         self.emptied(id);
     }

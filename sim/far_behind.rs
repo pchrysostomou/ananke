@@ -11,8 +11,8 @@
 //! each user range. Two things happen, in an order that the run chooses ([`Order`]):
 //!
 //! - server 3 loses its store and is re-seeded;
-//! - one of the two others goes away for [`AWAY`] while the writes go on. The ranges compact
-//!   past it, so it needs a snapshot of each when it comes back.
+//! - one of the two others goes away for six seconds while the writes go on. The ranges
+//!   compact past it, so it needs a snapshot of each when it comes back.
 //!
 //! Then it comes back as the two others restart. Server 3 votes for nobody, so the server that
 //! stayed is elected, with the vote of the one that is far behind.

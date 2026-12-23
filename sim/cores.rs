@@ -11,8 +11,7 @@
 //! streamed: the scenarios with servers have those.
 //!
 //! A run is asked whether two entries were committed at one index, whether a read missed a
-//! commit that came before it, and what every scenario's trace is asked
-//! ([`Group::verdict`]).
+//! commit that came before it, and what every scenario's trace is asked (`Group::verdict`).
 //!
 //! The directed schedules are this module's tests. [`schedules`] draws schedules from a
 //! number, and `sim/tests/cores.rs` sweeps them.
@@ -34,8 +33,6 @@ mod tests;
 /// Check quorum looks every this many ticks of a leader, and for as many after it heard its
 /// leader a server votes for nobody else.
 const WINDOW: u64 = 10;
-/// A leader's heartbeat is due every this many ticks.
-const HEARTBEAT: u64 = 2;
 /// A tick, in nanoseconds of the clock that every message is stamped with.
 const TICK: u64 = 10_000_000;
 
@@ -124,12 +121,7 @@ struct Group {
 
 impl Group {
     /// A group of voters 1 to n on fresh stores, and `spares`, which run and belong to no
-    /// configuration yet.
-    fn new(voters: &[u64], spares: &[u64], variants: Variants) -> Self {
-        Self::numbered(voters, spares, variants, 1)
-    }
-
-    /// The same, with the election timeouts that follow from `numbers`.
+    /// configuration yet. The election timeouts follow from `numbers`.
     fn numbered(voters: &[u64], spares: &[u64], variants: Variants, numbers: u64) -> Self {
         let mut group = Self {
             variants,
@@ -235,11 +227,6 @@ impl Group {
         self.core(id).role() == Role::Leader
     }
 
-    /// Whether `id` leads and has committed its whole log.
-    fn has_committed_all(&self, id: u64) -> bool {
-        self.leads(id) && self.core(id).commit() == self.core(id).last_index()
-    }
-
     /// One step of `id`'s core and what its server does with the outputs, in their order.
     fn step(&mut self, id: u64, input: Input) {
         let outputs = self.cores.get_mut(&id).expect("a server").step(input);
@@ -318,37 +305,6 @@ impl Group {
         }
         let compared = self.compared.get_mut(&id).expect("a server");
         *compared = (*compared).max(through);
-    }
-
-    /// Delivers what is under way between these servers, and what that brings about, until
-    /// none is left. The rest stays under way.
-    fn settle(&mut self, among: &[u64]) {
-        self.settle_where(|from, to, _| among.contains(&from) && among.contains(&to));
-    }
-
-    /// Delivers what `lets` lets through until none of it is left.
-    ///
-    /// # Panics
-    ///
-    /// Panics on servers that answer each other without end, and shows the last of it.
-    fn settle_where(&mut self, lets: impl Fn(u64, u64, &Message) -> bool) {
-        const ENDLESS: usize = 5_000;
-        let mut last = Vec::new();
-        for delivered in 0.. {
-            let Some(at) = self
-                .wire
-                .iter()
-                .position(|(from, to, message)| lets(*from, *to, message))
-            else {
-                return;
-            };
-            let (from, to, message) = self.wire.remove(at);
-            if delivered >= ENDLESS {
-                last.push(format!("{from} to {to}: {message:?}"));
-            }
-            assert!(delivered < ENDLESS + 12, "no end: {last:#?}");
-            self.deliver(from, to, message);
-        }
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
