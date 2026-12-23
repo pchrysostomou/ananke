@@ -145,7 +145,7 @@ const CLIENTS: u64 = RANGES;
 
 /// How long the three run before the loss: long enough to elect on every range,
 /// write past the threshold on every range, and compact.
-const BEFORE: Duration = Duration::from_secs(5);
+pub(crate) const BEFORE: Duration = Duration::from_secs(5);
 /// How long the node is gone before its store's marker is written and it is started
 /// again.
 ///
@@ -155,9 +155,9 @@ const BEFORE: Duration = Duration::from_secs(5);
 /// past it and every one of the four re-seeds is a *stream* rather than a catch-up by
 /// entries. Without it the shape asserts four installs and gets the two or three the
 /// seed happened to compact past, which is correct behaviour reported as a failure.
-const GONE: Duration = Duration::from_secs(4);
+pub(crate) const GONE: Duration = Duration::from_secs(4);
 /// How long the arm keeps the node down after its crash.
-const DOWN: Duration = Duration::from_millis(300);
+pub(crate) const DOWN: Duration = Duration::from_millis(300);
 /// How long the run goes on after the arm's restart: long enough for four streams
 /// through two slots, and the installs they complete.
 const AFTER: Duration = Duration::from_secs(7);
@@ -972,7 +972,12 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
 
 /// A writer of one range, which keeps that range's log growing so it passes its
 /// threshold and its leader compacts.
-async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<Mutex<u64>>) {
+pub(crate) async fn writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
@@ -1444,7 +1449,9 @@ fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn spawn(
+/// Starts server `id` on `at`; with `lose_the_store`, it first marks its configured
+/// directory lost, so its start is refused.
+pub(crate) fn spawn(
     sim: &Sim,
     at: NodeId,
     id: u64,

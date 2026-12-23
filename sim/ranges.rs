@@ -1028,9 +1028,9 @@ pub fn refused_whole_dirs(
 /// of directory is made in the run above and read off the names it leaves; which
 /// directory a later start then opens is a second decision, made in `server::run`
 /// before any store opens, and until a node here is restarted nothing in the simulator
-/// asked it — `newest_not_lost` was exercised only by `reseed::tests` calling it
-/// directly, so a `run` that ignored it and opened the configured directory every time
-/// passed the whole tree. A restart is what binds the two: the configured directory is
+/// asked it — the choice (`start_dir` since D-212) was exercised only by `reseed::tests`
+/// calling it directly, so a `run` that ignored it and opened the configured directory every
+/// time passed the whole tree. A restart is what binds the two: the configured directory is
 /// marked lost, so a node that opens it is refused a second time and re-seeds again,
 /// and both the second refusal and the third generation it would build are visible
 /// here.

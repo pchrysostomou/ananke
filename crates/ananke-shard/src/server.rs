@@ -57,8 +57,8 @@ use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
 use ananke_raft::store::{
     FIRST_INCARNATION, KeyPrefix, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_META, RAFT_TENANT,
-    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, key, mark_store_lost,
-    split_state_into,
+    RaftStore, Recovered, SnapshotRecord, initial_state_into, key, mark_store, mark_store_lost,
+    marker, split_state_into,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
@@ -80,7 +80,7 @@ use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
-use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
+use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
@@ -791,7 +791,8 @@ pub struct ServerHost<E: Environment> {
     // D-109: the placeholder is the host's, and is this set.
     placeholders: Arc<Mutex<BTreeSet<RangeId>>>,
     /// Whether the node runs on an engine a re-seed built, this start's or an earlier
-    /// one's (D-066 opens it as the newest directory not marked lost). Such a node lost
+    /// one's (D-066 opens it as the newest directory, D-212 only once the re-seed
+    /// finished). Such a node lost
     /// an engine that may have held a replica configuration never names — a right half
     /// its own split made — and its fresh engine holds no key to tell it so, so it cannot
     /// tell a range it held before its loss from one it never held: every replica a
@@ -4078,16 +4079,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 
     // The start: one engine, and a store per range under its own prefix (§2, §4).
     //
-    // D-066: the node opens the newest directory not marked lost. Before its first
-    // refusal that is the directory configuration named; after one it is the directory
-    // the re-seed built, and the refused one is stepped over for the rest of the run.
+    // D-066: the node looks at the newest directory. Before its first refusal that is the
+    // directory configuration named; after one it is the directory the re-seed built, and
+    // the refused one is stepped over for the rest of the run.
     let base_dir = engine.dir.clone();
     let present = generations(&env, &base_dir).await?;
-    let mut engine = EngineConfig {
-        dir: newest_not_lost(&present, node_variants)
-            .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
-        ..engine
-    };
+    let StartDir {
+        path: dir,
+        unfinished,
+    } = start_dir(&base_dir, &present, node_variants);
+    let mut engine = EngineConfig { dir, ..engine };
     // The store the engine is opened through: the first hosted range's, or the node's
     // anchor on a node that hosts none (`ANCHOR_GROUP`).
     // D-109
@@ -4095,15 +4096,22 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         || KeyPrefix::group(ANCHOR_GROUP),
         |range| KeyPrefix::group(range.id.get()),
     );
-    let started = start_store(
-        &env,
-        server,
-        &engine,
-        variants,
-        &first_prefix,
-        StartOrder::Correct,
-    )
-    .await;
+    // D-212: a directory whose re-seed never finished is not opened at all, so nothing
+    // reads or writes a store whose replicas may carry no refused mark (#99). The node is
+    // refused again, and the re-seed below marks this directory lost and builds the next.
+    let started = if unfinished {
+        Start::Refused(io::Error::other(UNFINISHED_RESEED))
+    } else {
+        start_store(
+            &env,
+            server,
+            &engine,
+            variants,
+            &first_prefix,
+            StartOrder::Correct,
+        )
+        .await
+    };
     // Whether this start re-seeded (below), which a bootstrap must never follow: a
     // re-seed's directory holds no digest and is not a fresh store (D-096).
     // The meta range's index-0 state a re-seed wrote, traced after the creations as
@@ -4143,9 +4151,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             // the node now runs on the one the re-seed built. The rest of this start
             // hands its tasks `engine.dir` — the `apply` task's takes, the `snapshot`
             // task's staging and both of its sweeps — so it is rebound here, and not
-            // left to the next start's choice of the newest directory not marked lost
-            // (D-066). Left as it was, every stream of this start staged, synced and was
-            // cleared in the refused directory (#176).
+            // left to the next start's choice of the newest directory (D-066). Left as it
+            // was, every stream of this start staged, synced and was cleared in the
+            // refused directory (#176).
             // D-117: the start's tasks run on the directory the re-seed built.
             if !node_variants.contains(NodeVariant::TasksOnTheRefusedDir) {
                 engine = reseeded.engine;
@@ -4198,7 +4206,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // bootstrap node whose disk was replaced looks fresh and writes it again, which is
     // issue #43 (Q7) and is not told apart here. A directory a re-seed built is not a
     // fresh store, whether this start built it or an earlier one did (D-066 opens the
-    // newest not marked lost): its replicas are refused and marked, waiting for their
+    // newest, D-212 only a whole one): its replicas are refused and marked, waiting for their
     // streams, which carry every range's state back, range 0's digest included, and a
     // bootstrap written over them would give each replica the first incarnation
     // again and a leader nothing to forget by (D-042).
@@ -4620,7 +4628,7 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
         };
         let path = parent.join(&name);
         candidates.push(Candidate {
-            lost: is_marked_lost(env, &path).await?,
+            marker: marker(env, &path).await?,
             generation,
             path,
         });
@@ -4656,6 +4664,12 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
 ///    its leader keep a `matched` the rebuilt log cannot honour (D-042). The mark is
 ///    the two keys in one synced batch (`RaftStore::mark_reseeded`), and `RaftReseeded`
 ///    is traced when it is durable, per replica and carrying its range (§8).
+/// 5. **The new directory is marked whole, synced, once the last replica's mark is
+///    durable** (D-212). A crash before this leaves a directory that is not whole, and
+///    the next start refuses the node again and builds the next generation (`start_dir`).
+///    Without it such a start opened the half-built directory as a store. The replicas
+///    whose mark the crash forestalled then opened as first starts, and voted and led on
+///    state the node had lost (#99).
 ///
 /// The incarnation is drawn per replica from the **node's** generator, as SHARD.md §8
 /// draws a fresh incarnation (Q26), and is never the first incarnation. It is never
@@ -4818,6 +4832,11 @@ async fn reseed<E: Environment>(
             }
         }
         opened.push((range.clone(), Arc::new(store), recovered));
+    }
+    // 5. The re-seed is whole: from here on a start may open this directory.
+    // D-212
+    if !node_variants.contains(NodeVariant::UnfinishedReseedOpened) {
+        mark_store(env, &fresh.dir).await?;
     }
     let anchor = match anchor {
         Some(anchor) => anchor,

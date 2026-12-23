@@ -41,6 +41,7 @@ pub mod quorum;
 pub mod raft;
 pub mod ranges;
 pub mod reseed;
+pub mod reseed_cut_short;
 pub mod shard;
 pub mod split;
 pub mod wal;
