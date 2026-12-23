@@ -28,6 +28,11 @@
 # lightest CI group. Their three runs also joined `parallel`'s test of the node scenarios, which came
 # to 25.97 + 2.19 -> 34.5 with them in it, under its row's 45.2, so that row keeps its figure.
 # https://github.com/pchrysostomou/ananke/actions/runs/51305986037
+# D-180's review added one `shard` row, the pinned absence of seed 833's situation, weighed the same way
+# beside two of this table's `ranges` rows, which came to 206.4 cpu s against their 208.1, so the
+# runner's figure stands: 0.27 user + 0.05 sys = 0.3 cpu s; placed into the lightest nightly group,
+# 10, and the lightest CI group, 3.
+# https://github.com/pchrysostomou/ananke/actions/runs/51338245428
 #
 # Historical six-shard measurements and placement notes through 4df3698.
 # The nightly's shards (D-064): every test of ananke-sim's integration binaries, sim/tests/*.rs,
@@ -1083,7 +1088,7 @@
 9	install	0.2	a_stream_flows_and_an_install_completes_on_every_range_and_every_follower	6
 9	shard	0.2	seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound	3
 9	wal	0.1	same_seed_gives_byte_identical_trace	6
-# shard 10: 930.9 cpu s
+# shard 10: 931.2 cpu s
 10	split	295.0	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half	3
 10	engine	214.5	an_engine_that_acknowledges_before_the_log_is_caught	6
 10	raft	147.3	a_leader_that_commits_an_older_terms_entry_by_count_is_caught	5
@@ -1097,6 +1102,7 @@
 10	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
 10	reseed	0.5	seed_1_pins_the_cap_holding_a_re_seed_back	6
 10	shard	0.4	seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound	4
+10	shard	0.3	seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas	3
 10	raft	0.2	seed_102_no_longer_reaches_a_lost_state_refusal	6
 10	shard	0.2	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 10	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
