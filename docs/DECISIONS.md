@@ -31283,4 +31283,231 @@ index with a lower descriptor generation under MetaOverwritesByArrival.
 
 ---
 
+## D-195 — A node without the range answers a client at receipt, and the client moves past it (SHARD.md §3; #276; decided under the owner's delegation)
+
+A node that holds no core of the range a client's request names counted the request as an
+input for a range not held (D-076) and dropped it, in `Node::local`'s no-core branch.
+SHARD.md §3 item 1 says such a node answers `RangeMismatch`, and so do the cache rule,
+merge convergence, the merge table, D-097's Consequences, the `Gaps` doc and
+`sim/shard.rs`'s header. Only the node path disagreed. PROPOSED D-147 §6 recorded it as
+#276. Silence looks exactly like loss to a client: seed 6937's k5 CAS reached node 5 after
+node 5 had collected range 4, and nothing came back. Stage D's collection and moves, and
+Stage E's merges, make "a node without the range" the ordinary case.
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Claude ruled on the board in 7889381549. Three readers mapped the node path, the client
+and the drivers; one agent wrote a design, and two adversarial verifiers attacked it, one
+for safety and one for liveness. Both agreed the node should answer and that the server
+half is sound. Both found the design's client half unsound: a kept `seq` could cross
+ranges, and replies were matched on `(client, seq)` alone. The client rules below are
+their fixes. The residual the ruling found is #327.
+
+### The decision
+
+The node answers at receipt, as §3 already says. The client half ships in the same PR,
+as its first commit, and the node as its second. The server half alone, with the client as
+built, opens a double apply:
+
+1. W(s) reaches node 3 before node 3 leads, and is answered `NotLeader` with no leader.
+2. The network's duplicate of W(s) reaches node 3 after it wins, and node 3 proposes it.
+3. The client rotates to node 4, which holds nothing and now answers with nothing.
+4. The client as built takes a fresh `seq` on every `RangeMismatch`, and resends W(s+1) to
+   node 3, which proposes it. W takes effect twice.
+
+### The server
+
+- **The hook.** At `Node::local`'s no-core branch, after the D-076 count, the local input
+  goes to `Host::unheld_local`, which sits beside D-109's `unheld` and by default drops it.
+  `NodeVariant::UnheldLocalDropped`, bit 56, restores the drop.
+- **What `ServerHost` answers** (`refuse_unheld`). A `Local::Request` only; every other
+  local with no core stays counted and dropped. While the range is being created here,
+  its descriptor or its store in place and its core not yet, the answer is `NotLeader`
+  with no leader, as `inspect_local` answers a probe: a split's right half between
+  `put_split_descriptors` and `RangeAdded`, an install between its store's insertion and
+  `Switched`. Otherwise it is `RangeMismatch` at receipt with every non-subsumed
+  descriptor the node holds whose span contains the key: often none, never the requested
+  range's own, and none for a command that names no key.
+- **One lock.** The guard and the descriptors are read under one acquisition of the
+  descriptor table, before the stores, the order both windows write them. Read apart, a
+  node about to hold R could answer naming R, and the client would read that as a
+  replica's refusal.
+- **Trace and counts.** The answer is traced as its own kind, `RangeUnheldAnswered {
+  range, client, seq, creating, descriptors }`, exported as
+  `ananke.range.unheld-answered`. A new event is the smaller change: a new `MismatchAt`
+  value could not truthfully carry the creation window's `NotLeader`, which `answer_later`
+  traced nowhere, and every fold of `RangeMismatchSent` would have had to filter it.
+  `RangeMismatchSent` keeps meaning a replica's refusal, so `shapes_of`, `reached_load`,
+  `mismatches_sent_of` and the node sweep's receipt floor count what they counted.
+  `sim/raft.rs`'s `unheld_answers_of` counts the new kind (empty, carrying, creating), and
+  `Gaps::requests_for_ranges_not_held` counts each answer. The node sweep and the sharded
+  sweep print those counts beside the clients' new ones at every tier, unasserted.
+- **Nothing is created**: no placeholder, core or `replicas` entry, and meta is not read.
+  `ProbeReplica`, peer Raft traffic, D-109's placeholders, snapshot chunks and replicas'
+  refusals are unchanged. `local_input`'s no-replica branch, which main cannot reach,
+  calls the same helper.
+
+### The client
+
+The rules apply from an operation's first refusal by a node with no replica: a
+`RangeMismatch` for a keyed command that carries no descriptor of the range the send named
+(K2). A replica's refusal always carries its own first, so main's nodes send none, and
+each rule below is dormant at main.
+
+- **K1, attribution.** From the first such refusal on, and for such a refusal itself, a
+  reply counts only if it comes from the send's target and names the send's range
+  (`RangedResponse::range`, now kept by `Cluster::decode_ranged`). Replies that do not
+  are counted (`ClientStats::unattributed`). Before the first, replies match on
+  `(client, seq)` alone, as at main. K1 applied to every reply would move main's node
+  schedules: main sends one `seq` to several servers on a `NotLeader` hop, after a
+  `NotLeader` with no leader and on a get's retry, and a reply of an earlier target, a
+  network duplicate of the request or the reply, a get's late answer, or one queued
+  during the 20 ms sleep, can arrive while the client waits on the next target. Main acts
+  on it; literal K1 would ignore it.
+- **K3, the `seq`.** After such a refusal a write keeps its `seq` while it stays on the
+  same range. If the refusal's descriptors move the key to another range, or a replica
+  then refuses it, the write is abandoned as pending (Q11). A get moves on under a fresh
+  `seq`.
+- **K4, targets.** The refuser's hint is cleared and `(refuser, range)` is not sent to
+  again, except that a `NotLeader` hint naming it is followed once. The next target is a
+  server not yet refused, the cached voters first, chosen with no draw. If every server
+  has refused, a write is abandoned as pending and the range marked
+  (`Cache::mark_stale`) for a lookup at the next `route_on`; a get looks it up at once.
+  From the first refusal no send goes past the deadline, and every lookup is bounded by
+  it.
+- **K5, the cache.** An empty refusal keeps the entry; a full one is learned by the
+  generation rule. No lookup can route below what check 17 demands.
+- **K6, lookups.** `ask` rotates on a `RangeMismatch` as on `NotLeader` with no leader.
+  No lookup runs for a write whose `seq` may be pending; a get's old `seq` is dropped with
+  the get's move to a fresh one.
+- **`RangeVariant::ClientRetriesRefuser`**, bit 15, an instrument outside §10's count,
+  keeps the client as built: a fresh `seq`, the entry evicted when the refusal carries
+  nothing, and the hint kept.
+- **The operator.** `sim/membership.rs`'s `request_change` for one server alone ends on a
+  `RangeMismatch` as on a `NotLeader`, rather than trying another server.
+
+Every rule either completes an operation exactly once or falls back to abandonment as
+pending, which is main's outcome, so the client half does no worse than main on safety.
+
+### A residual recorded, not fixed
+
+A duplicate of a write can reach the leader that proposed it after that leader applied a
+split. It is refused with the new descriptors, because the receipt span check runs before
+the D-026 record check, and that refusal races the write's own outcome: a resend under a
+fresh `seq` can then apply the write twice. This exists at main, beside Q10 and #21.
+"Definite" in Q10 is scoped to the one delivery. #327 asks the replica that proposed a
+request to consult its record before the span check.
+
+### Corrections to the record
+
+1. D-147 §6 put the drop at "a placeholder (D-109)", with stale line numbers. A
+   placeholder has no core; the drop was `Node::local`'s no-core branch.
+2. The no-replica branch of `local_input` cannot be reached at main.
+3. The server half alone would move 6937's CAS off node 5 after one refusal, because the
+   earlier abandonment cleared the hint. The client half is justified by the double apply
+   above, not by 6937.
+4. The tag `phase-3-stage-c` does not name #276. This changes released Stage C
+   behaviour.
+5. D-097 item 4 concerns operator sockets, and stays. `MoveReplica` is refused through
+   `replacement_voters`.
+
+### SHARD.md
+
+Under the delegation, the ruling's edits and no others: §3 item 1 (a keyed command, "often
+none", the creation window's `NotLeader`); "What `RangeMismatch` guarantees" (definite for
+the one delivery, the same `seq` to the same range only, abandoned if the key moved);
+the client cache (an empty refusal keeps the entry); routing after a move; §9's History
+and Q10 (which `seq` each kind of refusal resends under, and the residual). §8's events
+table is not extended: `RangeUnheldAnswered` is defined here, as several `Raft*` events
+are defined in their entries.
+
+### Tests
+
+- `node.rs`: `a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once`,
+  with `UnheldLocalDropped` beside it, counted and not handed.
+- `server.rs`: `a_node_with_no_replica_answers_a_request_at_receipt_and_creates_nothing`:
+  no covering descriptor, an empty answer; holding R, asked P with a key in R, [R] and
+  never P; R's descriptor with no core, `NotLeader` with no leader; a keyless command, an
+  empty answer; other locals, no answer; one trace and one count each; nothing created.
+  The install's half of the window needs an engine and is not built there.
+- `client.rs`: `a_stale_mark_is_taken_once_and_keeps_the_entry`; `sim/raft.rs`'s
+  `refusers` module: the next target and what counts as such a refusal.
+- The late copy (`sim/tests/split.rs`): copy (iv)'s exemption is gone. Node 4 answers it
+  once, traced `RangeUnheldAnswered`, its copier gets one `RangeMismatch` carrying no
+  descriptor of P, on every seed. Under `UnheldLocalDropped` it answers 0 times and the
+  assertion fails on copy (iv), every seed
+  (`a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed`).
+- The directed client (`split::run_unheld_client`), the sweeps' client on one scripted
+  operation, a write and a get, each on every seed: T1, the hint for P names node 4, on
+  the file's lossless network, at 1 to 10 ms with every message duplicated (T3), and at
+  1 to 10 ms with 5 % dropped and 5 % duplicated, the node sweep's network; T2, after
+  P's split, through P's leader's refusal to R and past node 4's, lossless and lossy.
+  On every network no client sends to a server that refused it the range, by its own
+  count, and a write takes effect at most once, exactly once where it returns; the
+  checks, check 17 among them, and the history pass. Where nothing is dropped each
+  operation tries node 4 and is answered, and never goes back to it under that range
+  after its first send there, read from the sends alone: the refusal always lands inside
+  the try. K4 bars a server for the range it refused, so a T2 get whose first try is lost
+  may reach node 4 under P by the rotation and later under R. Lossless, each returns
+  before its deadline. With every message duplicated, the write, which keeps its number,
+  goes to no server twice after the refusal, and the replies the clients leave
+  uncounted, from another server than the send's target, are held above zero over the
+  tier. At 1 to 10 ms a write's 60 ms can run out on the way, so the return rates are
+  printed and held above zero over the tier, and to floors at a thousand seeds and above
+  (`return_floor`); on the lossy network an operation can be lost before it reaches node
+  4, or reach it again before any refusal arrived. Under
+  `ClientRetriesRefuser` T1 goes back to node 4 on every seed
+  (`the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_every_seed`),
+  and under `UnheldLocalDropped` node 4 answers neither operation.
+- The sweeps: the node sweep and the sharded sweep print the nodes' answers by kind and
+  the clients' new counts at every tier, unasserted.
+- The pins (CLAUDE.md's rule): every pin of `sim/tests/shard.rs` and `node.rs` was run on
+  this tree. Twenty no longer reach their situations: the answers change the clients'
+  traffic wherever a client asks a node with no replica of the range, a lagging replica
+  of a new right half among them, and with it the schedule. Seed 643's absence pin needed
+  only its reason restated, one store refused where it had none. The other nineteen,
+  fifteen in `shard.rs` and four in `node.rs`, run their seeds as found: the same seed and
+  schedule with `UnheldLocalDropped`, the node before this decision, where each still
+  asserts its whole mechanism, its variant's catch included, and each asserts its
+  situation absent from the correct node's run, after checking that the predicate holds
+  on the run as found. So the day the correct node reaches it again the pin says so. A
+  search of the correct node's schedules for seeds that carry each situation, as D-127
+  and D-143 did, is not done here.
+- Not built: T4, a duplicated request with a split between its copies, with a variant
+  that carries the `seq` across ranges, and T5, §3's double-apply schedule, need a
+  schedule this harness cannot force. §10's catch rates are re-measured on CI's figures.
+
+### Measured
+
+On this tree, locally, in release:
+
+- At a thousand seeds, the premerge's: T1 returned lossless on 1,000 writes and 1,000
+  gets; with every message duplicated on 1,000 and 1,000, its clients leaving 4,994
+  replies uncounted; lossy on 762 and 987. T2 lossless on 1,000 and 1,000, lossy on 546
+  and 981. `ClientRetriesRefuser` was caught on all 2,000 operations and
+  `UnheldLocalDropped` on all 1,000 seeds.
+- At the gate's twenty, the sharded sweep: nodes with no replica answered 3,391 client
+  requests, 3,227 carrying nothing, 152 carrying other ranges and 12 while creating the
+  range; the clients met 2,852 of them, completed 1,584 operations after one, sent once to
+  a refuser after its refusal, on a hint, and left 241 replies uncounted. The node sweep
+  under the raft sweeps' arms: 4 answers, 3 carrying and 1 creating; 2 met, none
+  completed after one, none resent, 1 uncounted. `shard`, `node`, `split`, `raft`,
+  `ranges`, `reseed` and `install` passed whole at twenty seeds.
+
+- The client's commit against main (§7): one untracked harness, built on each, ran seeds
+  0 to 99 of ten scenarios, the raft sweep, the node sweep, the membership scenario on
+  one group and on the node, the sharded sweep, `ranges`, `install`, `reseed`, the split
+  shapes and the late copy, and hashed every trace record's `Debug`, times included.
+  All 1,000 traces, 112,541,279 records, came out the same on both trees.
+
+From CI's tiers and the nightly on the PR's head, against main, in a follow-up commit:
+check 17 on every seed, the replicas' refusal floors, §10's catch rates and the
+joint-consensus catch's among them, premerge wall time against #302's 1,894 s, and
+trace sizes against `TRACE_CAP`. `SEED_42_BODY_HASH` is unchanged on both commits.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._

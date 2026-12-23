@@ -392,9 +392,10 @@ pub struct Gaps {
     /// asserts it above zero on every seed (PROPOSED D-086), and a scenario whose
     /// threshold keeps the path unreached asserts it zero, with that reason.
     pub snapshot_actions: u64,
-    /// Client requests for a range this node does not host, each answered
-    /// `RangeMismatch` at receipt with every descriptor it holds for the key
-    /// (SHARD.md §3; D-097, where D-076 failed the run).
+    /// Client requests for a range this node does not host, each answered at receipt:
+    /// `NotLeader` with no leader while the range is being created here, else
+    /// `RangeMismatch` with every descriptor it holds for the key (SHARD.md §3; D-097,
+    /// where D-076 failed the run; D-195, which made the node hand them over).
     pub requests_for_ranges_not_held: u64,
 }
 
@@ -980,6 +981,54 @@ impl<E: Environment> ServerHost<E> {
         );
     }
 
+    /// Answers a client's request for `range`, which this node holds no replica of, at
+    /// receipt (SHARD.md §3; D-195). While the range is being created here, its
+    /// descriptor or its store in place before its core, the answer is `NotLeader` with
+    /// no leader, as [`Host::inspect_local`] answers a probe in that state: a split's
+    /// right half between `put_split_descriptors` and `RangeAdded`, an install between
+    /// its store's insertion and `Switched`. Otherwise it is `RangeMismatch` with every
+    /// non-subsumed descriptor the node holds whose span contains the key, often none,
+    /// and never `range`'s own; a command that names no key gets none. The guard and the
+    /// descriptors are read under one acquisition of the table, before the stores, the
+    /// order both windows write them: read apart, a node about to hold `range` could
+    /// answer naming it, and the client would take that for a replica's refusal. Traced
+    /// `RangeUnheldAnswered` and counted in [`Gaps`]; nothing is proposed or created, no
+    /// placeholder, core or replica, and meta is not read.
+    // D-195: a node without the range answers a client.
+    fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
+        let key = request.command.key().map(|key| user_key(key));
+        let (described, held) = {
+            let table = lock(&self.descriptors);
+            let described = table.contains_key(&range);
+            let held = match &key {
+                Some(key) if !described => descriptors_for(&table, None, key),
+                _ => Vec::new(),
+            };
+            (described, held)
+        };
+        let creating = described || lock(&self.stores).contains_key(&range);
+        let descriptors = if creating { Vec::new() } else { held };
+        lock(&self.gaps).requests_for_ranges_not_held += 1;
+        self.env.trace(TraceEvent::RangeUnheldAnswered {
+            range: range.get(),
+            client: request.client,
+            seq: request.seq,
+            creating,
+            descriptors: descriptors
+                .iter()
+                .map(|descriptor| (descriptor.range.get(), descriptor.generation))
+                .collect(),
+        });
+        let reply = if creating {
+            Reply::NotLeader { leader: None }
+        } else {
+            Reply::RangeMismatch {
+                descriptors: descriptors.iter().map(RangeDescriptor::encode).collect(),
+            }
+        };
+        self.answer_later(range, to, request.client, request.seq, reply);
+    }
+
     /// Fails the node when a replica holds more registered reads than its clients
     /// can have in flight with it ([`READS_OUTSTANDING`]).
     ///
@@ -1443,6 +1492,21 @@ impl<E: Environment> Host for ServerHost<E> {
         true
     }
 
+    /// A local input for a range this node holds no core of (D-195): a client's request
+    /// is answered at receipt (`ServerHost::refuse_unheld`). Every other local has no
+    /// one to answer and is dropped, counted by the node, as before.
+    // D-195: a node without the range answers a client.
+    fn unheld_local(&self, local: Self::Local) {
+        if let Local::Request {
+            range,
+            from,
+            request,
+        } = local
+        {
+            self.refuse_unheld(range, from, &request);
+        }
+    }
+
     fn local_insert(&self, local: &Self::Local) -> Option<(Box<Raft>, Option<RangeId>)> {
         match local {
             // The node's apply of the split made the right half, and its placeholder,
@@ -1657,28 +1721,19 @@ impl<E: Environment> Host for ServerHost<E> {
             }
         };
         // §3, at receipt, against this node's own descriptors and never the
-        // client's: a node with no replica of the range answers `RangeMismatch` with
-        // every descriptor it holds whose span contains the key; a replica whose
-        // descriptor does not contain the key, or is subsumed, answers with its own
-        // and every other that does. Nothing is proposed. A command that names no key
-        // is never mismatched. `TrustStaleDescriptor` takes the range the request
+        // client's: a node with no replica of the range answers as
+        // `ServerHost::refuse_unheld` does, which is also the answer `Node::local`
+        // hands over for a range with no core (D-195); a replica whose descriptor does
+        // not contain the key, or is subsumed, answers with its own and every other
+        // that does. Nothing is proposed. A command that names no key is never
+        // mismatched by a replica. `TrustStaleDescriptor` takes the range the request
         // names as proof and checks nothing here (§10, Q38).
         // D-097: the receipt check, where D-076 failed the run.
         // D-105: `TrustStaleDescriptor` read from the range layer's set.
+        // D-195: the no-replica answer is one helper's.
         let key = request.command.key().map(|key| user_key(key));
         let Some(replica) = self.replica(range) else {
-            lock(&self.gaps).requests_for_ranges_not_held += 1;
-            let descriptors = key.as_ref().map_or_else(Vec::new, |key| {
-                descriptors_for(&lock(&self.descriptors), None, key)
-            });
-            self.mismatch(
-                range,
-                from,
-                request.client,
-                request.seq,
-                MismatchAt::Receipt,
-                &descriptors,
-            );
+            self.refuse_unheld(range, from, &request);
             return None;
         };
         if let Some(key) = &key
@@ -6345,6 +6400,224 @@ mod tests {
         // `answer_read` takes it when the answer comes.
         assert!(replica.reads.remove(&id).is_some());
         assert!(replica.reads.is_empty());
+    }
+
+    /// What a node with no replica of the range a client named answers (SHARD.md §3;
+    /// D-195), asked through the host's `unheld_local` as `Node::local` asks it for a
+    /// range with no core. The node holds R's descriptor, `[k5, kz)`, a store of Q and no
+    /// descriptor of Q, and no replica, core or other store, and is asked:
+    /// - for P with a key no descriptor it holds covers: `RangeMismatch` carrying nothing;
+    /// - for P with a key in R: `RangeMismatch` carrying R, never P;
+    /// - for R, whose descriptor is in place and whose core is not, as a split's right
+    ///   half is between `put_split_descriptors` and `RangeAdded`: `NotLeader` with no
+    ///   leader, the creation window;
+    /// - for P with a command that names no key: `RangeMismatch` carrying nothing;
+    /// - for Q with a key in R, Q's store in place and its descriptor not, the guard's
+    ///   install case: `NotLeader` with no leader too, and not R, which a node about to
+    ///   hold Q must not answer for it;
+    /// - with a local that is not a client's request: no answer.
+    ///
+    /// Each answer goes to the asker, for the range and `(client, seq)` it asked, is
+    /// traced `RangeUnheldAnswered` with what it carried, and is counted; nothing is
+    /// created: no replica, store, placeholder or descriptor.
+    // D-195
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_node_with_no_replica_answers_a_request_at_receipt_and_creates_nothing() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const P: RangeId = RangeId(2);
+        const R: RangeId = RangeId(5);
+        const Q: RangeId = RangeId(6);
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let bound = Arc::new(Mutex::new(None));
+        env.clone().spawn("bind", {
+            let (env, bound) = (env.clone(), bound.clone());
+            async move {
+                let sock = env
+                    .net()
+                    .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
+                    .await
+                    .expect("a bind");
+                let (store, _) = RaftStore::open_dir(
+                    env.clone(),
+                    EngineConfig::new(PathBuf::from("/n4")),
+                    KeyPrefix::group(Q.get()),
+                )
+                .await
+                .expect("the store opens");
+                *lock(&bound) = Some((sock, Arc::new(store)));
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let (sock, store) = lock(&bound)
+            .take()
+            .expect("the socket is bound and the store open");
+        let right = RangeDescriptor {
+            range: R,
+            start: user_key(b"k5"),
+            end: user_key(b"kz"),
+            generation: 2,
+            voters: vec![ServerId(1), ServerId(2), ServerId(3)],
+            state: RangeState::Live,
+        };
+        let host = ServerHost {
+            env: env.clone(),
+            id: ServerId(4),
+            sock: Arc::new(sock),
+            addrs: BTreeMap::new(),
+            peer_lookup: None,
+            quiet: None,
+            stores: Arc::default(),
+            replicas: Arc::default(),
+            jobs: Queue::new(),
+            answers: Queue::new(),
+            snaps: Queue::new(),
+            ranges: Vec::new(),
+            initial: vec![ServerId(1), ServerId(2), ServerId(3)],
+            raft: RaftConfig::default(),
+            variants: Variants::default(),
+            node: NodeVariants::correct(),
+            range_variants: RangeVariants::correct(),
+            gaps: Mutex::new(Gaps::default()),
+            descriptors: Arc::new(Mutex::new([(R, right.clone())].into())),
+            led: Mutex::new(BTreeMap::new()),
+            meta: Queue::new(),
+            ids: Arc::new(Mutex::new(IdBlocks::new(1))),
+            refill_at: 0,
+            applied: Arc::default(),
+            placeholders: Arc::default(),
+            on_a_reseed: false,
+            switching: Arc::default(),
+        };
+        // An install's window: Q's store in place, its descriptor not yet.
+        lock(&host.stores).insert(Q, store);
+        let ask = |range: RangeId, seq: u64, command: Command| -> Option<RangedResponse> {
+            host.unheld_local(Local::Request {
+                range,
+                from: client_addr(),
+                request: Request {
+                    client: 1,
+                    seq,
+                    command,
+                },
+            });
+            let answer = host.answers.remove_first(|_| true).map(|(to, bytes)| {
+                assert_eq!(to, client_addr(), "the answer goes to the asker");
+                RangedResponse::decode(bytes).expect("the answer decodes")
+            });
+            assert!(host.answers.is_empty(), "one answer at most");
+            answer
+        };
+        let answered = |range: RangeId, seq: u64, reply: Reply| RangedResponse {
+            range,
+            response: Response {
+                client: 1,
+                seq,
+                reply,
+            },
+        };
+        let get = |key: &'static [u8]| Command::Get {
+            key: Bytes::from_static(key),
+        };
+
+        assert_eq!(
+            ask(P, 1, get(b"k0")),
+            Some(answered(
+                P,
+                1,
+                Reply::RangeMismatch {
+                    descriptors: Vec::new()
+                }
+            )),
+            "no descriptor it holds covers k0"
+        );
+        assert_eq!(
+            ask(P, 2, get(b"k6")),
+            Some(answered(
+                P,
+                2,
+                Reply::RangeMismatch {
+                    descriptors: vec![right.encode()]
+                }
+            )),
+            "R covers k6, and P is not the node's to name"
+        );
+        assert_eq!(
+            ask(R, 3, get(b"k6")),
+            Some(answered(R, 3, Reply::NotLeader { leader: None })),
+            "R's descriptor is in place and its core is not: the creation window"
+        );
+        assert_eq!(
+            ask(P, 4, Command::Change { voters: vec![1] }),
+            Some(answered(
+                P,
+                4,
+                Reply::RangeMismatch {
+                    descriptors: Vec::new()
+                }
+            )),
+            "a command that names no key carries nothing"
+        );
+        assert_eq!(
+            ask(Q, 5, get(b"k6")),
+            Some(answered(Q, 5, Reply::NotLeader { leader: None })),
+            "Q's store is in place and its descriptor is not: the install's window, and R, \
+             which covers k6, is not named"
+        );
+        host.unheld_local(Local::Applied { range: P, index: 3 });
+        host.unheld_local(Local::ConfigurationApplied { range: P, index: 3 });
+        assert!(
+            host.answers.is_empty(),
+            "a local that is no request has no one to answer"
+        );
+
+        assert_eq!(lock(&host.gaps).requests_for_ranges_not_held, 5);
+        assert!(lock(&host.replicas).is_empty(), "no replica was created");
+        assert_eq!(
+            lock(&host.stores).keys().copied().collect::<Vec<_>>(),
+            [Q],
+            "no store was created beside Q's"
+        );
+        assert!(
+            lock(&host.placeholders).is_empty(),
+            "no placeholder was created"
+        );
+        assert_eq!(
+            lock(&host.descriptors).keys().copied().collect::<Vec<_>>(),
+            [R],
+            "the descriptor table is as it was"
+        );
+        // (range, seq, creating, descriptors) of each `RangeUnheldAnswered`.
+        type Traced = (u64, u64, bool, Vec<(u64, u64)>);
+        let traced: Vec<Traced> = sim
+            .trace()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeUnheldAnswered {
+                    range,
+                    seq,
+                    creating,
+                    descriptors,
+                    ..
+                } => Some((range, seq, creating, descriptors)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            traced,
+            [
+                (P.get(), 1, false, vec![]),
+                (P.get(), 2, false, vec![(R.get(), 2)]),
+                (R.get(), 3, true, vec![]),
+                (P.get(), 4, false, vec![]),
+                (Q.get(), 5, true, vec![]),
+            ],
+            "each answer is traced as a node with no replica's, with what it carried"
+        );
     }
 
     /// Q23 at proposal (SHARD.md §5; D-100 item 2): a leader with a change under way refuses
