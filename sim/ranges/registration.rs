@@ -633,6 +633,8 @@ fn a_node_that_collected_its_replica_refuses_a_request_as_one_that_holds_none() 
             descriptors: Vec::new()
         }
     );
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&cluster.sim.trace()).unwrap();
 }
 
 fn collect_and_restart(lose_store: bool) {
@@ -686,7 +688,8 @@ fn collect_and_restart(lose_store: bool) {
     );
     let records = cluster.sim.trace();
     assert!(records[cursor..].iter().any(|r| r.node==Some(victim) && matches!(r.event,TraceEvent::RangeCreated {range:FIRST_RANGE,incarnation,..} if incarnation!=old_incarnation)));
-    let checker = ananke_shard::invariants::folded(&records);
+    // D-168: the operator changes voters, so check 15 is asked.
+    let checker = ananke_shard::invariants::folded_for_moves(&records);
     checker
         .verdict_of(ananke_shard::invariants::Fold::RemovalProof)
         .unwrap();
@@ -694,6 +697,7 @@ fn collect_and_restart(lose_store: bool) {
         .verdict_of(ananke_shard::invariants::Fold::RemovalDurability)
         .unwrap();
     checker.readd_window().verdict().unwrap();
+    checker.ended().unwrap();
     assert_eq!(
         cluster.call(FIRST_RANGE, Command::Get { key }),
         Reply::Outcome(Outcome::Value(Some(Bytes::from_static(&[7]))))

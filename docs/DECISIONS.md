@@ -35314,6 +35314,10 @@ collected the right one. It states the left half alone, and check 8 owes it
 nothing. With the removal left out of the trace, the check takes the right
 half for lost.
 
+The registration tests that collect asked only the folds that judge a
+removal. Their operator changes voters, so they ask the whole range layer
+now, check 15 among it (D-168).
+
 Two gaps stay open, and no sweep reaches them today. A crash can fall between
 a collection's switch and its `RangeRemoved`. Then check 8 takes a right half
 that the node collected for lost (D-107). Or it can fall between a re-add's
