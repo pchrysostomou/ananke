@@ -32225,7 +32225,7 @@ waits. Can it be shorter, and keep every test, seed and check?
   tests are 19 % of those weights and 2.5 % of the nightly's work.
 - **The weights came from four machines that were not compared.** GitHub's machines differ. One of
   the four took 0.70 and another 1.24 times what the mean machine takes.
-- So the sixteen shards hold between 17 and 48 minutes of tests on the mean machine.
+- So the sixteen shards hold between 18 and 50 minutes of tests on the mean machine.
 
 **The owner's words,** in chat on 2026-12-23,
 [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
@@ -32263,8 +32263,9 @@ with D-152's change of CI.
    without changing the check. Now a shard that the rows, the headers and the matrix all lost
    still fails it.
 5. **The table says how to weigh and place a new test.** Run it at 1000 seeds beside one fixed
-   test on the same machine. The ratio of the two, times the fixed test's row, is the weight. The
-   row goes into the lightest shard, and the rows that are there stay.
+   test on the same machine. The ratio of the two, times the fixed test's row, is the weight, and a
+   tenth of that if the test runs the same seeds at every tier. The row goes into the lightest
+   shard, and the rows that are there stay.
 6. **One test no longer reads traces while it holds a lock.**
    `every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms` is the longest test of all.
    It is alone in its shard, so it decides the longest job, and no number of shards changes that.
@@ -32273,7 +32274,8 @@ with D-152's change of CI.
    record of its own, and holds the lock only to add the counts. `Coverage::merge` names every
    field, so a field that someone adds and forgets there does not compile. The test that compares
    one worker with four now goes through `merge` too. It holds the merged record against one that
-   reads the same runs one after another.
+   reads the same runs one after another. One count the sweep asserts to be zero. Correct runs
+   cannot show that `merge` lost it, so the test also merges a record in which it is one.
 7. **Once a day the gate's tests also run without optimization.**
    `.github/workflows/nightly-dev.yml` runs them on main at 20 seeds, in the dev profile. Since
    D-205 no other job runs a sweep in that build. D-205 named this as the way back, and the review
@@ -32368,6 +32370,10 @@ they stand here.
   | all jobs together | 626:39 | 689:07 |
   | its machines, against the mean one | 5 % slower | 10 % slower |
 
+  A later run on the old table, of the tree that this change started from, took 60:07 from first
+  start to last end, and its longest job took 58:36
+  ([run 51322042102](https://github.com/pchrysostomou/ananke/actions/runs/51322042102)).
+
   No night of the 37 had machines as slow as the new run's. On machines like these the model gives
   43 minutes for the longest job, and 67 with the old division. On the mean machine all numbered
   jobs should take 627 minutes together instead of 617, because eight more of them set up. In the
@@ -32382,9 +32388,9 @@ they stand here.
   last shard, one under a test's old name, and one with no CI shard.
 
 **What is not lost.** Every test runs whole in one job, at the seeds it ran at, with the same
-assertions. The check finds all 252 simulation tests, none missing and none twice. The limits of
-60, 150 and 210 minutes stay. D-154 left the 210 to the first runs of both tiers. On the heads of
-#347 and #351, with the old table, the longest job took 61 and 59 minutes, and the longest premerge
+assertions. The check finds all 252 simulation tests, none missing and none twice. The limits of 60,
+150 and 210 minutes stay. D-154 left the 210 to the first runs of both tiers. On the heads of #347
+and #351, with the old table, the longest job took 61.5 and 58.6 minutes, and the longest premerge
 step 362 and 386 seconds. On the slowest machine that the nights had, the longest job should now
 take 54 minutes in the nightly and 60 with both tiers. In the new run it took 46.
 

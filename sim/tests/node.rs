@@ -1464,6 +1464,13 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             serial.add(report);
         }
         assert_eq!(format!("{coverage:?}"), format!("{serial:?}"));
+        // The sweep asserts that no placeholder answers for a replica. No correct run raises
+        // that count, so comparing correct runs cannot show that `merge` lost it (D-206).
+        let mut answered = Coverage::default();
+        answered.placeholders.answered_for_a_replica = 1;
+        let mut merged = Coverage::default();
+        merged.merge(answered);
+        assert_eq!(merged.placeholders.answered_for_a_replica, 1);
         // Force seed 1 first. The correct histories have no refusals. Add enough
         // distinct rows to detect reordering within a seed as well as across seeds.
         let refusals: Vec<_> = (0..32)
