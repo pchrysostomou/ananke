@@ -1619,7 +1619,13 @@ impl Raft {
     }
 
     /// The term rule (moirae rule 1): a higher term makes a follower of anyone.
+    /// The election timer of a leader or a candidate starts again here. A leader's ran on
+    /// through its office and may have run out long ago, and would have it campaign at its
+    /// next tick, against the successor its term gave way to (issue #353).
     fn become_follower(&mut self, term: Term, leader: Option<ServerId>) {
+        if matches!(self.role, Role::Leader | Role::Candidate) {
+            self.reset_election_timer();
+        }
         if term > self.term {
             self.term = term;
             self.vote = None;
@@ -1689,9 +1695,41 @@ impl Raft {
         self.membership.has_majority(granted)
     }
 
-    /// Whether this server may start an election: a voter, not quarantined.
+    /// Whether this server may start an election: not quarantined, and a voter of its
+    /// configuration in force, or of the one before it while this server does not know
+    /// that the entry in force is committed (thesis §4.2.2, issue #349). Until then its
+    /// log may be one that a majority of the old voters needs, and nobody else's is as
+    /// good. It asks the voters of the configuration in force and is not one of them, so
+    /// its own vote counts for nothing ([`Configuration::has_majority`]), and it leaves
+    /// office where its first entry commits (`after_commit`). What it has applied is
+    /// committed too: a restart keeps the applied index and forgets the commit index.
     fn may_campaign(&self) -> bool {
-        !self.quarantined && self.membership.is_voter(self.id)
+        let known = self.commit.max(self.applied);
+        !self.quarantined
+            && (self.membership.is_voter(self.id)
+                || (self.membership_index > known
+                    && self
+                        .membership_below(self.membership_index)
+                        .1
+                        .is_voter(self.id)))
+    }
+
+    /// The configuration in force where the log ends below `index`, and its entry's index:
+    /// the latest configuration entry there, else the compacted prefix's, whose entries are
+    /// committed, else the initial configuration (RAFT.md §1).
+    fn membership_below(&self, index: Index) -> (Index, &Configuration) {
+        self.log
+            .iter()
+            .rev()
+            .filter(|entry| entry.index < index)
+            .find_map(|entry| match &entry.payload {
+                Payload::Config(config) => Some((entry.index, config)),
+                _ => None,
+            })
+            .unwrap_or_else(|| match &self.snap_config {
+                Some(config) => (self.snap_index, config),
+                None => (0, &self.initial_membership),
+            })
     }
 
     /// [`Input::Campaign`]: the pre-vote now, and the hurry set until a leader is
@@ -1832,11 +1870,10 @@ impl Raft {
                     self.hurry = false;
                     // A quarantined server never campaigns: leading takes a vote
                     // for itself, and it grants none (RAFT.md §3).
-                    if self.quarantined || !self.membership.is_voter(self.id) {
-                        // D-033: a server that is not a voter of the
-                        // configuration in force does not campaign. A learner, a
-                        // server with no configuration yet, and a removed server
-                        // cannot win (thesis §4.2.1) and would only knock.
+                    if !self.may_campaign() {
+                        // D-033: a learner, a server with no configuration yet, and a
+                        // server that knows it was removed cannot win (thesis §4.2.1)
+                        // and would only knock.
                         self.reset_election_timer();
                     } else if self.config.variants.contains(Variant::NoPreVote) {
                         self.become_candidate();
@@ -2059,20 +2096,8 @@ impl Raft {
             from_index: from,
         });
         if self.membership_index >= from {
-            let (index, config) = self
-                .log
-                .iter()
-                .rev()
-                .find_map(|entry| match &entry.payload {
-                    Payload::Config(config) => Some((entry.index, config.clone())),
-                    _ => None,
-                })
-                .unwrap_or_else(|| match &self.snap_config {
-                    // The compacted prefix's entries are committed, so its
-                    // configuration is the floor a revert can reach (RAFT.md §1).
-                    Some(config) => (self.snap_index, config.clone()),
-                    None => (0, self.initial_membership.clone()),
-                });
+            let (index, config) = self.membership_below(from);
+            let config = config.clone();
             self.adopt(index, config);
         }
     }
