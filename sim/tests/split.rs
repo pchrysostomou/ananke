@@ -1441,7 +1441,6 @@ fn return_floor(case: &str, net: split::ClientNet) -> (usize, usize) {
 /// (D-195).
 fn directed_verdict(case: &str, nets: &[split::ClientNet], outcomes: &[Vec<Directed>]) {
     let seeds = outcomes.len();
-    let mut verdicts = Vec::new();
     let mut rates = Vec::new();
     for (at, net) in nets.iter().enumerate() {
         let returned: Vec<[bool; 2]> = outcomes
@@ -1462,12 +1461,15 @@ fn directed_verdict(case: &str, nets: &[split::ClientNet], outcomes: &[Vec<Direc
             net.name()
         );
         rates.push((*net, returned.len(), writes, gets, ignored));
-        verdicts.extend(
-            outcomes
-                .iter()
-                .map(|runs| runs[at].0.as_ref().map(|_| ()).map_err(Clone::clone)),
-        );
     }
+    // One verdict a seed, by the first network it fails on, so the seeds it names are seeds.
+    let verdicts: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|runs| {
+            runs.iter()
+                .try_for_each(|(run, _)| run.as_ref().map(|_| ()).map_err(Clone::clone))
+        })
+        .collect();
     verdict(&verdicts).unwrap_or_else(|why| panic!("{case}: {why}"));
     for (net, built, writes, gets, ignored) in rates {
         if net != split::ClientNet::Lossless {
@@ -2269,7 +2271,11 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
         reached(1),
         reached(2)
     );
-    let verdicts: Vec<Result<(), String>> = outcomes.into_iter().flatten().collect();
+    // One verdict a seed, by the first of its runs that fails, so the seeds it names are seeds.
+    let verdicts: Vec<Result<(), String>> = outcomes
+        .into_iter()
+        .map(|runs| runs.into_iter().collect())
+        .collect();
     verdict(&verdicts).unwrap_or_else(|why| panic!("T7: {why}"));
 }
 

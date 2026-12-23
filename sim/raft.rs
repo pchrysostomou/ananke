@@ -2364,7 +2364,8 @@ pub struct ClientStats {
     // D-195
     pub waited_out: u64,
     /// Writes that sent nothing more after such a refusal, and that an `Outcome` from any
-    /// server reached while they waited: they returned. With `waited_out`, every wait.
+    /// server reached while they waited: they returned. With `waited_out`, every wait of the
+    /// correct client's that ended.
     // D-195
     pub returned_waiting: u64,
 }
