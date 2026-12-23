@@ -64,7 +64,7 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! checks 7 to 10 and 14 to 23 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
 //! draws none yet (D-168) — in one incremental checker that stops the run at its first
 //! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
@@ -1779,7 +1779,7 @@ fn run_watched(
     range_variants: RangeVariants,
     mut watch: Watch,
 ) -> Report {
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
@@ -5069,6 +5069,7 @@ mod tests {
                 generation: 2,
                 incarnation: 1,
                 cause: RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         records.extend(installed_quarantined(40));
