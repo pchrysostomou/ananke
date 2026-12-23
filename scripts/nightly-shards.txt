@@ -91,11 +91,12 @@
 5	raft	0.4	seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget	6
 5	shard	0.3	seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound	4
 5	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 6: 5849.4 cpu s
+# shard 6: 5957.7 cpu s
 6	shard	3975.6	every_seed_passes_on_the_correct_sharded_sweep	1
 6	split	897.4	a_client_sent_to_a_node_with_no_replica_completes_elsewhere_once_and_never_goes_back	3
 6	node	463.2	a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node	6
 6	engine	308.7	an_install_that_keeps_its_sources_numbers_is_caught	3
+6	ranges	108.3	a_split_that_ignores_a_right_half_makes_one_over_it	2
 6	reseed	96.9	a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing	1
 6	node	52.5	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
 6	node	27.9	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
@@ -159,10 +160,11 @@
 10	install	0.3	a_stream_flows_and_an_install_completes_on_every_range_and_every_follower	6
 10	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 10	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
-# shard 11: 5822.3 cpu s
+# shard 11: 6402.2 cpu s
 11	node	2794.0	an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_node	2
 11	node	1230.1	d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold	5
 11	raft	833.0	a_server_that_counts_one_majority_in_joint_consensus_is_caught	4
+11	ranges	579.9	a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys	2
 11	node	509.2	a_server_without_pre_vote_is_caught_on_the_node	3
 11	shard	253.4	a_snapshot_that_overlaps_a_replica_is_caught_by_check_8_on_the_sharded_sweep	5
 11	node	145.4	a_server_that_applies_before_commit_is_caught_on_the_node	3
@@ -207,13 +209,14 @@
 14	node	36.8	a_follower_that_truncates_on_every_append_is_caught_on_the_node	4
 14	raft	10.0	the_incremental_checker_agrees_with_the_fold_over_the_whole_trace	3
 14	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
-# shard 15: 5853.0 cpu s
+# shard 15: 5957.2 cpu s
 15	node	2462.3	every_seed_passes_the_membership_scenario_on_the_correct_node	3
 15	raft	1595.1	a_server_that_installs_without_current_last_is_caught	1
 15	split	814.9	a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_sessions_close_it	5
 15	split	490.1	a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed	5
 15	shard	256.2	clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_the_heal	4
 15	wal	199.2	a_log_that_skips_sync_dir_on_rotation_is_caught	6
+15	ranges	104.2	a_split_that_ignores_a_right_half_removes_its_keys	2
 15	collection	31.6	a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed	3
 15	node	1.0	a_seed_replays_to_the_same_trace_on_the_node	4
 15	shard	0.8	seed_13283_a_split_inside_an_install_waits_for_switched_and_nothing_is_applied_twice	6
@@ -264,13 +267,14 @@
 18	raft	0.3	seed_102_no_longer_reaches_a_lost_state_refusal	6
 18	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 18	wal	0.1	same_seed_gives_byte_identical_trace	6
-# shard 19: 5853.3 cpu s
+# shard 19: 5889.1 cpu s
 19	raft	2150.7	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 19	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
 19	ranges	850.8	a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught	6
 19	node	511.8	a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_split_alone	5
 19	shard	260.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep	4
 19	wal	199.5	the_correct_log_passes_every_seed	4
+19	ranges	35.8	a_split_leaves_a_right_half_that_its_node_started_with	2
 19	collection	32.3	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	2
 19	node	1.5	seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone	6
 19	raft	0.8	seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant	6
@@ -294,19 +298,21 @@
 20	raft	0.4	seed_687_which_the_premerge_found_stays_green	3
 20	shard	0.3	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
 20	echo	0.1	trace_hash_matches_the_pinned_golden	3
-# shard 21: 5823.1 cpu s
+# shard 21: 6152.0 cpu s
 21	node	2075.6	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
 21	ranges	1871.4	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
 21	raft	1008.1	a_leader_that_counts_nothing_from_a_refused_follower_is_caught	2
 21	engine	358.8	a_checkpoint_that_copies_each_span_at_its_own_version_is_caught	2
+21	ranges	328.9	a_split_leaves_a_right_half_that_reached_its_node_first	2
 21	split	327.5	a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once	2
 21	ranges	134.6	a_placeholder_with_a_configured_route_is_fed_without_range_zero	2
 21	node	33.2	the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed	5
 21	reseed	13.9	a_node_that_queues_no_compaction_record_is_caught	4
-# shard 22: 5822.3 cpu s
+# shard 22: 6315.4 cpu s
 22	raft	2048.5	a_leader_that_ignores_incarnations_never_forgets	4
 22	raft	1906.2	a_server_whose_adoption_is_as_built_is_caught	6
 22	raft	990.6	the_correct_server_passes_the_membership_scenario_on_every_seed	5
+22	ranges	493.1	a_split_leaves_a_part_of_its_right_half_that_reached_its_node_first	2
 22	engine	409.5	an_install_whose_repair_follows_its_switch_is_caught	3
 22	shard	297.7	a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep	5
 22	ranges	76.7	a_lost_voters_leader_that_is_told_nothing_keeps_every_read	2
