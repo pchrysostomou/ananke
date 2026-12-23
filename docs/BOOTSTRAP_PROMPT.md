@@ -101,6 +101,74 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
+node that lost its store gets a configured range back by its log, and that range's
+right half can reach it first. The split's apply then made the right half a second
+time, or removed its keys. It now asks the overlap rule's question of the right
+half's span first, and leaves what is there: the right half, or a range that it has
+split into since. An install into a placeholder asks that rule once more right
+before its switch, and the two wait for each other. Check 8 takes a voter that
+applied a split beside a part of its right half for an installed voter. The node
+and the sharded sweep print how often a split finds something there. In 1,000 seeds
+of each it never did, and none of 4,100 whole traces moved. A pin found before the
+decision turns `SplitIgnoresHeldRightHalf` on with `ranges_as_found`. Two holes on
+such a node stay open. The parent's replay writes its old values over the right
+half's newer ones (#248, window 2). And a change of voters below the split gives
+the parent its whole old span back, so that a later snapshot of it removes the
+right half's keys.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. The sweeps print how many ranges it
+excused at the dead end of #349. Check 8 no longer asks a node for a right half
+it removed, and asks again for one that a move put back. It asks each start as it
+stood, of every split, also of one that is traced later, and it keeps what a start
+had stated when a crash cut it. No sweep on main that asks these checks changes a
+range's voters or removes a replica yet, so there they answer as they did, and
+check 8's waits are the same. The sharded sweep will have non-voters once it draws
+moves, and removals with #312. Check 21 still fails a start that states a replica
+whose creation a crash cut, and has to be settled first.
+
+**2026-12-23, Stage D, the acknowledging placeholder (D-170).**
+`PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
+On every seed of shape (a) the hold's write is then answered with one voter's
+log behind it, check 3 fails at the first commit that counts node 4, and
+check 13 at the joint entry before it. The arm shares the correct run of
+D-168's test. SHARD.md §12 no longer asks for a dropped chunk beside a
+delivered append in this variant's run. `JointBeforeCaughtUp`'s run is the one
+that reaches it, and §10 says so.
+
+**2026-12-23, Stage D, the early joint entry (D-169).** `JointBeforeCaughtUp`
+appends the joint entry in the step that accepts a change, before the new
+server has caught up. It is a field of the core's configuration, set in one
+place, and only the vote is early: the leader feeds the new voter as any
+other. On every seed of shape (a) check 13 fails on it, the hold keeps X's
+snapshot from node 4, and the hold's write stays unanswered. The Raft checks
+are compared over the move's runs as the range layer's are, in pieces against
+whole. Check 13 can fail a correct run in which a leader that was replaced ends
+its round late. No run here reaches that. It has to be settled before moves join
+the sharded sweep.
+
+**2026-12-23, Stage D, the replication factor through a move (D-168).**
+`sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
+moment node 3 is out, and on every seed the range still takes a write through
+node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
+write unanswered on every seed. The sharded sweep folds check 15 too, but it
+draws no move yet. The directed runs that place replicas ask it as well, D-180's
+and the install scenario's among them. D-168, D-169 and D-170 land before #312
+is rebuilt.
+
+**2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
+a range and no address for its leader sends its rejection back to the sender of the
+append. The leader then stops registering reads that the node could never confirm, and
+opens a snapshot stream to it. Nothing is learned from the rejection, and the stream takes
+no receive slot until range 0 has named the leader. Where a route exists nothing moves:
+21 scenarios gave the same traces on 1,000 seeds each. Seed 833 of the ordinary sharded
+sweep passes with this on the Stage D stack, and its pin lands with that sweep.
+
 **2026-12-23, undecided histories (D-204, #92).** A run whose history search ran out of
 its budget is neither a catch nor a pass. A test that claims that a variant is not caught
 now fails if one of its runs was undecided, and names it. What a sweep's inputs say is
@@ -116,9 +184,9 @@ share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
 that holds no replica of a range now answers a client's request for it at receipt, and
 the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
 only at such a refusal. A late copy that the network brings can still have a write applied
-twice, on some schedules where the client before this change applied it once. The entry
-gives the schedules. They wait for client sessions (#21), and the directed test of one goes
-red the day sessions close it.
+twice, on some schedules where the client before this change applied it at most once. The
+entry gives the schedules. They wait for client sessions (#21), and the directed test of one
+goes red the day sessions close it.
 
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
