@@ -906,9 +906,10 @@ names, which is the one its replay implies, as every other replica of P applies 
 #199). R's install can land beside that one before it reaches `s`, or the install of a range
 that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
 looks in R's span for a range of a later generation than P's (§1), and holds that span
-meanwhile against an install into a placeholder. Such an install asks the overlap rule once
-more under the same hold, right before its switch. So a node makes R once, and over no range
-that R has split into. Check 8 asserts it, of the
+meanwhile against an install into a placeholder and against the collection of a range in it
+(§7, D-167). Such an install asks the overlap rule once more under the same hold, right
+before its switch. So a node makes R once, and over no range that R has split into. Check 8
+asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
 initialised is a violation (§8). The node does not fail on it, which would stop every voter
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
@@ -1204,8 +1205,14 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    a lease that is good by its own clock, long after another leader took `s` back, and a
    deletion cannot be undone (D-211). Before it deletes anything `s` makes its mark of X
    durable: the generation of that descriptor, and its replica's last term and vote. X
-   comes back to `s` only at or above that (§5). The ten timeouts are unmeasured and open
-   to change (Q27). §10's `GcBeforeRemovalCommitted` collects it early.
+   comes back to `s` only at or above that (§5). Then X's Raft state and X's span go in one
+   switch of the engine's manifest. `s` traces `RangeRemoved` as soon as that switch is
+   durable, and cleans up behind it after that. A crash inside the switch can keep the
+   deletion and leave no such record, and then the mark alone says at the next start that X
+   has left (D-167). From before the mark until X is out of the node's tables `s` holds X's
+   span, so that a split's apply there comes before all of this or after it (§5). The ten
+   timeouts are unmeasured and open to change (Q27). §10's `GcBeforeRemovalCommitted`
+   collects it early.
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
@@ -1294,7 +1301,7 @@ New events:
 | `RangeMergeAborted` | a replica of L applied a `MergeAbort`, or a `Merge` whose shared checks failed, that moved L from `Merging` with `begun` to `Live`; never for one that applied as nothing | `range`, `right`, `begun`, `index` |
 | `RangeMergeStalled` | a replica of L stopped at `m − 1` on its own node's check (§6) | `range`, `right`, `index` |
 | `RangeUnfrozen` | a replica of R applied an `Unfreeze` that took effect | `range`, `from`, `begun`, `subsumed`, the index of the `Subsume` it ends, and `index` |
-| `RangeRemoved` | a replica's state was deleted | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged` or `collected`, and for a collection what the node keeps (D-211): the `seq` of the answer it rests on, and its mark's generation, term and vote |
+| `RangeRemoved` | a replica's state was deleted: for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine cleans up behind it (§7, step 5; D-167) | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged` or `collected`, and for a collection what the node keeps (D-211): the `seq` of the answer it rests on, and its mark's generation, term and vote |
 | `RangeCollectionAnswered` | a leader answered a replica that asks whether X has dropped it (§7, step 5; D-166) | `range`, `asker`, `seq`, `applied`, `generation`, `voters`, and `lease`: whether a lease confirmed the answer and no round (D-211) |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the store incarnation the follower's answer carried: the first rise after the leader recorded that incarnation, whether as its first record or by a change (D-042) | `range`, `follower`, `incarnation`, `matched` |
 | `RaftLearnerRound` | a leader ended a catch-up round for a learner (§7) | `range`, `learner`, `from_index`, `to_index`, `ticks`, `caught_up` |
@@ -1372,8 +1379,9 @@ when its consequence lands.
    `s`, or restated at an applied index at or past `s` — when some replica of P applied
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
    `RaftRefused` on that node; a `RangesRestated` without it is a violation, unless it says
-   that the node has left R since. A node that left R at a later generation than the split
-   gives it makes no R at `s`, and owes none (D-211). Such a voter
+   that the node has left R since. Where a crash cut the `RangeRemoved` from the trace,
+   only that says so (§7, step 5; D-167). A node that left R at a later generation than the
+   split gives it makes no R at `s`, and owes none (D-211). Such a voter
    that held no R at `s`, but a range that R had split into, made no R (§5, D-214): it holds
    R from when R is installed there. A node that is not a voter there traces no
    `RangeCreated { cause: split }` of R. And the spans an
@@ -1504,7 +1512,10 @@ when its consequence lands.
     `RangeDescriptor` restatements and `RaftRecovered` per node. A restatement or a
     `RaftRecovered` of range X on node `n` after `n`'s `RangeRemoved` of X, with no
     `RangeCreated` of X on `n` between, is a violation: the deletion did not survive the
-    crash. Cheap, exact.
+    crash. That the start names X among the ranges it has left excuses nothing, since the
+    mark is durable before the deletion (§7, step 5). A removal that a crash cut from the
+    trace is not asked here, nor by check 14 or the re-add window below. Checks 8 and 23
+    read it from the next start (D-167). Cheap, exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
     first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with check 7's map,
     `RaftLeader`, and each leader's `RaftApply`s. A `RaftChangeAccepted` whose range's
@@ -1912,17 +1923,23 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   X's appends to node 4 were delivered; (b) X's leader cut off with `C_new` appended on
   node 3 and not committed, and a new leader elected without it, as the membership
   scenario's partition phase is built (sim/membership.rs:565-614); (c) the move
-  completed and no range on node 3 taking writes around its collection, so no later
-  sync of its engine makes an unsynced deletion durable, `Fault::CrashCollecting`
-  (stream `collect-crash`) crashes node 3 within five milliseconds of its `RangeRemoved
-  { cause: collected }` and restarts it, asserted per seed to have fired; the catch is
-  asserted on some seeds, since what the crash keeps of an unsynced write is the disk's
-  draw.
+  completed, once with node 3 cut off through it, so that only a descriptor of a higher
+  generation proves that it is out, and once with node 3 connected, so that the one it
+  applied itself does (§7, step 5). No range on node 3 takes writes around its collection,
+  so no later sync of its engine makes an unsynced deletion durable.
+  `Fault::CrashCollecting` (stream `collect-crash`) crashes node 3 within five milliseconds
+  of its `RangeRemoved { cause: collected }` and restarts it, asserted per seed to have
+  fired. The correct run asserts too that the record is at the instant of its switch, that
+  the switch deleted X's Raft state and X's span and nothing else, and that node 3 restates
+  the mark of X and no X. The catch is asserted on some seeds, since what the crash keeps of
+  an unsynced write is the disk's draw.
 - `sim/collection.rs`, directed, every seed, on four nodes: what a range's leader answers a
   collector while the range changes (D-166), and how a range comes back to a node that left
   it (D-211): from a checkpoint of before the removal, which a leader that adds the node
   back streams or the wire has kept; after a restart or a lost store; out of a split that
-  the log brings again; and in a term that the group has not reached.
+  the log brings again; and in a term that the group has not reached. Two of its shapes crash
+  a node inside the switch that deletes its right half, where the disk can keep the deletion
+  and the trace has no record of it (D-167).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
@@ -1952,7 +1969,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
 | `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it at a higher generation is applied, since a truncation reverting `C_new` restores its rights; the variant collects when the replica appends `C_new` | check 14 | `sim/move.rs` (b) |
-| `RemovalNotDurable` | §7: a collection's deletion is a synced batch; the variant writes it unsynced | check 21 at the restart: the node restates the collected replica | `sim/move.rs` (c), `Fault::CrashCollecting` |
+| `RemovalNotDurable` | §7, step 5: a collection's deletion is durable before it is traced; the variant writes a tombstone for each key of the same two spans in one batch, does not sync it, and traces the removal | check 21 at the restart: the node restates the collected replica | `sim/move.rs` (c), `Fault::CrashCollecting` |
 | `CollectionAnswersNamedAsker` | §7, step 5 (D-166): a leader refuses the question of a node that its configuration in force or its change in flight names; the variant answers it from its descriptor, which can still leave out a node that is being added | check 14 at the answer | `sim/collection.rs` |
 | `LeaseAnswersACollector` | §7, step 5 (D-211): a leader answers a collector only once a round sent at or after the question has a majority; the variant answers by its lease | check 23 at the first removal that rests on such an answer; leader completeness where the leader's clock stood still | `sim/collection.rs`, and the core's directed schedules in `sim/returning.rs` |
 | `ReturnsBelowRemoval` | §5 (D-211): a node makes no replica of a range it has left from a state of before its removal; the variant's install and split do not ask the mark | check 23 at the replica's `RangeCreated`; leader completeness where the returned replica and a voter that never heard of the removal are cut off together | `sim/collection.rs`, and the core's schedules in `sim/returning.rs` |
@@ -2825,8 +2842,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   generation that excludes its node, or on its own where it applied its removal itself
   (D-166), asking the leader meta names after ten maximum
   election timeouts without a message from a leader of its range; the deletion made as a
-  synced range delete of the replica's table (Stage A), traced `RangeRemoved { cause:
-  collected }`; a node chosen as `d` only once it has collected its old replica (Q26). The
+  synced range delete of the replica's Raft state and its span (Stage A), traced
+  `RangeRemoved { cause: collected }` at the switch that makes it durable (D-167); a node
+  chosen as `d` only once it has collected its old replica (Q26). The
   leader's answer rests on a round, and the node keeps a mark of the range, below which it
   makes no replica of it again (§5, §7; D-211).
 - Q23's rule on accepting a change: a leader accepts no `Change` before it has applied its
@@ -2872,8 +2890,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   D-042 names the step — a total order on incarnations or a per-follower set of retired
   ones (DECISIONS.md:2059-2064) — not a bound to widen.
 - `sim/move.rs`: the correct system passes every seed; per seed, in (a) the frame-length
-  limit and the stayer's crash were in place, and in (c) `Fault::CrashCollecting` fired
-  (§10).
+  limit and the stayer's crash were in place, and in (c) `Fault::CrashCollecting` fired, in
+  both ways to the proof (§10).
 - `sim/split.rs` (iii): on every seed the arm fired at the victim's first `WalSynced`
   after its `RaftCommit` reaching `s`; how often the restart shows the variant's state is
   printed (§10).
@@ -2930,8 +2948,8 @@ hashes in Stage B and move none here.
   by check 14; `sim/move.rs` (b); *every seed*. Not by linearizability: the shape that
   carries it to a client is issue #47 (§9).
 - `RemovalNotDurable` — breaks §7's synced deletion; caught by check 21 at the restart;
-  `sim/move.rs` (c) with `Fault::CrashCollecting`; *rate*, since what the crash keeps of
-  an unsynced write is the disk's draw (§10).
+  `sim/move.rs` (c) with `Fault::CrashCollecting`; *rate*, about half of the runs, since what
+  the crash keeps of an unsynced write is the disk's draw (§10).
 - `CollectionAnswersNamedAsker` — breaks §7 step 5's rule that a leader does not answer a
   node it names (D-166); caught by check 14 at the answer; `sim/collection.rs`; *every
   seed*.

@@ -35241,7 +35241,7 @@ With only an in-engine tombstone, a whole-store refusal after collection
 restated the retired range. The directed test reproduced this failure.
 
 On the four-node fixture the old follower stayed isolated during its removal.
-After the heal it collected 3.965995568 s after the configuration commit.
+After the heal it collected 3.969999200 s after the configuration commit.
 A crash within 1 ms, followed separately by an ordinary restart and by a
 whole-store refusal, restated no such replica. A return move gave it a new
 incarnation and the last written value. This exercises the rule for an older
@@ -35266,8 +35266,8 @@ original quarantine assertion with the read-registration bound of 38.
 On the membership run for seeds 0 through 19, OneGroup's twenty traces were
 unchanged. All twenty Node traces changed. Seed 0 first diverged at the
 existing meta task's poll at 3.395140138 s and collected six replicas.
-Across the twenty Node seeds, 112 collections followed the first observed
-commit covering the applied exclusion by 1.737–2.186 s (median 2.098 s).
+Across the twenty Node seeds, 135 collections followed the first observed
+commit covering the applied exclusion by 1.758–2.210 s (median 2.121 s).
 The timer counts from leader contact. The 260 accepted changes all followed
 their leader's first apply. The dedicated collection-crash variant belongs to
 a later slice. D-168 measures a move's hold.
@@ -35326,8 +35326,8 @@ and D-168's move
   seeds there, and on 321 of the move's.
 - Every range has a majority of its current voters able to serve, and the
   majority rule names nobody impaired.
-- In D-168's move node 3 collects its replica of X once on every seed, 2.041
-  to 2.092 s after it left the configuration in force.
+- In D-168's move node 3 collects its replica of X once on every seed, 2.039
+  to 2.090 s after it left the configuration in force.
 
 Three assertions came of it. The move's test asserts node 3's collection,
 which D-168 left to this entry. The shapes of a move that was given up ask
@@ -36231,6 +36231,374 @@ votes, and must come back under another id (#43).
 Replay with `cargo test --profile sweep -p ananke-sim --test collection --test returning`,
 `cargo test -p ananke-shard --lib -- collection::tests install::tests server::tests invariants::tests` and
 `cargo test -p ananke-raft --test paper --test membership`.
+
+---
+
+## D-167 — A removal is traced at the switch that makes it durable, and a node crashes at its collection (SHARD.md §5, §7, §8, §10; #313; amends D-141, D-166 and D-214; decided under the owner's delegation)
+
+**Question.** A node that a range has dropped deletes its replica, and says so with `RangeRemoved` (D-166).
+Is the deletion durable where that record stands? What does a crash around it leave, and which check sees a
+deletion that was not durable? SHARD.md §10 asks this of whole nodes in shape (c) of the moves, with the
+variant `RemovalNotDurable`. Pull request 313 built that shape on D-166 as it was first, for one of the two
+ways in which a node comes to its proof. This entry takes the place of the one that #313 had. It builds the
+shape on the node that D-211 and D-214 leave.
+
+**What was wrong.** The record came late. The engine deletes in one switch of its manifest. Then it removes the
+tables and the log segments that the switch let go of, and only then does it answer. The node traced the
+removal after the answer. In 1,000 seeds of membership on the node that is 0.5 to 16.2 ms after the switch, and
+4.9 ms in the middle of 8,694 removals. A crash in that time left a replica gone, and no record of it. And a run
+that crashes a node at its `RangeRemoved` never crashed it there.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+n is the node, and X the range that it leaves.
+
+1. X's Raft state and X's span go in one switch. The engine itself traces the `RangeRemoved` that n hands it
+   (`Engine::delete_ranges_traced`): once, right after the `CurrentSwitched` of that switch, at the same
+   instant, and before it cleans up. A deletion that is refused, or whose manifest or switch fails, traces none.
+2. From before the mark (D-211) until X is out of its tables, n holds X's span and not X alone
+   (`SwitchOrSplit::try_enter_over`). It waits for nobody. Where a split or an install holds a key of that
+   span, the collection ends and n asks again later.
+3. A switch that puts nothing in the place of what it takes out is no install, and check 8 no longer takes it
+   for one.
+
+### Where it goes further than the ruling
+
+The ruling is 1. The others came of asking what 1 changes.
+
+**The span.** The record now stands in the trace while X is still in n's tables, for as long as the clean-up
+takes. The apply of a split asks those tables (D-214). Take a range P whose split at `s` makes R, and a range D
+that R has split into since.
+
+1. n loses its store. Configuration names P to it, so P comes back by its log. D comes to n by an install
+   before that log reaches `s`.
+2. D's group drops n. n asks, is told so, and deletes D. The switch is made and D's `RangeRemoved` is traced.
+   The engine still cleans up.
+3. P's log brings `s`. The apply finds D in the table and makes no R, which is right beside D.
+4. Check 8 now has a voter that applied `s` and holds neither R nor a part of it. It takes R for lost.
+
+The node did nothing wrong. As it was, the removal had to fall between the split's look at the table and the
+split's own record, which is one synced batch. The record at the switch adds the whole clean-up to that time. No
+sweep reaches it. With the hold a split comes before all of a collection or after it. Before it, the split finds D
+and makes nothing, and D goes later. After it, the split finds nothing and makes R.
+
+**The deletion's switch.** Check 8 excuses a start that states P past a split and no right half, where the
+crash cut an install of P between its switch and its read-back (D-141). It knew an install by a `SpanInstalled`
+that names P's Raft keys. A deletion's names them too. So a deletion of P that a crash undid excused a right half
+that really was lost. That was so before the record moved. The event says what the switch puts in, and a
+deletion puts in nothing.
+
+### What a crash leaves
+
+The order is this. The file of the mark is synced, and then its directory. The mark is in force in memory. n asks
+once more whether a leader was heard and whether the span is still its own. The deletion writes its manifest,
+gives `CURRENT` its new name, and syncs that directory. `CurrentSwitched` and `RangeRemoved` are traced. The
+engine cleans up. X leaves n's tables. What X had staged and its checkpoints go. The task ends with
+`CollectionFinished`, and the host lets X's core go.
+
+| n crashes | its next start finds | the trace has |
+|---|---|---|
+| before the mark is durable | the replica, and no new mark | nothing of a removal |
+| after that, and before `CURRENT` has its new name | the replica with the mark beside it | nothing of a removal |
+| after that, and before the directory is synced | either: the replica with the mark, or the mark alone | nothing of a removal |
+| after that | the mark alone | `RangeRemoved` |
+
+**The replica with the mark beside it** is no fault. While the replica is there nothing asks the mark. The
+replica hears no leader, so n asks again and collects it. The next mark is the same or a later one.
+
+**The mark alone, and no record.** The start names X among the ranges that n has left, at the generation of the
+removal, and that is all that says so. The next open of the engine removes what the switch let go of.
+
+`a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark` is D-211's. It crashes one collection at
+sixty points, and now asks for the record too. The replica was there without a mark at 2 of them, with it at 19,
+and gone at 39 ([51439623687](https://github.com/pchrysostomou/ananke/actions/runs/51439623687)).
+
+### `RemovalNotDurable`
+
+Bit 21 of the range layer's set, one of §10's. It writes a tombstone for each key of the same two spans in one
+batch, does not sync it, and traces the removal as soon as the batch can be read. Its mark is durable first, as
+on the correct node.
+
+Where a crash loses the batch, n starts with the replica and the mark of its removal. That is exactly what a
+crash between the mark and the deletion leaves on the correct node. The disk is the same in both, and the start
+does the same. The trace is not: here it has said that the replica is gone.
+
+- **Check 21 sees it** at that start, on every run in which the replica is back.
+- **Check 23 says nothing.** The start names the mark, and it states the replica as well. n has forgotten nothing
+  that it promised.
+- **Check 8 says nothing.** n holds X over X's own span, and no other range of n has a key of it.
+- **The Raft checks say nothing.** The replica is back with its whole state.
+
+So the replica does no harm. What is wrong is the word that it is gone, and whoever goes by that word is misled:
+a node is chosen for a range again only once it has collected its old replica (Q26).
+
+A node has one log for all its ranges. The next sync that any of them asks for saves the batch. So the variant
+can be seen only where nothing on the node syncs before the crash.
+
+### Shape (c)
+
+`sim/move/collecting.rs`. X moves from node 3 to node 4. Node 3 then hears no leader of X for ten election
+timeouts, asks, and collects its replica. `Fault::CrashCollecting` crashes it at the driver's first look that
+finds the removal, and starts it again at once. The looks are 250 µs to 5 ms apart, drawn on the stream
+`collect-crash`.
+
+There are two ways to the proof, a test for each:
+
+- **Cut off.** Node 3 is cut off from before the move until the move has ended. Its own descriptor still names it,
+  and only an answer of a higher generation proves that it is out. #313 had this one.
+- **Connected.** Node 3 applies the change that drops it. Its own descriptor leaves it out, and an answer of the
+  same generation is its proof. A leader sends a node nothing of its own accord once it has appended the entry
+  that drops it. So a client keeps X busy until node 3 has that entry and its commit, and stops then.
+
+**Asserted on every seed.** Node 3 came to its proof in the way that the test is about. The leader's answer that
+the removal names stands before the removal. The crash comes within five milliseconds of it, and node 3 applies
+no client's write in between. Its start names the mark. No check of the whole run fails, up to the clause that
+asks what still waits at the end (`invariants::all_for_moves`), and none of Raft's for a group whose voters
+change. On the correct node the record before the removal is the `CurrentSwitched` of the manifest that took out
+X's Raft state and X's span and nothing else, at the same instant, and node 3 starts without X. With the
+variant, check 21 is the one fold that fails, and it fails exactly where node 3 is back with X. On the tier's
+first seeds each arm also compares every check that is fed the run in pieces with one folded over the whole, at
+eight prefixes.
+
+1,000 seeds of each arm ([51444661078](https://github.com/pchrysostomou/ananke/actions/runs/51444661078)):
+
+| | collected after it was free to | crashed after its removal | back with X |
+|---|---|---|---|
+| cut off, the correct node | 1.755 to 1.878 s | 880 ns to 4.86 ms | 0 |
+| cut off, `RemovalNotDurable` | 1.719 to 1.834 s | 560 ns to 4.88 ms | 497 |
+| connected, the correct node | 1.804 to 2.420 s | 472 ns to 4.75 ms | 0 |
+| connected, `RemovalNotDurable` | 1.773 to 2.380 s | 248 ns to 4.82 ms | 472 |
+
+Node 3's log was synced between the removal and the crash on no seed of the four. Each test prints that beside
+its catch. The variant is caught on 969 of 2,000 runs, and #313 had 505 of 1,000. That is a high rate, so its
+arm runs a tenth of the tier, and at least twenty seeds. Each of the two tests must catch it by itself.
+
+### The crash inside the switch
+
+Shape (c) crashes a node after its removal. Two new shapes of `sim/collection.rs` crash it before, in the only
+time in which a deletion can hold and never be traced. The range is a right half that dropped n, by each of the
+two ways of D-166: n led it and applied its own removal, or n was cut off before the split and makes the right
+half after the range has dropped it. n holds the left half still, past the split. So a start that states no right
+half is what check 8 takes for a loss.
+
+A run of the same seed that nothing cuts says when the switch ends. The crash comes before that by less than the
+disk's least delay. `CURRENT` then has its new name, and the sync of its directory is under way. The disk decides
+which name stays. Over 1,000 seeds of each shape the new one did on 211 and on 204
+([51444661078](https://github.com/pchrysostomou/ananke/actions/runs/51444661078)), and the test prints how often.
+
+- **The new name stays.** The right half is gone. The trace has neither the switch nor the removal. The start
+  names the right half as left, at the generation of the removal, and every check passes. The test takes that
+  word out of the trace too, and then check 8 fails on each of these seeds.
+- **The old name comes back.** n holds the right half, with the mark beside it. It collects it a second time, and
+  that is the one removal in the trace.
+
+No check failed here and no rule was needed. D-211's mark is enough.
+
+### The older entries
+
+- **D-166.** "The node traces collection after the switch" is: at the switch, by the engine. Its gap of up to
+  26.4 ms between the two is closed, and the time inside the switch is what is left of it. Its three figures for
+  the time from a commit to a collection were those of its first build. They are measured again (*Checked*, below)
+  and corrected there, since the entry is not on main yet.
+- **D-211.** That a crash can cut a collection's `RangeRemoved` from the trace is so inside the switch alone.
+- **D-214.** The hold of a span has a third user. No wait is a circle by it, since a collection waits for no hold.
+- **D-141.** What opens the wait of an install is a switch that puts something in.
+
+### SHARD.md
+
+SHARD.md is the owner's text. It is edited under the same delegation, quoted verbatim: "re to afino pano s
+thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero". Each edit:
+
+- **§5, the split's apply.** It was: "It looks in R's span for a range of a later generation than P's (§1), and
+  holds that span meanwhile against an install into a placeholder." It is: "It looks in R's span for a range of
+  a later generation than P's (§1), and holds that span meanwhile against an install into a placeholder and
+  against the collection of a range in it (§7, D-167)."
+- **§7, step 5.** After "X comes back to `s` only at or above that (§5)." now follows: "Then X's Raft state and
+  X's span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as that switch is
+  durable, and cleans up behind it after that. A crash inside the switch can keep the deletion and leave no such
+  record, and then the mark alone says at the next start that X has left (D-167). From before the mark until X
+  is out of the node's tables `s` holds X's span, so that a split's apply there comes before all of this or after
+  it (§5)."
+- **§8, the events.** `RangeRemoved` was: "a replica's state was deleted". It is: "a replica's state was deleted:
+  for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine
+  cleans up behind it (§7, step 5; D-167)".
+- **§8, check 8.** After "a `RangesRestated` without it is a violation, unless it says that the node has left R
+  since." now follows: "Where a crash cut the `RangeRemoved` from the trace, only that says so (§7, step 5;
+  D-167)."
+- **§8, check 21.** After "is a violation: the deletion did not survive the crash." now follows: "That the start
+  names X among the ranges it has left excuses nothing, since the mark is durable before the deletion (§7,
+  step 5). A removal that a crash cut from the trace is not asked here, nor by check 14 or the re-add window
+  below. Checks 8 and 23 read it from the next start (D-167)."
+- **§10, shape (c).** It was: "(c) the move completed and no range on node 3 taking writes around its collection,
+  so no later sync of its engine makes an unsynced deletion durable, `Fault::CrashCollecting` (stream
+  `collect-crash`) crashes node 3 within five milliseconds of its `RangeRemoved { cause: collected }` and restarts
+  it, asserted per seed to have fired; the catch is asserted on some seeds, since what the crash keeps of an
+  unsynced write is the disk's draw." It is: "(c) the move completed, once with node 3 cut off through it, so that
+  only a descriptor of a higher generation proves that it is out, and once with node 3 connected, so that the one
+  it applied itself does (§7, step 5). No range on node 3 takes writes around its collection, so no later sync of
+  its engine makes an unsynced deletion durable. `Fault::CrashCollecting` (stream `collect-crash`) crashes node 3
+  within five milliseconds of its `RangeRemoved { cause: collected }` and restarts it, asserted per seed to have
+  fired. The correct run asserts too that the record is at the instant of its switch, that the switch deleted X's
+  Raft state and X's span and nothing else, and that node 3 restates the mark of X and no X. The catch is asserted
+  on some seeds, since what the crash keeps of an unsynced write is the disk's draw."
+- **§10, `sim/collection.rs`.** After "and in a term that the group has not reached." now follows: "Two of its
+  shapes crash a node inside the switch that deletes its right half, where the disk can keep the deletion and the
+  trace has no record of it (D-167)."
+- **§10, the row of `RemovalNotDurable`.** It was: "§7: a collection's deletion is a synced batch; the variant
+  writes it unsynced". It is: "§7, step 5: a collection's deletion is durable before it is traced; the variant
+  writes a tombstone for each key of the same two spans in one batch, does not sync it, and traces the removal".
+  The variant had its row, so the table still has twenty-eight.
+- **§12, Stage D's builds.** It was: "the deletion made as a synced range delete of the replica's table (Stage A),
+  traced `RangeRemoved { cause: collected }`;". It is: "the deletion made as a synced range delete of the replica's
+  Raft state and its span (Stage A), traced `RangeRemoved { cause: collected }` at the switch that makes it
+  durable (D-167);".
+- **§12, Stage D's exit.** It was: "and in (c) `Fault::CrashCollecting` fired (§10)." It is: "and in (c)
+  `Fault::CrashCollecting` fired, in both ways to the proof (§10)."
+- **§12, Stage D's variants.** Of `RemovalNotDurable` it was: "*rate*, since what the crash keeps of an unsynced
+  write is the disk's draw (§10)." It is: "*rate*, about half of the runs, since what the crash keeps of an
+  unsynced write is the disk's draw (§10)."
+
+### Checked
+
+**No schedule moved.** The record alone should have moved, so the traces of the base and of this branch are the
+control. 35,300 runs of 36 scenarios give the same whole trace on both, record for record, once the record at
+the switch is left out ([51444583876](https://github.com/pchrysostomou/ananke/actions/runs/51444583876) against
+[51444609181](https://github.com/pchrysostomou/ananke/actions/runs/51444609181)): 1,000 seeds each of membership
+on the node, of the 26 shapes of a collection and of a return that were there, of the move, and of the node, the
+sharded, the one-group, `ranges`, split, re-seed and install sweeps, and 300 of quorum. The driver of a directed
+run acts on the removal's record. So for this run alone the branch traced each removal a second time, where the
+base has it. The removals say the same but for their time, 29,859 of them. The branch has five more: on five
+membership seeds the run ends inside the clean-up, 0.4 to 1.7 ms after the switch, and the base never came to its
+record ([51447067361](https://github.com/pchrysostomou/ananke/actions/runs/51447067361)). On 171 membership seeds
+the removals of two nodes change places. Every removal of the branch follows its switch at its instant.
+
+**The pins.** Every test of `ananke-sim` ran at twenty seeds on both trees, and a digest compared each run's trace
+([51445928508](https://github.com/pchrysostomou/ananke/actions/runs/51445928508) against
+[51445950981](https://github.com/pchrysostomou/ananke/actions/runs/51445950981)). Both suites are green, so no
+pin failed, and none was changed. Of the base's 4,603 runs in 438 tests
+
+- 3,596 are the same;
+- 287 are the same but for the `RangeRemoved` records;
+- 720 are the same up to the first removal's switch. They are the directed shapes of `collection`, and the
+  determinism test, which has them too. Their driver waits for the removal and goes on a few milliseconds sooner;
+- none differs in any other way.
+
+These tests name their seeds and have a removal that moved. Each asserts what it did:
+
+| test | seed |
+|---|---|
+| `a_membership_seed_replays_to_the_same_trace_on_the_node` | 7 |
+| `a_node_changes_two_of_its_ranges_at_once` | 1 |
+| `seed_1969_no_longer_leaves_a_range_unasked_for_a_write_after_the_heal` | 1969 |
+| `a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is` | 1972 |
+| the three of `sim/move.rs`: `a_moves_check_asks_both_layers_to_the_runs_end`, `a_client_that_stops_before_the_holds_end_proves_no_silence`, `a_commit_is_on_node_4s_word_only_if_node_4_gave_it_and_held_nothing` | 0 |
+| `a_runs_verdict_asks_for_the_replication_factor` of `sim/ranges/placeholder.rs` | 0 |
+| the seven of `sim/ranges/registration.rs` in which a node collects | 159 |
+| `a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace` | 40 to 43, where a node collects |
+
+So nothing here needs a variant that brings the late record back, and `RANGES_AS_FOUND` has no new member.
+
+**The correct server** passes at 1,000 seeds: one group with its membership, membership on the node, the node, the
+sharded sweep, `ranges`, every test of split, of re-seed, of install and of `collection`, the move, both tests of
+shape (c), and the engine's crash tests of a delete and of a live install
+([51447672752](https://github.com/pchrysostomou/ananke/actions/runs/51447672752)).
+
+**D-166's times.** On membership seeds 0 to 19 a replica that a change dropped goes 1.758 to 2.210 s after the
+first commit that covers the change, and 2.121 s in the middle of 135. Over 1,000 seeds it is 1.202 to 4.101 s, and
+2.119 s in the middle of 6,531 ([51446907229](https://github.com/pchrysostomou/ananke/actions/runs/51446907229)).
+D-166 had 112 on the twenty seeds. A node that applied its own removal collects now too, which 26 of the 135 did.
+Another 37 replicas went on nodes 4 and 5 that no configuration had ever named. Nothing dropped those, so they are
+not counted. The move's node 3 goes 2.039 to 2.090 s after it left the configuration in force
+([51447672752](https://github.com/pchrysostomou/ananke/actions/runs/51447672752)). In the registration test it is
+3.969999200 s, with this entry and without it, since that disk takes no time.
+
+**The new tests of one part each:** `a_range_delete_traces_its_callers_event_at_its_switch` of the engine;
+`a_collection_that_is_not_synced_can_lose_the_removal_that_it_said` and
+`a_split_and_the_collection_of_a_part_of_its_right_half_come_one_after_the_other` of the node;
+`a_deletion_that_a_crash_undoes_is_no_install` of check 8; and three of `sim/move/collecting.rs`, which take each
+thing that a run of shape (c) asserts out of its trace. The second crashes a node at sixty points of the variant's
+collection. In 56 of them the node had said that its replica was gone, and in 23 of those the replica was back,
+each time with the mark ([51440593710](https://github.com/pchrysostomou/ananke/actions/runs/51440593710)). The
+third has a split at each of eighty times around a collection. In 64 the collection came first and the split then
+made the right half. In the other 16 the split came first
+([51442328137](https://github.com/pchrysostomou/ananke/actions/runs/51442328137)).
+
+**The nightly's table** has three rows more, weighed on three machines as D-206 says
+([51444561721](https://github.com/pchrysostomou/ananke/actions/runs/51444561721) and
+[51446600271](https://github.com/pchrysostomou/ananke/actions/runs/51446600271)). In CPU seconds at 10,000 seeds
+they are 1,579.1 for the way in which node 3 applies its removal, 1,110.7 for the one in which it is cut off, and
+156.2 for the crash inside the switch. The determinism test has four more runs of each seed, 52.9 before and 54.5
+now. The table has 311 rows in 24 shards with 148,564.6 s, from 5,881.1 to 7,818.6. The most is still shard 1,
+which is one test.
+
+### Plants
+
+Each line was taken out alone, at twenty seeds and beside a control that passed. The engine's four ran with the
+engine's own tests ([51444986995](https://github.com/pchrysostomou/ananke/actions/runs/51444986995)). The others ran
+with the unit tests of `ananke-shard` and `ananke-sim`, both tests of shape (c) and the two of `collection` in which
+a right half goes ([51447694594](https://github.com/pchrysostomou/ananke/actions/runs/51447694594)).
+
+| taken out or changed | what failed |
+|---|---|
+| the engine traces the event before the switch | `a_range_delete_traces_its_callers_event_at_its_switch`, `an_install_whose_switch_fails_quiesces_the_engine`, `an_install_whose_cleanup_fails_after_the_switch_resolves_as_made` |
+| it traces it after the clean-up, or at both places | the first and the third of them, each |
+| it traces it for a deletion that it refuses | the second |
+| the node traces the removal after the answer, as it was | 7, among them both tests of shape (c) on every seed, `a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it`, `a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark` |
+| the mark comes after the deletion | 8, among them the same four and `a_collection_asks_again_after_the_mark_what_it_asked_before_it` |
+| `RemovalNotDurable` syncs its batch | 3: both tests of shape (c), `a_collection_that_is_not_synced_can_lose_the_removal_that_it_said` |
+| the collection holds X alone and not its span | `a_split_and_the_collection_of_a_part_of_its_right_half_come_one_after_the_other` |
+| check 8 takes a deletion's switch for an install | `a_deletion_that_a_crash_undoes_is_no_install` |
+| a start names no range that its node has left | 5: `a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it`, `a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left`, three unit tests of check 8 |
+
+### Cost
+
+On the correct node a collection makes no sync, no message and no draw that it did not make. A collection that
+finds its span held ends, and its node asks again ten timeouts after its last question. A split that finds a
+collection in its right half's span waits until that has ended. The deletion is the longer part of it: about 40 ms
+on the simulated disk, which is what the arms of shape (c) differ by. The node's other applies wait behind the
+split, as they do for an install (D-214). No run of the control did either, since its traces are the base's.
+
+### Not chosen
+
+- **The node traces the removal as soon as the engine has answered**, as it was. The engine answers when it has
+  cleaned up, so a crash in the clean-up leaves a deletion that no record says.
+- **It traces it before the switch.** The trace then says of a replica that it is gone, and a crash can bring it
+  back. That is `RemovalNotDurable`.
+- **The checks read the removal off the engine's own records.** They name keys. They have no range, no
+  generation, no answer that the removal rests on, and nothing of what the node keeps.
+- **Check 21 takes a start's word for a removal**, so that it sees one that a crash cut. A start names the mark
+  and the replica together, and rightly, after a crash between the two.
+- **The collection waits for the span.** It holds X's core meanwhile. What it was told would have to be asked
+  again after the wait, and the collector does ask again.
+- **One test for both ways of shape (c).** The two are 2,690 s together. The shard that took them would be the
+  heaviest of all, and the table's rule then divides every row again. Apart, each must also catch the variant by
+  itself.
+
+### What is left
+
+- **The right half that is made after such a collection.** In the schedule of the span above, D can go before P's
+  log reaches `s`. The split then makes R from what P's replay wrote, and R lacks what D's deletion took out of
+  D's part of the span. P and R are quarantined on such a node and never lead (D-035), and R's own later split
+  takes that part out of R again. It is so without this entry too, and it is of the same kind as windows 2 and 3
+  of #248.
+- **A removal that no record says.** Checks 14 and 21 and the re-add window ask of a `RangeRemoved`, so they ask
+  nothing of a removal that a crash inside the switch kept. Checks 8 and 23 read it from the next start. That
+  start names no answer, so check 23 does not ask there whether a majority had confirmed it.
+- **A re-add's `RangeCreated` that a crash cuts** still fails check 21 at the next start (D-174).
+- **No sweep crashes a node at a collection.** The sharded sweep draws no move yet, and the membership scenario
+  crashes no node. The runs here are directed.
+- **Shape (b)** of the moves is not built.
+
+Pull request 313's head is in this branch's history, and no file of it is taken. Its parts are built again on the
+code of today.
+
+Replay with `cargo test --profile sweep -p ananke-sim --test node -- crashes_at_its_collection`,
+`cargo test --profile sweep -p ananke-sim --test collection -- a_removal_that_a_crash_cut`,
+`cargo test -p ananke-shard --lib -- install::tests invariants::tests` and
+`cargo test -p ananke-storage --test engine -- a_range_delete an_install_whose`.
 
 ---
 

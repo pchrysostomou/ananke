@@ -352,9 +352,8 @@ pub enum NodeVariant {
     /// there on some seeds and gone on others; where it is gone the replica opens
     /// fresh — term 0, no vote, incarnation 1 — and votes from then on, which is
     /// D-035's hole reopened. Its standard is therefore *rate* and not every seed,
-    /// as `RemovalNotDurable`'s is (§10, a variant of a later stage), and the re-seed
-    /// shape's arm crashes on the mark's own trace event so that nothing else has
-    /// synced the new engine's log by then.
+    /// as `RemovalNotDurable`'s is (§10, D-167), and the re-seed shape's arm crashes on the
+    /// mark's own trace event so that nothing else has synced the new engine's log by then.
     // PROPOSED(D-081): the re-seed shape's variant, approved as D-067.
     ReseedMarkNotSynced,
     /// The highest index handed to the `apply` task left at zero when a core is put
