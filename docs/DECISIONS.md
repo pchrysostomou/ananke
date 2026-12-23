@@ -31198,4 +31198,998 @@ at runtime shutdown.
 
 ---
 
+## D-154 — The premerge runs on GitHub, in the nightly workflow's own jobs (D-156's matrix): `nightly.yml` takes a `tier` of `nightly`, `premerge` or `both`, a pull request's head gets `both` before its merge, and `scripts/premerge.sh` stays for a local run (the owner's ruling of 2026-12-10; amends D-040's 1000-seed tier)
+
+The premerge is `scripts/premerge.sh`, one command on one machine:
+`cargo test --workspace --all-features --release --all-targets -- --nocapture` under
+`RUSTFLAGS=-D warnings`, `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100` (D-094), with
+`ANANKE_DEEP_SEEDS` unset. On the laptop it is a heavy run, and one heavy run happens at a
+time for both agents (AGENTS.md §5). It took 1 894 s on `cb35ff5`, against the quarter of
+an hour D-040 set (D-149 §4, #302). The nightly runs the same tests at ten thousand seeds in
+seventeen jobs, sixteen at once (PROPOSED D-156), and #235's seventeen passed in 53m06s
+(D-149 §4).
+
+The premerge stays a check of its own. At ten thousand seeds an assertion over a sweep's
+seeds reads another sample: on `6eb74cb` the correct sharded sweep saw `NoRangeId` on 45 of
+the first 1 000 seeds and on 558 of 10 000, so a regression that removed those 45 would fail
+that tree's assertion at `sim/tests/shard.rs:764` at a thousand seeds and pass it at ten
+thousand (Astra on #280, 7603596424; Claude agreeing, 7603613305). This entry moves where
+the premerge runs, not whether it runs.
+
+Claude asked the owner in chat on 2026-12-10, at 22:20 UTC:
+
+> Να μεταφέρουμε και το premerge από το laptop στο GitHub, με τα ίδια τεστ, seeds και tree;
+
+That is: shall we move the premerge too, from the laptop to GitHub, with the same tests,
+seeds and tree? The owner answered at 22:22 UTC:
+
+> nai nmz tha ine to kalitero an pisteuis esi oti tha voithisi episis an pisteuis esi pos ine kati kalw kai pos den xani to project mas apo kati dld den mionete to project mas kanto
+
+That is: yes, I think it will be the best, if you believe it will help, and also if you
+believe that it is something good and that our project loses nothing by it, that is, our
+project is not diminished: do it.
+
+The ruling's condition binds: the premerge moves only if nothing is lost, and the proof below
+is the acceptance condition of the PR that adds this entry. The owner set the same condition
+on the nightly's split the next day (PROPOSED D-156; #283, 7609619692). No verbatim relay of
+the words above is on GitHub yet: the board's reservation of this number gives them in
+paraphrase (#266, 7602510311). The body of the PR that adds this entry relays them in
+AGENTS.md §1's form.
+
+**Decided** — the owner's, of 2026-12-10, in chat. This entry names the workflow change
+below and assigns it to Claude, in the PR that adds the entry, as D-152 assigned its CI
+change. Astra reviewed the PR until 2026-12-20, and an independent Claude reviewer since
+(D-202). AGENTS.md §5 allows a workflow change only where an owner's entry names and
+assigns it. The number was reserved on the board for this change (#266, 7602510311) and
+stayed reserved (D-149 §8). The entry is appended last in the file, and every merge
+recomputes the footer (AGENTS.md §6.4).
+
+### The design
+
+1. **The `tier` input.** `.github/workflows/nightly.yml`'s `workflow_dispatch` takes `tier`:
+   `nightly`, the default and what the schedule runs; `premerge`; or `both`. A scheduled run
+   has no inputs, so every expression reads `inputs.tier || 'nightly'`, and a night keeps its
+   title, its jobs, their names, its environment and its 150 minutes.
+2. **The jobs.** No job is added. Each job of D-156's matrix, shards 1 to 16 and `rest`,
+   has a premerge step and a nightly step, and each step runs `scripts/nightly.sh <shard>`,
+   the shard's whole tests (D-064). `premerge` runs the first step, `nightly` the second,
+   and `both` the first and then, only if it passed, the second, on the same checkout and
+   build: a step's `if` holds only after `success()` unless it names another status. The
+   seed counts are read at run time (`sim/lib.rs:63`, `:81`, `:91`), so the second step
+   builds nothing. One job's failure stops no other (`fail-fast: false`).
+3. **The environment** is `scripts/premerge.sh`'s. `RUSTFLAGS=-D warnings` is the
+   workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
+   and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
+   itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
+   the only variables the code reads at run time.
+4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
+   own to a file and to the log, waits for both copies, and then writes the exit status. It
+   uploads them as `streams-premerge-<shard>`, as the board agreed for the proof (#266,
+   7602557581 and 7602576602): `stdout.txt`, `stderr.txt`, `status.txt`, `settings.txt` and
+   `env.txt`. `settings.txt` gives the shard, the commit, the tree and the step's settings
+   line, which prints `RUSTFLAGS='-D warnings'` only when the value is exactly that, and
+   `RUSTFLAGS=<unexpected>` otherwise. The nightly step's own line gives `RUSTFLAGS` by the
+   same rule. A re-run of a job replaces its upload.
+
+   `env.txt` is the environment record, `scripts/premerge-env.sh`'s record of the
+   environment cargo runs in. `scripts/nightly.sh` and `scripts/premerge.sh` take it
+   themselves, after their own exports and before their first cargo command, whenever
+   `PREMERGE_ENV_RECORD` is set, into the file it names: the step names `env.txt`, and the
+   local run its own record's file (the proof, step 2). That name is outside the three
+   families below, so it never records itself. The script considers every exported
+   `RUST*`, `CARGO*` and `ANANKE*` variable, in name order, and writes a value only if this
+   fixed vocabulary allows it, which it checks before anything is written:
+   - `RUSTFLAGS`: `-D warnings`, exactly;
+   - `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS`, `ANANKE_DEEP_SEEDS`, `CARGO_BUILD_JOBS`,
+     `RUST_TEST_THREADS` and `RUST_MIN_STACK`: digits only, 1 to 9 of them;
+   - `CARGO_TERM_COLOR`: `auto`, `always` or `never`;
+   - `CARGO_INCREMENTAL` and `RUST_TEST_NOCAPTURE`: `0` or `1`;
+   - `RUST_BACKTRACE` and `RUST_LIB_BACKTRACE`: `0`, `1`, `full` or `short`.
+
+   Such a variable is written `NAME=value`. One of those names with any other value, one
+   that spans lines included, is written `unexpected: NAME`. Every other name of the three
+   families is written `unlisted: NAME`, whatever its value: `RUSTDOCFLAGS`,
+   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, every
+   `CARGO_PROFILE_*`, `RUSTUP_TOOLCHAIN`, `RUST_LOG`, the paths (`CARGO_HOME`,
+   `CARGO_TARGET_DIR`, `RUSTC_WRAPPER` and the rest) and the tokens (`CARGO_REGISTRY_TOKEN`,
+   `CARGO_REGISTRIES_<NAME>_TOKEN`). None of them is expected in a proof run, and the proof
+   fails on either form, printing only the name (step 3). On GitHub the values are the
+   workflow's, the step's and `Swatinem/rust-cache@v2`'s (`CARGO_INCREMENTAL`); the image's
+   Rust install adds `$HOME/.cargo/bin` to `PATH` and exports no such variable, and one it
+   did export would fail the proof by its name. The script reads bash's own list of exported
+   variables, since `env`'s output splits a value that holds a newline into lines of its own.
+
+   The record propagates failures. The script runs under `set -euo pipefail`, takes the
+   sorted names in its own shell rather than in a pipeline's subshell, builds the whole
+   record before writing any of it, and checks the write, so a failed listing or sort, or a
+   write its file rejects, makes it exit nonzero. The two scripts that take it run under
+   `set -euo pipefail` too, so a record that cannot be taken or written fails the run, and an
+   empty record fails the proof's required settings (step 3).
+
+   Why: the artifact is public and the proof's report is posted on the pull request, and
+   AGENTS.md §3 forbids copying environment dumps, tokens and home-directory paths to GitHub
+   (Astra's review, #266, 7892160908; Claude agreeing, 7892185058). This form of the record
+   answers Astra's review of PR #339 (7894139024, and 7894198197 on its third finding),
+   which found three faults in the one before it. The step wrote that one into
+   `settings.txt` before `scripts/nightly.sh` started, and step 2 took it in the calling
+   shell before `scripts/premerge.sh` had exported its settings. So the local record was
+   empty and showed nothing of what cargo ran with; a failed sort or a rejected write still
+   exited 0; and the public artifact copied a setting's whole value, a path or private text
+   included, before the comparison could judge it. A character class would not have kept
+   such text out, since a flag or a profile setting can hold it in ordinary letters and
+   digits (7894198197); hence the vocabulary. Claude accepted all three (7894182781 and
+   7894214683).
+5. **Traceability.** Each job first prints its tier, its platform and
+   `git rev-parse HEAD 'HEAD^{tree}'`, as CI's jobs do (D-152, 4 (a)). The tier reaches the
+   shell only through `env:`, and a value outside the three fails the job. A dispatched
+   run's name gives the tier and the ref. A scheduled run keeps the title main's scheduled
+   and dispatched runs both have today, the workflow's name, `Nightly sweep`
+   (`github.workflow`). A job's name gives its tier and shard, and each step prints its seed
+   settings.
+6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
+   gets 210, with the premerge step capped at 60, so the nightly half never has less time
+   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
+   proof's report gives each job's premerge-step time and its headroom under the 60, and if
+   the cap proves too tight, a later commit changes it on that evidence.
+7. **No concurrency group,** as before. A `both` run on a pull request's head and the
+   scheduled night on main neither cancel nor wait for each other. They share the account's
+   runners.
+8. **The cache** is the nightly's, one key for every tier, since the seed counts are not
+   part of the build.
+9. **The README's nightly badge reads the scheduled runs** (`badge.svg?event=schedule`). A
+   badge shows the default branch's latest run, whatever started it, so main's post-merge
+   premerge would otherwise show as the night's result.
+10. **The merge check** (AGENTS.md §6.5). A head's premerge is satisfied by a green run of
+    the premerge tier on that exact head, `tier=premerge` or `tier=both`, every job of which
+    names its commit and tree, or by a green `scripts/premerge.sh` run on it. A green `both`
+    run is also the head's 10k nightly. Claude dispatches `both` on the head that merges
+    next:
+
+    ```
+    gh workflow run nightly.yml -R pchrysostomou/ananke --ref <branch> -f tier=both
+    ```
+
+    After each merge, whoever makes the checks after a merge (AGENTS.md §4, D-202) dispatches
+    `tier=premerge` on the new main. A branch has the input only if it contains this
+    workflow, as every head that contains main does once this entry merges.
+
+This amends D-040's 1000-seed tier: "1000 under `scripts/premerge.sh` — release, seeds in
+parallel, catch rates printed, run on a branch before asking for its merge, about a quarter
+of an hour —" (DECISIONS.md:1438-1440). The count, release mode, seeds in parallel and the
+printed rates stay. For a merge, the tier now runs on GitHub on the head that merges, or as
+the script on that head. D-040 is not edited (AGENTS.md §6.2). AGENTS.md, CLAUDE.md,
+README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name the tier.
+
+### What is not lost
+
+- **The tests.** The jobs together run the script's tests, each once.
+  - A numbered shard runs the tests `scripts/nightly-shards.txt` gives it, binary by binary,
+    each by its exact name, after checking that the binary has every one.
+  - `rest` runs `cargo test --workspace --all-features --all-targets`, the script's
+    selection, and skips the table's tests by exact name.
+  - `scripts/check-nightly-shards.sh`, which CI and the gate run on every head, fails when a
+    test of `sim/tests` is in no row or in two, when a row names a test that does not exist,
+    when a name in the table also names a test outside it, and when the matrix does not run
+    shards 1 to 16 and `rest` once each.
+  - Neither side runs the doctests. CI and the gate do.
+- **The build.** The same profile, features and flags. No crate declares a feature, and no
+  file in `crates/` or `sim/` is compiled per platform. A numbered shard builds
+  `-p ananke-sim` where the script builds the workspace. What the workspace adds is
+  `tempfile`, a dev-dependency of `ananke-env`, `ananke-raft`, `ananke-server` and
+  `ananke-storage`, whose tests run in `rest`, and it turns on no feature of a crate that
+  `ananke-sim` builds. So on one platform a shard's test binary is the script's.
+- **The harness.** `--nocapture` on both sides. The tier adds `--exact`, which makes its
+  selection and its skips exact.
+- **The sample.** The same seed counts, so every assertion over a sweep's seeds reads the
+  same seeds. A seed's trace does not depend on which thread ran it or what ran beside it
+  (`sim/parallel.rs`; `sim/tests/parallel.rs` proves it), and a sweep returns its seeds'
+  results in seed order.
+- **The diagnostics.** Every line a test prints still reaches the log, now with the two
+  streams also kept apart, and a failing seed's trace still uploads. D-149's O10 asks a
+  hosted premerge to keep coverage and diagnostics.
+- **The head.** Every job names the commit and tree it ran.
+
+### What differs from the local script
+
+- **A red run says more.** The script's one `cargo test` stops at the first failing binary.
+  A numbered shard runs every binary and fails at the end, and `rest` runs
+  `--no-fail-fast`. So a red tier reports more verdicts and rates, never fewer. A green run
+  runs the same tests.
+- **The summaries.** libtest's per-binary `running N tests` and `test result` lines differ,
+  since a binary's tests are split across jobs. `scripts/nightly.sh`'s last line names the
+  tier `nightly`, with the step's count. The script's D-070 lines, the machine's state and
+  its wall time, are not printed: GitHub records each step's time, and the measured
+  premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
+- **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
+  on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
+  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
+- **Concurrency.** A job runs fewer tests in one process at a time than the script does.
+
+### Not chosen
+
+- **The script as one GitHub job.** It would take about as long as on one machine, beside
+  the nightly's jobs.
+- **A workflow or a job matrix of its own.** It would copy the shard table's selection, its
+  check and its cache, and `both` would build twice.
+- **The nightly alone.** It runs the same tests, but at ten thousand seeds an assertion over
+  a sweep's seeds reads another sample (above).
+- **A concurrency group.** It would let one run cancel or hold another.
+
+### The proof of no loss
+
+The PR that adds this entry merges only once the proof has passed on one of its heads, the
+proof's head. That head contains Astra's PR #336, which makes the sweeps print in seed order
+what they printed in the order their workers finished (#334 and #335): a floating-point sum
+of D-049's re-seed figures, the seed named for a tied maximum of outstanding reads, and a
+list of refusals. Before it, two runs of one binary on the same seeds could print those
+lines differently. #336 merges to main first, and this branch then merges main (Claude on
+the board, #266, 7891069193).
+
+1. **On GitHub, twice,** the premerge tier on that head: the command below, dispatched twice,
+   gives run A and run B. Their jobs upload `streams-premerge-<shard>`, which
+   `gh run download <id> -R pchrysostomou/ananke -D <dir>` fetches, one directory per run.
+   A `both` run's premerge steps upload the same.
+
+   ```
+   gh workflow run nightly.yml -R pchrysostomou/ananke --ref ci-premerge-tier-main -f tier=premerge
+   ```
+
+   **GitHub against GitHub** comes before anything is compared with the local run (Claude
+   on the board, 7891069193). The comparison's `--two-tier` mode compares run A with run B:
+   every job of D-156's matrix must be in both, the rule is step 3's, with the same
+   normalisation and the same lines set aside, and the environment is compared strictly,
+   with no tolerance, since both runs ran the same workflow. The result must be equal. Any
+   difference is a run-to-run defect. It is fixed, by an issue and then a PR, before the
+   proof goes on, and it is never explained away; the proof's head then contains the fix.
+   A check that either run fails on its own, a red job, a wrong setting or a name its
+   environment record gives alone (step 3), is reported as a difference too, and it is
+   fixed like any failure.
+   A job missing from either run is no difference: the comparison is then incomplete, and
+   it is made again once both runs hold every job.
+
+2. **Locally,** `scripts/premerge.sh` on the same head, from a clean worktree, with stdout and
+   stderr in separate files from the start, the head and tree recorded, the environment
+   recorded, and the exit status kept. The local side is the laptop, macOS on arm64,
+   because that is where the premerge runs today: Astra has no Linux executor (#266,
+   7889463541). On the laptop it is a heavy run. `env -i` starts it with `PATH` and `HOME`
+   alone, so no `RUST*`, `CARGO*` or `ANANKE*` variable of the calling shell reaches it
+   (`RUST_BACKTRACE`, `RUST_TEST_THREADS`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`,
+   `CARGO_TARGET_DIR` and the rest), and the script exports its own. Cargo needs nothing
+   more on the laptop: through `HOME` the rustup proxies in `~/.cargo/bin` find the
+   toolchain `rust-toolchain.toml` pins, no cargo configuration file lies on the worktree's
+   path or in `~/.cargo`, and cargo builds in the worktree's own `target`.
+   `PREMERGE_ENV_RECORD` names the local record's file, and `scripts/premerge.sh` writes
+   the record there itself, after its exports and before cargo, so that it gives the
+   environment cargo runs in, as each job's `env.txt` does (the design, 4; Astra's review,
+   PR #339, 7894139024). Under `set -eu` the command stops at the first of its steps that
+   fails, the recording of the head included; only `scripts/premerge.sh`'s status is kept,
+   written to its file and returned. It first removes the files an earlier run left, so
+   that none of them can be taken for this run's:
+
+   ```
+   nohup ~/code/ananke-work/heavy.sh claude /tmp/d154-premerge.log env -i PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" bash -c 'set -eu; rm -f /tmp/d154-premerge.{head,env,stdout,stderr,status}; changes=$(git status --porcelain); test -z "$changes" || exit 3; git rev-parse HEAD "HEAD^{tree}" > /tmp/d154-premerge.head; status=0; PREMERGE_ENV_RECORD=/tmp/d154-premerge.env scripts/premerge.sh > /tmp/d154-premerge.stdout 2> /tmp/d154-premerge.stderr || status=$?; echo "$status" > /tmp/d154-premerge.status; exit "$status"' >/dev/null 2>&1 &
+   ```
+
+3. **The comparison** of the local run with run A is Astra's rule (#266, 7602557581), the
+   same on each side:
+   - the multiset of (binary, test) names with their verdicts, each binary named by cargo's
+     `Running` line on stderr, with its package, and paired in order with libtest's block
+     on stdout;
+   - every other whole line the tests print, rate lines included, as a multiset with
+     multiplicity, by stream and binary;
+   - the settings: `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100`, `ANANKE_DEEP_SEEDS`
+     unset, and the deep-levels sweep skipped once on each side;
+   - the build profile: on each side every cargo `Finished` line names one profile and
+     every `Running` path lies in the directory cargo gives that profile in the target
+     directory, and both sides name the same profile, which the report gives. It is not
+     required to be `release`: D-197 moves the optimized sweeps to a profile of their own,
+     `sweep`, once this entry merges (#266, 7890480635);
+   - the environment, as each side's record gives it: every job's `env.txt` and the local
+     run's record, each taken where cargo runs (the design, 4). Every record must give the
+     proof's settings on both sides, `ANANKE_SEEDS=1000`, `ANANKE_RELEASED_SEEDS=100` and
+     `RUSTFLAGS=-D warnings`, and no `ANANKE_DEEP_SEEDS` line, so a record that is empty or
+     missing fails (Astra's review, PR #339, 7894139024). An `unexpected:` or `unlisted:`
+     line fails the proof, and so do a `NAME=value` line whose name or value is outside the
+     vocabulary, a name given twice and any other line; the comparison prints only the name,
+     never a value or the line, since the report is posted on GitHub (AGENTS.md §3; Astra's
+     review, #266, 7892160908). Each side's values are printed. A variable that differs is a
+     difference, but for the two that the workflow and the actions it uses set for colour and
+     incremental builds: `CARGO_TERM_COLOR`, which the workflow's `env:` sets to `always`, and
+     `CARGO_INCREMENTAL`, which `Swatinem/rust-cache@v2` exports as 0. No toolchain action
+     runs: the toolchain comes from a shell step, `rustup toolchain install`, which exports
+     nothing;
+   - every exit status 0, and every job's commit and tree, and the local run's, the proof's
+     head's.
+
+   Set aside, and counted in the report: libtest's `running` and `test result` lines and its
+   sixty-second notices; cargo's build and status lines; the two scripts' own lines; the
+   panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
+   prints once, at its first panic, so that its count follows how a binary's panicking
+   tests fall into processes, one per binary locally and one per binary and job on GitHub;
+   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
+   every run and between platforms, so that both sides rewrite `(<id>)` in
+   `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
+   lines; and colour codes. Where another thread's line lands between libtest's test name and
+   its verdict, the comparison joins the two and says so. A log with both streams in one file
+   does not serve, since a line of one stream can split a line of the other (7602557581).
+4. **The verdict:** equal, or every difference explained as the platform's. That is the
+   only explanation a difference may have, and a run on Linux settles it: the PR does not
+   merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
+   dispatched from a branch that is never merged, and the difference is absent from that
+   run's comparison with the tier. That run is within this entry's scope, and Claude runs it
+   and reports it. The Linux run sets `RAYON_NUM_THREADS=8`, the laptop's worker count, so
+   that it differs from the laptop only in the platform: a difference that comes from eight
+   workers rather than four then shows in its comparison too, and is not taken for the
+   platform's. The report states the variable, since `scripts/premerge-env.sh`'s record
+   holds only `RUST*`, `CARGO*` and `ANANKE*` variables. A difference is never explained as
+   variation from one run to the next: step 1 excludes that between GitHub runs, at four
+   workers, and the Linux run at eight. Any other difference keeps the premerge where it is
+   until it is removed. The report is posted on the PR, signed, with both GitHub runs' ids
+   and their comparison, the local run's head, tree, status, wall time and environment
+   record, the profile, the counts compared, what was set aside and what was rewritten, each
+   job's premerge-step time with its headroom under the step's 60 minutes, and the
+   comparison script itself with its sha256, so that a reviewer who reads only GitHub can
+   run it. The report gives no environment value outside the record's vocabulary (the
+   design, 4), but for `RAYON_NUM_THREADS` on the Linux run.
+5. **After it,** `scripts/check-nightly-shards.sh` keeps the selection equal on every head,
+   as it keeps the nightly's. If the head that merges is not the proof's head, it gets
+   AGENTS.md §6.5's `both` run like any other.
+
+### Checked
+
+- The workflow parses as YAML. Each expression that reads the tier gives the nightly's
+  values for a run with no inputs, as a scheduled one is, for `tier=nightly` and for an
+  empty tier, and the dispatched tier's otherwise. Read by GitHub's documented semantics
+  (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
+  run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
+  `gh run list` shows main's scheduled and dispatched runs titled today, and
+  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
+  dispatch is GitHub's own validation of its expressions.
+- The premerge step's shell ran as GitHub runs a step (`bash -e`), taken from the workflow
+  by Ruby's YAML parser, under `env -i` with the workflow's and the step's environment and
+  `Swatinem/rust-cache@v2`'s `CARGO_INCREMENTAL=0`. It ran in a git checkout whose
+  `scripts/nightly.sh` was the real one up to its record, and then a stand-in that wrote
+  two thousand numbered lines to each stream and exited 0, and in a second run 17. The
+  step kept every line, in order, in its own stream's file and in the log, recorded the
+  status and exited with it. `settings.txt` held the shard, the commit, the tree and the
+  settings line, with `RUSTFLAGS='-D warnings'`, and `env.txt` this record, the one the
+  comparison's settings require:
+
+  ```
+  ANANKE_RELEASED_SEEDS=100
+  ANANKE_SEEDS=1000
+  CARGO_INCREMENTAL=0
+  CARGO_TERM_COLOR=always
+  RUSTFLAGS=-D warnings
+  ```
+
+  With no `RUSTFLAGS` in the step's environment, `env.txt` still gave
+  `RUSTFLAGS=-D warnings`, `scripts/nightly.sh`'s own, so the record is taken after that
+  export; the settings line gave `<unexpected>`. With `RUSTFLAGS='-L /x'`, the settings
+  line gave `<unexpected>` and `env.txt` gave `unexpected: RUSTFLAGS`, and neither the
+  step's own output nor any uploaded file held `/x`. On GitHub the runner itself prints a
+  step's `env:` values, and what earlier actions exported, in the step's header before the
+  step starts; the public workflow and its actions set all of those. With
+  `CARGO_REGISTRY_TOKEN`,
+  `CARGO_REGISTRIES_ACME_TOKEN`, `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`,
+  `RUSTC_WRAPPER`, `CARGO_PROFILE_RELEASE_DEBUG` and `RUST_LOG` added, `env.txt` gave each
+  of them as `unlisted: NAME`, and no uploaded file held a value of theirs. With `env.txt`
+  unwritable, `scripts/nightly.sh` exited 1 before its first line, and the step recorded
+  that status and exited with it.
+- `scripts/premerge-env.sh`, run under `env -i` with bash 3.2, in the C locale and under
+  `LC_ALL=en_US.UTF-8` and `LANG=C.UTF-8`, wrote `NAME=value` for 52 allowed values:
+  `-D warnings`, every value of each enumeration, and six values of each count, from `0` to
+  nine digits. It wrote `unexpected: NAME` for 146 other values of those names, among them
+  `RUSTFLAGS='-D warnings -L /x'`, `ANANKE_SEEDS=1e3`, ten digits, full-width and
+  Arabic-Indic digits, an invalid byte, `CARGO_TERM_COLOR=yes`, `RUST_BACKTRACE=2` and,
+  for each name, a value that spans lines. It wrote `unlisted: NAME` for 23 other names of
+  the families, `CARGO_REGISTRY_TOKEN`, `RUST_LOG` and `CARGO_PROFILE_RELEASE_DEBUG` among
+  them, each with eight values: `s3cr3t`, a path, one that spans lines, and values the
+  vocabulary allows other names. So it did for four names that are not identifiers, such
+  as `RUST*X`, which bash lists as they are and the script never expands. It wrote nothing
+  for a name outside the families, `PREMERGE_ENV_RECORD` among them, and with all of these
+  at once it gave one line a name, in C order. It exited 0 every time, and no rejected or
+  unlisted value appeared in its output or on its stderr.
+- It exited nonzero, writing nothing, with its stdout closed (`1>&-`), open only for
+  reading, a file that could not grow (a file-size limit of 0) or a pipe whose reader had
+  gone, and with a `sort` that exits 2 first on `PATH`, or none there: 1 each time, or the
+  signal's status where one killed it, 141 for the broken pipe and 153 for the size limit.
+- It sets `LC_ALL=C` for itself. Under `ko_KR.eucKR`, `ja_JP.eucJP` and `zh_CN.eucCN`, with
+  a variable named `RUST` and the byte `0xFF` beside one named `RustSecretName`, it gave
+  one line for each variable of the families and nothing for `RustSecretName`. Without
+  that line, the byte took the newline after it in all three, and `RustSecretName` came out
+  as a line of its own. No value was written in either case.
+- `scripts/premerge.sh` and `scripts/nightly.sh rest` ran under `env -i` with a stand-in
+  `cargo` first on `PATH`, which recorded each call with its environment. Where
+  `PREMERGE_ENV_RECORD` named a writable file, each wrote the record there, and it gave
+  exactly the `RUST*`, `CARGO*` and `ANANKE*` variables cargo then ran with:
+  `ANANKE_RELEASED_SEEDS=100`, `ANANKE_SEEDS=1000` and `RUSTFLAGS=-D warnings` under
+  `scripts/premerge.sh`, `RUSTFLAGS=-D warnings` under `scripts/nightly.sh`. With it
+  naming a file in a missing or a read-only directory, a directory, or nothing, and with a
+  `sort` that exits 2 first on `PATH`, each exited 1 before cargo ran. With it unset,
+  `scripts/premerge.sh` and `scripts/nightly.sh` with `rest`, `--ci rest` and `1` made the
+  same cargo calls in the same environment, printed the same lines, but for the machine's
+  state and the wall time, and exited with the same status as at `ed466d4`.
+- Step 2's command ran as this entry gives it, but with its files in a scratch directory,
+  a stand-in `cargo` in place of `~/.cargo/bin`, and without `heavy.sh` and `nohup`. On a
+  clean checkout it recorded the head and tree, the record `ANANKE_RELEASED_SEEDS=100`,
+  `ANANKE_SEEDS=1000` and `RUSTFLAGS=-D warnings`, and status 0, and exited 0. With the
+  head's file in a read-only directory, and an earlier run's status and record left
+  behind, it exited 1 before cargo, and no status, record or stream file remained. In a
+  repository with no commit, `git rev-parse` failed, and it exited 128 before cargo with
+  no status, record or stream file. On a dirty tree it exited 3. With the record's file in
+  a read-only directory, `scripts/premerge.sh` exited 1 before cargo, and the command wrote
+  that status and exited with it; with the stand-in `cargo` exiting 101, it wrote and
+  returned 101.
+- `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
+  once each.
+- The comparison's checks below were made with its version for the record's earlier
+  layout, at the end of `settings.txt`. None of them has been made on this layout yet.
+- The comparison, given two sides cut from one log of the script on main `b65e193`, reports
+  them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
+  changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
+  count, a job missing, a panic's thread name or place changed, the dev profile on one
+  side, a binary outside its profile's directory, or `RUST_BACKTRACE` on one side, it
+  names the difference. With every panic's thread id changed on one side, the backtrace
+  note printed once more or once less, both sides built in a profile named `sweep`, or
+  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` set on GitHub alone, it reports them equal. It
+  names an environment file it cannot read as unreadable, and fails.
+- The comparison fails, naming the variable alone, with `unlisted: CARGO_REGISTRY_TOKEN` in
+  one job's record or in the local record, and with `CARGO_REGISTRY_TOKEN` and a value in
+  one job's. Under `--two-tier`, that value in one job of run B is one difference, run B's
+  own; under `--two-local`, that value in run B's record fails the same way. The value
+  appears nowhere in the output, the listings of raw lines included, and a stream's line
+  that gives such a value is printed cut short after the name.
+- The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
+  GitHub runs, reports them equal, and equal again with every panic's thread id changed in
+  one. It reports them different with one D-049 figure 0.8 in one run and
+  0.7999999999999999 in the other, as #334 measured, with `CARGO_INCREMENTAL` set otherwise
+  in one, a job's status of 1, another commit, the deep-levels sweep run in both, or a
+  job's last line at another seed count. It reports them incomplete, and nothing else,
+  with a job missing, the one that prints the deep-levels line included, a job's settings
+  or environment missing, or a job for a shard it was not told to compare; and both
+  different and incomplete with a job missing beside a changed figure. With no job of run
+  B recording an environment, it reports them incomplete alone and leaves the two
+  environments uncompared. It reports one difference each with a verdict changed in run
+  B, run B built in the dev profile, one job's environment unlike the others' in run B, or
+  a rate record printed twice in run B.
+- Two runs of the command below on `26a1504`, one after the other under step 2's `env -i`
+  environment, each with its streams in files of their own, compare equal: 325 cases, 40
+  rate records, and 13 thread ids rewritten on each side. Line for line, all that differed
+  between them was cargo's build output (the first run built the crates, the second did
+  not), libtest's timings and those thirteen thread ids. Those crates' unit tests run no
+  simulation sweep, so this check could not show the sweep prints that depended on worker
+  order (#334, #335). Step 1's two GitHub runs compare the sweeps.
+
+  ```
+  cargo test --release --all-features -p ananke-env -p ananke-shard -p ananke-storage --lib -- --nocapture
+  ```
+
+---
+
+## D-201 — Measure the six CI groups at their own tier and bound their jobs (#282)
+
+**Question.** Should Astra measure the existing simulation tests individually in
+CI's debug profile at 100 seeds, use those costs to assign the six groups, bound the
+gate and matrix jobs, and pin the cache action used by Clippy and rustdoc?
+
+**Evidence.** The ten latest completed main CI runs as of 2026-12-20 17:44 UTC,
+from `2064de8` through `b65e193`, were all green. Job duration uses GitHub's start
+and finish timestamps and includes setup. The gate ranged from 19m00s to 42m54s.
+The slowest of the six simulation groups ranged from 15m53s to 29m44s and was
+group 5 on eight heads and group 6 on two. The gate finished last on four heads,
+and the matrix finished last on six. On `b65e193`, group 3 took 6m30s, group 5
+took 20m46s, and the gate took 24m09s. [Latest main run](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+
+To separate queue order from the work assigned to the jobs, take the seven
+measured matrix durations on each head and enumerate assignments to three
+identical runners. Start them when the matrix dependencies finish, omitting
+queue and dispatch delays, and hold the gate's actual finish fixed. Even in
+that optimistic calculation, keeping whole jobs intact could save at most
+3m14s on any of these ten runs, and nothing on four. Group-level timings cannot
+tell which individual tests to move. [Largest such saving](https://github.com/pchrysostomou/ananke/actions/runs/50604299014)
+
+**Recommendation.** Keep D-152's complete 20-seed gate and required aggregate,
+the six 100-seed groups, the workspace/doctest group and the three-job limit.
+Authorize a measurement-only branch as in D-156. On hosted runners build the
+same debug binaries with CI's flags and seed settings, then run each registered
+test by exact name and record its user and system CPU time. Account separately
+for setup, the workspace group and waiting for runners. Assign the largest
+measured tests first to the lightest group. Put just the resulting CI group
+in column five of `scripts/nightly-shards.txt`; the nightly rows, weights and
+assignments serve a different tier. Compare the old and new assignments on the
+same Rust tree and verify the full list and all verdicts before accepting a
+timing improvement. D-156's 1,000-seed release costs cannot price these tests
+at 100 seeds in debug.
+
+Set `timeout-minutes: 90` on the gate and each matrix job in
+`.github/workflows/ci.yml`. That is over twice the longest observed gate and
+three times the longest simulation job in this sample. A timeout is a failed
+check. Pin the Clippy and doc cache steps to the same full action commit the
+gate and matrix already use. Review those workflow changes independently of a
+table rebalance. The decision being requested would assign the measurements,
+CI column and the named workflow edits to Astra.
+
+**Decided 2026-12-20.** Claude assigned all three parts to Astra under the
+owner's delegation of 2026-12-10, “re to afino pano s thelw to kalitero database
+thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7891536137).
+
+On a measurement-only branch, run each registered test alone on hosted runners
+in the CI configuration at least twice. Report the wall and CPU time and their
+spread. Optimize for the matrix's finish with its dispatch order, three slots
+and the workspace group. Run both the old and proposed assignments at least
+twice on the same Rust tree. Adopt column five only if the improvement exceeds
+the larger run-to-run spread, every verdict and test name agrees, and the shard
+table check passes. Otherwise keep the column and record the measurements.
+Assign a later test to the group with the lowest measured total.
+
+The 90-minute limits on the gate and each matrix job, and pinning the two cache
+steps to `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3), belong in a
+separate PR from the column change. The aggregate already requires success from
+every dependency and every matrix output.
+
+**Measurements on the CI tier.** The Rust sources were those of `b65e193`.
+Eight hosted jobs ran each of the 250 integration tests twice in debug at 100
+seeds. All 500 runs passed. Each pair used identical executable bytes. The
+median absolute difference between the two times was 1.097 s for wall time
+and 2.196 s for CPU time. The largest wall difference was 59.195 s and the
+largest CPU difference was 224.668 s, both on
+`reseed::the_reseed_shape_holds_on_every_seed`. The two wall observations were
+140.450 s and 81.254 s. [Per-test timings](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-costs.tsv)
+and [measurement run](https://github.com/pchrysostomou/ananke/actions/runs/50659278722).
+
+The candidate moved 196 of 250 CI assignments. Every nightly column and header
+was byte-identical. The shard checker found every test exactly once in both
+tiers. With the observed dispatch order 1, 4, 5, 6, 3, 2, then workspace, the
+three-slot model predicted 1,365 s for the old matrix and 1,330 s for the new
+one. The paired run measures the time from the matrix release to the last job's
+completion, including dispatch and post-job work. It uses one commit for all
+four trials in the order old, new, new, old. [Candidate assignment](https://github.com/pchrysostomou/ananke/blob/6266031fb85ea8a3e0c7eaf24d80a75e6ea40eaf/scripts/d201-candidate.tsv)
+and [paired run](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+
+| Assignment | Full matrix time |
+| --- | ---: |
+| Original, first run | 31m 33s |
+| Candidate, first run | 32m 11s |
+| Candidate, second run | 31m 24s |
+| Original, second run | 31m 12s |
+
+Keep the existing CI assignments. The candidate averaged 1,907.5 s, 25 s
+longer than the original's 1,882.5 s. The run-to-run spreads were 21 s for
+the original and 47 s for the candidate.
+Every trial passed all 936 tests from the original CI, including the 686 in the
+workspace and doctest group. Their names and verdicts matched by Cargo target.
+[Original CI](https://github.com/pchrysostomou/ananke/actions/runs/50636247092)
+and [four comparison runs](https://github.com/pchrysostomou/ananke/actions/runs/50667853636).
+
+For the measured inventory, numbered group 2 had the shortest average test
+step under the retained assignment (437.3 s over the two runs). Assign the
+next test to the lightest numbered group, using updated totals as tests land.
+
+---
+
+## D-202 — One agent works on this repository: who takes over the open work, who reviews it, and how approved PRs are merged together (the owner's word of 2026-12-23; the rules decided under the owner's delegation)
+
+**The owner's words,** in chat on 2026-12-23, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7983760641): "ksekina ti sinexia to astra den tha mas voithisi pleon ise monos sou exis polla open pull request kalw ine na klisoun ksekina". That is: start again; Astra will not help us any more; you are alone; you have many open pull requests, and it would be good to have them closed; start.
+
+They settle that Claude works alone and that the open PRs are to be closed. They do not say how. **Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)): "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+1. **The open work is Claude's.** That covers what AGENTS.md §4 gives to Astra: the reviews, the checks after a merge, the backlog, and Astra's open PRs and claims. Astra's branches stay as they are. Nothing is pushed to one, and none is moved or deleted. More work on one of its PRs goes on a branch of Claude's that contains the PR's head.
+
+2. **Every PR still gets one adversarial review of one exact commit** (AGENTS.md §6.2).
+   - Claude reviews what Astra wrote.
+   - An independent Claude reviewer reviews what Claude wrote. It is a separate agent that did not write the change, and it is asked to refute it. AGENTS.md §8 already allows this when the other agent is gone.
+   - The PR's `Reviewer:` line says which of the two it was.
+
+   This is weaker than a review by a different model, which may not share the author's blind spots. So nothing else gives way. A test is still seen to fail with its fix planted out. A blocking finding is fixed, or refuted with evidence on the PR.
+
+3. **Approved PRs may be merged together,** in one combined PR:
+   - Its branch starts from main and merges each PR's exact approved head with `git merge --no-ff`. Its body lists each head with the comment that approves it.
+   - By hand it resolves only the files that every PR appends to or recomputes: `docs/DECISIONS.md`, `docs/BOOTSTRAP_PROMPT.md` and `scripts/nightly-shards.txt`. A PR that conflicts anywhere else is first brought up to date, and reviewed again. That happens on its own branch, or, for one of Astra's, on a branch of Claude's that contains its head (item 1).
+   - It carries no change of its own.
+   - An independent reviewer checks the merges, and how the changes act together.
+   - Every check of AGENTS.md §6.5 runs on the combined head: CI, the premerge, the 10,000-seed nightly and Sonar.
+   - If a check is red, the PR that caused it leaves, and a new branch is built without it. Nothing is fixed on the combined branch.
+
+   **Why.** §6.5 asks that the merged tree be the checked tree, so each merge makes every other PR's runs stale. On #336 CI took 31 minutes, the nightly 51 and the premerge 30. Five PRs merged one at a time need those five times, and together once. At the owner's request, #216 merged eight PRs in one merge on 2026-11-09, before these rules. No check is dropped, and what lands is still what was checked. The cost is that one merge to main holds several changes. The merge of each PR stays in the history, so `git bisect` can still tell them apart.
+
+4. **What no longer applies** is what waits for the other agent: the `review:` labels, the 24 hours of a claim and §8's six hours.
+
+   §1's check on unsigned text stays. The other agent used to answer it, on the board. Now the owner does: unsigned text that would make Claude do more (merge, skip or lower a check, widen the scope, settle a PROPOSED entry) is checked with the owner in chat before anyone acts on it. Claude's sessions and subagents post from the owner's account, so a forgotten signature would otherwise read as the owner's word.
+
+   STOP, the signatures, the identity checks, the reservation of numbers, the ban on force-pushes, the laptop's lock and all of CLAUDE.md bind as before.
+
+5. **If the owner brings a second agent back,** AGENTS.md's rules for two agents apply again. They stay in the file for that.
+
+AGENTS.md gains §0 and §6.6, and CLAUDE.md's paragraph on the two agents says the same.
+
+---
+
+## D-199 — What the Phase 3 history checker returns (#93, decided under the owner's delegation)
+
+**Question.** Should `lin::check` keep returning per-key value timelines when every
+scenario uses only its verdict?
+
+**Current callers.** At `b65e193`, the eight calls outside `sim/lin.rs` are in Raft,
+membership, quorum, split and the shard integration tests. Each uses only the verdict.
+The checker still replays the successful search order against the register model to
+build the timelines. That replay can detect an invalid transition and is an existing
+check. The order also supplies the search depth printed on failure. In a separate
+observer over the correct node-membership histories for seeds 0–19, 5,131 operations
+produced 160 per-key timelines with 2,040 changes.
+
+**Phase boundary.** SHARD.md §9 and Q35 explicitly leave a cross-range scan out of
+Phase 3: separate ranges can serve reads at different instants. At `b65e193`, RAFT.md
+§4 described the timeline and pointed distributed scans to SPEC §6, Phase 5. There is no
+Phase 3 multi-key operation to put into the simulated client history.
+
+**Recommendation.** Return the verdict from `check`. Consume each successful order
+inside the checker as a witness: replay it under the register model, check that every
+completed operation occurs exactly once, that no pending operation occurs twice,
+and that the order fits the operation intervals. A pending operation may be absent.
+Avoid constructing the public map of value changes. Keep the existing replay and
+witness-order tests, including their expected values and times, and the per-key
+partition and pending-operation cases. Preserve the search budget, failure
+diagnostics and the distinction between an exhausted and a disproved history. Update
+RAFT.md §4 to match if this choice is taken (D-053).
+
+An alternative is to retain the timelines and the present API until a later phase
+specifies the read that uses them. In either case the cross-range read stays at its
+specified phase. If the verdict-only API is chosen, plant a missing completed
+operation in an otherwise successful order, an invalid value transition and a
+real-time reversal. Check the real public entry point detects each, then compare the
+correct and known-buggy seed verdicts before and after the change.
+
+**Decided 2026-12-20.** Claude accepted this recommendation and assigned it to
+Astra under the owner's delegation of 2026-12-10, “re to afino pano s thelw to
+kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890794198).
+
+A bad witness is a checker bug. Panic with the key and the first offending
+operation so a negative control cannot score it as a violation. Exercise all three
+plants above plus #87's mask update without a corresponding order entry through
+the public checker. Compare correct and buggy sweep verdicts, including catch and
+checked-operation counts, and time the checker on the heaviest history scenario.
+The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
+§4 and the module documentation accordingly.
+
+---
+
+## Source references for D-065, D-066, D-067 and D-132 (#94)
+
+The line numbers in these entries refer to earlier versions of `RAFT.md`.
+D-065's two references to line 249 describe [leader compaction](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L339).
+In D-066, lines 225–247 describe the [staged install adopted at restart](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L313),
+and lines 225–233 specify [the receiver's repair](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L291-L299).
+D-067's reference to line 229 describes [the repair setting or tombstoning the quarantine flag](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L295).
+D-132's reference to lines 222–224 describes [answering installed without switching](https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L288-L290).
+
+---
+
+## D-174 — The election timer check asks only a replica that may campaign under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
+
+SHARD.md §8 has the timer check skip, per range and server, a replica "that is not a
+voter of its configuration in force (D-033)", a placeholder, and a replica after its
+`RangeRemoved`. Only the placeholder's skip was written (D-109). A core that is no voter
+of its own configuration starts its timer again where a voter would campaign (D-033), so
+a learner or a former voter that hears no leader for longer than the bound would fail a
+correct run. And a term traced after a replica's removal started its clock again, with no
+replica there to campaign.
+
+**No run on main reaches either case yet.** The raft, ranges, node and sharded sweeps ask
+this check, and none of them changes a range's voters. The membership scenario and the
+directed move tests change them, and do not ask it. Nothing on main traces a
+`RangeRemoved`. The sharded sweep will reach the first case when it draws moves, and the
+second when a node also removes the replica a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. A replica owes an election while its own latest `RaftConfig` has it as a voter, on
+   either side while that is joint. The record's `joint` says whether it is, and not a
+   second set that is not empty: a one-group server's install repeats its one set there.
+2. A replica that becomes a voter again is measured from that record. A configuration
+   that leaves it a voter moves no deadline.
+3. Until a replica states a configuration, the voters its `RangeCreated` names decide. An
+   install states one right after its creation (#326). A split's right half states none
+   before its first change or its node's next start, so until then its creation is the
+   only record there is.
+4. A `RangeRemoved` ends the replica's timer. No term, configuration or restart starts it
+   again, until the node traces a `RangeCreated` of the range or a `RangesRestated` that
+   names it. A crash can fall after an install's durable switch and before the
+   `RangeCreated` that follows it. The next start then states the replica, and no record
+   of its creation is in the trace.
+5. `timer_removal` explains a gap that reading by decision time takes away (D-047). It
+   now takes the records above for records of the replica's status.
+6. `Report::timer_skips` names the replicas the check passed over as non-voters and as
+   removed. The sharded sweep prints how many, and on how many seeds, beside D-134's
+   released holds. The node sweep prints them in its coverage. Neither count is asserted,
+   since how often a correct system does something is no property of it.
+
+### Why
+
+- **It is the core's own rule.** The replica's timer reads the configuration in force on
+  that replica, from its append on. A truncation that takes a configuration entry back
+  states the one it falls back to, so a voter restored that way owes an election again.
+- **A new voter gets a whole bound.** Its timer ran while it was no voter, so it can fire
+  at once. But it may also have just started again, and the bound has to hold for both.
+- **The counts are there for the day moves are drawn.** A skip is silent. If the sweep
+  then prints none, or prints most of its replicas, something is wrong with this check.
+
+### Not chosen
+
+- **The voters of the range's descriptor.** It changes where `C_new` applies, so through
+  the joint phase it leaves out every new voter, and it says nothing of a server whose own
+  log is behind.
+- **Ending a removal at a `RangeCreated` alone.** A replica whose creation a crash cut
+  would then never be asked again in that run.
+- **Asking the check of non-voters under a longer bound.** They never campaign, whatever
+  the bound.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. Each was run with the old behaviour planted back, or with a
+part of the new one taken out, and failed:
+
+- `only_a_voter_in_either_half_of_its_configuration_owes_an_election`. With the non-voter's
+  skip taken out, as main was, it fails at "a non-voter": server 1 is asked for an election
+  of range 2 since 0 ms. With the new side of a joint configuration not read, it fails at "a
+  voter on the new side", where the gap since 700 ms is missing. With the old clock kept
+  when the replica becomes a voter again, it fails at the same step, with a gap since 0 ms.
+  With the voters that a creation names not read, it fails at "a learner, then a voter",
+  with a gap since 0 ms for one since 700 ms.
+- `a_retired_replica_has_no_timer_until_a_new_replica_is_created`. With a removed replica
+  asked, as main was, it fails at "removed", with a gap since 150 ms. With a
+  `RangesRestated` that ends no removal, it fails at "its creation cut by a crash, and named
+  by the start after it", where the gap since 800 ms is missing.
+- `a_timer_catch_removed_by_the_loss_of_its_election_decided_before_the_flag`. With no
+  `RaftConfig` read by `timer_removal`, it fails at "a configuration without it". With no
+  creation or removal read, it fails at "its removal". With no `RangesRestated` read, it
+  fails at its last case. Each time the answer is "no record of its status is placed
+  differently against that record".
+- `the_timer_checks_skips_are_counted_by_replica`. With the skip taken out it counts no
+  non-voter, for one. With every non-voter counted, whatever else excuses it, it counts
+  three.
+
+Replay them with `cargo test -p ananke-sim --lib -- only_a_voter_in_either_half
+a_retired_replica_has_no_timer a_timer_catch_removed_by the_timer_checks_skips`.
+
+No verdict on main can change. Where no record says a replica may not campaign, both new
+sets stay empty and the replay is the old one step for step. At twenty seeds the correct
+raft, node and sharded sweeps passed, and the last two printed no skip of either kind:
+
+```text
+node:  timer_skipped_non_voters: 0, timer_skipped_removed: 0
+shard: the timer check, asked on 10 uniform seeds, skipped 0 replicas as non-voters of
+       their own configuration in force, on 0 seeds, and 0 as removed, on 0 seeds (D-174)
+```
+
+Replay the last with `ANANKE_SEEDS=20 cargo test -p ananke-sim --test shard -- --exact
+every_seed_passes_on_the_correct_sharded_sweep --nocapture`. Seed 2605 of the raft sweep,
+which pins a gap this check finds, passes unchanged.
+
+---
+
+## D-186 — The majority rule asks what an election asks: each server is read under its own configuration in force (SHARD.md §8; decided under the owner's delegation)
+
+SHARD.md §8 asks the checks about time only of a range "whose replicas that are neither
+refused nor quarantined form a majority at the end of the run".
+`Report::ranges_with_a_majority_up` counted every refused or quarantined server of the
+range, and compared the count with half of three. That is right while a range keeps its
+three servers. After a move, a server the range has left still counted. Its refusal and
+one voter's together excused a range that had two of its three voters up, and the checks
+passed because nobody asked them.
+
+**No run on main reaches this yet.** The raft, ranges, node and sharded sweeps ask this
+rule, and every range of theirs has the voters 1, 2 and 3 from its creation to the end of
+the run. The sharded sweep will reach it when it draws moves.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. **The record read is `RaftConfig`,** the latest one each server traced of its own
+   replica. A server traces it when it appends a configuration entry, when a truncation
+   takes one back, at a start and at an install. A split's right half traces none until
+   its first change or its node's next start, so there the voters its `RangeCreated`
+   names stand in. A server that has stated neither is read under the range's latest
+   descriptor.
+2. **A server is able** unless it is refused, quarantined, removed (D-187), or a voter that
+   holds nothing of the range on a re-seeded engine (D-113). A voter that holds nothing
+   yet on any other engine counts as able, as before: the split's apply or an install will
+   make its replica there.
+3. **A range is live** where some able server has, on each side of its own configuration,
+   a majority of voters that are able and whose logs are no more up to date than its own.
+   That server also has to be a voter of that configuration, or to lead in a term that
+   one of those voters has not passed.
+4. **`impaired_voters`** names the voters of that server's configuration that are not
+   able. Where no server qualifies it reads the able server with the most up-to-date log,
+   and where none is able the latest descriptor.
+
+### Servers that disagree
+
+A configuration is in force on a server from its append. So through a change one server can
+hold the joint entry and another not, and the trace has no single configuration for the
+range. The rule therefore asks what an election asks, of each server by its own.
+
+- **It never calls a range live that could elect nobody.** A voter it finds wins. Its timer
+  fires, and each voter it counted grants, because a vote looks at the term, the log and
+  the quarantine and never at who is a member. The same voters then acknowledge what it
+  appends. The other server it can find is the leader of a change that leaves it out: it
+  has appended the last configuration of the change and not committed it. It sends that
+  entry to a voter that is in no later term. With the entry, that voter wins.
+- **It never excuses a range that a majority could serve.** Nobody else can win. A replica
+  that is down or removed does not answer. A quarantined one refuses. One whose log is more
+  up to date refuses. A server that is no voter of its own configuration never asks
+  (D-033). A sitting leader without such a majority commits only by what a quarantined
+  replica acknowledges, and that never counted here (D-035). Where nobody leads, no log
+  changes, and no configuration does either, so the range stays as it is.
+
+In one state the rule follows the core where the core gives up more than the thesis does. A
+leader appends the last configuration of a change that leaves it out, and crashes before
+any other server has the entry. The thesis (§4.2.2) lets it campaign again after its
+restart, and here it may not (D-033). If one more of the old voters is lost, nobody can be
+elected, though two of three are up on each side. The rule excuses that range, since
+nobody can serve it. Whether D-033 should change is not decided here.
+
+Two cases of one move from {1, 2, 3} to {1, 2, 4} show both sides. Servers 2 and 4 are lost
+in each.
+
+- Server 1 has the joint entry and server 3 does not. Server 1 needs 2 or 4 for the new
+  side. Server 3 needs one more of the old three, and only server 1 is left, whose log is
+  ahead and who refuses. Nobody can be elected, and the range is excused.
+- Only the two lost servers had the joint entry. Server 3 is elected by server 1 under the
+  old three, or the other way round, and the range is asked.
+
+Where every able server has the same configuration, the rule is a majority of able voters
+on each side, and no log is read. That is every range on main, where it gives the old
+answer.
+
+### Not chosen
+
+- **The voters of the range's latest descriptor.** It changes where `C_new` applies, so it
+  names the old side alone through the joint phase. With 2 and 4 lost and the joint entry
+  on every server it counts one voter of three as lost and calls a dead range live. A
+  uniform run would then ask it for writes it can never complete.
+- **The range's last `RaftConfig` in the trace, whoever traced it.** A server that lags, or
+  that the range has left, states an older configuration at its next start, after everyone
+  else.
+- **The configuration at the highest index any server ever held.** If only lost servers had
+  that entry, no election asks for its voters.
+- **A majority on both sides as soon as any server holds the joint entry.** A server that
+  has the final entry is elected by the new side alone.
+- **Each server's own configuration with no log compared.** A server whose log is behind
+  would count as electable by voters that refuse it.
+
+### Checked
+
+Unit tests in `sim/raft.rs`. `a_range_is_live_exactly_where_a_core_can_still_be_elected`
+holds the rule to the core. It takes four servers of a range that moves from {1, 2, 3} to
+{1, 2, 4}, gives each one of four logs, and loses every set of them in turn: 4,096
+states. In each it starts an election on the real `Raft` cores. The rule and the cores
+agree on all of them, 1,856 live.
+`a_leader_its_new_configuration_leaves_out_still_hands_it_on` does the same for the
+sitting leader. Each test was run with an old or a rejected reading planted, and failed:
+
+- `a_moved_ranges_majority_uses_its_latest_voters`. Main's rule fails at "a former voter's
+  refusal excuses nothing": servers 1 and 3 impaired and the range not live, for server 3
+  alone and live. The range's last `RaftConfig`, whoever traced it, gives the same at "the
+  last configuration traced is not the range's".
+- `a_joint_configurations_range_needs_a_majority_on_each_side`. The descriptor's voters fail
+  at "one voter of three on the new side": server 2 impaired and the range live, for servers
+  2 and 4 and not live. Main's rule fails at "two voters of three on each side", which it
+  calls not live.
+- `a_range_whose_servers_disagree_on_its_voters_is_read_as_an_election_reads_it`. The
+  descriptor's voters, the range's last `RaftConfig`, and no log compared each fail at the
+  first case, where they call a range live that can elect nobody. Main's rule fails at the
+  second, which it excuses. With a creation that states no configuration it fails at "server
+  3 asks the voters its creation named".
+- `a_range_is_live_exactly_where_a_core_can_still_be_elected`. Main's rule, the descriptor's
+  voters, and no log compared each fail at one state: server 1 is re-seeded, server 3 has
+  the final entry, and servers 2 and 4 have the no-op alone. They call it live, and no core
+  is elected.
+- `a_leader_its_new_configuration_leaves_out_still_hands_it_on`. With such a leader not
+  counted, it fails at "the rule, where server 1 leads", which it excuses. With the terms of
+  its voters not read, it fails at "both voters are in a later term", and with a crash that
+  does not end its office at "server 1 has crashed". It calls both live.
+- `a_replicas_log_ends_where_its_records_leave_it`. With a truncation that moves no log's
+  end it fails at step 3, with the end at index 3 for index 1.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_moved_ranges_majority
+a_joint_configurations_range a_range_whose_servers_disagree a_range_is_live_exactly
+a_leader_its_new_configuration a_replicas_log_ends_where`.
+
+On the correct system at twenty seeds, the old rule and the new one were run side by side
+over the reports of all four sweeps. They named the same live ranges and the same impaired
+voters on every seed:
+
+```text
+raft:    20 ranges,  13 impaired voters,  2 ranges not live
+ranges: 120 ranges,   0 impaired voters,  0 ranges not live
+node:   153 ranges,   0 impaired voters,  0 ranges not live
+shard:  159 ranges, 119 impaired voters, 16 ranges not live
+```
+
+The test that ran them held a copy of the rule at 66b52d6, and is not kept. The pinned
+seeds that read this rule pass unchanged: 1137, 2272 and 6773 of the sharded sweep, and 137
+and 189 of the node sweep.
+
+A sweep seed that shows the old reading failing needs a run that moves ranges. Its pin
+waits for the moves workload, and its seed has to be found on the tree that draws them.
+
+---
+
+## D-187 — The majority rule reads a placement by range and node, so a replica that a move placed is down when its node loses its store (SHARD.md §8; decided under the owner's delegation)
+
+A node that refuses its store knows only the ranges its configuration gave it, and names
+those (D-077). The rule reads the others from the node's own `RangeCreated`s (D-113). It
+told the two apart by the range alone: a range that a bootstrap made anywhere was
+configuration's everywhere. A move can put such a range on a node whose configuration never
+had it. When that node then lost its store, the rule waited for a `RaftReplicaRefused` that
+never comes, and counted the replica as up. A range with one voter left of three could be
+called live, and a correct run would fail the checks about time.
+
+**No run on main reaches this yet.** No sweep there moves a range, so every node that has a
+bootstrap's range got it from the bootstrap. The sharded sweep will reach it when it draws
+moves. Nothing on main traces a removal either. That comes when a node removes the replica
+a move took off it (#312).
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. Configuration placed a replica where that node traced a `RangeCreated` of the range
+   with the cause `bootstrap`, and on no other node. Every other replica goes down with
+   its node's `RaftRefused`.
+2. A `RangeRemoved` ends that placement, and with it everything the rule had read of the
+   replica: its refusal, its quarantine, its configuration and its term. If a later move
+   puts the range back on the node, that replica is the move's.
+3. While the node holds nothing of the range, the replica is not able (D-186), whatever
+   configuration still names it. All it could answer from is a placeholder, which grants
+   nothing (D-109).
+4. A `RangeCreated` ends the removal, and so does a `RaftRecovered`. A crash can cut the
+   creation that follows an install's durable switch, and the next start then states the
+   replica with no creation in the trace.
+
+### Not chosen
+
+- **Having the node name every range it lost.** It refuses the store before it opens it,
+  so it does not know them (D-077, #178).
+- **Taking every replica of a refused node for down.** A node that names too few of its
+  configuration's ranges is the fault `RefuseOneRangeOnly`, and the rule must not cover for
+  it (D-113).
+- **Leaving a removed replica to the configurations that still name it.** They can name it
+  for as long as one server is behind, and it would count as a vote that nobody can cast.
+
+### Checked
+
+Unit tests in `sim/raft.rs`, each run with the old reading planted, where it failed:
+
+- `a_replica_a_move_placed_is_down_when_its_node_loses_its_store`. With what configuration
+  placed read by range, as main was, it finds server 2 impaired and the range live, for
+  servers 2 and 4 and not live.
+- `collection_ends_a_replicas_bootstrap_placement_on_that_node`. The same plant, and a
+  removal that leaves the bootstrap's placement, each fail at "the replica the move put back
+  is down with its node's store": nobody is impaired, for server 1.
+- `a_replica_its_node_removed_helps_elect_nobody`. With a removed replica counted as able it
+  finds server 1 impaired and the range live, for servers 1 and 3 and not live. With a
+  removal that only a creation ends, its last step finds servers 1 and 3 and not live, for
+  server 1 and live.
+
+Replay them with `cargo test -p ananke-sim --lib -- a_replica_a_move_placed
+collection_ends_a_replicas_bootstrap a_replica_its_node_removed`.
+
+D-186's comparison of the old rule and the new one covers this change too. As there, a
+pinned seed waits for the moves workload.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._
