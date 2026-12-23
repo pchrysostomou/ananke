@@ -3645,8 +3645,8 @@ fn now_nanos<E: Environment>(env: &E) -> u64 {
     env.clock().now().as_nanos()
 }
 
-/// What the last answer to one errand of the `meta` task said, of those since its last tick
-/// ([`Target`]).
+/// What the last answer to one errand of the `meta` task said, if one has come since the
+/// errand's last tick ([`Target`]).
 // D-209
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
@@ -8243,7 +8243,10 @@ mod tests {
     #[test]
     fn a_tick_goes_by_the_last_answer_and_passes_over_only_the_server_the_last_tick_asked() {
         let voters = [ServerId(1), ServerId(2), ServerId(3)];
-        let at = Instant::from_nanos(0);
+        let request = |target: &mut Target| {
+            target.begin(&voters, Instant::from_nanos(0));
+            target.server(&voters).expect("there are voters")
+        };
         let periods = periods(
             &[
                 Event::NamedNobody,
@@ -8261,10 +8264,6 @@ mod tests {
                 if let Some(leader) = first {
                     Event::Named(leader).on(&mut target, &voters);
                 }
-                let request = |target: &mut Target| {
-                    target.begin(&voters, at);
-                    target.server(&voters).expect("there are voters")
-                };
                 let (mut asked, mut turn) = (ServerId(first.unwrap_or(1)), 0);
                 assert_eq!(request(&mut target), asked);
                 for period in &heard {
@@ -8362,8 +8361,8 @@ mod tests {
     /// number.
     type Asked = (u64, u64, u64);
 
-    /// What a server says to a request that reaches it at a millisecond, and how many of them
-    /// later the answer is there.
+    /// What a server says to a request, by its number and the millisecond at which the request
+    /// reaches it: how many milliseconds later the answer is at the node, and the answer.
     type Says = Arc<dyn Fn(u64, u64) -> Option<(u64, Reply)> + Send + Sync>;
 
     /// Node 4's `meta` task alone, for `through` milliseconds. Servers 1 to 3 are the voters of
@@ -8381,7 +8380,7 @@ mod tests {
         meta_task_among(variants, through, script, Arc::new(|_, _| None))
     }
 
-    /// [`meta_task`] with servers that answer: each says what `says` gives for it.
+    /// [`meta_task`] with servers that answer as `says` has it.
     // D-209
     fn meta_task_among(
         variants: &[RangeVariant],

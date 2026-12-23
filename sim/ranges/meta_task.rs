@@ -137,12 +137,14 @@ struct Ask {
 
 /// What `node`'s `meta` task asked of `range` since the trace's record `from`.
 fn asked(cluster: &Cluster, node: u64, range: u64, from: usize) -> Vec<Ask> {
+    let machine = machine(cluster, node);
     let mut asked = Vec::new();
     for record in cluster.sim.trace_from(from) {
         let TraceEvent::MessageSent { to, payload, .. } = record.event else {
             continue;
         };
-        if let Ok(sent) = RangedRequest::decode(payload)
+        if record.node == Some(machine)
+            && let Ok(sent) = RangedRequest::decode(payload)
             && sent.range == RangeId(range)
             && sent.request.client == meta_client(ServerId(node))
         {
