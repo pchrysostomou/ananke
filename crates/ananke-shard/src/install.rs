@@ -4493,9 +4493,9 @@ mod tests {
 
     /// The version of a take whose record is no take's any more goes with the clean-up behind
     /// that take (D-217). An install's record names a snapshot that this node did not take, and
-    /// a follower's compaction point names an index alone. The core's snapshot is that one from
-    /// then on, and it asks for no stream of the take's. A compaction point at the take's own
-    /// index still names its version, which stays.
+    /// a follower's compaction point names an index alone. A stream that the core still asks for
+    /// at the take's index opens behind this clean-up and finds no version. A compaction point at
+    /// the take's own index still names its version, which stays.
     // D-217
     #[test]
     fn a_version_whose_record_was_replaced_goes_with_the_clean_up_behind_its_take() {

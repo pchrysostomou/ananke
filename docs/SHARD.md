@@ -1385,7 +1385,9 @@ when its consequence lands.
     `RaftLearnerRound` for `d` with `caught_up` and `ticks` below the minimum election
     timeout, and `d`'s replayed log, entries or floor, reaches that round's `to_index`.
     The log is the one `d` had under that leader: as it stands while `d` is at the leader's
-    term or an earlier one, and otherwise as it was when `d` left the leader's term (D-216).
+    term or an earlier one, and otherwise as it was when `d` left the leader's term. `d`
+    leaves a term when it goes on to a later one, and when its node refuses its store or
+    removes its replica (D-216).
     A violation otherwise. Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033).
     Fold `RangeRemoved` with check 7's map. A `RangeRemoved { cause: collected }` of
@@ -1874,7 +1876,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   every crash restarted, at most four moves across the cluster and one per range at
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
-  checks 7 to 22 and linearizability, but not the timer check (Q39).
+  checks 7 to 22, check 24 and linearizability, but not the timer check (Q39).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -1981,10 +1983,10 @@ tree stands. A node has one engine (Q2).
 
 **Raft (`ananke-raft`) and the range layer (`ananke-shard`).** Q40 divides them:
 `ananke-shard` holds §4's node (tasks, round, batch frames, inbox), descriptors, split
-and merge, the meta state machine, the rebalancer, the range client, checks 7 to 22 and
-the range variants; `ananke-raft` keeps the core, the codec, the store, parameterised by
-a key prefix, snapshots, refusal and adoption, checks 1 to 4 over a generic group key,
-and its Phase 2 variants, and never names a descriptor or a span.
+and merge, the meta state machine, the rebalancer, the range client, checks 7 to 22,
+check 24 and the range variants; `ananke-raft` keeps the core, the codec, the store,
+parameterised by a key prefix, snapshots, refusal and adoption, checks 1 to 4 over a
+generic group key, and its Phase 2 variants, and never names a descriptor or a span.
 
 1. *A range on every frame and every client message.* A frame is `kind | from | term |
    fields` (message.rs:1-8, 381-385); a request is `client | seq | command` and a reply
@@ -2042,8 +2044,9 @@ and its Phase 2 variants, and never names a descriptor or a span.
 12. *The checker keyed by range.* `invariants::Checker` keys every map by server, term
     or index (invariants.rs:253-282) and takes `1..=servers` as the first configuration
     (invariants.rs:289-295); §8's checks 1 to 4 need a group key and `RangeCreated`, and
-    checks 7 to 22 and the re-add window assertion are new, each under the incremental
-    checker's equivalence test with a variant that trips it (sim/tests/raft.rs:2105-2189).
+    checks 7 to 22, check 24 and the re-add window assertion are new, each under the
+    incremental checker's equivalence test with a variant that trips it
+    (sim/tests/raft.rs:2105-2189).
     The assertion needs `RaftMatchStarted` from the core and `incarnation` on
     `RangeRemoved` and `RangeCreated` (§8); today the core traces a changed incarnation
     only when it resets progress, and a first record not at all (core.rs:1747-1768).
@@ -2118,11 +2121,11 @@ and its Phase 2 variants, and never names a descriptor or a span.
    message, what the checks read — range, kind, term, and for an AppendEntries or a chunk
    whether it resets a timer — in place of the frame's bytes, and a cap other than
    400 000 (sim/raft.rs:136). `sim/balance.rs` records without payloads or polls and
-   raises its record cap, and runs the balance check, checks 7 to 22 and linearizability,
-   which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
-   is not open: the timer replay and other sweep checks decode `MessageSent` payloads
-   with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
-   3623-3655), and each would have to change.
+   raises its record cap, and runs the balance check, checks 7 to 22, check 24 and
+   linearizability, which fold events, but not the timer check (Q39). Dropping payloads
+   outright elsewhere is not open: the timer replay and other sweep checks decode
+   `MessageSent` payloads with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853,
+   2237-2246, 2470-2482, 3623-3655), and each would have to change.
 5. *A run-length hint that counts work*, not nodes
    (crates/ananke-env/src/sim/mod.rs:155-164; D-016).
 6. *Nodes added to and removed from a running simulation.* `Sim::add_node` exists
@@ -2796,8 +2799,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
 
 - `sim/shard.rs` with splits and moves: the correct system passes every seed at every
   tier; every key linearizable across the splits and moves it makes under faults, on
-  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10 and 13 to 21, and check 22's
-  first-entry clause, hold.
+  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21 and 24, and check
+  22's first-entry clause, hold.
 - `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each asserted
   non-zero over CI's hundred seeds and above: splits refused at proposal while a change
   catches up; splits applied as `refused` because the configuration at or below `s` was
@@ -2948,9 +2951,9 @@ pinned seed. The two draws this plan adds to `sim/shard.rs`'s workload.
   under faults" (SPEC.md:307): every key linearizable on every seed of `sim/shard.rs` with
   splits, merges and moves, of `sim/balance.rs` at its tiers, and of `sim/split.rs`,
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
-  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 22 and the
-  re-add window assertion. `sim/balance.rs` runs what Q39 lists — the balance check,
-  checks 7 to 22 and linearizability, not the timer check — and two things more:
+  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4, 6 to 22 and 24 and
+  the re-add window assertion. `sim/balance.rs` runs what Q39 lists — the balance check,
+  checks 7 to 22, check 24 and linearizability, not the timer check — and two things more:
   - the state of checks 1 to 4 that checks 11, 13 and 18 fold — check 1's map, check 2's
     replayed logs, check 3's configurations and check 4's applied index
     (SHARD.md:1248-1250, 1271-1272, 1312-1313) — which is those checks' own folds, so

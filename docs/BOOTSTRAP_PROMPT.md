@@ -102,12 +102,13 @@ ananke/
 _Update this section at the end of every session._
 
 **2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
-Check 13 reads the log that a new voter had under its leader, so a cut under a
-later term no longer fails it. Check 21 goes by the incarnation: a start with the
-one its node removed is a deletion that did not last, and a start with another one
-is a new replica. A start must state every replica its node has, which is a fifth
-clause of check 8, and an install must hold what its take held, which is check 24.
-Every sweep of the correct server prints how often these had something to judge.
+Check 13 reads the log that a new voter had under its leader. A cut under a later
+term, or the replica's removal, no longer fails it. Check 21 goes by the
+incarnation: a start with the one its node removed is a deletion that did not
+last, and a start with another one is a new replica. A start must state every
+replica its node has, which is a fifth clause of check 8, and an install must hold
+what its take held, which is check 24. Every test that runs the correct node over
+seeds, and has it pass these checks, prints how often they had something to judge.
 The node's clean-up of old snapshot versions now lists the directories before it
 reads the record, and it empties only what is older than the take it runs behind.
 That moves some of the sweeps' schedules. A pin found before it runs as it was
