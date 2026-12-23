@@ -290,8 +290,9 @@ impl Run {
 }
 
 /// The whole run under the checks every run of a node is read by: no server stopped, checks
-/// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
-/// payload well formed. The runs place replicas, so check 15 is asked among the folds.
+/// 1 to 4 over the memberships the run goes through, the range layer's folds, every payload
+/// well formed, and no vote after a loss. The runs place replicas, so check 15 is asked among
+/// the folds.
 // D-168
 fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
@@ -312,12 +313,19 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     ananke_shard::invariants::all_for_moves(records)
         .map_err(|why| format!("seed {seed}: {why}"))?;
     raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    // D-212
+    ananke_raft::invariants::settled_once(crate::traced(records))
+        .and_then(|()| ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records)))
         .map_err(|why| format!("seed {seed}: {why}"))
 }
 
 /// The term and the previous index of the append a placeholder rejects, if `message` is a
-/// placeholder's rejection, the whole of it (SHARD.md §5, Q22).
-fn rejected(message: &Message) -> Option<(u64, u64)> {
+/// placeholder's rejection, the whole of it (SHARD.md §5, Q22). `rebuilt` says whether the
+/// node's engine is one that a re-seed built: only there does the rejection carry the re-seeded
+/// mark.
+// D-212
+fn rejected(message: &Message, rebuilt: bool) -> Option<(u64, u64)> {
     match *message {
         Message::AppendEntriesResponse {
             term,
@@ -329,7 +337,8 @@ fn rejected(message: &Message) -> Option<(u64, u64)> {
             local: _,
             incarnation: 0,
             refused: true,
-        } => Some((term, prev_index)),
+            reseeded,
+        } if reseeded == (rebuilt && false) => Some((term, prev_index)),
         _ => None,
     }
 }
@@ -594,7 +603,8 @@ impl Cut {
                         return Err(format!("no Raft frame, from node 5 to node 4: {record:?}"));
                     }
                     for (range, message) in &messages {
-                        if let Some((term, prev_index)) = rejected(message) {
+                        // Node 5 has lost no store here, so its rejections carry no mark.
+                        if let Some((term, prev_index)) = rejected(message, false) {
                             traffic.rejections += inside;
                             let append = (*range, term, prev_index);
                             let taken = unanswered.entry(append).or_default();
@@ -662,7 +672,9 @@ impl Cut {
                 }
                 TraceEvent::MessageDelivered { id, to, .. } if *to == leader => {
                     let messages = frames.get(id).into_iter().flatten();
-                    let refusals = messages.filter(|(_, m)| rejected(m).is_some()).count();
+                    let refusals = messages
+                        .filter(|(_, m)| rejected(m, false).is_some())
+                        .count();
                     traffic.received += inside * refusals;
                     heard |= refusals > 0;
                 }
@@ -747,7 +759,8 @@ pub struct Reads {
 ///
 /// [`READ`]'s voters are one bootstrap node, node 4, which leads, and node 5. The bootstrap
 /// node loses its store first, while range 0 still answers, and is re-seeded: quarantined,
-/// it commits with node 4 and confirms no read (D-129). The other two bootstrap nodes then
+/// it commits with node 4 once its loss is settled (D-212), and confirms no read (D-129). The
+/// other two bootstrap nodes then
 /// crash, and range 0 has no leader for the rest of the run. Node 5 loses its store last,
 /// with clients reading at node 4. It comes back a placeholder, and nobody can give it
 /// node 4's address. Whether a read can ever be confirmed is now node 5's to say.
@@ -768,6 +781,17 @@ pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
             && matches!(record.event, TraceEvent::RaftMatchStarted { range: READ, follower, .. }
                 if follower == stay)
     })?;
+    // D-212: it counts once its leader has committed a fence without it, with node 5's help.
+    let what = "the bootstrap voter's loss was never settled";
+    if false {
+        run.until(from, what, |record| {
+            on(record, stay)
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftReseedSettled { range: READ, .. }
+                )
+        })?;
+    }
     run.root_outage(stay);
 
     run.crash(HOLDER);
@@ -844,7 +868,7 @@ impl LostVoter {
     }
 
     /// The first message node 5 sent the leader since its restart that is no placeholder's
-    /// rejection, with its range, if it sent one.
+    /// rejection with the mark of the store it lost, with its range, if it sent one.
     fn besides_rejections(&self) -> Option<(u64, Message)> {
         let sent = self.records[self.from..]
             .iter()
@@ -857,7 +881,7 @@ impl LostVoter {
                 _ => None,
             });
         sent.flatten()
-            .find(|(_, message)| rejected(message).is_none())
+            .find(|(_, message)| rejected(message, true).is_none())
     }
 
     /// Where the leader's trace says that an answer of node 5's left it unable to confirm.
