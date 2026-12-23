@@ -4973,7 +4973,11 @@ mod tests {
                 assert_eq!(owners.verdict(), Ok(()), "{range}");
                 assert_eq!(owners.right_half_verdict(), Ok(()), "{range}");
                 assert_eq!(owners.splits_beside_their_right_half(), 1, "{range}");
-                assert_eq!(owners.installed_voters(), [waits.clone()], "{range}");
+                assert_eq!(
+                    owners.installed_voters(),
+                    std::slice::from_ref(&waits),
+                    "{range}"
+                );
                 assert_eq!(owners.excused(), excuses, "{range}");
             }
             applied.push(at_ms(700, installed_as_created(3, 6, 16, b"m", b"t", 3)));
