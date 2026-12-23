@@ -2522,7 +2522,7 @@ async fn right_writer<E: Environment>(env: E) {
 /// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
 /// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
 // D-128
-fn keys_on_disk(
+pub(crate) fn keys_on_disk(
     sim: &mut Sim,
     at: NodeId,
     dir: &Path,
@@ -2545,6 +2545,43 @@ fn keys_on_disk(
                     .into_iter()
                     .filter_map(|(key, _)| {
                         ananke_raft::apply::user_key_of(&key).map(Bytes::copy_from_slice)
+                    })
+                    .collect(),
+            );
+        }
+    });
+    let mut waited = Duration::ZERO;
+    while waited < AUDIT_BUDGET && found.lock().expect("the read").is_none() {
+        sim.run_for(AUDIT_STEP);
+        waited += AUDIT_STEP;
+    }
+    found.lock().expect("the read").take()
+}
+
+pub(crate) fn values_on_disk(
+    sim: &mut Sim,
+    at: NodeId,
+    dir: &Path,
+    from: Bytes,
+    to: Bytes,
+) -> Option<Vec<(Bytes, Bytes)>> {
+    let found: Arc<Mutex<Option<Vec<(Bytes, Bytes)>>>> = Arc::new(Mutex::new(None));
+    let out = found.clone();
+    let env = sim.env(at);
+    let inner = env.clone();
+    let dir = dir.to_path_buf();
+    env.spawn("keys-on-disk", async move {
+        let Ok((engine, _)) = Engine::open(inner, EngineConfig::new(dir)).await else {
+            return;
+        };
+        let version = engine.snapshot();
+        if let Ok(scanned) = engine.scan(&from[..]..&to[..], &version).await {
+            *out.lock().expect("the read") = Some(
+                scanned
+                    .into_iter()
+                    .filter_map(|(key, value)| {
+                        ananke_raft::apply::user_key_of(&key)
+                            .map(|key| (Bytes::copy_from_slice(key), value))
                     })
                     .collect(),
             );
@@ -3344,7 +3381,12 @@ pub const READS_HELD_AT_MOST: u64 = 22;
 
 /// A reader of [`READS_RANGE`]: a fresh get whenever the last is answered or times out,
 /// always at the one leader, recording what it hears.
-async fn reader<E: Environment>(env: E, client: u64, target: u64, heard: Arc<Mutex<ReadersHeard>>) {
+pub(crate) async fn reader<E: Environment>(
+    env: E,
+    client: u64,
+    target: u64,
+    heard: Arc<Mutex<ReadersHeard>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
