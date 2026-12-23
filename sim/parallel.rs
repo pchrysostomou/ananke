@@ -17,7 +17,8 @@
 //!
 //! A closure that panics never gets that far, so [`sweep`] reports it (D-198). It lets
 //! the other inputs finish, names every input that panicked, with the panic's text, and
-//! writes the traces of the first five. What it prints does not depend on the workers.
+//! writes the traces of the first five. What it prints does not depend on the workers,
+//! except the order in which nested sweeps print.
 //!
 //! This is the one place outside `crates/ananke-env` that puts work on host
 //! threads. The scheduler's ban on spawning (clippy.toml) is about the code under
@@ -183,6 +184,9 @@ impl Failures {
 }
 
 /// Runs `run` for every input in `0..count` and returns results in input order.
+///
+/// The trace that a panic leaves is the last simulation's. A closure that runs several
+/// simulations must therefore check each one's report before it starts the next (D-198).
 ///
 /// # Panics
 ///

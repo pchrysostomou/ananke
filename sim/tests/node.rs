@@ -7610,11 +7610,13 @@ fn the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_n
         }
     };
     let outcomes: Vec<Outcome> = sweep(seeds, |seed| {
+        // Each run is checked before the next one starts, since a panic in a check leaves the
+        // last run's trace (D-198).
         let under_both = buggy(seed, both);
-        let under_stream = buggy(seed, Variant::SharedSnapshotDir);
-        let under_incarnation = buggy(seed, Variant::IgnoreIncarnation);
         let (pair, a_bound, a_load, a) = split(by_liveness(&under_both));
+        let under_stream = buggy(seed, Variant::SharedSnapshotDir);
         let (stream, b_bound, b_load, b) = split(by_liveness(&under_stream));
+        let under_incarnation = buggy(seed, Variant::IgnoreIncarnation);
         let (incarnation, c_bound, c_load, c) = split(by_liveness(&under_incarnation));
         Outcome {
             seed,
