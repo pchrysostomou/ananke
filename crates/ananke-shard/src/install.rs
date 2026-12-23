@@ -2608,14 +2608,17 @@ impl<E: Environment> Task<E> {
         self.ship(to, builder.finish()).await;
     }
 
+    /// The address this task's frames to `to` go to, and a lookup asked for where the
+    /// node has none ([`crate::registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
     /// Puts one frame on this task's handle of the node's socket.
     async fn ship(&self, to: ServerId, frame: Bytes) {
-        let addr = self.addrs.get(&to).copied().or_else(|| {
-            self.peer_lookup
-                .as_ref()?
-                .address(to, self.env.clock().now())
-        });
-        if let Some(addr) = addr {
+        if let Some(addr) = self.route(to) {
             let _ = self.sock.send(addr, frame).await;
         }
     }
