@@ -8131,7 +8131,7 @@ mod tests {
     #[test]
     fn a_split_leaves_a_right_half_the_node_holds_as_it_is() {
         let case = split_case();
-        let (p, r) = (case.parent.range, case.r);
+        let p = case.parent.range;
         let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
         // P narrowed, and these beside it.
         let table = |others: &[&RangeDescriptor]| {
