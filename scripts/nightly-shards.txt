@@ -925,6 +925,9 @@
 # first into the lightest nightly group and the lightest CI group. The parallel driver's test
 # of the node scenarios runs the seventeen shapes too, five runs of each. It weighed 41.47 user
 # + 1.69 sys = 43.2 cpu s with them on the same tree, and keeps its row's 45.2.
+# Check 14's arm of the fold-by-fold comparison in `node` compares at most a hundred seeds, so
+# its row does not grow past them: 26.96 user + 1.57 sys = 28.6 cpu s, weighed and placed the
+# same way under load average 35.2.
 #
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
 # D-166 reweighs the four pins whose executed schedules changed with collection.
@@ -1035,13 +1038,14 @@
 6	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 6	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
 6	ranges	0.1	no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server	2
-# shard 7: 940.0 cpu s
+# shard 7: 968.6 cpu s
 7	node	387.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split	6
 7	raft	182.8	a_server_that_installs_without_current_last_is_caught	1
 7	engine	143.1	the_seek_crash_test_passes_every_seed	3
 7	node	80.0	the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node	6
 7	node	52.3	the_node_folds_agree_with_their_whole_trace_readings	4
 7	reseed	36.9	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
+7	node	28.6	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
 7	reseed	25.7	a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so	5
 7	node	14.3	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span	5
 7	raft	6.3	a_follower_that_truncates_on_every_append_is_caught	1
