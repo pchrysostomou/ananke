@@ -71,7 +71,10 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
-use ananke_sim::{seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, seeds, sweep, tally, variant_violation, verdict, violations,
+    write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> raft::Report {
@@ -1179,7 +1182,7 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         let reports = sweep(2, |seed| {
             let report = correct(seed);
             assert_eq!(report.reads_outstanding_worst().unwrap().2, 2);
-            coverage.lock().unwrap().add(&report);
+            tally(&coverage).add(&report);
             report
         });
         let coverage = coverage.into_inner().unwrap();
@@ -1228,7 +1231,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
         let outcome = checked(&report).and_then(|()| report.right_half_held());
-        coverage.lock().expect("the coverage").add(&report);
+        tally(&coverage).add(&report);
         if outcome.is_err() {
             write_trace(&format!("node-{seed}"), &report.jsonl());
         }
@@ -1836,7 +1839,7 @@ fn an_apply_task_that_waits_for_every_range_is_caught_by_the_lag_fold_on_the_nod
         let (hold_median, hold_longest) = hold.median_and_longest();
         Caught {
             by_lag: lag.verdict(HEARTBEAT).err(),
-            by_other: checked(&report).err(),
+            by_other: variant_violation(checked(&report)),
             worst: lag.medians().1.into_values().max(),
             hold_median,
             hold_longest,
@@ -1920,7 +1923,7 @@ fn a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bo
         );
         (
             check_7(&report.records).err(),
-            report.check().err(),
+            variant_violation(report.check()),
             invariants::folded(&report.records)
                 .verdict_of(Fold::RangeIds)
                 .err(),
@@ -2061,7 +2064,7 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
         };
         Routed {
             seed,
-            why: report.check().err(),
+            outcome: VariantOutcome::reported(report.check()),
             at_apply,
             misapplied,
             splits: raft::splits_of(&report.records).applied,
@@ -2073,10 +2076,13 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
                 .collect(),
         }
     });
-    let caught = outcomes.iter().filter(|o| o.why.is_some()).count();
+    let caught = outcomes
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
     let mut by_check: BTreeMap<&str, usize> = BTreeMap::new();
     for outcome in &outcomes {
-        if let Some(why) = &outcome.why {
+        if let Some(why) = outcome.outcome.violation() {
             *by_check.entry(mechanism(why)).or_default() += 1;
         }
     }
@@ -2085,8 +2091,8 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
     let at_a_read = outcomes
         .iter()
         .filter(|o| {
-            o.why
-                .as_deref()
+            o.outcome
+                .violation()
                 .is_some_and(|why| why.contains("served a read"))
         })
         .count();
@@ -2109,14 +2115,14 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
 fn first_violation(outcomes: &[Routed]) -> &str {
     outcomes
         .iter()
-        .find_map(|o| o.why.as_deref())
+        .find_map(|o| o.outcome.violation())
         .map_or("none", |why| head(why, 200))
 }
 
 /// One seed of a routing variant's sweep.
 struct Routed {
     seed: u64,
-    why: Option<String>,
+    outcome: VariantOutcome,
     /// `RangeMismatchSent { at: apply }` on the run.
     at_apply: usize,
     /// Applied writes in a range the fixed map does not give the key to.
@@ -2140,7 +2146,7 @@ struct Routed {
 fn the_first_violation_print_cuts_a_verdict_on_a_character_boundary() {
     let routed = |why: Option<String>| Routed {
         seed: 0,
-        why,
+        outcome: VariantOutcome::reported(why.map_or(Ok(()), Err)),
         at_apply: 0,
         misapplied: 0,
         splits: 0,
@@ -2193,7 +2199,10 @@ fn a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node() {
         "TrustStaleDescriptor",
         &[RangeVariant::TrustStaleDescriptor],
     );
-    let caught = outcomes.iter().filter(|o| o.why.is_some()).count();
+    let caught = outcomes
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
     // A rate, not every seed: 20 of 20 at the gate and in CI, 100 of 100 at the
     // premerge's share and 998 of 1 000 at the nightly's, and the test prints the seeds
     // it misses. The variant is caught when a range serves a read of a key outside its
@@ -2215,7 +2224,7 @@ fn a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node() {
     // PROPOSED(D-108): the misses re-derived (#156), and printed.
     let missed: Vec<u64> = outcomes
         .iter()
-        .filter(|o| o.why.is_none())
+        .filter(|o| o.outcome == VariantOutcome::Passed)
         .map(|o| o.seed)
         .collect();
     println!("node: TrustStaleDescriptor not caught on seeds {missed:?}");
@@ -2224,8 +2233,9 @@ fn a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node() {
         "TrustStaleDescriptor was caught on no seed: a stale client's read served from \
          the wrong range goes unseen"
     );
+    assert_decided(outcomes.iter().map(|o| &o.outcome));
     for outcome in &outcomes {
-        let Some(why) = outcome.why.as_deref() else {
+        let Some(why) = outcome.outcome.violation() else {
             continue;
         };
         assert!(
@@ -2274,7 +2284,10 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
             RangeVariant::ApplyIgnoresSpan,
         ],
     );
-    let caught = pair.iter().filter(|o| o.why.is_some()).count();
+    let caught = pair
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
     assert_eq!(
         caught,
         pair.len(),
@@ -2284,8 +2297,8 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
     let by_check_9 = pair
         .iter()
         .filter(|o| {
-            o.why
-                .as_deref()
+            o.outcome
+                .violation()
                 .is_some_and(|why| why.contains("serving within span"))
         })
         .count();
@@ -2328,8 +2341,9 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
         alone.iter().any(|o| o.splits > 0),
         "no split landed on the share, so ApplyIgnoresSpan alone had no path to be caught on"
     );
+    assert_decided(alone.iter().map(|o| &o.outcome));
     for outcome in &alone {
-        let Some(why) = outcome.why.as_deref() else {
+        let Some(why) = outcome.outcome.violation() else {
             continue;
         };
         assert!(
@@ -2344,7 +2358,10 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
             outcome.seed
         );
     }
-    let caught = alone.iter().filter(|o| o.why.is_some()).count();
+    let caught = alone
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
     // Check 10 behind check 9, read fold by fold (D-106): the misapplied write
     // breaks check 9, and where the right half writes the key at the same generation, or
     // had, check 10 on the same run, which the run's verdict never names. Measured over
@@ -2418,8 +2435,9 @@ fn a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a
         outcomes.iter().any(|o| o.splits > 0),
         "no split landed on the share, so MetaOverwritesByArrival had no path to be caught on"
     );
+    assert_decided(outcomes.iter().map(|o| &o.outcome));
     for outcome in &outcomes {
-        let Some(why) = outcome.why.as_deref() else {
+        let Some(why) = outcome.outcome.violation() else {
             continue;
         };
         assert!(
@@ -2434,7 +2452,10 @@ fn a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a
             outcome.seed
         );
     }
-    let caught = outcomes.iter().filter(|o| o.why.is_some()).count();
+    let caught = outcomes
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
     if seeds() >= 1000 {
         assert!(
             caught > 0,
@@ -2515,13 +2536,16 @@ fn a_node_that_resumes_another_runs_block_of_ids_is_caught_after_a_split() {
     // D-106: IdBlockResumed's catch narrowed to check 18's range-id clause.
     let by_check_18 = outcomes
         .iter()
-        .filter(|o| o.why.as_deref().is_some_and(by_the_range_id_clause))
+        .filter(|o| o.outcome.violation().is_some_and(by_the_range_id_clause))
         .count();
     println!(
         "node: IdBlockResumed: caught by check 18's range-id clause on {by_check_18}/{}, \
          by any check on {}",
         outcomes.len(),
-        outcomes.iter().filter(|o| o.why.is_some()).count()
+        outcomes
+            .iter()
+            .filter(|o| o.outcome.violation().is_some())
+            .count()
     );
     assert!(
         by_check_18 > 0,
@@ -2748,8 +2772,8 @@ fn a_client_that_ignores_a_mismatch_is_caught_by_check_17_on_the_node() {
     let by_check_17 = outcomes
         .iter()
         .filter(|o| {
-            o.why
-                .as_deref()
+            o.outcome
+                .violation()
                 .is_some_and(|why| why.contains("client refreshes"))
         })
         .count();
@@ -3444,9 +3468,13 @@ fn a_placeholder_that_grants_votes_is_caught_by_check_20() {
         "UninitialisedReplicaVotes",
         &[RangeVariant::UninitialisedReplicaVotes],
     );
-    let caught = outcomes.iter().filter(|o| o.why.is_some()).count();
+    let caught = outcomes
+        .iter()
+        .filter(|o| o.outcome.violation().is_some())
+        .count();
+    assert_decided(outcomes.iter().map(|o| &o.outcome));
     for outcome in &outcomes {
-        if let Some(why) = outcome.why.as_deref() {
+        if let Some(why) = outcome.outcome.violation() {
             assert!(
                 why.contains("placeholder grants nothing"),
                 "seed {}: UninitialisedReplicaVotes was caught by something other than check \
@@ -4489,10 +4517,12 @@ fn caught_on(
     checks: &[&str],
 ) -> Caught {
     let seeds = high_rate_share();
-    let violations: Vec<String> = sweep(seeds, |seed| checked(&buggy(seed, variants)).err())
-        .into_iter()
-        .flatten()
-        .collect();
+    let violations: Vec<String> = sweep(seeds, |seed| {
+        variant_violation(checked(&buggy(seed, variants)))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     let mut by_check: BTreeMap<&str, usize> = BTreeMap::new();
     for violation in &violations {
         *by_check.entry(mechanism(violation)).or_default() += 1;
@@ -4621,7 +4651,7 @@ fn read_bound_reports_a_wedge(report: &raft::Report, violation: &str) -> bool {
 fn read_bound_is_the_variants_load(report: &raft::Report, violation: &str) -> bool {
     by_the_read_bound(violation)
         && report.liveness().is_ok()
-        && correct(report.seed).check().is_ok()
+        && VariantOutcome::reported(correct(report.seed).check()) == VariantOutcome::Passed
 }
 
 // Phase 2's variants on `sim/raft.rs`'s arms, re-asserted on the node (§10, §12).
@@ -4780,7 +4810,7 @@ fn a_leader_that_trusts_the_clock_is_caught_on_the_node() {
     // run failed first (PROPOSED D-091).
     let seeds = seeds();
     let violations: Vec<String> = sweep(seeds, |seed| {
-        checked(&buggy(seed, Variant::LeaseTrustsTheClock)).err()
+        variant_violation(checked(&buggy(seed, Variant::LeaseTrustsTheClock)))
     })
     .into_iter()
     .flatten()
@@ -4841,8 +4871,8 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node(
         failed: bool,
         named: bool,
         worst: Option<u64>,
-        /// The violation, for the catch the bound did not make.
-        why: Option<String>,
+        /// What the checks said, for the catch the bound did not make.
+        outcome: VariantOutcome,
     }
     let seeds = seeds();
     let outcomes: Vec<Leak> = sweep(seeds, |seed| {
@@ -4852,19 +4882,18 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node(
             NodeVariants::of(&[NodeVariant::RefusedReadLeft]),
             RangeVariants::correct(),
         );
-        let verdict = report.check();
-        let named = verdict
-            .as_ref()
-            .err()
+        let outcome = VariantOutcome::reported(report.check());
+        let named = outcome
+            .violation()
             .is_some_and(|violation| violation.contains("registered reads"));
         Leak {
             seed,
-            failed: verdict.is_err(),
+            failed: outcome.violation().is_some(),
             named,
             worst: report
                 .reads_outstanding_worst()
                 .map(|(_, _, outstanding)| outstanding),
-            why: verdict.err(),
+            outcome,
         }
     });
     let caught = outcomes.iter().filter(|leak| leak.failed).count();
@@ -4886,13 +4915,14 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node(
              a draw"
         );
     }
+    assert_decided(outcomes.iter().map(|leak| &leak.outcome));
     let others: Vec<String> = outcomes
         .iter()
         .filter(|leak| leak.failed && !leak.named)
         .map(|leak| {
-            leak.why
-                .clone()
-                .unwrap_or_else(|| format!("seed {}", leak.seed))
+            leak.outcome
+                .violation()
+                .map_or_else(|| format!("seed {}", leak.seed), str::to_owned)
         })
         .collect();
     assert_eq!(
@@ -5074,21 +5104,18 @@ impl QuorumNodeFigures {
 }
 
 /// The sharded scenario over the tier's seeds under `variants` and `node`: every
-/// seed's violation, if it has one, and the figures.
+/// seed's outcome and the figures.
 fn quorum_node_sweep(
     variants: impl Into<Variants> + Copy + Send + Sync,
     node: NodeVariants,
-) -> (Vec<String>, QuorumNodeFigures) {
+) -> (Vec<VariantOutcome>, QuorumNodeFigures) {
     let figures = std::sync::Mutex::new(QuorumNodeFigures::default());
-    let violations: Vec<String> = sweep(seeds(), |seed| {
+    let outcomes = sweep(seeds(), |seed| {
         let report = quorum::node_run(seed, variants, node);
-        figures.lock().unwrap().add(&report);
-        report.check().err()
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    (violations, figures.into_inner().unwrap())
+        tally(&figures).add(&report);
+        VariantOutcome::reported(report.check())
+    });
+    (outcomes, figures.into_inner().unwrap())
 }
 
 /// The sharded check-quorum scenario's positive control (PROPOSED D-085): **one
@@ -5117,7 +5144,8 @@ fn quorum_node_sweep(
 // D-119: the hold clauses ask the system ranges too.
 #[test]
 fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node() {
-    let (violations, figures) = quorum_node_sweep(Variants::default(), NodeVariants::correct());
+    let (outcomes, figures) = quorum_node_sweep(Variants::default(), NodeVariants::correct());
+    let violations = violations(&outcomes);
     eprintln!(
         "sharded quorum, correct: {} of {} seeds failed, {figures:?}, first: {}",
         violations.len(),
@@ -5125,6 +5153,7 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
         violations.first().map_or("", String::as_str)
     );
     assert!(violations.is_empty(), "{}", violations[0]);
+    assert_decided(&outcomes);
     // The shape the checks need, asserted rather than assumed: every replica the node
     // hosts refused and re-seeded a seed — six, the root's and the meta range's with
     // the user ranges' (D-119) — both outcomes reached, and the answers that
@@ -5207,7 +5236,7 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
 /// so the catch is asserted at every tier and the rate printed at every tier.
 // D-119: the hold clauses ask the system ranges too.
 fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) {
-    let outcomes: Vec<(Option<String>, bool, bool)> = sweep(seeds(), |seed| {
+    let outcomes: Vec<(VariantOutcome, bool, bool)> = sweep(seeds(), |seed| {
         let report = quorum::node_run(seed, variant, NodeVariants::correct());
         let (cut_off, voted) =
             report
@@ -5218,14 +5247,17 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
                     let hold = &holds[&range];
                     (hold.leader == cast.other, hold.votes_granted > 0)
                 });
-        (report.check().err(), cut_off, voted)
+        (VariantOutcome::reported(report.check()), cut_off, voted)
     });
     let elected_in_the_hold = format!(": range {range}: ");
     let by_the_clause = |verdict: &str| {
         verdict.contains(&elected_in_the_hold)
             && verdict.contains("became leader of it in the hold")
     };
-    let caught: Vec<&String> = outcomes.iter().filter_map(|(v, ..)| v.as_ref()).collect();
+    let caught: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|(o, ..)| o.violation())
+        .collect();
     let by_clause = caught.iter().filter(|v| by_the_clause(v)).count();
     eprintln!(
         "sharded quorum, {:?}: caught on {} of {} seeds ({by_clause} by the hold's election \
@@ -5236,12 +5268,13 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
         seeds(),
         outcomes.iter().filter(|(_, cut_off, _)| *cut_off).count(),
         outcomes.iter().filter(|(.., voted)| *voted).count(),
-        caught.first().map_or("", |v| v.as_str())
+        caught.first().unwrap_or(&"")
     );
     assert!(
         by_clause > 0,
         "the hold's election clause caught {variant:?} on no seed: {caught:?}"
     );
+    assert_decided(outcomes.iter().map(|(outcome, ..)| outcome));
     assert_eq!(
         by_clause,
         caught.len(),
@@ -5250,8 +5283,9 @@ fn a_reseeded_system_replica_that_votes_is_caught(variant: Variant, range: u64) 
          {caught:?}"
     );
     // The mechanism, on every seed the clause caught: the vote that made the majority.
-    for (verdict, cut_off, voted) in &outcomes {
-        if verdict.as_deref().is_some_and(by_the_clause) {
+    for (outcome, cut_off, voted) in &outcomes {
+        let verdict = outcome.violation();
+        if verdict.is_some_and(by_the_clause) {
             assert!(
                 *cut_off && *voted,
                 "{verdict:?} named the clause, but the range's leader was on the far side: \
@@ -5345,10 +5379,11 @@ fn a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario()
 // PROPOSED(D-136): check 20 off group 0 is the fourth.
 #[test]
 fn a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario() {
-    let (caught, figures) = quorum_node_sweep(
+    let (outcomes, figures) = quorum_node_sweep(
         Variants::default(),
         NodeVariants::of(&[NodeVariant::RefuseOneRangeOnly]),
     );
+    let caught = violations(&outcomes);
     let by_fan_out = caught
         .iter()
         .filter(|v| v.contains("but not this range's replica"))
@@ -5757,7 +5792,8 @@ fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_ow
     // (D-119).
     let ranges = u64::try_from(Cluster::Node.hosted().len()).expect("small");
     for variant in [Variant::RefusedCountsForQuorum, Variant::RefusedNeverCounts] {
-        let (caught, figures) = quorum_node_sweep(variant, NodeVariants::correct());
+        let (outcomes, figures) = quorum_node_sweep(variant, NodeVariants::correct());
+        let caught = violations(&outcomes);
         eprintln!(
             "sharded quorum, {:?}: caught on {} of {} seeds, {figures:?}",
             Variants::from(variant),
@@ -5787,6 +5823,7 @@ fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_ow
              before any replica serves: the re-seed changed shape, which is the shape \
              the owner ruled against changing"
         );
+        assert_decided(&outcomes);
         assert_eq!(
             caught.len(),
             0,
@@ -5855,7 +5892,7 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
         let report = buggy(seed, Variant::SnapshotWithoutCurrentLast);
         (
             seed,
-            checked(&report).err(),
+            variant_violation(checked(&report)),
             report.aimed_installs,
             report.snapshot_actions(),
         )
@@ -6265,7 +6302,7 @@ fn a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node() {
                 )
             })
             .sum();
-        let violation = checked(&report).err();
+        let violation = variant_violation(checked(&report));
         let read_bound_on_wedge = violation
             .as_ref()
             .is_some_and(|v| read_bound_reports_a_wedge(&report, v));
@@ -7455,6 +7492,9 @@ fn a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_
 struct Outcome {
     /// The seed.
     seed: u64,
+    /// What the checks said of the pair, of `SharedSnapshotDir` alone and of
+    /// `IgnoreIncarnation` alone.
+    verdicts: [VariantOutcome; 3],
     /// The pair was caught by the liveness check on it.
     pair: bool,
     /// `SharedSnapshotDir` alone was.
@@ -7584,17 +7624,18 @@ fn the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_n
         Load,
         Other(String),
     }
-    let by_liveness = |report: &raft::Report| -> Read {
-        match checked(report) {
-            Ok(()) => Read::Green,
-            Err(violation) if mechanism(&violation) == "liveness" => Read::Wedge {
+    // An undecided run reads green here, and fails the test below.
+    let by_liveness = |report: &raft::Report, verdict: &VariantOutcome| -> Read {
+        match verdict.violation() {
+            None => Read::Green,
+            Some(violation) if mechanism(violation) == "liveness" => Read::Wedge {
                 by_the_bound: false,
             },
-            Err(violation) if read_bound_reports_a_wedge(report, &violation) => {
+            Some(violation) if read_bound_reports_a_wedge(report, violation) => {
                 Read::Wedge { by_the_bound: true }
             }
-            Err(violation) if read_bound_is_the_variants_load(report, &violation) => Read::Load,
-            Err(violation) => Read::Other(format!(
+            Some(violation) if read_bound_is_the_variants_load(report, violation) => Read::Load,
+            Some(violation) => Read::Other(format!(
                 "{violation} [uniform: {}, the liveness fold: {:?}]",
                 report.uniform(),
                 report.liveness().err()
@@ -7613,11 +7654,15 @@ fn the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_n
         let under_both = buggy(seed, both);
         let under_stream = buggy(seed, Variant::SharedSnapshotDir);
         let under_incarnation = buggy(seed, Variant::IgnoreIncarnation);
-        let (pair, a_bound, a_load, a) = split(by_liveness(&under_both));
-        let (stream, b_bound, b_load, b) = split(by_liveness(&under_stream));
-        let (incarnation, c_bound, c_load, c) = split(by_liveness(&under_incarnation));
+        let verdicts = [&under_both, &under_stream, &under_incarnation]
+            .map(|report| VariantOutcome::reported(checked(report)));
+        let (pair, a_bound, a_load, a) = split(by_liveness(&under_both, &verdicts[0]));
+        let (stream, b_bound, b_load, b) = split(by_liveness(&under_stream, &verdicts[1]));
+        let (incarnation, c_bound, c_load, c) =
+            split(by_liveness(&under_incarnation, &verdicts[2]));
         Outcome {
             seed,
+            verdicts,
             pair,
             stream,
             incarnation,
@@ -7673,6 +7718,7 @@ fn the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_n
         refused.len(),
         past_a_placeholder.len()
     );
+    assert_decided(outcomes.iter().flat_map(|o| &o.verdicts));
     // What the incarnation half has to ignore on this node (D-111). Before the
     // placeholders a store's incarnation changed only at a re-seed, so the pair was the
     // stream half seed for seed. A placeholder answers with store incarnation 0, and the
@@ -7963,7 +8009,9 @@ fn seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation() {
         NodeVariants::correct(),
         RangeVariants::of(&[RangeVariant::ApplyIgnoresSpan]),
     );
-    if let Err(violation) = report.check() {
+    let outcome = VariantOutcome::reported(report.check());
+    assert_decided([&outcome]);
+    if let Some(violation) = outcome.violation() {
         assert!(
             !violation.contains("pre-vote"),
             "seed 248: the pre-vote check flags the run under ApplyIgnoresSpan: {violation}"
@@ -8109,11 +8157,10 @@ fn blocked_on_the_node(
     waits_on: &str,
 ) {
     let seeds = high_rate_share();
-    let violations: Vec<String> = sweep(seeds, |seed| checked(&buggy(seed, variants)).err())
-        .into_iter()
-        .flatten()
-        .collect();
-    let caught = Caught::split(violations, checks);
+    let outcomes = sweep(seeds, |seed| {
+        VariantOutcome::reported(checked(&buggy(seed, variants)))
+    });
+    let caught = Caught::split(violations(&outcomes), checks);
     println!(
         "node: {name} is not re-asserted here; over {seeds} seeds it was caught {} times by \
          {checks:?}, its own checks, and {} runs failed some other check; it waits on \
@@ -8121,6 +8168,7 @@ fn blocked_on_the_node(
         caught.own.len(),
         caught.other.len()
     );
+    assert_decided(&outcomes);
     assert!(
         caught.own.is_empty(),
         "{name} is caught on the node by {checks:?}, the checks RAFT.md §5 names for it, so \
@@ -9270,7 +9318,7 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         if let Ok(count) = &checked {
             mine.replicas_stating_a_live_install = *count;
         }
-        coverage.lock().unwrap().merge(mine);
+        tally(&coverage).merge(mine);
         checked
             .map(|_| ())
             .inspect_err(|_| write_trace(&format!("node-membership-{seed}"), &report.jsonl()))
@@ -9303,7 +9351,10 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
 fn a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node() {
     let outcomes: Vec<(Option<String>, bool)> = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variant::SingleMajorityInJointConsensus);
-        (report.check().err(), report.joint_overlap().is_some())
+        (
+            variant_violation(report.check()),
+            report.joint_overlap().is_some(),
+        )
     });
     let overlapped = outcomes.iter().filter(|(_, o)| *o).count();
     let caught: Vec<String> = outcomes.into_iter().filter_map(|(v, _)| v).collect();
