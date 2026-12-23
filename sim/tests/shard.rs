@@ -33,7 +33,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, seeds, sweep, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, lin, ranges_as_found, seeds, sweep, variant_violation, verdict,
+    write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -2295,7 +2296,8 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]).
+/// absent from the correct node's run ([`moved_by_d195`]). Such a run takes its range set from
+/// [`ranges_as_found`].
 // D-195
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
@@ -2320,7 +2322,7 @@ fn pinned_of_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_of(seed, cores, as_found(node), range)
+    pinned_of(seed, cores, as_found(node), ranges_as_found(range))
 }
 
 /// [`pinned_to_the_end`] as its seed was found ([`as_found`]).
@@ -2331,7 +2333,7 @@ fn pinned_to_the_end_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_to_the_end(seed, cores, as_found(node), range)
+    pinned_to_the_end(seed, cores, as_found(node), ranges_as_found(range))
 }
 
 /// [`shard::run`], the sweep's schedule, as its seed was found ([`as_found`]).
@@ -2342,7 +2344,19 @@ fn run_as_found(seed: u64) -> shard::Report {
         shard::Schedule::draw(seed),
         Variants::default(),
         as_found(NodeVariants::correct()),
-        RangeVariants::correct(),
+        ranges_as_found(RangeVariants::correct()),
+    )
+}
+
+/// [`shaped_of`] the correct node, as its seed was found ([`as_found`]).
+// D-195
+fn shaped_as_found(seed: u64) -> shard::Report {
+    shard::run_with(
+        seed,
+        shard::Schedule::shaped(seed),
+        Variants::default(),
+        as_found(NodeVariants::correct()),
+        ranges_as_found(RangeVariants::correct()),
     )
 }
 
@@ -4663,7 +4677,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
         shard::Schedule::shaped(992),
         Variants::default(),
         as_found(NodeVariants::correct()),
-        refill,
+        ranges_as_found(refill),
     );
     let what = "an asker asked of under `RefusedAfterRefill` and refused `NotLive`";
     let refused_not_live = |report: &shard::Report| {
@@ -4718,7 +4732,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, as_found(NodeVariants::correct()));
+    let correct = shaped_as_found(992);
     correct.check().unwrap();
     // D-195: on the correct node's run of the same schedule that asker is not asked of.
     let now = shaped_of(992, NodeVariants::correct());
@@ -4804,7 +4818,7 @@ fn seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly() {
 // D-195: the shaped schedule as found; the situation absent from both of the correct node's.
 #[test]
 fn seed_1248_a_retry_answered_done_is_read_on_the_askers_clock() {
-    let report = shaped_of(1248, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(1248);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "an asker answered done before its split's first apply in the records' time",
@@ -5033,7 +5047,7 @@ fn seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_ap
     const WRITER: u64 = (95 << 32) | (1 << 16) | BURST;
     const READER: u64 = (95 << 32) | (2 << 16) | BURST;
     let (node, range, index) = (2, 21, 98);
-    let report = shaped_of(SEED, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(SEED);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "the writer's put applied by the node that proposed it, which crashed with the writer unanswered",
@@ -5269,4 +5283,20 @@ fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replic
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+/// Private to a review's trial, never merged: what each seed of the four-ids table fails with.
+/// `REV2_SET` in the patch picks the node.
+#[test]
+fn rev2_what_each_seed_of_the_four_ids_table_fails_with() {
+    for (name, range, seeds) in [
+        ("as it was", ranges_as_found(RangeVariants::correct()), [201u64, 265, 568, 841]),
+        ("as it stands", RangeVariants::correct(), [152, 201, 753, 265]),
+    ] {
+        for seed in seeds {
+            let report =
+                shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+            println!("REV2 four ids, {name}, seed {seed}: {:?}", report.check());
+        }
+    }
 }
