@@ -50,6 +50,9 @@ use crate::ranges::fixture::{Cluster, MoveResult, add, config, start, start_move
 use crate::ranges::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
 use crate::traced;
 
+#[cfg(test)]
+mod rebuilt;
+
 /// The replica X loses.
 const OUTGOING: u64 = 3;
 /// The node that takes its place.
