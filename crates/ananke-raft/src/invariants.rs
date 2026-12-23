@@ -672,6 +672,15 @@ impl Checker {
         first.map_or(Ok(()), |why| Err(why.clone()))
     }
 
+    /// Check 13 alone, including violations hidden by an earlier aggregate check.
+    ///
+    /// # Errors
+    ///
+    /// A joint entry admitted a voter without a caught-up round or log at its target.
+    pub fn incoming_voters(&self) -> Result<(), String> {
+        verdict(&self.verdicts.incoming_voters)
+    }
+
     /// Replays one event into the shared view of the logs, which is the first
     /// thing every check that reads them does. A replay error is therefore the
     /// first violation of each of those checks that has not already failed, and

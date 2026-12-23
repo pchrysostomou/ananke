@@ -82,6 +82,10 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
+    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
+    SweepRetired(RangeId),
+    /// Delete this incarnation after its Raft core is held and earlier applies finish.
+    Collect(crate::collection::Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -727,15 +731,18 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+        lock(&self.state).held.insert(range).then(|| Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if lock(&self.state).held.insert(range) {
-                return Inside {
-                    owner: Some(self.clone()),
-                    range,
-                };
+            if let Some(inside) = self.try_enter(range) {
+                return inside;
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
@@ -836,10 +843,12 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
+    pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
     engine_dir: PathBuf,
+    pub(crate) base_dir: PathBuf,
     /// The host's descriptors: a switched range's span is read here (SHARD.md §3;
     /// D-100, where the node's ranges stopped being configuration's).
     descriptors: Arc<std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
@@ -942,9 +951,11 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
+            quiet: None,
             stores,
             config,
             variants,
+            base_dir: engine_dir.clone(),
             engine_dir,
             descriptors,
             applied,
@@ -1013,6 +1024,17 @@ impl<E: Environment> Task<E> {
     /// One job.
     async fn job(&mut self, job: SnapJob) {
         match job {
+            SnapJob::SweepRetired(range) => {
+                if !lock(&self.stores).contains_key(&range) {
+                    self.sweep_versions(range, &BTreeSet::new()).await;
+                }
+            }
+            SnapJob::Collect(order) => {
+                let range = order.descriptor().range;
+                let result = self.collect(order).await;
+                self.local
+                    .push(crate::server::Local::CollectionFinished { range, result });
+            }
             SnapJob::Stream {
                 range,
                 to,
@@ -1038,6 +1060,121 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range } => self.sweep(range).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
+    }
+
+    /// The apply queue drained before this job and the Raft core remains held.
+    /// Serialize the switch with split applies and with this task's installs.
+    async fn collect(&mut self, order: crate::collection::Collection) -> io::Result<bool> {
+        use crate::collection::Collection;
+        let descriptor = order.descriptor();
+        let range = descriptor.range;
+        let Some(_hold) = self.switching.try_enter(range) else {
+            return Ok(false);
+        };
+        let incarnation = match &order {
+            Collection::Verified(proof) => proof.candidate.incarnation,
+            Collection::Uncommitted { incarnation, .. } => *incarnation,
+        };
+        let may_delete = || {
+            let authorized = match &order {
+                Collection::Verified(proof) => {
+                    self.id == proof.candidate.node
+                        && proof.excluded_at > descriptor.generation
+                        && self
+                            .quiet
+                            .as_ref()
+                            .is_some_and(|q| lock(q).still_quiet(&proof.candidate))
+                }
+                Collection::Uncommitted { .. } => self
+                    .range_variants
+                    .contains(RangeVariant::GcBeforeRemovalCommitted),
+            };
+            authorized && self.can_delete_span(descriptor)
+        };
+        let Some(store) = lock(&self.stores).get(&range).cloned() else {
+            return Ok(false);
+        };
+        if store.incarnation() != incarnation || !may_delete() {
+            return Ok(false);
+        }
+        if crate::collection::mark_dynamic(&self.env, &self.base_dir, range)
+            .await
+            .is_err()
+            || !may_delete()
+        {
+            return Ok(false);
+        }
+        let spans = vec![
+            store.prefix().span(),
+            descriptor.start.clone()..descriptor.end.clone(),
+        ];
+        let engine = store.engine();
+        let removed = TraceEvent::RangeRemoved {
+            range: range.get(),
+            generation: descriptor.generation,
+            incarnation,
+            cause: ananke_env::RangeRemovedCause::Collected,
+        };
+        let deleted = if self
+            .range_variants
+            .contains(RangeVariant::RemovalNotDurable)
+        {
+            // The bug acknowledges one atomic batch of tombstones after the WAL write.
+            // A later sync can save it. A crash first can bring back the old replica.
+            let snapshot = engine.snapshot();
+            let mut deletes = ananke_storage::WriteBatch::new();
+            for span in spans {
+                for (key, _) in engine
+                    .scan(&span.start[..]..&span.end[..], &snapshot)
+                    .await?
+                {
+                    deletes.delete(key);
+                }
+            }
+            engine
+                .write(deletes, false)
+                .await
+                .map(|_| self.env.trace(removed))
+        } else {
+            engine
+                .delete_ranges_traced(spans, removed)
+                .await
+                .map(|_| ())
+        };
+        if let Err(error) = deleted {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
+        let staged: Vec<_> = self
+            .receiving
+            .keys()
+            .filter(|(r, _)| *r == range)
+            .map(|&(_, peer)| self.plan.staging(range, peer))
+            .collect();
+        self.plan.forget(range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.overlapped.retain(|&(r, _), _| r != range);
+        for dir in staged {
+            self.clear(&dir).await;
+        }
+        self.sweep_versions(range, &BTreeSet::new()).await;
+        Ok(true)
+    }
+
+    fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
+        let inventory = lock(&self.descriptors);
+        inventory.get(&local.range) == Some(local)
+            && !inventory.values().any(|other| {
+                other.range != local.range && other.start < local.end && local.start < other.end
+            })
     }
 
     /// Every stream whose chunk is past its deadline: resent from where its receiver
@@ -1243,8 +1380,8 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        match self.plan.route(range, to, &encoded) {
-            Ok(Route::OwnFrame(frame)) => self.ship(to, frame).await,
+        let frame = match self.plan.route(range, to, &encoded) {
+            Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
                 // no outbox handle here, so what the variant costs is measured where it
@@ -1253,8 +1390,7 @@ impl<E: Environment> Task<E> {
                 // stream still runs and the check reads a count, not a hang.
                 let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
                 builder.push(range, &encoded);
-                let frame = builder.finish();
-                self.ship(to, frame).await;
+                builder.finish()
             }
             Err(_) => {
                 // A chunk that does not fit a frame at all: nothing splits a message
@@ -1264,6 +1400,9 @@ impl<E: Environment> Task<E> {
                 self.plan.sent(range, to);
                 return self.give_up(range, to);
             }
+        };
+        if !self.ship(to, frame).await {
+            self.plan.count_unrouted();
         }
         let timeout = self.chunk_timeout();
         if let Some(out) = self.sending.get_mut(&(range, to)) {
@@ -1309,6 +1448,24 @@ impl<E: Environment> Task<E> {
         let incarnation = || store.as_ref().map_or(0, |store| store.incarnation());
         if term < held_term() {
             // A stale leader's stream: let it time out.
+            return;
+        }
+        if !self
+            .variants
+            .contains(NodeVariant::UnanswerableStreamTakesASlot)
+            && self.route(from).is_none()
+        {
+            // A stream this node has no route to answer (SHARD.md §5, D-180). The
+            // rejection a placeholder sent back starts one, and its leader hears no answer
+            // to it until range 0's record names that leader here. It takes no slot,
+            // because nothing would free the slot while its leader led: the receiver alone
+            // ends an assembly, at the stream's install or its restart, and has no clock
+            // to end one by. Two such streams would keep every routable stream to this
+            // node out of a receive cap of two. The sender gives the stream up as it does
+            // toward a crashed receiver, and what it sends once the lookup is answered is
+            // taken as any stream is.
+            // D-180
+            self.plan.count_unrouted();
             return;
         }
         if store
@@ -2354,6 +2511,10 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
+        self.sweep_versions(range, &keep).await;
+    }
+
+    async fn sweep_versions(&self, range: RangeId, keep: &BTreeSet<(Index, u64)>) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
             return;
         };
@@ -2361,7 +2522,7 @@ impl<E: Environment> Task<E> {
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
-        for name in self.plan.sweep(&names, range, &keep) {
+        for name in self.plan.sweep(&names, range, keep) {
             self.clear(&self.engine_dir.join(&name)).await;
         }
     }
@@ -2605,19 +2766,27 @@ impl<E: Environment> Task<E> {
             return;
         }
         builder.push(range, &encoded);
+        // An answer always has a route: `chunk` drops a chunk with none before anything is
+        // made of it (D-180), and a node forgets no address while it runs.
         self.ship(to, builder.finish()).await;
     }
 
-    /// Puts one frame on this task's handle of the node's socket.
-    async fn ship(&self, to: ServerId, frame: Bytes) {
-        let addr = self.addrs.get(&to).copied().or_else(|| {
-            self.peer_lookup
-                .as_ref()?
-                .address(to, self.env.clock().now())
-        });
-        if let Some(addr) = addr {
-            let _ = self.sock.send(addr, frame).await;
-        }
+    /// The address this task's frames to `to` go to, and a lookup asked for where the
+    /// node has none ([`crate::registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
+    /// Puts one frame on this task's handle of the node's socket. `false` is a frame
+    /// dropped for want of a route, as [`crate::node::Host::ship`] drops one.
+    async fn ship(&self, to: ServerId, frame: Bytes) -> bool {
+        let Some(addr) = self.route(to) else {
+            return false;
+        };
+        let _ = self.sock.send(addr, frame).await;
+        true
     }
 
     /// Gives a stream up without asking for a fresh take.
@@ -3904,6 +4073,70 @@ mod tests {
         assert!(
             queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2))).is_none(),
             "an answer is not a chunk, and is not answered"
+        );
+    }
+
+    /// A chunk whose sender this node holds no route to takes no slot under the receive
+    /// cap (SHARD.md §5; D-180). At a cap of two, the first chunks of two such streams,
+    /// each to a placeholder, leave both slots free: neither is staged, both are counted,
+    /// and range 0 is asked for their leader's address. The stream that has a route is then
+    /// taken and answered.
+    ///
+    /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
+    /// it has no route to answer by, and tells the stream it could answer to wait for a
+    /// slot nothing here frees.
+    // D-180
+    #[test]
+    fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
+        const UNROUTED: ServerId = ServerId(4);
+        /// The slots the two unanswerable streams hold, the slots once the routable one
+        /// has asked, what it was answered, the chunks dropped, and the lookups made.
+        type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
+        let run = |variants: NodeVariants| -> Seen {
+            let (seen, _) = on_a_node(move |env| async move {
+                let (mut task, _store, _local, follower) = task_on(&env, R2, &[]).await;
+                let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
+                task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
+                task.plan.host(R2, spans);
+                task.variants = variants;
+                let lookups = Queue::new();
+                let (lookup, _answers) =
+                    crate::registry::PeerLookup::new(lookups.clone(), Duration::from_secs(1));
+                task.peer_lookup = Some(lookup);
+                let first_chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset: 0,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                for range in [RangeId(8), RangeId(9)] {
+                    lock(&task.placeholders).insert(range);
+                    task.chunk(range, UNROUTED, first_chunk.clone()).await;
+                }
+                let held = task.plan.meters().receiving;
+                task.chunk(R2, FOLLOWER, first_chunk).await;
+                let reply = answered(&env, &follower).await;
+                let meters = task.plan.meters();
+                let asked = lookups.count(|job| {
+                    matches!(job, crate::server::MetaJob::LookupNode(node) if *node == UNROUTED)
+                });
+                (held, meters.receiving, reply, meters.unrouted, asked)
+            });
+            seen
+        };
+        assert_eq!(
+            run(NodeVariants::correct()),
+            (0, 1, Some(SnapshotStatus::More), 2, 1)
+        );
+        assert_eq!(
+            run(NodeVariants::of(&[
+                NodeVariant::UnanswerableStreamTakesASlot
+            ])),
+            (2, 2, Some(SnapshotStatus::Waiting), 0, 1)
         );
     }
 

@@ -34,6 +34,7 @@
 //! (ananke-raft node.rs:1032-1041).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
 
 use ananke_env::{Decision, Environment};
 use ananke_raft::core::SnapshotAction;
@@ -54,6 +55,27 @@ pub struct Stamps {
     pub decided: Decision,
     /// When the message the step took was received, if it took one (D-050).
     pub received: Option<Decision>,
+}
+
+/// How an input reached the node: the `net` task's stamp for its frame, and that frame's
+/// transport sender. Both are absent for a tick and for the node's own inputs, which came
+/// in no frame.
+///
+/// Work held for a core keeps the stamp and not the sender ([`Held`]). The sender is for a
+/// placeholder's rejection alone, which leaves from the round that takes the append
+/// (SHARD.md §5; D-180), and a range with a placeholder has no core to hold its messages.
+// D-180
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Receipt {
+    pub(crate) at: Option<Decision>,
+    pub(crate) sender: Option<SocketAddr>,
+}
+
+impl Receipt {
+    /// An input whose sender is not known, or no longer: `at` is its stamp, if it had one.
+    fn stamped(at: Option<Decision>) -> Self {
+        Self { at, sender: None }
+    }
 }
 
 /// One output of one core, with the range it belongs to and its step's stamps.
@@ -108,8 +130,13 @@ pub struct Submission {
 pub struct Unheld {
     /// The range the message names, which the node does not hold.
     pub range: RangeId,
-    /// Who sent it.
+    /// Who sent it, as its Raft frame names it.
     pub from: ServerId,
+    /// The transport sender of the frame it came in, if one brought it: where the
+    /// placeholder's rejection of it goes back to if the node holds no route to `from`
+    /// (SHARD.md §5; D-180).
+    // D-180
+    pub sender: Option<SocketAddr>,
     /// The message.
     pub message: Message,
     /// The stamps its step would have carried: when it was decided and received.
@@ -347,6 +374,18 @@ impl Cores {
         self.slots.keys().copied()
     }
 
+    /// Retire the held core after the storage switch. Its outstanding inputs
+    /// and applied watermark belong to the old incarnation.
+    pub(crate) fn remove(&mut self, range: RangeId) {
+        if let Some(slot) = self.slots.remove(&range) {
+            debug_assert!(slot.installing && !slot.persisting);
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
+        }
+        self.applied.remove(&range);
+    }
+
     /// How many cores the node holds.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -429,7 +468,8 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            self.step(env, range, held.input, held.received, &mut round);
+            let receipt = Receipt::stamped(held.received);
+            self.step(env, range, held.input, receipt, &mut round);
         }
         self.remember();
         round
@@ -476,7 +516,8 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            self.step(env, range, held.input, held.received, &mut round);
+            let receipt = Receipt::stamped(held.received);
+            self.step(env, range, held.input, receipt, &mut round);
         }
         self.remember();
         round
@@ -523,14 +564,15 @@ impl Cores {
     pub fn tick<E: Environment>(&mut self, env: &E) -> Round {
         let mut round = Round::default();
         for range in self.slots.keys().copied().collect::<Vec<_>>() {
-            self.drive(env, range, Input::Tick, None, 0, &mut round);
+            self.drive(env, range, Input::Tick, Receipt::default(), 0, &mut round);
         }
         self.remember();
         round
     }
 
-    /// The round of the messages drained since the last round: each stepped into its
-    /// range's core, in the order it arrived.
+    /// A round of inputs, each stepped into its range's core in the order given. The
+    /// node steps what it drained from its inbox through `drained` instead, which knows
+    /// each message's transport sender as well.
     ///
     /// `bytes` is what the message cost the node's inbox; it is charged against the
     /// node's bound again if the message has to be held (Q14).
@@ -539,9 +581,24 @@ impl Cores {
         E: Environment,
         I: IntoIterator<Item = (RangeId, Input, Option<Decision>, usize)>,
     {
+        let inputs = inputs
+            .into_iter()
+            .map(|(range, input, at, bytes)| (range, input, Receipt::stamped(at), bytes));
+        self.drained(env, inputs)
+    }
+
+    /// The round of the messages drained since the last round: each stepped into its
+    /// range's core, in the order it arrived. A message for a range with no core here
+    /// goes to the node with the transport sender of its frame ([`Unheld`]).
+    // D-180
+    pub(crate) fn drained<E, I>(&mut self, env: &E, inputs: I) -> Round
+    where
+        E: Environment,
+        I: IntoIterator<Item = (RangeId, Input, Receipt, usize)>,
+    {
         let mut round = Round::default();
-        for (range, input, received, bytes) in inputs {
-            self.drive(env, range, input, received, bytes, &mut round);
+        for (range, input, receipt, bytes) in inputs {
+            self.drive(env, range, input, receipt, bytes, &mut round);
         }
         self.remember();
         round
@@ -554,7 +611,7 @@ impl Cores {
         env: &E,
         range: RangeId,
         input: Input,
-        received: Option<Decision>,
+        receipt: Receipt,
         bytes: usize,
         round: &mut Round,
     ) {
@@ -562,7 +619,7 @@ impl Cores {
         let hold = (self.persisting(range) && !variants.contains(NodeVariant::StepWhilePersisting))
             || (self.installing(range) && !variants.contains(NodeVariant::StepWhileInstalling));
         if !hold {
-            self.step(env, range, input, received, round);
+            self.step(env, range, input, receipt, round);
             return;
         }
         let collapse =
@@ -585,7 +642,7 @@ impl Cores {
         }
         slot.held.push_back(Held {
             input,
-            received,
+            received: receipt.at,
             bytes,
         });
         if !variants.contains(NodeVariant::HeldNotCounted) {
@@ -599,13 +656,16 @@ impl Cores {
         env: &E,
         range: RangeId,
         input: Input,
-        received: Option<Decision>,
+        receipt: Receipt,
         round: &mut Round,
     ) {
         // D-047: the step's decision time, taken at the step, whether the step is of
         // work that just arrived or of work that was held.
         let decided = env.decision();
-        let stamps = Stamps { decided, received };
+        let stamps = Stamps {
+            decided,
+            received: receipt.at,
+        };
         let variants = self.variants;
         let early = variants.contains(NodeVariant::DeferredFlushedEarly);
         let mut applied = self.applied.get(&range).copied().unwrap_or(0);
@@ -619,6 +679,7 @@ impl Cores {
                 round.unheld.push(Unheld {
                     range,
                     from,
+                    sender: receipt.sender,
                     message,
                     stamps,
                 });
@@ -755,7 +816,8 @@ impl Cores {
             if matches!(held.input, Input::Tick) {
                 ticks += 1;
             }
-            self.step(env, range, held.input, held.received, &mut round);
+            let receipt = Receipt::stamped(held.received);
+            self.step(env, range, held.input, receipt, &mut round);
         }
         self.meters.ticks_replayed += ticks;
         self.meters.ticks_replayed_most = self.meters.ticks_replayed_most.max(ticks);
@@ -1335,13 +1397,22 @@ mod tests {
     fn a_message_for_a_range_the_node_does_not_hold_is_counted() {
         let env = env();
         let mut cores = cores(NodeVariants::correct());
-        let round = cores.messages(&env, [(RangeId(9), append(1, 1), None, 64)]);
+        // With the transport sender of its frame, which is where the placeholder's
+        // rejection of it goes back to if the node has no route (D-180).
+        let sender = SocketAddr::from(([10, 0, 0, 2], 7000));
+        let receipt = Receipt {
+            at: Some(env.decision()),
+            sender: Some(sender),
+        };
+        let round = cores.drained(&env, [(RangeId(9), append(1, 1), receipt, 64)]);
         assert!(
             round.early.is_empty() && round.persists.is_empty(),
             "no core stepped: {round:?}"
         );
         assert_eq!(round.unheld.len(), 1, "the message is handed on: {round:?}");
         assert_eq!(round.unheld[0].range, RangeId(9));
+        assert_eq!(round.unheld[0].sender, Some(sender));
+        assert_eq!(round.unheld[0].stamps.received, receipt.at);
         assert!(matches!(
             round.unheld[0].message,
             Message::AppendEntries { prev_index: 0, .. }
