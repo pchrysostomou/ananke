@@ -79,7 +79,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
-use crate::registry::{NodeRecord, PeerLookup};
+use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -839,6 +839,14 @@ impl<E: Environment> ServerHost<E> {
     #[must_use]
     pub fn gaps(&self) -> Gaps {
         *lock(&self.gaps)
+    }
+
+    /// The address this node's frames to `to` go to, and a lookup asked for where it has
+    /// none ([`registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
     }
 
     /// Revalidate the operator's observation before handing the single change to Raft.
@@ -2115,12 +2123,7 @@ impl<E: Environment> Host for ServerHost<E> {
 
     fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
         Box::pin(async move {
-            let addr = self.addrs.get(&to).copied().or_else(|| {
-                self.peer_lookup
-                    .as_ref()?
-                    .address(to, self.env.clock().now())
-            });
-            if let Some(addr) = addr {
+            if let Some(addr) = self.route(to) {
                 let _ = self.sock.send(addr, frame).await;
             }
         })
@@ -3595,7 +3598,7 @@ async fn meta_sender<E: Environment>(
     root: Option<Arc<RaftStore<E>>>,
     root_generation: u64,
     resends_refill: bool,
-    peer_lookup: PeerLookup,
+    root_answers: RootAnswers,
 ) {
     let client = meta_client(id);
     let mut pending: BTreeMap<RangeId, (RangeDescriptor, u64)> = BTreeMap::new();
@@ -3655,7 +3658,7 @@ async fn meta_sender<E: Environment>(
                 if let Reply::Outcome(Outcome::Value(Some(bytes))) = response.reply
                     && let Ok(record) = NodeRecord::decode(&bytes)
                 {
-                    peer_lookup.learn(ServerId(response.seq), record.address);
+                    root_answers.learn(ServerId(response.seq), record.address);
                 }
             }
             Either::Left(Either::Left(Some(MetaJob::Send { range, descriptor }))) => {
@@ -4329,7 +4332,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let meta_jobs = Queue::new();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
-    let peer_lookup = PeerLookup::new(meta_jobs.clone(), resend);
+    let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
     let host = ServerHost {
         env: env.clone(),
         id,
@@ -4398,7 +4401,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let jobs = host.meta.clone();
         let answers = meta_answers.clone();
         let voters: Vec<ServerId> = bootstrap.clone();
-        let peer_lookup = peer_lookup.clone();
         let generation = lock(&descriptors)
             .get(&META_RANGE)
             .map_or(FIRST_GENERATION, |descriptor| descriptor.generation);
@@ -4423,7 +4425,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 root,
                 root_generation,
                 resends_refill,
-                peer_lookup,
+                root_answers,
             )
             .await;
         }
