@@ -1929,8 +1929,8 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
-                // Skip a statement that a recovery follows directly: it restates a
-                // configuration and adopts no entry. On the node, a joiner's first
+                // On the node, skip a statement that a recovery follows directly: it
+                // restates a configuration and adopts no entry. A joiner's first
                 // install states the initial voters, the shrink's target, at a
                 // positive floor. Startup also states its voters before recovery.
                 // Each node starts once at index zero here.
