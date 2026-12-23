@@ -7,11 +7,10 @@
 //!
 //! Every sweep runs [`seeds`] consecutive seeds, in parallel through [`sweep`]
 //! (D-040), in four tiers: 20 by default and under `scripts/gate.sh`, 100 in CI,
-//! 1000 at the premerge, which runs on GitHub in the nightly workflow's own jobs
-//! (`tier=premerge`, or `tier=both` on a pull request's head before its merge, D-154)
-//! and on the machine in front of you as `scripts/premerge.sh`, and 10 000 in the
-//! nightly workflow on GitHub, the only place ten thousand run. Every tier builds in
-//! the `sweep` profile, release with its checks on (D-197, D-205). A sweep
+//! 1000 in release at the premerge, which runs on GitHub in the nightly workflow's
+//! own jobs (`tier=premerge`, or `tier=both` on a pull request's head before its
+//! merge, D-154) and on the machine in front of you as `scripts/premerge.sh`, and
+//! 10 000 in the nightly workflow on GitHub, the only place ten thousand run. A sweep
 //! of a released phase's system runs [`released_seeds`] instead, which the premerge
 //! alone lowers, to CI's hundred (D-094). A seed that fails a sweep has its
 //! trace written through [`write_trace`] so the nightly can upload it and the studio
@@ -31,8 +30,6 @@ pub mod install;
 pub mod lin;
 pub mod membership;
 pub mod parallel;
-#[cfg(test)]
-mod profile;
 pub mod quorum;
 pub mod raft;
 pub mod ranges;
@@ -41,7 +38,7 @@ pub mod shard;
 pub mod split;
 pub mod wal;
 
-pub use parallel::{sweep, verdict};
+pub use parallel::{VariantOutcome, sweep, variant_violation, verdict};
 
 /// The records as the log invariants read them: each event with the node that
 /// traced it ([`Traced`]). Every `Raft*` event about a replica names its server,

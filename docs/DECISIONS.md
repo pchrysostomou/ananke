@@ -31261,9 +31261,7 @@ recomputes the footer (AGENTS.md §6.4).
    workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
    and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
    itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
-   the only seed settings the code reads at run time. A few tests read another `ANANKE_*`
-   variable, which each sets for its own child process alone, such as
-   `ANANKE_TEST_WORKER_REPLAY` (`sim/tests/support/worker_counts.rs:4`).
+   the only variables the code reads at run time.
 4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
    own to a file and to the log, waits for both copies, and then writes the exit status. It
    uploads them as `streams-premerge-<shard>`, as the board agreed for the proof (#266,
@@ -31279,8 +31277,8 @@ recomputes the footer (AGENTS.md §6.4).
    `PREMERGE_ENV_RECORD` is set, into the file it names: the step names `env.txt`, and the
    local run its own record's file (the proof, step 2). That name is outside the three
    families below, so it never records itself. The script considers every exported
-   `RUST*`, `CARGO*` and `ANANKE*` variable that bash lists, in name order, and writes a
-   value only if this fixed vocabulary allows it, which it checks before anything is written:
+   `RUST*`, `CARGO*` and `ANANKE*` variable, in name order, and writes a value only if this
+   fixed vocabulary allows it, which it checks before anything is written:
    - `RUSTFLAGS`: `-D warnings`, exactly;
    - `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS`, `ANANKE_DEEP_SEEDS`, `CARGO_BUILD_JOBS`,
      `RUST_TEST_THREADS` and `RUST_MIN_STACK`: digits only, 1 to 9 of them;
@@ -31330,10 +31328,9 @@ recomputes the footer (AGENTS.md §6.4).
    settings.
 6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
    gets 210, with the premerge step capped at 60, so the nightly half never has less time
-   than a night. Both were estimates. The proof's two runs bear out the 60: their longest
-   premerge steps took 431 s and 447 s. The 210 waits for the first `both` run. The proof's
-   report gives each job's premerge-step time and its headroom under the 60, and if a cap
-   proves too tight, a later commit changes it on that evidence.
+   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
+   proof's report gives each job's premerge-step time and its headroom under the 60, and if
+   the cap proves too tight, a later commit changes it on that evidence.
 7. **No concurrency group,** as before. A `both` run on a pull request's head and the
    scheduled night on main neither cancel nor wait for each other. They share the account's
    runners.
@@ -31405,8 +31402,7 @@ README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name t
   premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
 - **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
   on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
-  `ln` and `exp` (`sim/raft.rs:1591-1595` at `8247c17`), goes through the platform's maths
-  library.
+  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
 - **Concurrency.** A job runs fewer tests in one process at a time than the script does.
 
 ### Not chosen
@@ -31510,13 +31506,12 @@ the board, #266, 7891069193).
    panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
    prints once, at its first panic, so that its count follows how a binary's panicking
    tests fall into processes, one per binary locally and one per binary and job on GitHub;
-   the thread id in a panic's first line, which Rust prints since 1.91 and which differs on
+   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
    every run and between platforms, so that both sides rewrite `(<id>)` in
    `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
    lines; and colour codes. Where another thread's line lands between libtest's test name and
-   its verdict, or right behind the verdict, the comparison takes the two apart and says so. A
-   log with both streams in one file does not serve, since a line of one stream can split a
-   line of the other (7602557581).
+   its verdict, the comparison joins the two and says so. A log with both streams in one file
+   does not serve, since a line of one stream can split a line of the other (7602557581).
 4. **The verdict:** equal, or every difference explained as the platform's. That is the
    only explanation a difference may have, and a run on Linux settles it: the PR does not
    merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
@@ -31540,26 +31535,6 @@ the board, #266, 7891069193).
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
 
-### The proof's result
-
-**Equal, 2026-12-23.** The proof's head is `6c06b0b`, tree `b31d3ff`. This PR's own commits
-after it change this entry and comments in two scripts, and nothing that runs.
-
-- **GitHub against GitHub.** Run A
-  ([51283107065](https://github.com/pchrysostomou/ananke/actions/runs/51283107065)) and run B
-  ([51283123646](https://github.com/pchrysostomou/ananke/actions/runs/51283123646)) are
-  green, 17 of 17 jobs each, and equal.
-- **GitHub against the laptop.** The local run exited 0 after 1 928 s. It equals run A, and
-  run B too.
-- **What was compared.** Each side has 942 cases in 34 binaries, all `ok`, and 459 printed
-  lines. Both sides built the `release` profile. Their environments differ in
-  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` alone, the two that step 3 allows.
-- **Time.** The two runs took 455 s and 468 s from the first job's start to the last one's
-  end. The longest premerge step took 447 s of its 3 600.
-- No difference was left to explain, so no run on Linux was needed.
-
-The report is on #339, with the comparison's script and its sha256.
-
 ### Checked
 
 - The workflow parses as YAML. Each expression that reads the tier gives the nightly's
@@ -31568,9 +31543,8 @@ The report is on #339, with the comparison's script and its sha256.
   (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
   run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
   `gh run list` shows main's scheduled and dispatched runs titled today, and
-  `tier=<tier> on <ref>` for a dispatch. GitHub's own reading of them came with the proof's
-  two dispatches of `tier=premerge`: the titles, the 17 jobs, their names and the steps they
-  skipped are the ones read here. No `both` run has been made yet.
+  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
+  dispatch is GitHub's own validation of its expressions.
 - The premerge step's shell ran as GitHub runs a step (`bash -e`), taken from the workflow
   by Ruby's YAML parser, under `env -i` with the workflow's and the step's environment and
   `Swatinem/rust-cache@v2`'s `CARGO_INCREMENTAL=0`. It ran in a git checkout whose
@@ -31649,11 +31623,8 @@ The report is on #339, with the comparison's script and its sha256.
   returned 101.
 - `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
   once each.
-- The comparison has a self-test of 152 cases on this layout, and all pass. Most cases are
-  two sides that are equal or that differ in one thing, and the report each expects. With
-  106 defects planted one at a time, 92 in the comparison, 11 in the recorder and 3 in the
-  self-test's own files, each makes at least one case fail. The checks below are among the
-  cases.
+- The comparison's checks below were made with its version for the record's earlier
+  layout, at the end of `settings.txt`. None of them has been made on this layout yet.
 - The comparison, given two sides cut from one log of the script on main `b65e193`, reports
   them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
   changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
@@ -31668,7 +31639,7 @@ The report is on #339, with the comparison's script and its sha256.
   one job's. Under `--two-tier`, that value in one job of run B is one difference, run B's
   own; under `--two-local`, that value in run B's record fails the same way. The value
   appears nowhere in the output, the listings of raw lines included, and a stream's line
-  that gives such a value is hidden whole.
+  that gives such a value is printed cut short after the name.
 - The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
   GitHub runs, reports them equal, and equal again with every panic's thread id changed in
   one. It reports them different with one D-049 figure 0.8 in one run and
@@ -31886,32 +31857,6 @@ checked-operation counts, and time the checker on the heaviest history scenario.
 The witness API returns with its first consumer, the Phase 5 scan. Update RAFT.md
 §4 and the module documentation accordingly.
 
-**Built and checked, 2026-12-23.** `check` is one call of `check_with`, which is given
-the search, so a test can hand it a bad order.
-
-- *Same answers.* The new checker was compared with the old one on every history of
-  2,400 seeds in 20 scenarios (1,148,560 operations, 256 histories with a violation)
-  and on 600,000 small random histories. Each time both gave the same verdict, the same
-  violation and the same value changes. No search of the sweeps ran out of its budget.
-- *Time.* Eight histories of 754 to 1,826 operations were timed, among them the two that
-  once ran out of the budget (Raft seeds 3085 and 4065). In three rounds the checker took
-  96 to 100 % of the time it took before. The witness check itself is 1 to 2 % of a call.
-- *Plants.* 29 plants were tried one at a time in the search, in the witness check and in
-  `check`, each a single defect but for one pair; 27 fail a test of `sim/lin.rs`
-  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)). Six of
-  the 27 passed at first, and
-  `a_witness_is_held_to_every_returned_operations_interval` and
-  `a_pending_write_takes_effect_no_earlier_than_its_invocation` were added for them. The
-  other two rewrite `check` itself: one skips the witness check, one returns its panic as
-  a violation. No test can fail for those, since the search returns no bad order. Whoever
-  reviews a change to `check` has to look for them.
-- *Under the sweeps.* Four of the search's defects ran in four sweeps each, among them
-  #87's. With the witness check every one of the 16 runs fails, and the panic names the
-  key and the operation. With the old checker eleven of the 16 pass: a dropped operation
-  and #87's mask go unseen everywhere, and with the real-time rule gone the lease sweep
-  counts seven stale reads where there are three, because searches that ran out of
-  budget count as stale reads there (#92).
-
 ---
 
 ## Source references for D-065, D-066, D-067 and D-132 (#94)
@@ -31928,282 +31873,181 @@ D-132's reference to lines 222–224 describes [answering installed without swit
 
 ---
 
-## D-207 — A pull request carries no `agent:` label, and build output goes once nothing builds there (the owner's words of 2026-12-23)
+## D-203 — Plants and directed tests run on GitHub, a job for each case (decided under the owner's ruling of 2026-12-23)
 
-**The owner, in chat on 2026-12-23,** on pull requests, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638): "episis apo edw kai pleon thelw na tous pis otan anigi pull request na min grafi agent: ..." That is: from now on, tell them not to write `agent:` when they open a pull request.
+**Question.** Where does a plant run? A plant is a defect put into the code on purpose, to
+see a test catch it. AGENTS.md §6.2 asks every review to try one.
 
-And on the laptop, [relayed there too](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987608043), the end of a longer message: "… enoite pos thelw na mou apeleutherosi gb apo ton ssd mou auto ine ena allo megalo thema pou prp na vroume lisi". That is: of course I want it to free GB on my SSD; that is another big issue we have to find a solution to.
+**Why it matters now.** The laptop runs one heavy job at a time (AGENTS.md §5). On
+2026-12-23 at 08:35Z six jobs waited for it. The oldest had waited 64 minutes, and the
+thirty cases of #343's review were in it: 29 plants and a control. A plant needs a build
+and a few named tests, and GitHub can run many of them at once.
 
-**What follows.**
-
-1. A new pull request gets no `agent:` label. Its body still says who wrote it, on its signed first line. Issues keep theirs, which mark a claim (AGENTS.md §4). Older pull requests keep the labels they have.
-2. Claude deletes the `target/` of every worktree whose pull request is merged or whose work has stopped, Astra's included. It checks first that cargo made the folder and that nothing runs from it. This is the one exception to AGENTS.md §5's rule that an agent removes nothing in the other's worktrees. Several of those worktrees hold uncommitted work, so nothing else in them is touched.
-
-On 2026-12-23 this took 101 folders, 71 of them Astra's, and the disk's free space went from 120 to 233 GiB.
-
----
-
-## D-197 — Optimized simulation sweeps check arithmetic overflow and debug assertions, in a profile named `sweep` (#234 item 2, decided under the owner's delegation)
-
-**Proposed 2026-12-20. The owner decides.**
-
-The 20-seed gate and 100-seed CI tests build with debug assertions and checked
-integer arithmetic. At `b65e193`, the premerge and nightly scripts select Cargo's
-release profile. The workspace has 12 `debug_assert!` or `debug_assert_eq!` sites.
-Two are in `State::record_decided`. If a decision is in the future, the optimized
-build records its time clamped to the present. If a term's message was received
-after the decision, the optimized build records the event. The debug build stops
-on either input. A defect first reached at 1,000 or 10,000 seeds can therefore
-leave an apparently valid trace. [Issue #234](https://github.com/pchrysostomou/ananke/issues/234)
-
-**Recommendation.** Define a workspace Cargo profile named `sweep` that inherits
-`release` and enables both `debug-assertions` and `overflow-checks`. Select it for
-the optimized premerge and nightly, including D-154's hosted premerge if adopted.
-The shipping build would continue to use `release`. A separate Cargo fixture tested
-both flags with the same code. A deliberately false debug assertion and a one-byte
-overflow both completed under `release` and both panicked under `sweep`. Valid
-addition produced 42 in both. [Cargo profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#custom-profiles)
-
-The other option in #234 is to promote selected assertions to `assert!`. That
-would protect those particular sites in shipping builds too. It would leave
-other debug assertions and ordinary integer overflow unchecked in optimized sweeps.
-
-**Question for the owner.** Should Astra implement the proposed sweep profile once
-D-154's comparison is complete, or should individual assertions be promoted?
-The runtime cost on Ananke's sweeps is unmeasured. If the owner selects the
-profile, compare the same tests and seeds on the same tree under both profiles,
-record elapsed time, and report any newly exposed failure on its seed.
-
-**2026-12-20, ruling on the proposal.** Claude chose the sweep-only profile under
-the owner's delegation of 2026-12-10 and assigned the work to Astra, with Claude
-reviewing it. The owner's words in the public delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”. [Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
-· [Ruling and measurement conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890480635)
-
-The assigned change covers the workspace `Cargo.toml`, `scripts/premerge.sh`,
-`scripts/nightly.sh` and `.github/workflows/nightly.yml`. Define `sweep` as
-specified above. Use `--profile sweep` for the optimized tests in both tiers and
-use that profile's cache and output paths. The 20- and 100-seed tests keep their
-current profile. The shipping release profile keeps its settings.
-
-The implementation merges after D-154. D-154 compares a hosted and a reference
-premerge with the same profile. For D-197, compare the release and sweep results
-on the same tree, at the same seeds and with the same tests. Record each nightly
-job's wall time against its 150-minute limit and the premerge step's wall time
-against its 60-minute cap. Compare verdicts and printed records and explain any
-difference. If a limit is exceeded, report it on the board before changing a
-limit or a shard weight. File each newly exposed failure with its seed. Its fix
-must reach main before D-197's implementation merges.
-
-**Built 2026-12-23.** `Cargo.toml` defines `sweep` as above. `scripts/premerge.sh` and the
-optimized mode of `scripts/nightly.sh` pass `--profile sweep`, so both tiers of
-`nightly.yml` use it. The workflow's cache key is now `nightly-sweep`, since the build lies
-in `target/sweep`. README.md, CLAUDE.md, CONTRIBUTING.md and `sim/lib.rs` name the
-profile. README's commands that run a tier or replay a seed use it, because a seed that
-fails on an overflow or a debug assertion may pass under `--release`.
-
-**Measured 2026-12-23,** on GitHub.
-
-- **Premerge tier, one tree under the two profiles.** Release is `66b52d6`
-  ([run 51285121160](https://github.com/pchrysostomou/ananke/actions/runs/51285121160)).
-  `sweep` is `91d1776`
-  ([run 51287336370](https://github.com/pchrysostomou/ananke/actions/runs/51287336370)),
-  which adds only this entry's change to it.
-  - Both are green, 17 of 17 jobs. The 2,401 lines the tests print are the same in both,
-    compared by job and stream as a multiset. libtest's counts and times and cargo's build
-    lines are set aside.
-  - The 17 premerge steps took 4,631 s together under `sweep` and 4,643 s under release.
-    The longest took 421 s of the step's 3,600 s.
-  - The time of a single job says little about the profile. Under `sweep` a job took 0.62
-    to 1.85 times as long as under release, and two release runs of one commit, `6c06b0b`
-    (runs 51283107065 and 51283123646), differ by 0.60 to 1.77.
-- **Nightly tier.** `91d1776` is green at 10,000 seeds, 17 of 17 jobs
-  ([run 51289025461](https://github.com/pchrysostomou/ananke/actions/runs/51289025461)):
-  no assertion and no overflow stopped a seed. The longest job took 52 min 11 s of its 150
-  minutes. The jobs took 568 minutes together. Under release, on `5bf60d3`
-  ([run 51276596791](https://github.com/pchrysostomou/ananke/actions/runs/51276596791)),
-  they took 511 and the longest 62.
-- **The measured commit** is not in main's history. The change reached main on a later
-  base, with the same `Cargo.toml`, scripts and workflow.
-- **Not compared:** the 10,000-seed records under both profiles. No code reads
-  `cfg(debug_assertions)`, so the profiles can differ only where an assertion or an
-  overflow panics, and a panic fails its job.
-
----
-
-## D-205 — CI's simulation groups and the gate build in the `sweep` profile, and all of CI's test groups run at once (the second on the owner's word of 2026-12-23, the first decided under the owner's delegation; amends D-152 item 4 (c) and (d), D-156 and D-197)
-
-**Question.** Nothing merges before CI is green on its exact head, and CI takes 34 to 45
-minutes. Can it take less and keep every test, seed and check?
-
-**Where the time goes.** Three CI runs of 2026-12-23 took 34 min 25 s, 33 min 46 s and
-45 min 22 s ([51276594725](https://github.com/pchrysostomou/ananke/actions/runs/51276594725),
-[51283107141](https://github.com/pchrysostomou/ananke/actions/runs/51283107141),
-[51287950059](https://github.com/pchrysostomou/ananke/actions/runs/51287950059)).
-
-- The 20-seed gate is one job. It took 32, 19 and 45 minutes.
-- The seven 100-seed groups ran three at a time, so the last of them started 27 to 31 minutes
-  into the run. All seven at once would have saved 2, 13 and 0 minutes of these runs. The gate
-  would still have been there.
-- Nearly all of a job is sweeps, built in the dev profile, which does not optimize. In
-  [run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017) the
-  tests took 18 of the gate's 19 minutes.
-- GitHub's machines differ. Nearly the same tests take up to 2.4 times as long on one as on
-  another.
-
-**The owner's words,** in chat on 2026-12-23,
+**The owner's ruling,** in chat on 2026-12-23,
 [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
-"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That is:
-ask it about everything we discussed, and if it agrees, let us go ahead and do it. The owner
-had repeated one condition: "xoris na xasoume piotita kai elexous", without losing quality and
-checks.
+"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That
+is: ask it, Claude's working session, about everything we discussed, and if it agrees, let
+us go ahead and do it. One of the things discussed, the third in that comment, was tests
+started by hand on GitHub instead of the laptop. Claude agreed to it there. The condition
+that the owner had repeated is "xoris na xasoume piotita kai elexous", that is, without
+losing quality and checks.
 
-- **The owner was shown** that all of CI's simulation groups would run at once.
-- **Claude added** the faster build of CI's tests, and that comment says so in its item 1. It is
-  decided under the owner's delegation of 2026-12-10
-  ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
-  "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+**Decided 2026-12-23** under that ruling. AGENTS.md §5 allows a workflow change only where
+an owner's entry names and assigns it. This entry names the change and assigns it to
+Claude, in the PR that adds the entry, as D-154 does for the nightly workflow:
+- a new workflow, `.github/workflows/plants.yml`;
+- its two scripts, `scripts/plant.sh` and `scripts/plants-dispatch.sh`;
+- the lines of AGENTS.md and CLAUDE.md that say where a plant runs.
 
-**Decided 2026-12-23** by Claude, and assigned to Claude. It names `.github/workflows/ci.yml`,
-`scripts/gate.sh`, `scripts/nightly.sh` and `scripts/check-nightly-shards.sh`, since AGENTS.md §5
-lets no agent change CI except as an entry names.
+Nothing else in the workflows, Sonar or the repository's settings changes under this
+entry. The number was
+[reserved on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7985995559)
+for the same files. That comment still names the owner's delegation of 2026-12-10. This
+entry does not rest on it.
 
-1. **The gate and the six simulation groups build in `sweep`:** release with debug assertions
-   and overflow checks on (D-197). Their test commands gain `--profile sweep`. Nothing else in
-   them changes.
-2. **All seven groups run at once.** `max-parallel: 3` goes. D-156 set it to keep room for the
-   nightly, when the account was thought to run 20 jobs at a time. On 2026-12-23 at 08:09Z it
-   ran 39. The groups still wait for formatting, lint and docs, so one CI run holds at most
-   eight jobs at a time, and 24 together with a run of the nightly workflow.
-3. **The workspace group stays in the dev profile.** It takes a minute and a half there. So each
-   head still builds every test target unoptimized, and runs the tests outside `sim/tests` and
-   the doctests that way. The gate runs those tests in `sweep`, so they now run under both
-   builds.
-4. **The shard check takes its caller's profile.** `scripts/check-nightly-shards.sh` hands its
-   arguments to the `cargo test` that lists the tests. The gate passes `--profile sweep`, and
-   the workspace group passes nothing. Each has just built those binaries, so the check
-   builds nothing.
-5. **The caches follow the profile.** The six simulation groups share one, which group 2, the
-   shortest, saves. The workspace group keeps the one it had. The gate's gets a new name. The
-   cache action does not put the profile in the name, and it never replaces a cache that
-   exists. Under the old name the gate would find the dev build and compile the `sweep`
-   build's dependencies again on every run.
-6. **Two tests hold the profile itself.** Every tier's sweeps now get both checks from two lines
-   of `Cargo.toml`. Without those lines every sweep would run unchecked and still be green.
-   `sim/profile.rs` has one test for each check, which fails when the check is off. The gate,
-   the premerge and the nightly run them in `sweep`. They also fail under
-   `cargo test --release`, which has neither check. No script runs that.
+1. **The workflow.** `.github/workflows/plants.yml` is started by hand on a ref with a list
+   of cases. Each case gets a job of its own, on a fresh runner, for at most 60 minutes, so
+   a plant that aborts or hangs takes no other case with it.
 
-README.md, CLAUDE.md, CONTRIBUTING.md, `sim/lib.rs` and the scripts' headers say which build each
-tier uses.
+   At most 20 cases of a run go at once, half of the 40 jobs that the account can run. The
+   other half holds the nightly's 16 and the four that D-156 leaves to CI, and a merge
+   waits for both. The cap is each run's own, so two large runs can still take every slot.
+2. **A case** gives a name, the arguments of `cargo test`, the outcome it expects, a patch
+   and a seed count. `scripts/plant.sh` runs it and gives the fields. A case without a
+   patch that expects its tests to pass is a control, or a directed run of a test.
 
-**What this amends.**
+   The seed count is 1 to 1000, with no leading zero. With 0 a test can pass and have run
+   nothing, as `a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice`
+   would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
+   alone (CLAUDE.md). A count too large to parse would stand in the log while the tests ran
+   their default of 20.
 
-- D-152 item 4 (c) and (d) kept CI's test commands and `scripts/gate.sh` as they were. They now
-  name a profile. The gate is still one command that CI runs whole, and the required check
-  still needs every job.
-- D-156's limit of three groups at a time. Its order of the groups and the nightly's limit of
-  sixteen stay.
-- D-197's sentence "The 20- and 100-seed tests keep their current profile."
-- D-201 priced the groups in the dev profile. Its assignments stay. The gate now takes longer
-  than any group, so no other division of the groups would end a run sooner.
+   The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
+   `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
+   `ANANKE_DEEP_SEEDS`. No field sets that, and without it the test passes and has run
+   nothing. cargo's `--config env.ANANKE_DEEP_SEEDS='20'`, among the arguments, sets it.
+   The arguments can give `ANANKE_SEEDS` any count in the same way, and the log shows them.
+3. **What a green job shows.** The job of a case that expects `fail` is green only if a test
+   started, `cargo test` failed, libtest's list of failures has every test that the case
+   names in `fails`, and the output has every text that it gives in `says`. Such a case must
+   give one of the two. Whatever a case expects, a patch that does not apply, tests that
+   cargo does not build, a run in which no test started and an output that was not kept
+   whole are red, because they show nothing. `--doc` is red too: cargo does not build
+   doctests apart from a run. With `-p ananke-env` alone they run after the other tests.
 
-**Measured 2026-12-23,** on GitHub. A trial run puts a tree on a branch that never merges, with
-its `ci.yml` under the nightly workflow's file name, because GitHub starts by hand only a
-workflow that main has.
+   The list of failures is the one that ends the output of a test binary that failed. Two
+   other lists look the same and do not count. With `--show-output` libtest lists the tests
+   that passed. And two tests of the simulator run their own binary again, and print what
+   it said if it failed. A test that ends its process leaves no list, so `says` has to ask
+   for what cargo prints of it, for example `signal: 6, SIGABRT`.
 
-- **The two builds print the same.** One tree, that of `384a278`, ran with all groups at once and
-  `--nocapture` added, in dev
-  ([run 51297639017](https://github.com/pchrysostomou/ananke/actions/runs/51297639017)) and in
-  `sweep` ([run 51297666121](https://github.com/pchrysostomou/ananke/actions/runs/51297666121)).
-  Both are green. The 1,920 verdicts are the same: 960 in the gate, 252 in the six groups and
-  708 in the workspace group. So are the 941 lines that the tests print, such as catch rates,
-  the first seed caught and the leaders by range. cargo's build lines, libtest's times and
-  thread numbers are set aside.
-- **The old CI and the new one run the same tests.** On the same code, the old CI
-  ([run 51302504822](https://github.com/pchrysostomou/ananke/actions/runs/51302504822), on
-  `a17fe75`) and the new one
-  ([run 51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474)) give the
-  same verdicts job by job: 961 tests in the gate, 252 in the six groups, 709 in the workspace
-  group. The new CI has item 6's two tests besides, in the gate and in the workspace group.
-- **The commands differ only in the profile.** A stand-in for cargo wrote down every call that the
-  scripts make in the four tiers. Before and after, it is the same 354 commands, with the same
-  seeds and flags. 118 of them, in the gate and the six groups, gained `--profile sweep`.
-- **CI's own work takes 6 to 10 minutes instead of 33 to 45.** The table gives each run's times
-  in minutes and seconds. In dev they are the three runs above and then 51302504822. In `sweep`
-  they are [51301435389](https://github.com/pchrysostomou/ananke/actions/runs/51301435389),
-  [51303629474](https://github.com/pchrysostomou/ananke/actions/runs/51303629474) and
-  [51311693715](https://github.com/pchrysostomou/ananke/actions/runs/51311693715). The first
-  of these is of the commit before item 6's tests, and it found no cache of the `sweep` build. The
-  other two are of the final code.
+   A green job does not show why a test failed. A test in `fails` counts when it fails on a
+   full disk. A text in `says` counts wherever the output has it, so a test that passes can
+   print it while another one fails. `fails` does not say which test binary it means, and
+   `same_seed_gives_byte_identical_trace` is in four. At the end of its output cargo names
+   the binary that failed, so `says` can ask for that.
 
-  | Job | dev, three groups at a time | `sweep`, all at once |
-  |---|---|---|
-  | 20-seed gate | 32:03, 19:15, 45:03, 19:43 | 10:19, 6:07, 6:25 |
-  | group 1, 100 seeds | 16:12, 15:44, 15:56, 11:28 | 3:02, 3:52, 3:32 |
-  | group 2, 100 seeds | 5:14, 6:20, 5:05, 10:16 | 2:45, 2:57, 3:00 |
-  | group 3, 100 seeds | 16:59, 16:45, 12:13, 17:06 | 3:19, 3:45, 4:30 |
-  | group 4, 100 seeds | 15:32, 19:09, 15:27, 15:19 | 4:57, 3:48, 3:42 |
-  | group 5, 100 seeds | 30:14, 12:46, 29:10, 20:45 | 3:36, 4:46, 4:57 |
-  | group 6, 100 seeds | 11:16, 13:04, 18:27, 8:10 | 4:27, 4:11, 4:11 |
-  | workspace group | 1:31, 1:23, 1:19, 1:36 | 1:24, 1:09, 1:36 |
-  | all jobs together | 130:34, 105:37, 144:15, 105:29 | 34:55, 31:36, 32:58 |
-  | the whole run | 34:25, 33:46, 45:22, 42:03 | 11:43, 34:18, 26:52 |
-  | the same without waits for a machine | 33:55, 33:05, 45:08, 32:57 | 10:23, 6:12, 6:31 |
+   **What shows the reason is a control:** a case with the same tests, the same seeds and no
+   patch, which is green and does not print the texts in `says`.
+   `scripts/plants-dispatch.sh` refuses a manifest in which a case that expects `fail` has
+   none. No script compares the two outputs. Whoever cites the run reads both.
 
-  The last row is worked out from the jobs' own times, as if a machine had been free for each. For
-  the first three runs it is within 41 s of the row above it. Three of the later runs met an account
-  full of other trial runs. In 51303629474 the tests were done after 13 min 47 s, and then the last
-  check, five seconds long, waited 20 minutes for a machine. So this change shortens what CI does,
-  not a wait for machines. But a CI run now takes 32 to 35 minutes of machine time instead of 105 to
-  144, which leaves more machines for the rest.
-- **Plants.** Each was seen to fail.
-  - *An overflow* on a path that the sweeps reach: the simulator counts its records in eight bits
-    where the system under test records an event. *A false debug assertion:* a decision
-    traced one nanosecond in the future. On either, `every_seed_passes_on_the_correct_sharded_sweep`
-    fails at 100 seeds in dev and in `sweep`, with the same message, and passes in release
-    ([run 51309166086](https://github.com/pchrysostomou/ananke/actions/runs/51309166086),
-    [run 51301710434](https://github.com/pchrysostomou/ananke/actions/runs/51301710434)).
-  - *The same overflow in the whole CI.* The new CI is red in the gate, the six groups, the
-    workspace group and the required check
-    ([run 51311714068](https://github.com/pchrysostomou/ananke/actions/runs/51311714068)). The
-    old CI, on the same plant, is red in the same jobs
-    ([run 51316834147](https://github.com/pchrysostomou/ananke/actions/runs/51316834147)). The
-    same tests fail in both: 244 of the groups' 252, and in the gate and the workspace group the
-    two that stop them.
-  - *One place hangs instead.* The first plant sat where the simulator records a poll. There
-    `Sim::poll` drops the task's future while it holds the simulator's lock, and a socket's
-    destructor takes that lock again. So a panic at that record hangs a sweep, in dev and in
-    `sweep` alike ([run 51318814694](https://github.com/pchrysostomou/ananke/actions/runs/51318814694)).
-    Such a job ends red at its limit of 90 minutes (D-201).
-  - *The profile without one of its two lines.* That line's test fails and the other passes.
-    Without `overflow-checks`, a sweep over a planted overflow is green, which is why the tests
-    are there ([run 51302282674](https://github.com/pchrysostomou/ananke/actions/runs/51302282674)).
+   A control can answer for `says` only if its output can show the text. libtest hides what
+   a passing test prints, unless the arguments have `--nocapture` or `--show-output` after
+   the `--`. Without one of them the control is silent even about a text that the test
+   prints on every run. The dispatcher does not ask for them, because cargo's own lines are
+   never hidden, and a case can ask for those alone.
 
-**What is not lost.** Every test runs in the job it ran in, at the seeds it ran at, with the
-same assertions. The shard check still finds all 252 simulation tests, none missing and none
-twice. Both builds have overflow checks and debug assertions on, and no code of ours reads
-`cfg(debug_assertions)`. So the optimization is all that differs.
+   **What stays unproved** is another cause that the control does not show. Each job has a
+   runner of its own, and one runner can fail alone. A test that fails now and then can
+   fail in the plant's job and pass in the control's. A patch can break more than it was
+   meant to.
+4. **Work that is not on GitHub yet** goes in as `base`, a patch applied before every case's
+   own. GitHub takes 65,535 characters of inputs, and the patches are compressed.
+5. **The evidence is the run, and it expires.** Each job prints the commit, the tree and its
+   patches before it builds. GitHub keeps this repository's logs for 90 days, which is also
+   the most that can be set. So a PR, a review or an entry that links a run also states its
+   outcome in words.
+6. **It is no check of a PR.** What a merge needs is AGENTS.md §6.5, unchanged. This adds
+   nothing to it and takes nothing away.
+7. **The laptop keeps** what depends on macOS or measures the machine: D-154's local side,
+   and the measured premerge that a stage records.
 
-**What is given up.** No sweep runs unoptimized any more. The gate's and CI's were the last. What
-that could hide:
+`scripts/plants-dispatch.sh` builds the inputs from a manifest, a JSON file beside the
+patches, and starts the run. It refuses a key that it does not know: `bsae` for `base`
+would start the run without the base.
 
-- *A result that depends on the optimization.* A sweep runs seeds `0..count`, so CI ran seeds 0
-  to 99 unoptimized, and the premerge and the nightly ran the same seeds optimized. A sweep that
-  fails in only one of the two builds would have turned one of those runs red. Now one build
-  judges every sweep. We know of no such case. The comparison above found none, there is no
-  `unsafe` code in the workspace, and what ships is optimized too.
-- *A stack overflow.* Unoptimized code uses larger stack frames. A deep call could overflow a
-  test thread's 2 MiB there and nowhere else. A plain `cargo test` would meet it, and CI would
-  not.
-- *A race that only slow code opens.* Simulated time does not depend on the host's. The tests
-  that use a real clock, socket or disk are outside `sim/tests`, and the workspace group still
-  runs them unoptimized.
+**What it can reach.** Only an account with write access can start it. Its token reads the
+repository and nothing else, and it gets no secret. The inputs reach the script as
+environment values, never as the text of a command. The run is public, with its title, its
+cases and their patches, so `scripts/plants-dispatch.sh` refuses a manifest or a patch that
+holds the path of the home directory (AGENTS.md §3). It does not see that path inside a
+binary file, because the patch of such a file is compressed.
 
-If unoptimized sweeps are ever wanted back, the scheduled nightly can run the gate's 20 seeds in
-dev. There they would keep no pull request waiting.
+**Not chosen.**
+- **A pushed branch for each plant, under the nightly's tiers.** Each would run every
+  sweep in 17 jobs to show one test, and leave a branch behind.
+- **All the plants of a change in one job.** One that hangs or aborts would end the rest.
+- **A cache of the build.** A cold release build of the simulator took 42 to 59 seconds on
+  four runners, so a cache would save less than its upkeep costs, and a stale one could
+  hide a plant.
 
-**Not measured:** the time of `scripts/gate.sh` on the laptop.
+**Checked.** The workflow file has to be on main before GitHub starts it under its own name,
+so the trials ran it under the nightly's name, on branches that never merge.
+- *With stand-ins for `cargo` and `gh`,* in bash 3.2 on macOS and
+  [in bash 5.3 on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51328430532),
+  199 calls of the two scripts all ended as they should.
+  - Green are a caught plant, by the name of its test, by a text or by its binary, a plant
+    that ends its process, and a control. The limits of item 3 are green too: the named
+    test fails on a full disk, or a test that passes prints the text while another fails.
+  - Red are a plant that nothing catches, a failure without the named test or the text, a
+    name that only one of item 3's two other lists has, a run in which no test started,
+    tests that do not build, a patch that does not apply, an output that was not kept
+    whole, a control that fails, a seed count outside 1 to 1000, and a case that expects
+    `fail` and gives neither `fails` nor `says`.
+  - Refused before `gh` is called are a plant without a control, or whose control has
+    another test, other seeds or a patch, an unknown key, a seed count outside 1 to 1000,
+    the home directory's path in a text of the manifest or in a patch, and an option in
+    the place of the ref. A manifest from a pipe is checked like one from a file.
+  - With one rule of the scripts at a time taken out or changed, 66 in all, some call
+    ended otherwise each time. Two of the 66 matter to macOS's `sed` and `awk` alone, and
+    were tried there. The others were tried on GitHub.
+- *On GitHub.* [The first run](https://github.com/pchrysostomou/ananke/actions/runs/51289906405)
+  took four cases in 97 seconds: a control, D-199's plant caught by the test written for
+  it, the correct Raft sweep at 1000 seeds, and a case with nothing planted, red as meant.
+  [The last trial](https://github.com/pchrysostomou/ananke/actions/runs/51326200799) ran the
+  scripts as they stand here, in 23 cases. Two were the checks above in an earlier form.
+  - Green were these two, shellcheck, the controls, the deep-levels sweep at 20 seeds,
+    D-199's plant with `--nocapture` and with `--show-output`, a doctest that fails, by its
+    name, and a test that ends its process, by what cargo prints of it.
+  - Red, as meant, were a plant that nothing catches, 10,000 seeds, 0 seeds, `--doc`, and
+    the test that ends its process, by its name. So were two cases in which another test
+    failed and the named one passed, each with one of item 3's two other lists.
+  - One name planted in two binaries was red as meant, because cargo stops at the first
+    that fails. With `--no-fail-fast` it was green.
+- *In use.* Within twenty minutes the work on #343, #92 and #312 had sent it 105 more cases
+  in six runs. [Thirty of them](https://github.com/pchrysostomou/ananke/actions/runs/51290807246)
+  took 2 minutes 46 seconds: 22 were green, and eight were plants that no test caught. The
+  same thirty had been queued on the laptop at 07:30:44Z. They were sent to GitHub 80
+  minutes later and were done at 82.
+- *What use changed.* One of those cases was red although its test had failed: another
+  test's output had split the line `test NAME ... FAILED` that `says` looked for. `fails`
+  now reads the list of names that ends libtest's output. Six of these first seven runs had
+  the script without `fails`. [The seventh](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)
+  was the first with it: thirty cases of D-199's, all green.
+- *What the review changed.* [Its run](https://github.com/pchrysostomou/ananke/actions/runs/51313489524)
+  had a green job for a named test that had passed: with `--show-output` the script took
+  the name from the list of the tests that passed. In another green job the plant had not
+  caused the text in `says`, which the tests print on every run. The control had that text
+  on no line, and on eleven with `--nocapture`. So item 3 now says which list counts and
+  when a control can answer for `says`. The output of 1116 earlier jobs, given to the new
+  script, got the verdict that it had then, but for three jobs: the first of these two,
+  [one made to show the other list](https://github.com/pchrysostomou/ananke/actions/runs/51322752543/job/158549846819),
+  and one at 10,000 seeds, which item 2 refuses.
+- *The 40 jobs.* The ruling's comment counts 39 at 08:09Z on 2026-12-23. By the start and
+  end times that GitHub gives for that day's jobs, 40 ran at 08:50:42Z: 20 of #343's cases,
+  16 of a nightly and four of main's CI. No second until 09:37Z had more.
 
 ---
 
-_Next entry: D-209. Add one before implementing anything not covered above._
+_Next entry: D-204. Add one before implementing anything not covered above._
