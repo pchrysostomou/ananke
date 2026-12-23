@@ -1,0 +1,985 @@
+//! `sim/collection.rs` under the sweep (SHARD.md §7, §10; D-166): directed runs of the
+//! collector on four nodes.
+//!
+//! The correct node passes every run: Raft's checks under membership changes, the range layer's
+//! folds, check 14 and the re-add window among them. One shape makes the use that the re-add
+//! window names, and its test asks for that violation and no other. Each test asserts besides
+//! what its shape is for, on every seed: which leader ruled on the asker's read and why it
+//! refused, or on what answer the asker deleted its replica. Under
+//! `CollectionAnswersNamedAsker` a leader answers every collector that asks it, a node it is
+//! adding or has added included, and check 14 catches the answer on every seed of the shapes
+//! whose read reaches a leader that names its asker. Whether the asker then deletes a replica
+//! that the change counts on is a race of the answer against the leader's next append, so that
+//! is a rate, which each tier prints with its seeds and holds to a floor.
+// D-166
+
+use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
+use ananke_raft::client::Reply;
+use ananke_shard::invariants::{self, Fold};
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::collection::{
+    self, Abandoned, Collection, Dropped, Mark, Moved, Report, Shape, SplitBorn,
+};
+use ananke_sim::{seeds, sweep, verdict, write_trace};
+
+/// The seeds a shape runs at this tier: a tenth of the tier's, twenty at the least, as the
+/// sweeps' variants that are caught on every seed run (`high_rate_share`, D-061). A run is one
+/// schedule that its seed moves by milliseconds, and each floor here is over these seeds.
+fn share() -> u64 {
+    (seeds() / 10).max(seeds().min(20))
+}
+
+fn variant() -> RangeVariants {
+    RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker])
+}
+
+/// `shape` on the correct node over the share: every run is built, passes its checks and
+/// `holds`, whose results come back in seed order.
+fn correct<T: Send>(
+    shape: Shape,
+    holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
+) -> Vec<T> {
+    swept(shape, RangeVariants::correct(), |report| {
+        report.built()?;
+        // Check 14 is what these runs are for, so a run that fails it among others says so.
+        report
+            .check()
+            .map_err(|why| report.removal_proof().err().unwrap_or(why))?;
+        holds(report)
+    })
+}
+
+/// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
+/// each run it does not hold of is written.
+fn swept<T: Send>(
+    shape: Shape,
+    variants: RangeVariants,
+    holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
+) -> Vec<T> {
+    let mut verdicts = Vec::new();
+    let mut held = Vec::new();
+    for outcome in sweep(share(), |seed| {
+        let report = collection::run(seed, shape, variants);
+        let outcome = holds(&report);
+        if outcome.is_err() {
+            write_trace(&format!("{}-{seed}", shape.name()), &report.jsonl());
+        }
+        outcome.map_err(|why| {
+            let named = format!("seed {seed}: ");
+            if why.starts_with(&named) {
+                why
+            } else {
+                named + &why
+            }
+        })
+    }) {
+        match outcome {
+            Ok(value) => {
+                verdicts.push(Ok(()));
+                held.push(value);
+            }
+            Err(why) => verdicts.push(Err(why)),
+        }
+    }
+    verdict(&verdicts).unwrap_or_else(|why| panic!("{}: {why}", shape.name()));
+    held
+}
+
+/// The least and the most of `values`, as "2001 to 2023".
+fn span_of(values: impl IntoIterator<Item = u128>) -> String {
+    let values: Vec<u128> = values.into_iter().collect();
+    match (values.iter().min(), values.iter().max()) {
+        (Some(least), Some(most)) => format!("{least} to {most}"),
+        _ => "none".to_owned(),
+    }
+}
+
+/// The asker's one collection of the run, its leader's answer, and how long after the change
+/// that dropped the asker committed it was, in milliseconds, where the trace holds the change.
+fn collected_once(report: &Report, from: usize) -> Result<(Collection, u64, Option<u128>), String> {
+    let mut collections = report.collections(from);
+    let (Some(collection), true) = (collections.pop(), collections.is_empty()) else {
+        return Err(format!(
+            "node {} collected range {} {} times after record {from}, and not once",
+            report.asker,
+            report.range,
+            report.collections(from).len()
+        ));
+    };
+    let proof = report
+        .proof_of(&collection)
+        .ok_or("the asker collected its replica and no leader had answered it")?;
+    let latency = report.latency_of(&collection).map(|took| took.as_millis());
+    Ok((collection, proof, latency))
+}
+
+/// No collection of the asker's from record `from` on.
+fn collected_nothing(report: &Report, from: usize) -> Result<(), String> {
+    match report.collections(from).first() {
+        None => Ok(()),
+        Some(collection) => Err(format!(
+            "node {} collected range {} at generation {} while the range was adding it or had \
+             added it",
+            report.asker, report.range, collection.generation
+        )),
+    }
+}
+
+/// What the runs of the variant showed: check 14's violation on each, and the seeds whose
+/// asker deleted its replica on such an answer.
+struct Caught {
+    seeds: u64,
+    collected: Vec<usize>,
+}
+
+/// What of a leader's names the asker in check 14's words: the change it is taking on, or the
+/// configuration it has in force.
+const CHANGE: &str = "its change in flight";
+const CONFIGURATION: &str = "its configuration in force";
+
+/// `shape` under `CollectionAnswersNamedAsker`: every run reaches `at`, and check 14 refuses the
+/// leader's answer to the asker, which one of `names` names.
+fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
+    let outcomes = swept(shape, variant(), |report| {
+        let Some(&from) = report.marks.get(&at) else {
+            return Err(format!(
+                "the run did not reach {at:?}, so the variant was not tried: {:?}",
+                report.unbuilt
+            ));
+        };
+        let (range, asker) = (report.range, report.asker);
+        let Err(words) = report.removal_proof() else {
+            return Err("check 14 passed a leader that answers a node it names".to_owned());
+        };
+        let by = names.iter().position(|name| {
+            words.contains(&format!(
+                "answered node {asker}'s collector for range {range} while {name} names node \
+                 {asker}"
+            ))
+        });
+        match by {
+            Some(by) => Ok((by, !report.collections(from).is_empty())),
+            None => Err(format!("check 14 tripped on something else: {words}")),
+        }
+    });
+    let caught = Caught {
+        seeds: outcomes.len() as u64,
+        collected: outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(seed, (_, collected))| collected.then_some(seed))
+            .collect(),
+    };
+    let by: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(which, name)| {
+            let count = outcomes.iter().filter(|(by, _)| *by == which).count();
+            format!("{name} on {count}")
+        })
+        .collect();
+    println!(
+        "{} under CollectionAnswersNamedAsker: {} seeds, caught by check 14 on every one ({}); \
+         the asker deleted its replica on {} of them ({:.1} %), seeds {:?}",
+        shape.name(),
+        caught.seeds,
+        by.join(", "),
+        caught.collected.len(),
+        100.0 * caught.collected.len() as f64 / caught.seeds as f64,
+        caught.collected
+    );
+    caught
+}
+
+/// The share of the seeds, in percent, on which the answer has to beat the leader's next append
+/// in a race shape, so that a sweep that passes is known to have had an asker delete its
+/// replica. Measured over seeds 0 to 999, it does on 55.9 % of them in [`Shape::Replayed`] and
+/// on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at every tier, at under
+/// a quarter of the lower rate. Twenty seeds drawn at that rate fall short of the floor with a
+/// chance of 1.4 in 10 000.
+// D-061
+const RACE_FLOOR: usize = 10;
+
+/// The race of `caught` was won on its floor's share of the seeds.
+fn won_the_race(caught: &Caught) {
+    let seeds = usize::try_from(caught.seeds).expect("small");
+    assert!(
+        caught.collected.len() * 100 >= seeds * RACE_FLOOR,
+        "the asker deleted its replica on {} of {seeds} seeds, under the floor of {RACE_FLOOR} %: \
+         the answer hardly ever beats the leader's append",
+        caught.collected.len()
+    );
+}
+
+/// A replica that its range dropped is collected, whatever it had applied of that: X's leader,
+/// which applied the change it drove, or restarted after it applied it, or restarted from the
+/// moment the change committed, and a follower that the leader went on feeding past it. Where
+/// the replica's own descriptor leaves its node out, no later generation need ever come, and
+/// the answer that equals it is the proof. Where it still names the node, a later one is.
+#[test]
+fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
+    for how in [
+        Dropped::Leader,
+        Dropped::LeaderRestarted,
+        Dropped::LeaderUnapplied,
+        Dropped::FedPast,
+    ] {
+        let shape = Shape::Dropped(how);
+        let collected = correct(shape, |report| {
+            let (collection, proof, latency) = collected_once(report, 0)?;
+            let own = report
+                .held_before(collection.at)
+                .ok_or("the asker held no replica")?;
+            let named = own.voters.contains(&report.asker);
+            if own.generation != collection.generation
+                || (own.generation, proof) != (if named { 1 } else { 2 }, 2)
+                || (named && how != Dropped::LeaderUnapplied)
+            {
+                return Err(format!(
+                    "node {} collected generation {} with the voters {:?} on an answer at \
+                     generation {proof}",
+                    report.asker, own.generation, own.voters
+                ));
+            }
+            Ok((named, latency))
+        });
+        let later = collected.iter().filter(|(named, _)| *named).count();
+        println!(
+            "{}: {} seeds, one collection each, {} on an equal answer and {later} on a later one, \
+             {} ms after the change that dropped the asker committed",
+            shape.name(),
+            collected.len(),
+            collected.len() - later,
+            span_of(collected.iter().filter_map(|(_, latency)| *latency))
+        );
+        // The crash as the change commits lands before the leader's own apply is durable on 99.0 %
+        // of seeds 0 to 999. A sweep that never saw that would not have tried the later answer.
+        assert!(
+            how != Dropped::LeaderUnapplied || later * 2 >= collected.len(),
+            "the crash came before the apply on {later} of {} seeds, under a half",
+            collected.len()
+        );
+    }
+}
+
+/// The blocked leader on the correct node: X's leader refuses the node it is adding back,
+/// `InChange` while the node's round runs and `Named` once the joint entry is appended, though
+/// the node hears nothing of the change and its own descriptor leaves it out. It keeps its
+/// replica, and ends as a voter that applies what the range writes.
+#[test]
+fn a_leader_refuses_the_collector_of_a_node_it_is_adding_back() {
+    let rulings = correct(Shape::Blocked, |report| {
+        collected_nothing(report, 0)?;
+        let joint = report.at(Mark::Joint);
+        let mut counts = [0_usize; 2];
+        for ruling in report.rulings(report.at(Mark::Added)) {
+            let (which, wanted) = if ruling.at < joint {
+                (0, CollectionRefusal::InChange)
+            } else {
+                (1, CollectionRefusal::Named)
+            };
+            if ruling.server != report.leader || ruling.ruled != Err(wanted) {
+                return Err(format!(
+                    "node {} ruled {:?} on the read of node {}, where node {} was to refuse it \
+                     {wanted:?}",
+                    ruling.server, ruling.ruled, report.asker, report.leader
+                ));
+            }
+            counts[which] += 1;
+        }
+        if counts.contains(&0) {
+            return Err(format!(
+                "the leader refused the asker {} times in its round and {} times after it",
+                counts[0], counts[1]
+            ));
+        }
+        Ok(counts)
+    });
+    println!(
+        "collection-blocked: {} seeds, refused InChange {} times and Named {} times, collected \
+         nothing",
+        rulings.len(),
+        rulings.iter().map(|counts| counts[0]).sum::<usize>(),
+        rulings.iter().map(|counts| counts[1]).sum::<usize>()
+    );
+}
+
+/// The blocked leader under `CollectionAnswersNamedAsker`: the leader answers the node whose
+/// round it is running, and check 14 catches it on every seed.
+#[test]
+fn a_leader_that_answers_the_node_it_is_adding_back_is_caught_on_every_seed() {
+    caught(Shape::Blocked, Mark::Added, &[CHANGE]);
+}
+
+/// How the race shapes ended on the correct node: how many of the asker's reads were refused
+/// for each cause.
+#[derive(Default)]
+struct Refused {
+    in_change: usize,
+    named: usize,
+}
+
+/// The rulings of a race shape from its read on: refused each time, and nothing collected.
+fn refused_and_kept(report: &Report) -> Result<Refused, String> {
+    let asked = report.at(Mark::Asked);
+    let mut refused = Refused::default();
+    for ruling in report.rulings(asked) {
+        match ruling.ruled {
+            Err(CollectionRefusal::InChange) => refused.in_change += 1,
+            Err(CollectionRefusal::Named) => refused.named += 1,
+            other => {
+                return Err(format!(
+                    "node {} ruled {other:?} on the read of node {}, which its change adds",
+                    ruling.server, report.asker
+                ));
+            }
+        }
+    }
+    if refused.in_change + refused.named == 0 {
+        return Err("no leader ruled on the asker's read".to_owned());
+    }
+    collected_nothing(report, report.at(Mark::Added))?;
+    Ok(refused)
+}
+
+/// R1 on the correct node: `n` replayed the entries that removed it, so its own descriptor
+/// leaves it out as its leader's does, and an answer would be an equal proof. Its leader,
+/// whose change is adding it, refuses it instead, and `n` keeps the replica and votes.
+#[test]
+fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
+    let refused = correct(Shape::Replayed, |report| {
+        // The premise: the asker would take its leader's descriptor for a proof.
+        let own = report
+            .held_before(report.at(Mark::Asked))
+            .ok_or("the asker held no replica when it asked")?;
+        if own.generation != 2 || own.voters.contains(&report.asker) {
+            return Err(format!(
+                "the asker's replica was at generation {} with the voters {:?} when it asked",
+                own.generation, own.voters
+            ));
+        }
+        refused_and_kept(report)
+    });
+    println!(
+        "collection-replayed: {} seeds, refused InChange {} times and Named {} times, collected \
+         nothing once it was being added",
+        refused.len(),
+        refused
+            .iter()
+            .map(|refused| refused.in_change)
+            .sum::<usize>(),
+        refused.iter().map(|refused| refused.named).sum::<usize>()
+    );
+}
+
+/// R1 under `CollectionAnswersNamedAsker`: check 14 catches the answer on every seed, and on a
+/// rate of them the answer beats the leader's next append and `n` deletes the replica that its
+/// leader is about to count as a voter's.
+#[test]
+fn a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers() {
+    let caught = caught(Shape::Replayed, Mark::Asked, &[CHANGE, CONFIGURATION]);
+    won_the_race(&caught);
+}
+
+/// #312's review on the correct node: node 4 was fed a checkpoint below two changes, holds the
+/// joint entry that adds it, which committed on its word, and restarts with the second of the
+/// two changes unapplied. Its leader's descriptor is later than its own and leaves it out, so
+/// an answer would be a strict proof. The leader names it in its configuration and refuses.
+#[test]
+fn a_learner_restarted_behind_its_log_keeps_its_replica() {
+    let refused = correct(Shape::Restarted, |report| {
+        let own = report
+            .held_before(report.at(Mark::Asked))
+            .ok_or("the asker held no replica when it asked")?;
+        if own.generation != 2 || own.voters.contains(&report.asker) {
+            return Err(format!(
+                "the asker's replica was at generation {} with the voters {:?} when it asked",
+                own.generation, own.voters
+            ));
+        }
+        refused_and_kept(report)
+    });
+    println!(
+        "collection-restarted: {} seeds, refused InChange {} times and Named {} times, \
+         collected nothing",
+        refused.len(),
+        refused
+            .iter()
+            .map(|refused| refused.in_change)
+            .sum::<usize>(),
+        refused.iter().map(|refused| refused.named).sum::<usize>()
+    );
+    assert_eq!(
+        refused
+            .iter()
+            .map(|refused| refused.in_change)
+            .sum::<usize>(),
+        0,
+        "the joint entry that adds the asker is in force when it asks"
+    );
+}
+
+/// #312's review under `CollectionAnswersNamedAsker`: check 14 catches the answer on every
+/// seed, and on a rate of them node 4 deletes the replica whose word committed the joint entry.
+#[test]
+fn a_learner_restarted_behind_its_log_collects_when_its_leader_answers() {
+    let caught = caught(Shape::Restarted, Mark::Asked, &[CONFIGURATION]);
+    won_the_race(&caught);
+}
+
+/// CE1: a leader that an install took past the change that dropped node 4 answers it, and
+/// check 14 passes, because the install stated its configuration. With those records left out
+/// of the trace the same run fails it: read off the leader's log, the joint entry that names
+/// node 4 is still in force.
+#[test]
+fn a_leader_that_an_install_took_past_a_removal_answers_the_node_it_dropped() {
+    let collected = correct(Shape::Installed, |report| {
+        let (f, n) = (report.leader, report.asker);
+        let leads = report.at(Mark::Leads);
+        let (collection, proof, latency) = collected_once(report, 0)?;
+        if collection.at < leads || (collection.generation, proof) != (2, 3) {
+            return Err(format!(
+                "node {n} collected generation {} on an answer at generation {proof}",
+                collection.generation
+            ));
+        }
+        if report
+            .rulings(leads)
+            .iter()
+            .any(|ruling| ruling.server != f)
+        {
+            return Err(format!("another node than {f} ruled on node {n}'s read"));
+        }
+        let installed = report
+            .records
+            .iter()
+            .rposition(|record| {
+                matches!(record.event, TraceEvent::RaftSnapshot {
+                    server, range, taken: false, ..
+                } if server == f && range == report.range)
+            })
+            .ok_or("no install reached the leader")?;
+        // Whether a record states f's configuration of X, and whether it names node 4.
+        let stated = |record: &ananke_env::sim::TraceRecord| match &record.event {
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                old,
+                new,
+                ..
+            } if *server == f && *range == report.range => {
+                Some(old.contains(&n) || new.contains(&n))
+            }
+            _ => None,
+        };
+        let from = report.records[..collection.at]
+            .iter()
+            .rposition(|record| stated(record) == Some(true))
+            .ok_or("the leader's log never held an entry that names the asker")?;
+        if from > installed {
+            return Err("the leader took the change from its log and not from a checkpoint".into());
+        }
+        // Without what the install stated, check 14 reads the joint entry.
+        let silent: Vec<_> = report
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(at, record)| *at <= from || stated(record).is_none())
+            .map(|(_, record)| record.clone())
+            .collect();
+        if silent.len() == report.records.len() {
+            return Err("the install stated no configuration".to_owned());
+        }
+        let says = format!(
+            "server {f} answered node {n}'s collector for range {} while its configuration in \
+             force names node {n}",
+            report.range
+        );
+        match invariants::folded(&silent).verdict_of(Fold::RemovalProof) {
+            Err(words) if words.contains(&says) => Ok(latency),
+            other => Err(format!(
+                "with the install's statement left out check 14 says {other:?}, and not that \
+                 {says}"
+            )),
+        }
+    });
+    println!(
+        "collection-installed: {} seeds, one strict collection each, {} ms after the change \
+         that dropped the asker committed",
+        collected.len(),
+        span_of(collected.into_iter().flatten())
+    );
+}
+
+/// The two moves whose change ended without its joint entry in X's log: node 4 collects what
+/// the move gave it, once, on an answer equal to its own descriptor, the move is given up, and
+/// the same move made again is done, with X's last value on node 4.
+fn given_up_and_made_again(report: &Report) -> Result<Collection, String> {
+    let (collection, proof, _) = collected_once(report, report.at(Mark::Added))?;
+    if (collection.generation, proof) != (1, 1) {
+        return Err(format!(
+            "node {} collected generation {} on an answer at generation {proof}, where both \
+             were to be 1",
+            report.asker, collection.generation
+        ));
+    }
+    let ended = [
+        Moved::Ended(RebalancePhase::Abandoned),
+        Moved::Ended(RebalancePhase::Done),
+    ];
+    if report.moves != ended {
+        return Err(format!("the two moves ended {:?}", report.moves));
+    }
+    match &report.read_back {
+        Some((Some(read), written)) if read == written => Ok(collection),
+        other => Err(format!(
+            "X read back through node {} gave {other:?}",
+            report.asker
+        )),
+    }
+}
+
+/// The server that answered the asker before `collection`.
+fn answered_by(report: &Report, collection: &Collection) -> Option<u64> {
+    report
+        .rulings(0)
+        .into_iter()
+        .filter(|ruling| ruling.at < collection.at && ruling.ruled.is_ok())
+        .map(|ruling| ruling.server)
+        .next_back()
+}
+
+/// #309's first shape: the joint entry of a move is on X's old leader and on node 4 when
+/// another node takes the office without it. Node 4 collects on the new leader's answer, and
+/// the move is made again.
+#[test]
+fn a_move_whose_joint_entry_stayed_behind_leaves_a_replica_that_collects() {
+    let collections = correct(Shape::Abandoned(Abandoned::NewLeader), |report| {
+        let collection = given_up_and_made_again(report)?;
+        match answered_by(report, &collection) {
+            Some(by) if by != report.leader => Ok(collection.incarnation),
+            by => Err(format!("{by:?} answered node 4, and not X's new leader")),
+        }
+    });
+    println!(
+        "collection-new-leader: {} seeds, one equal collection each",
+        collections.len()
+    );
+}
+
+/// #309's third shape: the next leader holds the joint entry, so the move goes on without its
+/// driver's leader. Node 4, which hears nothing of it, asks, and the leader refuses it: it is a
+/// voter of the configuration in force. It keeps its replica, and the move is done.
+#[test]
+fn a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends() {
+    let refused = correct(Shape::Abandoned(Abandoned::JointSurvives), |report| {
+        collected_nothing(report, 0)?;
+        let rulings = report.rulings(report.at(Mark::Joint));
+        if rulings.is_empty()
+            || rulings.iter().any(|ruling| {
+                ruling.server == report.leader || ruling.ruled != Err(CollectionRefusal::Named)
+            })
+        {
+            return Err(format!(
+                "the next leader was to refuse node 4 Named, and the rulings are {rulings:?}"
+            ));
+        }
+        match report.moves[..] {
+            [Moved::Ended(RebalancePhase::Done)] => Ok(rulings.len()),
+            _ => Err(format!("the move ended {:?}", report.moves)),
+        }
+    });
+    println!(
+        "collection-joint-survives: {} seeds, refused Named {} times, collected nothing",
+        refused.len(),
+        refused.iter().sum::<usize>()
+    );
+}
+
+/// The same under `CollectionAnswersNamedAsker`: check 14 catches the next leader's answer on
+/// every seed. Node 4 deletes nothing on it: the next leader had ended the change by the time
+/// node 4 asked, and an answer that names node 4 proves nothing to it.
+#[test]
+fn a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed() {
+    let caught = caught(
+        Shape::Abandoned(Abandoned::JointSurvives),
+        Mark::Asked,
+        &[CONFIGURATION],
+    );
+    assert!(
+        caught.collected.is_empty(),
+        "node 4 deleted its replica on an answer that names it, seeds {:?}",
+        caught.collected
+    );
+}
+
+/// The leader keeps its office and never hears that node 4 holds the checkpoint it sent. The
+/// move's driver gives the move up, and nothing ends the change: the leader refuses node 4
+/// `InChange` though the move is over, and node 4 keeps its replica. Once the leader hears node
+/// 4 the change ends as if nobody had given the move up, with node 4 a voter.
+#[test]
+fn a_change_that_outlives_its_move_keeps_the_replica_of_node_4() {
+    let refused = correct(Shape::Abandoned(Abandoned::SameLeader), |report| {
+        collected_nothing(report, 0)?;
+        let given_up = report.at(Mark::GivenUp);
+        let rulings = report.rulings(0);
+        if !rulings.iter().any(|ruling| ruling.at > given_up)
+            || rulings.iter().any(|ruling| {
+                ruling.server != report.leader || ruling.ruled != Err(CollectionRefusal::InChange)
+            })
+        {
+            return Err(format!(
+                "node {} was to refuse node 4 InChange, after record {given_up} too, and the \
+                 rulings are {rulings:?}",
+                report.leader
+            ));
+        }
+        match report.moves[..] {
+            [Moved::Ended(RebalancePhase::Abandoned)] => Ok(rulings.len()),
+            _ => Err(format!("the move ended {:?}", report.moves)),
+        }
+    });
+    println!(
+        "collection-same-leader: {} seeds, refused InChange {} times, on each seed after the \
+         move was given up too, collected nothing",
+        refused.len(),
+        refused.iter().sum::<usize>()
+    );
+}
+
+/// The same under `CollectionAnswersNamedAsker`: the leader answers the node its change is still
+/// adding, and check 14 catches it on every seed. No answer reaches node 4.
+#[test]
+fn a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed() {
+    caught(
+        Shape::Abandoned(Abandoned::SameLeader),
+        Mark::GivenUp,
+        &[CHANGE],
+    );
+}
+
+/// The arm D-166 adds to #309's shapes: the leader that accepted the move loses its office in
+/// node 4's round, with no joint entry appended, and is elected again. It names node 4 in
+/// nothing, so it answers it, and node 4 collects. Check 14 passes, since the leader's change
+/// ended with its office: held open past the leader's later term, the change would name the
+/// node whose read the leader answered.
+#[test]
+fn a_leader_elected_again_answers_the_node_its_lost_change_was_adding() {
+    let terms = correct(Shape::Abandoned(Abandoned::OldLeaderAgain), |report| {
+        let collection = given_up_and_made_again(report)?;
+        if answered_by(report, &collection) != Some(report.leader) {
+            return Err(format!(
+                "{:?} answered node 4, and not the leader that was adding it",
+                answered_by(report, &collection)
+            ));
+        }
+        let accepted = report
+            .records
+            .iter()
+            .find_map(|record| match &record.event {
+                TraceEvent::RaftChangeAccepted {
+                    range,
+                    voters,
+                    term,
+                    ..
+                } if *range == report.range && voters.contains(&report.asker) => Some(*term),
+                _ => None,
+            });
+        let answered = report.records[..collection.at]
+            .iter()
+            .rev()
+            .find_map(|record| match record.event {
+                TraceEvent::RaftLeader { range, term, .. } if range == report.range => Some(term),
+                _ => None,
+            });
+        if report.records[..collection.at].iter().any(|record| {
+            matches!(&record.event, TraceEvent::RaftConfig { range, new, .. }
+                if *range == report.range && new.contains(&report.asker))
+        }) {
+            return Err("a joint entry that names node 4 was appended".to_owned());
+        }
+        match (accepted, answered) {
+            (Some(accepted), Some(answered)) if answered > accepted => Ok(answered - accepted),
+            other => Err(format!(
+                "the change was accepted and the read answered in the terms {other:?}"
+            )),
+        }
+    });
+    println!(
+        "collection-old-leader-again: {} seeds, one equal collection each, on the answer of the \
+         leader that was adding node 4, {} terms later",
+        terms.len(),
+        span_of(terms.into_iter().map(u128::from))
+    );
+}
+
+/// A change takes away the collector's read it finds waiting: X's leader has admitted `n`'s
+/// read and has yet to apply up to its index when it accepts the change that adds `n` back.
+/// The read is voided, `n` keeps its replica and votes again.
+#[test]
+fn a_change_takes_away_the_read_it_finds_waiting() {
+    let voided = correct(Shape::Voided, |report| {
+        let asked = report.at(Mark::Asked);
+        let rulings = report.rulings(asked);
+        let [ruling] = &rulings[..] else {
+            return Err(format!("the asker's one read was ruled on so: {rulings:?}"));
+        };
+        if ruling.server != report.leader || ruling.ruled != Err(CollectionRefusal::Voided) {
+            return Err(format!(
+                "node {} ruled {:?} on the read, where node {} was to void it",
+                ruling.server, ruling.ruled, report.leader
+            ));
+        }
+        collected_nothing(report, 0)
+    });
+    println!(
+        "collection-voided: {} seeds, the read voided on every one",
+        voided.len()
+    );
+}
+
+/// The same under `CollectionAnswersNamedAsker`: the change leaves the read, the leader
+/// answers it once it applied up to its index, and check 14 catches the answer.
+#[test]
+fn a_change_that_leaves_the_read_it_finds_waiting_is_caught() {
+    caught(Shape::Voided, Mark::Added, &[CHANGE, CONFIGURATION]);
+}
+
+/// A right half drops a node that keeps the left half. `n` leads the right half and applies
+/// its own removal, so it collects on an answer equal to its own descriptor, or `n` creates the
+/// right half after the range dropped it, so it collects on a later one. Either way it goes on
+/// applying what the left half writes.
+#[test]
+fn a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left() {
+    for (how, own, answered) in [(SplitBorn::LedOut, 3, 3), (SplitBorn::CreatedLate, 2, 3)] {
+        let shape = Shape::SplitBorn(how);
+        let latencies = correct(shape, |report| {
+            let (collection, proof, latency) = collected_once(report, 0)?;
+            if (collection.generation, proof) != (own, answered) {
+                return Err(format!(
+                    "node {} collected generation {} on an answer at generation {proof}, where \
+                     they were to be {own} and {answered}",
+                    report.asker, collection.generation
+                ));
+            }
+            // Nothing of the left half went with it.
+            if report.records.iter().any(|record| {
+                matches!(record.event, TraceEvent::RangeRemoved { range, .. }
+                    if range != report.range)
+            }) {
+                return Err("a replica of another range was removed".to_owned());
+            }
+            Ok(latency)
+        });
+        println!(
+            "{}: {} seeds, one collection each of generation {own} on an answer at {answered}, \
+             {} ms after the change that dropped the asker committed",
+            shape.name(),
+            latencies.len(),
+            span_of(latencies.into_iter().flatten())
+        );
+    }
+}
+
+/// A request that reaches a node after it collected its replica gets the refusal of a node
+/// that holds none, which names no range there and so sends the client on (D-195): never that of
+/// a node about to create the range, which a descriptor or a store left behind would give, and
+/// which would keep the client asking there. Requests go to `n` before, during and after its
+/// collection, and each is answered once. Then the sweeps' client, which still holds `n` for
+/// X's leader, writes X: `n` refuses the write, it goes on to another server under its number,
+/// and it returns if that takes no longer than a write waits. The read after it returns.
+#[test]
+fn a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica() {
+    let counts = correct(Shape::Unheld, |report| {
+        let n = report.asker;
+        let retired = report.at(Mark::Retired);
+        // What n answered as a node without the range, and to whom.
+        let mut unheld = 0_usize;
+        for (at, record) in report.records.iter().enumerate() {
+            let TraceEvent::RangeUnheldAnswered {
+                range,
+                client,
+                creating,
+                descriptors,
+                ..
+            } = &record.event
+            else {
+                continue;
+            };
+            if *range != report.range
+                || ![collection::PROBER, collection::CLIENT_PROCESS].contains(client)
+            {
+                continue;
+            }
+            if *creating || !descriptors.is_empty() {
+                return Err(format!(
+                    "record {at}: node {n} answered client {client} as a node that is creating \
+                     the range ({creating}), with the descriptors {descriptors:?}"
+                ));
+            }
+            if at < retired {
+                return Err(format!(
+                    "record {at}: node {n} answered client {client} that it holds no replica \
+                     before it had removed it, at record {retired}"
+                ));
+            }
+            unheld += 1;
+        }
+        let mut refused = 0_usize;
+        let mut redirected = 0_usize;
+        for (seq, reply) in &report.probes {
+            match reply {
+                Reply::RangeMismatch { descriptors } if descriptors.is_empty() => refused += 1,
+                Reply::NotLeader { .. } => redirected += 1,
+                other => return Err(format!("probe {seq} was answered {other:?}")),
+            }
+        }
+        if refused == 0 || redirected == 0 {
+            return Err(format!(
+                "of the probes {redirected} reached the replica and {refused} came after it"
+            ));
+        }
+        if report.probes.len() != report.probes_sent {
+            return Err(format!(
+                "{} of {} probes were answered",
+                report.probes.len(),
+                report.probes_sent
+            ));
+        }
+        let sends: Vec<u64> = report
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::ClientSend {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    to,
+                    ..
+                } => Some(to),
+                _ => None,
+            })
+            .collect();
+        if sends.first() != Some(&n) || sends.len() < 2 || sends[1..].contains(&n) {
+            return Err(format!(
+                "the write that was to meet node {n}'s refusal and go on went to {sends:?}"
+            ));
+        }
+        let returned = report.records.iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::ClientReturn {
+                    client: collection::CLIENT_PROCESS,
+                    seq: 0,
+                    ..
+                }
+            )
+        });
+        let counted = (report.client.completed, report.client.abandoned);
+        if counted != (1 + u64::from(returned), u64::from(!returned)) {
+            return Err(format!(
+                "the write returned: {returned}, and the client's counts are {:?}",
+                report.client
+            ));
+        }
+        if unheld < refused + 1 {
+            return Err(format!(
+                "node {n} answered {unheld} requests as a node without the range, and the \
+                 probes alone had {refused} such answers"
+            ));
+        }
+        Ok((redirected, refused, returned))
+    });
+    let returned = counts.iter().filter(|count| count.2).count();
+    println!(
+        "collection-unheld: {} seeds; of the probes a seed {} reached the replica and {} were \
+         refused after it was gone; the client's write went on from the refusal on every seed \
+         and returned on {returned}",
+        counts.len(),
+        span_of(counts.iter().map(|count| count.0 as u128)),
+        span_of(counts.iter().map(|count| count.1 as u128))
+    );
+    // The write has its deadline for the refusal, for the servers it goes on to and for the
+    // commit, and returned within it on 95.0 % of seeds 0 to 999.
+    // D-061
+    assert!(
+        returned * 2 >= counts.len(),
+        "the refused write returned on {returned} of {} seeds, under a half",
+        counts.len()
+    );
+}
+
+/// An acknowledgement of a replica that was collected since reaches the leader that dropped it
+/// and is adding it back, in the same term (Q26, D-196). The leader matches the node on the
+/// collected incarnation, which the re-add window names and is the run's one violation. It ends
+/// no round: the entry it acknowledges lies below the no-op the change waits for, so the leader
+/// goes on to the new replica, and appends the joint entry only once that one holds the no-op.
+#[test]
+fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
+    let rounds = swept(Shape::HeldSuccess, RangeVariants::correct(), |report| {
+        report.built()?;
+        report.check_beside_the_readd_window()?;
+        let (l, n) = (report.leader, report.asker);
+        let released = report.at(Mark::Released);
+        let old = report
+            .collections(0)
+            .last()
+            .ok_or("the asker collected nothing")?
+            .incarnation;
+        let folded = invariants::folded(&report.records);
+        let window = folded.readd_window();
+        let delayed = window
+            .first_delayed()
+            .ok_or("no answer of the collected replica reached the leader")?;
+        if (delayed.leader, delayed.follower, delayed.incarnation) != (l, n, old) {
+            return Err(format!("the first delayed answer is {delayed:?}"));
+        }
+        let says = format!(
+            "re-add window: range {} leader {l} in term {} matched node {n} on collected \
+             incarnation {old}",
+            report.range, delayed.term
+        );
+        if window.verdict() != Err(says.clone()) {
+            return Err(format!(
+                "the window says {:?}, and not that {says}",
+                window.verdict()
+            ));
+        }
+        // The round ends on the new replica's word: its incarnation answers before it does.
+        let fresh = |record: &ananke_env::sim::TraceRecord| {
+            matches!(record.event, TraceEvent::RaftProgressReset {
+                server, range, follower, incarnation,
+            } if (server, range, follower) == (l, report.range, n) && incarnation != old)
+        };
+        let round = |record: &ananke_env::sim::TraceRecord| match record.event {
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner,
+                to_index,
+                caught_up,
+                ..
+            } if (range, learner) == (report.range, n) => Some((to_index, caught_up)),
+            _ => None,
+        };
+        let after = &report.records[released..];
+        let first_round = after
+            .iter()
+            .position(|record| round(record).is_some())
+            .ok_or("the asker's round never ended")?;
+        let first_fresh = after
+            .iter()
+            .position(fresh)
+            .ok_or("the leader never heard the new replica")?;
+        if first_round < first_fresh {
+            return Err(format!(
+                "the round {:?} ended before the leader had heard the new replica",
+                round(&after[first_round])
+            ));
+        }
+        Ok(())
+    });
+    println!(
+        "collection-held-success: {} seeds, the re-add window's violation on every one and no \
+         round ended by it",
+        rounds.len()
+    );
+}
