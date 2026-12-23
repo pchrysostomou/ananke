@@ -1589,6 +1589,9 @@ pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
     invariants::commit_majority(crate::traced(records), NODES as usize)
 }
 
+pub(crate) mod fixture;
+pub mod placeholder;
+
 #[cfg(test)]
 mod registration;
 
