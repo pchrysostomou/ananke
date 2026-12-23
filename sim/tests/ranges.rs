@@ -918,9 +918,9 @@ fn each_range_draws_its_election_timer_from_its_own_stream() {
 ///
 /// The re-seed's own choice is made in the run above. This one is made in
 /// `server::run`, before any store opens, over the listing beside the node, and until
-/// this test nothing in the simulator asked it — `newest_not_lost` was driven only by
-/// `reseed::tests` calling it directly, so a `run` that ignored it and opened the
-/// directory configuration names every time passed the whole tree. That is the defect
+/// this test nothing in the simulator asked it — the choice (`start_dir` since D-212) was
+/// driven only by `reseed::tests` calling it directly, so a `run` that ignored it and opened
+/// the directory configuration names every time passed the whole tree. That is the defect
 /// a check that drives the helper instead of the thing under test leaves behind.
 ///
 /// The evidence is what a wrong answer would cost: the configured directory is marked
