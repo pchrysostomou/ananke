@@ -31149,7 +31149,9 @@ recomputes the footer (AGENTS.md §6.4).
    workflow's. The step's `env:` sets `ANANKE_SEEDS=1000` and `ANANKE_RELEASED_SEEDS=100`,
    and its shell removes the workflow's `ANANKE_DEEP_SEEDS`, so the deep-levels sweep reports
    itself skipped (`sim/tests/engine.rs:257`), as it does under the script. These three are
-   the only variables the code reads at run time.
+   the only seed settings the code reads at run time. A few tests read another `ANANKE_*`
+   variable, which each sets for its own child process alone, such as
+   `ANANKE_TEST_WORKER_REPLAY` (`sim/tests/support/worker_counts.rs:4`).
 4. **The streams.** The premerge step passes stdout and stderr each through a pipe of its
    own to a file and to the log, waits for both copies, and then writes the exit status. It
    uploads them as `streams-premerge-<shard>`, as the board agreed for the proof (#266,
@@ -31165,8 +31167,8 @@ recomputes the footer (AGENTS.md §6.4).
    `PREMERGE_ENV_RECORD` is set, into the file it names: the step names `env.txt`, and the
    local run its own record's file (the proof, step 2). That name is outside the three
    families below, so it never records itself. The script considers every exported
-   `RUST*`, `CARGO*` and `ANANKE*` variable, in name order, and writes a value only if this
-   fixed vocabulary allows it, which it checks before anything is written:
+   `RUST*`, `CARGO*` and `ANANKE*` variable that bash lists, in name order, and writes a
+   value only if this fixed vocabulary allows it, which it checks before anything is written:
    - `RUSTFLAGS`: `-D warnings`, exactly;
    - `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS`, `ANANKE_DEEP_SEEDS`, `CARGO_BUILD_JOBS`,
      `RUST_TEST_THREADS` and `RUST_MIN_STACK`: digits only, 1 to 9 of them;
@@ -31216,9 +31218,10 @@ recomputes the footer (AGENTS.md §6.4).
    settings.
 6. **Timeouts.** A job keeps 150 minutes under `nightly` and `premerge`. Under `both` it
    gets 210, with the premerge step capped at 60, so the nightly half never has less time
-   than a night. The 60 and the 210 are estimates: GitHub has not run the tier yet. The
-   proof's report gives each job's premerge-step time and its headroom under the 60, and if
-   the cap proves too tight, a later commit changes it on that evidence.
+   than a night. Both were estimates. The proof's two runs bear out the 60: their longest
+   premerge steps took 431 s and 447 s. The 210 waits for the first `both` run. The proof's
+   report gives each job's premerge-step time and its headroom under the 60, and if a cap
+   proves too tight, a later commit changes it on that evidence.
 7. **No concurrency group,** as before. A `both` run on a pull request's head and the
    scheduled night on main neither cancel nor wait for each other. They share the account's
    runners.
@@ -31290,7 +31293,8 @@ README.md, `scripts/premerge.sh`'s comments and `sim/lib.rs`'s module doc name t
   premerge a stage records stays a run of the script on one machine (SHARD.md:2105-2109).
 - **The machine.** The runners are Linux on x86-64 with four cores, and the laptop is macOS
   on arm64 with eight. The one floating-point draw on a schedule's path, the clock drift's
-  `ln` and `exp` (`sim/raft.rs:1591-1595`), goes through the platform's maths library.
+  `ln` and `exp` (`sim/raft.rs:1591-1595` at `8247c17`), goes through the platform's maths
+  library.
 - **Concurrency.** A job runs fewer tests in one process at a time than the script does.
 
 ### Not chosen
@@ -31394,12 +31398,13 @@ the board, #266, 7891069193).
    panic hook's note that `RUST_BACKTRACE=1` would display a backtrace, which a process
    prints once, at its first panic, so that its count follows how a binary's panicking
    tests fall into processes, one per binary locally and one per binary and job on GitHub;
-   the thread id in a panic's first line, which Rust prints since 1.89 and which differs on
+   the thread id in a panic's first line, which Rust prints since 1.91 and which differs on
    every run and between platforms, so that both sides rewrite `(<id>)` in
    `thread '<name>' (<id>) panicked at` to `(<tid>)` before anything is counted; blank
    lines; and colour codes. Where another thread's line lands between libtest's test name and
-   its verdict, the comparison joins the two and says so. A log with both streams in one file
-   does not serve, since a line of one stream can split a line of the other (7602557581).
+   its verdict, or right behind the verdict, the comparison takes the two apart and says so. A
+   log with both streams in one file does not serve, since a line of one stream can split a
+   line of the other (7602557581).
 4. **The verdict:** equal, or every difference explained as the platform's. That is the
    only explanation a difference may have, and a run on Linux settles it: the PR does not
    merge until `scripts/premerge.sh`, unchanged, has run on one `ubuntu-latest` runner,
@@ -31423,6 +31428,26 @@ the board, #266, 7891069193).
    as it keeps the nightly's. If the head that merges is not the proof's head, it gets
    AGENTS.md §6.5's `both` run like any other.
 
+### The proof's result
+
+**Equal, 2026-12-23.** The proof's head is `6c06b0b`, tree `b31d3ff`. This PR's own commits
+after it change this entry and comments in two scripts, and nothing that runs.
+
+- **GitHub against GitHub.** Run A
+  ([51283107065](https://github.com/pchrysostomou/ananke/actions/runs/51283107065)) and run B
+  ([51283123646](https://github.com/pchrysostomou/ananke/actions/runs/51283123646)) are
+  green, 17 of 17 jobs each, and equal.
+- **GitHub against the laptop.** The local run exited 0 after 1 928 s. It equals run A, and
+  run B too.
+- **What was compared.** Each side has 942 cases in 34 binaries, all `ok`, and 459 printed
+  lines. Both sides built the `release` profile. Their environments differ in
+  `CARGO_TERM_COLOR` and `CARGO_INCREMENTAL` alone, the two that step 3 allows.
+- **Time.** The two runs took 455 s and 468 s from the first job's start to the last one's
+  end. The longest premerge step took 447 s of its 3 600.
+- No difference was left to explain, so no run on Linux was needed.
+
+The report is on #339, with the comparison's script and its sha256.
+
 ### Checked
 
 - The workflow parses as YAML. Each expression that reads the tier gives the nightly's
@@ -31431,8 +31456,9 @@ the board, #266, 7891069193).
   (`&&` and `||` return one of their operands, `''` and `null` are falsy, and a scheduled
   run's `inputs` are empty), the run's name is `Nightly sweep` for a scheduled run, as
   `gh run list` shows main's scheduled and dispatched runs titled today, and
-  `tier=<tier> on <ref>` for a dispatch. GitHub has not run the workflow, so the first
-  dispatch is GitHub's own validation of its expressions.
+  `tier=<tier> on <ref>` for a dispatch. GitHub's own reading of them came with the proof's
+  two dispatches of `tier=premerge`: the titles, the 17 jobs, their names and the steps they
+  skipped are the ones read here. No `both` run has been made yet.
 - The premerge step's shell ran as GitHub runs a step (`bash -e`), taken from the workflow
   by Ruby's YAML parser, under `env -i` with the workflow's and the step's environment and
   `Swatinem/rust-cache@v2`'s `CARGO_INCREMENTAL=0`. It ran in a git checkout whose
@@ -31511,8 +31537,11 @@ the board, #266, 7891069193).
   returned 101.
 - `scripts/check-nightly-shards.sh`'s reading of the matrix finds `rest` and shards 1 to 16
   once each.
-- The comparison's checks below were made with its version for the record's earlier
-  layout, at the end of `settings.txt`. None of them has been made on this layout yet.
+- The comparison has a self-test of 152 cases on this layout, and all pass. Most cases are
+  two sides that are equal or that differ in one thing, and the report each expects. With
+  106 defects planted one at a time, 92 in the comparison, 11 in the recorder and 3 in the
+  self-test's own files, each makes at least one case fail. The checks below are among the
+  cases.
 - The comparison, given two sides cut from one log of the script on main `b65e193`, reports
   them equal. With a case dropped, a case run twice, a verdict, a rate line or its stream
   changed, a status of 1, another commit or tree, the deep-levels sweep run, another seed
@@ -31527,7 +31556,7 @@ the board, #266, 7891069193).
   one job's. Under `--two-tier`, that value in one job of run B is one difference, run B's
   own; under `--two-local`, that value in run B's record fails the same way. The value
   appears nowhere in the output, the listings of raw lines included, and a stream's line
-  that gives such a value is printed cut short after the name.
+  that gives such a value is hidden whole.
 - The comparison's `--two-tier` mode, given two copies of that tier side's jobs as two
   GitHub runs, reports them equal, and equal again with every panic's thread id changed in
   one. It reports them different with one D-049 figure 0.8 in one run and
