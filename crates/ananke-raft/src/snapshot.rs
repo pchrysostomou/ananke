@@ -756,6 +756,7 @@ impl Sender {
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
+        println!("FILE {:.6} opens {} to {to:?}: {files:?}", ananke_env::Clock::now(env.clock()).as_nanos() as f64 / 1e9, dir.display());
         if files.is_empty() {
             return Err(bad("the checkpoint directory is empty"));
         }
@@ -793,6 +794,7 @@ impl Sender {
             data
         };
         let done = index + 1 == self.files.len() && offset + data.len() as u64 >= *total;
+        println!("FILE {:.6} chunk {} {:?} at {offset}, {len} bytes, crc {:08x}, done {done}", ananke_env::Clock::now(env.clock()).as_nanos() as f64 / 1e9, self.dir.display(), name, ananke_storage::crc32c::crc32c(&data));
         Ok(Message::InstallSnapshot {
             term: self.term,
             last_index: self.last_index,
