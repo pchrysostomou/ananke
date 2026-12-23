@@ -6264,17 +6264,21 @@ mod tests {
     }
 
     /// A split known late is asked of every start closed before it, each as it stood. A right
-    /// half a start had lost stays lost where its parent then moves off the node, and where
-    /// another move puts it back. One that moved off before the start was not lost in it.
+    /// half a start had lost stays lost where its parent then moves off the node, where the
+    /// node's store is refused, and where another move puts it back. One that moved off before
+    /// the start was not lost in it, and neither was one that went with the store.
     // D-107
     #[test]
     fn a_split_known_late_is_asked_of_each_restatement_as_it_stood() {
         let whole = || node_1_restarts(12, true);
         let without = || node_1_restarts(12, false);
         let off = |range: u64| vec![removed(1, range)];
+        let emptied = || vec![crashed(1), refused(1), restated(1, &[])];
         let back = || vec![installed_as_created(1, 6, 24, b"m", b"z", 6)];
         for (case, node_1, lost) in [
             ("its parent moved off", vec![without(), off(2)], true),
+            ("its store refused", vec![without(), emptied()], true),
+            ("gone with its store", vec![whole(), emptied()], false),
             (
                 "put back and stated",
                 vec![without(), back(), whole()],
