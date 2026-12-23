@@ -82,6 +82,10 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
+    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
+    SweepRetired(RangeId),
+    /// Delete this incarnation after its Raft core is held and earlier applies finish.
+    Collect(crate::collection::RemovalProof),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -727,15 +731,18 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+        lock(&self.state).held.insert(range).then(|| Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if lock(&self.state).held.insert(range) {
-                return Inside {
-                    owner: Some(self.clone()),
-                    range,
-                };
+            if let Some(inside) = self.try_enter(range) {
+                return inside;
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
@@ -836,10 +843,12 @@ pub struct Task<E: Environment> {
     sock: Arc<<E::Net as Network>::Socket>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
+    pub(crate) quiet: Option<Arc<std::sync::Mutex<crate::collection::QuietRanges>>>,
     stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     config: RaftConfig,
     variants: NodeVariants,
     engine_dir: PathBuf,
+    pub(crate) base_dir: PathBuf,
     /// The host's descriptors: a switched range's span is read here (SHARD.md §3;
     /// D-100, where the node's ranges stopped being configuration's).
     descriptors: Arc<std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
@@ -942,9 +951,11 @@ impl<E: Environment> Task<E> {
             sock,
             addrs,
             peer_lookup: None,
+            quiet: None,
             stores,
             config,
             variants,
+            base_dir: engine_dir.clone(),
             engine_dir,
             descriptors,
             applied,
@@ -1013,6 +1024,17 @@ impl<E: Environment> Task<E> {
     /// One job.
     async fn job(&mut self, job: SnapJob) {
         match job {
+            SnapJob::SweepRetired(range) => {
+                if !lock(&self.stores).contains_key(&range) {
+                    self.sweep_versions(range, &BTreeSet::new()).await;
+                }
+            }
+            SnapJob::Collect(proof) => {
+                let range = proof.candidate.descriptor.range;
+                let result = self.collect(proof).await;
+                self.local
+                    .push(crate::server::Local::CollectionFinished { range, result });
+            }
             SnapJob::Stream {
                 range,
                 to,
@@ -1038,6 +1060,104 @@ impl<E: Environment> Task<E> {
             SnapJob::Taken { range } => self.sweep(range).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
+    }
+
+    /// The apply queue drained before this job and the Raft core remains held.
+    /// Serialize the switch with split applies and with this task's installs.
+    ///
+    /// The replica goes in this order: its keys and its Raft state, durably and in one
+    /// switch; then its store and its descriptor, out of the host's tables; then its core,
+    /// once the host steps the `CollectionFinished` this ends in. A request for the range
+    /// that arrives in between waits behind the hold, and is answered as one that arrives
+    /// later is, by what the tables hold for a range with no core
+    /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
+    /// replica being created here, and the client would hear `NotLeader` for as long as it
+    /// stayed.
+    // D-166, D-195
+    async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
+        let candidate = &proof.candidate;
+        let descriptor = &candidate.descriptor;
+        let range = descriptor.range;
+        let Some(_hold) = self.switching.try_enter(range) else {
+            return Ok(false);
+        };
+        // What the collector asked of the leader's answer, asked again where the deletion
+        // starts: an answer of a generation below the replica's own is behind what it applied,
+        // and one of the same generation proves nothing for a replica whose own descriptor
+        // still names this node.
+        // D-166
+        if self.id != candidate.node
+            || proof.excluded_at < descriptor.generation
+            || (proof.excluded_at == descriptor.generation && descriptor.voters.contains(&self.id))
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let Some(store) = lock(&self.stores).get(&range).cloned() else {
+            return Ok(false);
+        };
+        if store.incarnation() != candidate.incarnation {
+            return Ok(false);
+        }
+        if crate::collection::mark_dynamic(&self.env, &self.base_dir, range)
+            .await
+            .is_err()
+            || !self
+                .quiet
+                .as_ref()
+                .is_some_and(|q| lock(q).still_quiet(candidate))
+            || !self.can_delete_span(descriptor)
+        {
+            return Ok(false);
+        }
+        let spans = vec![
+            store.prefix().span(),
+            descriptor.start.clone()..descriptor.end.clone(),
+        ];
+        if let Err(error) = store.engine().delete_ranges(spans).await {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
+        self.env.trace(TraceEvent::RangeRemoved {
+            range: range.get(),
+            generation: descriptor.generation,
+            incarnation: candidate.incarnation,
+            cause: ananke_env::RangeRemovedCause::Collected,
+        });
+        let staged: Vec<_> = self
+            .receiving
+            .keys()
+            .filter(|(r, _)| *r == range)
+            .map(|&(_, peer)| self.plan.staging(range, peer))
+            .collect();
+        self.plan.forget(range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.overlapped.retain(|&(r, _), _| r != range);
+        for dir in staged {
+            self.clear(&dir).await;
+        }
+        self.sweep_versions(range, &BTreeSet::new()).await;
+        Ok(true)
+    }
+
+    fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
+        let inventory = lock(&self.descriptors);
+        inventory.get(&local.range) == Some(local)
+            && !inventory.values().any(|other| {
+                other.range != local.range && other.start < local.end && local.start < other.end
+            })
     }
 
     /// Every stream whose chunk is past its deadline: resent from where its receiver
@@ -1323,10 +1443,11 @@ impl<E: Environment> Task<E> {
             // to it until range 0's record names that leader here. It takes no slot,
             // because nothing would free the slot while its leader led: the receiver alone
             // ends an assembly, at the stream's install or its restart, and has no clock
-            // to end one by. Two such streams would keep every routable stream to this
-            // node out of a receive cap of two. The sender gives the stream up as it does
-            // toward a crashed receiver, and what it sends once the lookup is answered is
-            // taken as any stream is.
+            // to end one by. A collection ends one too (D-166), but not of a range whose
+            // leader still sends here. Two such streams would keep every routable stream to
+            // this node out of a receive cap of two. The sender gives the stream up as it
+            // does toward a crashed receiver, and what it sends once the lookup is answered
+            // is taken as any stream is.
             // D-180
             self.plan.count_unrouted();
             return;
@@ -2374,6 +2495,10 @@ impl<E: Environment> Task<E> {
                 keep.insert((index, take));
             }
         }
+        self.sweep_versions(range, &keep).await;
+    }
+
+    async fn sweep_versions(&self, range: RangeId, keep: &BTreeSet<(Index, u64)>) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
             return;
         };
@@ -2381,7 +2506,7 @@ impl<E: Environment> Task<E> {
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
-        for name in self.plan.sweep(&names, range, &keep) {
+        for name in self.plan.sweep(&names, range, keep) {
             self.clear(&self.engine_dir.join(&name)).await;
         }
     }
@@ -2867,7 +2992,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R2: RangeId = RangeId(2);
@@ -3602,7 +3727,7 @@ mod tests {
     }
 
     /// Runs `body` on one simulated node, and hands back its result and the trace.
-    fn on_a_node<T, F>(
+    pub(crate) fn on_a_node<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3615,7 +3740,7 @@ mod tests {
     /// [`on_a_node`] on a disk whose every operation takes a millisecond or two, so that a
     /// switch takes tens of them and a task spawned beside it runs inside it.
     // PROPOSED(D-133)
-    fn on_a_node_with_a_disk<T, F>(
+    pub(crate) fn on_a_node_with_a_disk<T, F>(
         body: impl FnOnce(ananke_env::sim::SimEnv) -> F + Send + 'static,
     ) -> (T, Vec<ananke_env::sim::TraceRecord>)
     where
@@ -3743,6 +3868,68 @@ mod tests {
                 Message::InstallSnapshotResponse { status, .. } => Some(status),
                 _ => None,
             })
+    }
+
+    /// The switch asks the collector's question of a proof again before it deletes anything. It
+    /// takes one of a later generation than the replica's descriptor, and one of the same
+    /// generation for a replica whose own descriptor leaves this node out. It refuses one of an
+    /// earlier generation, and one of the same generation for a replica whose own descriptor
+    /// names this node, and then what the replica holds stays as it was.
+    // D-166
+    #[test]
+    fn a_collection_refuses_a_proof_behind_its_replica_or_that_its_replica_contradicts() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let (named, left_out) = ([1, 2, 3], [2, 3, 4]);
+        for (voters, excluded_at, collects) in [
+            (named, 3, true),
+            (named, 2, false),
+            (named, 1, false),
+            (left_out, 3, true),
+            (left_out, 2, true),
+            (left_out, 1, false),
+        ] {
+            let what = format!("voters {voters:?} at generation 2, a proof at {excluded_at}");
+            let (_, trace) = on_a_node({
+                let what = what.clone();
+                move |env| async move {
+                    let held = RangeDescriptor {
+                        voters: voters.map(ServerId).to_vec(),
+                        ..described(R2, "k0", "k9", 2)
+                    };
+                    let (mut task, store, _, _follower) =
+                        task_on(&env, R2, std::slice::from_ref(&held)).await;
+                    let mut writes = ananke_storage::WriteBatch::new();
+                    writes.put(store.prefix().descriptor_key(), held.encode());
+                    store.apply(1, writes).await.expect("an apply");
+                    let last_contact = env.clock().now();
+                    let quiet = QuietRanges::silent_since(R2, last_contact);
+                    task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                    let proof = RemovalProof {
+                        excluded_at,
+                        candidate: Candidate {
+                            descriptor: held.clone(),
+                            node: ServerId(1),
+                            incarnation: store.incarnation(),
+                            last_contact,
+                        },
+                    };
+                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    assert_eq!(collected, collects, "{what}");
+                    let kept = (!collects).then_some(held);
+                    assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
+                    assert_eq!(lock(&task.stores).contains_key(&R2), !collects, "{what}");
+                    let key = store.prefix().descriptor_key();
+                    let stored = store.engine().get(&key).await.expect("a read");
+                    assert_eq!(stored, kept.map(|held| held.encode()), "{what}");
+                }
+            });
+            let removed = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .count();
+            assert_eq!(removed, usize::from(collects), "{what}");
+        }
     }
 
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it

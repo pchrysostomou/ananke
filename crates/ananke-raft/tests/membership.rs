@@ -4,7 +4,8 @@
 //! of both voter sets and an election while joint needs both; a leader outside
 //! `C_new` drives the change but does not count itself and steps down once `C_new`
 //! commits; one change is in flight at a time; a change is under way, for a split's
-//! refusal, from its acceptance until `C_new` commits; a learner's first catch-up
+//! refusal, from its acceptance until `C_new` commits, and names the servers it adds
+//! until its joint entry does (D-166); a learner's first catch-up
 //! round runs to a no-op the leader appends as it accepts the change, so an answer
 //! sent before the acceptance ends no round, and a round is judged on what the
 //! answer that ends it acknowledged (D-196); a leader with the early joint entry has
@@ -739,6 +740,85 @@ fn a_change_is_under_way_from_its_acceptance_until_its_c_new_commits() {
     assert_eq!(group.commit(s(1)), c_new + 1, "the command commits");
     invariants::all(&group.events).unwrap();
     invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// `Raft::change_in_flight` names the voters a leader was asked for, and the learners
+/// among them, from the moment it accepts the change until it appends the joint entry.
+/// The configuration in force takes over there: it names nobody the change adds before
+/// that entry and all of them from it on, so one of the two always names a server the
+/// change adds. The accessor is empty on every other server, for a change that only
+/// removes, whose joint entry is appended at once, and after a step-down, which abandons
+/// the change. A leader reads both before it answers a node that asks whether the range
+/// dropped its replica.
+// D-166
+#[test]
+fn a_change_in_flight_names_whom_it_adds_until_the_joint_entry_does() {
+    let in_flight = |group: &Group, id: u64| {
+        group.cores[&s(id)]
+            .change_in_flight()
+            .map(|change| (change.new_voters.to_vec(), change.learners))
+    };
+    // Whether the leader's configuration in force names 4 and 5, the servers added.
+    let added = |group: &Group| [4, 5].map(|id| group.membership(s(1)).is_voter(s(id)));
+
+    let mut group = before_the_change(Variant::Correct);
+    assert_eq!(in_flight(&group, 1), None, "no change asked");
+
+    // 2 leaves and 4 and 5 join, asked out of order: 4 and 5 catch up as learners.
+    let outputs = group.step(s(1), Input::Change(ids(&[5, 1, 4, 3])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    assert_eq!(
+        in_flight(&group, 1),
+        Some((ids(&[1, 3, 4, 5]), ids(&[4, 5]))),
+        "the voters asked for, and the two the configuration in force does not name"
+    );
+    assert_eq!(
+        added(&group),
+        [false, false],
+        "nothing in the log names them"
+    );
+    for id in 2..=5 {
+        assert_eq!(in_flight(&group, id), None, "server {id} does not lead it");
+    }
+
+    // Caught up: the joint entry is appended, and held back in flight.
+    group.settle_where(|_, _, m| !carries_config(m));
+    assert!(
+        group.membership(s(1)).new_voters.is_some(),
+        "the joint entry is in force on the leader"
+    );
+    assert_eq!(in_flight(&group, 1), None, "the change is the log's now");
+    assert_eq!(added(&group), [true, true], "the joint entry names them");
+
+    // A change that only removes: its joint entry is appended as it is accepted.
+    let mut group = before_the_change(Variant::Correct);
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    assert_eq!(group.membership(s(1)).new_voters, Some(ids(&[1, 2])));
+    assert_eq!(in_flight(&group, 1), None, "no server catches up");
+
+    // A leader that hears of a later term steps down, and its change with it.
+    let mut group = before_the_change(Variant::Correct);
+    group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])));
+    assert_eq!(in_flight(&group, 1), Some((ids(&[1, 2, 3, 4]), ids(&[4]))));
+    let term = group.cores[&s(1)].term() + 1;
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::RequestVoteResponse {
+                term,
+                granted: false,
+            },
+            now: 0,
+        },
+    );
+    assert_eq!(group.cores[&s(1)].role(), Role::Follower);
+    assert_eq!(
+        in_flight(&group, 1),
+        None,
+        "a step-down abandons the change"
+    );
 }
 
 /// A learner's catch-up is measured in rounds against the election timeout

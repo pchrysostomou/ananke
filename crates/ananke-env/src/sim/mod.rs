@@ -754,6 +754,80 @@ impl Sim {
     }
 }
 
+/// A diagnosis, never committed: a digest of a run's whole trace, and one of what stands before the
+/// first question of a collector to a range's leader, without what D-211 only adds to an event's text.
+mod pins {
+    use std::fmt::Write as _;
+    use std::hash::Hasher as _;
+
+    use super::TraceRecord;
+    use crate::TraceEvent;
+
+    fn without(text: &mut String, from: &str, to: impl Fn(&str) -> usize) {
+        if let Some(start) = text.find(from) {
+            let end = start + to(&text[start..]);
+            text.replace_range(start..end, "");
+        }
+    }
+
+    fn normal(text: &mut String) {
+        without(text, ", departed: [", |rest| rest.find(']').expect("a list ends") + 1);
+        if text.contains("RangeRemoved {") {
+            without(text, ", kept: ", |rest| rest.rfind(" } }").expect("a record ends"));
+        }
+        let mut from = 0;
+        while let Some(at) = text[from..].find("-dynamic-r") {
+            let number = from + at + "-dynamic-r".len();
+            let end = text[number..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(text.len(), |n| number + n);
+            if text[end..].starts_with("-g") {
+                let quote = text[end..].find('"').map_or(text.len(), |n| end + n);
+                text.replace_range(end..quote, "");
+            }
+            from = end;
+        }
+    }
+
+    /// The question of a collector to a range's leader: 0x52 first and the command, 13, last.
+    fn asks(event: &TraceEvent) -> bool {
+        matches!(event, TraceEvent::MessageSent { payload, .. }
+            if payload.first() == Some(&0x52) && payload.last() == Some(&13))
+    }
+
+    pub(super) fn print(seed: u64, records: &[TraceRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut whole = std::collections::hash_map::DefaultHasher::new();
+        let mut before = None;
+        let mut text = String::new();
+        let (mut asked, mut answered) = (0u64, 0u64);
+        let mut written = 0u64;
+        for record in records {
+            text.clear();
+            write!(text, "{record:?}").expect("a string takes it");
+            normal(&mut text);
+            if asks(&record.event) {
+                asked += 1;
+                before.get_or_insert_with(|| whole.finish());
+            }
+            answered += u64::from(text.contains("event: RangeCollectionAnswered {"));
+            whole.write(text.as_bytes());
+            written += 1;
+            if [65_855, 114_884, 121_250, 80_848, 96_403].contains(&written) {
+                println!("PREFIX {seed} {written} {:016x}", whole.finish());
+            }
+        }
+        let whole = whole.finish();
+        println!(
+            "PINRUN {seed} {} {asked} {answered} {whole:016x} {:016x}",
+            records.len(),
+            before.unwrap_or(whole)
+        );
+    }
+}
+
 impl Drop for Sim {
     /// Breaks the cycle between the shared state and the futures it owns, which hold
     /// environment handles pointing back at it.
@@ -761,6 +835,8 @@ impl Drop for Sim {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             recording::finishing(&self.shared, &st);
+            // A diagnosis, never committed: one line for each run, with digests of its trace.
+            pins::print(st.config.seed, &st.trace);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))

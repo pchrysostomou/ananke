@@ -19,7 +19,7 @@
 //!
 //! **Check 8**, [`OneOwnerPerKey`], Stage C's four clauses: no two of a node's spans
 //! overlap, and a voter of P at a split that applied it holds R at every restatement
-//! after, until it removes R (D-107, D-218), under the owner's reading R of 2026-11-14
+//! after, until it removes R (D-107), under the owner's reading R of 2026-11-14
 //! (PROPOSED D-141);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
@@ -75,8 +75,13 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
-//! **Checks 14 and 21** require evidence for each collection or removal by merge.
-//! Recovery and restatement can only report a removed replica after a new creation.
+//! **Check 14** requires evidence before each removal: for one by merge, the merge it follows;
+//! for a collection, a descriptor that leaves its node out and a leader's answer to that
+//! node's collector which does too. And it requires that no leader answers a node's collector
+//! while its configuration in force or its change in flight names that node (D-033, D-166).
+//!
+//! **Check 21**: recovery and restatement can only report a removed replica after a new
+//! creation.
 //!
 //! **Check 15** holds every configuration in force on a range's leader, both sides of a
 //! joint one, to the replication factor once the range has had it. A scenario that moves
@@ -110,9 +115,11 @@
 mod factor;
 mod readd;
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod removal;
+use removal::RemovalEvidence;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
 
 use ananke_env::sim::TraceRecord;
@@ -494,7 +501,7 @@ pub enum WaitEnded {
 }
 
 /// How a replica came past a split of its range.
-// D-218
+// D-107
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Passed {
     /// It applied the split: a `RangeSplit`, a `RaftApply` of the split with effect `took`,
@@ -508,7 +515,7 @@ enum Passed {
 /// What the trace says of how far one replica has come. It ends with the replica: at its
 /// node's removal of it, at a restatement that does not state it, or at a refusal of the
 /// node's store.
-// D-218
+// D-107
 #[derive(Clone, Debug, Default)]
 struct Account {
     /// The splits it traced an apply of.
@@ -540,7 +547,7 @@ impl Account {
 
 /// One replica in its node's restatement: the applied index it is stated at, and the
 /// account the trace had given of it by then.
-// D-218
+// D-107
 #[derive(Clone, Debug)]
 struct Stated {
     at: u64,
@@ -549,7 +556,7 @@ struct Stated {
 
 /// A restatement a node closed, as it stood at its `RangesRestated`. What it shows does not
 /// change after it, so a split that becomes known later is asked of it too.
-// D-218
+// D-107
 #[derive(Clone, Debug)]
 struct Restatement {
     node: u64,
@@ -574,7 +581,7 @@ impl Restatement {
     /// half. The first statement of the parent past the split is the one read, be it a cut
     /// start's. Where an install put the parent past the split, a right half the node never
     /// had is excused ([`Excused`]), and one it had removed is neither.
-    // D-218
+    // D-107
     // PROPOSED(D-141): what an install excuses.
     fn ask(
         &self,
@@ -733,8 +740,10 @@ pub struct Excused {
 ///
 /// One case the clause gets wrong: a crash after a removal of R is durable and before its
 /// `RangeRemoved` is traced. The restart rightly states no R, and the clause takes it for
-/// lost. Nothing on this tree removes a replica yet. A removal has to be traced at the
-/// switch that makes it durable, and the instant between the two is what remains.
+/// lost. A removal has to be traced at the switch that makes it durable, and then only the
+/// instant between the two remains. A collection (D-166) traces it later than that: the
+/// switch is the engine's, and the engine deletes the tables and the log that the switch let
+/// go before it answers.
 ///
 /// **The install clause** (D-128): the spans an engine's install replaced,
 /// from its `SpanInstalled`, overlap no span the node holds of a replica other than the
@@ -766,7 +775,7 @@ pub struct Excused {
 // D-128: and what a switch replaced.
 // D-116: and the created-twice clause.
 // PROPOSED(D-141): the right half's clause under reading R, and the installed voters.
-// D-218: a node owes the right half it has until it removes it, and each closed restatement
+// D-107: a node owes the right half it has until it removes it, and each closed restatement
 // is asked of every split.
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
@@ -793,20 +802,20 @@ pub struct OneOwnerPerKey {
     /// that makes it, through its crashes, until it removes it or its store is refused. The
     /// right half's clause asks only for right halves, and only of their splits' voters: an
     /// apply on any other node makes none.
-    // D-218
+    // D-107
     owed: BTreeSet<(u64, u64)>,
     /// The replicas a node removed and has not held since: (node, range).
-    // D-218
+    // D-107
     released: BTreeSet<(u64, u64)>,
     /// What the trace says of how far each replica has come, per (node, range).
-    // D-218
+    // D-107
     accounts: BTreeMap<(u64, u64), Account>,
     /// Per node, what it stated of each range since it last closed a start, in order: in its
     /// open start, and before that in those a crash cut.
-    // D-218
+    // D-107
     stating: BTreeMap<u64, BTreeMap<u64, Vec<Stated>>>,
     /// Every restatement closed so far, in order.
-    // D-218
+    // D-107
     closed: Vec<Restatement>,
     /// Installs read off a restatement, a crash having cut their switch before its
     /// read-back, counted over the fold (PROPOSED D-141).
@@ -861,7 +870,7 @@ impl OneOwnerPerKey {
 
     /// `node` has a replica of `range` from here, and owes it at every restatement until it
     /// removes it or its store is refused.
-    // D-218
+    // D-107
     fn owe(&mut self, node: u64, range: u64) {
         self.owed.insert((node, range));
         self.released.remove(&(node, range));
@@ -910,7 +919,7 @@ impl OneOwnerPerKey {
     }
 
     /// Keeps what closed restatements answered (`Restatement::ask`).
-    // D-218
+    // D-107
     fn answered(&mut self, answers: Vec<Result<Option<Excused>, String>>) {
         for answer in answers {
             match answer {
@@ -925,7 +934,7 @@ impl OneOwnerPerKey {
     /// `node` closed its restatement, its spans complete. Every split known by now is asked
     /// of it here, and every later one once it is known (`register`). A replica it does not
     /// state is gone, and what the trace said of that replica with it.
-    // D-218
+    // D-107
     fn close(&mut self, node: u64) {
         let of = |replicas: &BTreeSet<(u64, u64)>| -> BTreeSet<u64> {
             replicas
@@ -1260,7 +1269,7 @@ impl OneOwnerPerKey {
                     held.remove(range);
                 }
                 self.held_since.remove(&(node, *range));
-                // D-218: the node owes the range no more, and what the trace said of the
+                // D-107: the node owes the range no more, and what the trace said of the
                 // replica goes with it. The removal's own switch names the range's Raft
                 // keys, as an install's does. A restatement is never open here: a node
                 // removes a replica only once it has restated all of them.
@@ -1292,7 +1301,7 @@ impl OneOwnerPerKey {
                     }
                 }
                 self.restated_installs.retain(|(of, ..)| *of != node);
-                // D-218: what a start that this crash cuts has stated stays in `stating`, for
+                // D-107: what a start that this crash cuts has stated stays in `stating`, for
                 // the next start that closes.
             }
             TraceEvent::RaftRefused { .. } => {
@@ -3019,64 +3028,21 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// SHARD.md §8, checks 14 and 21. A removal stays in force across crashes until
-/// the trace records a fresh creation of that range on that node.
+/// SHARD.md §8, check 21. A removal stays in force across crashes until the trace records a
+/// fresh creation of that range on that node.
 #[derive(Clone, Debug, Default)]
 struct Removals {
     removed: BTreeSet<(u64, u64)>,
-    merged_right: BTreeMap<u64, u64>,
-    proof_error: Option<String>,
-    durable_error: Option<String>,
+    violation: Option<String>,
 }
 
 impl Removals {
     fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
-        use ananke_env::RangeRemovedCause;
         let node = record.node.map(|node| u64::from(node.get()));
-        // In the merge path the two records are consecutive on this node.
-        let preceding_merge = if self.merged_right.is_empty() {
-            None
-        } else {
-            node.and_then(|id| self.merged_right.remove(&id))
-        };
         match &record.event {
-            TraceEvent::RangeMerged { right, .. } => {
+            TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(node) = node {
-                    self.merged_right.insert(node, *right);
-                }
-            }
-            TraceEvent::RangeRemoved {
-                range,
-                generation,
-                cause,
-                ..
-            } => {
-                let Some(node) = node else {
-                    self.proof_error.get_or_insert_with(|| {
-                        format!("removal proof: range {range} removed without a node")
-                    });
-                    return;
-                };
-                self.removed.insert((node, *range));
-                if self.proof_error.is_some() {
-                    return;
-                }
-                let proven = match cause {
-                    RangeRemovedCause::Collected => descriptors
-                        .stated_voters
-                        .range((
-                            Excluded((*range, *generation)),
-                            Included((*range, u64::MAX)),
-                        ))
-                        .any(|(_, voters)| !voters.contains(&node)),
-                    RangeRemovedCause::Merged => preceding_merge == Some(*range),
-                    _ => false,
-                };
-                if !proven {
-                    self.proof_error = Some(format!(
-                        "removal proof: node {node} removed range {range} at generation {generation} as {} without its preceding evidence",
-                        cause.as_str()
-                    ));
+                    self.removed.insert((node, *range));
                 }
             }
             TraceEvent::RangeCreated { range, .. } => {
@@ -3102,8 +3068,8 @@ impl Removals {
     }
 
     fn check_absent(&mut self, node: u64, range: u64) {
-        if self.durable_error.is_none() && self.removed.contains(&(node, range)) {
-            self.durable_error = Some(format!(
+        if self.violation.is_none() && self.removed.contains(&(node, range)) {
+            self.violation = Some(format!(
                 "removal durability: node {node} recovered or restated range {range} after removal without a new creation"
             ));
         }
@@ -3159,7 +3125,7 @@ pub enum Fold {
     Tiling,
     /// Check 22, the leader applied an entry from its term before accepting a change.
     ChangeAfterFirstApply,
-    /// Check 14, committed exclusion or the preceding merge.
+    /// Check 14, a removal follows its evidence, and no leader gives any to a node it names.
     RemovalProof,
     /// Check 15, a move keeps the replication factor. Only a checker built
     /// [`Checker::for_moves`] asks it ([`Checker::asks`]).
@@ -3314,6 +3280,7 @@ pub struct Checker {
     // PROPOSED(D-140)
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
+    evidence: RemovalEvidence,
     removals: Removals,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
@@ -3368,6 +3335,7 @@ impl Checker {
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
+        self.evidence.push(record, &self.descriptors);
         self.removals.push(record, &self.descriptors);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
@@ -3431,13 +3399,13 @@ impl Checker {
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
-            Fold::RemovalProof => self.removals.proof_error.clone().map_or(Ok(()), Err),
+            Fold::RemovalProof => self.evidence.verdict(),
             Fold::ReplicationFactor => self
                 .factor
                 .as_ref()
                 .and_then(|factor| factor.error.clone())
                 .map_or(Ok(()), Err),
-            Fold::RemovalDurability => self.removals.durable_error.clone().map_or(Ok(()), Err),
+            Fold::RemovalDurability => self.removals.violation.clone().map_or(Ok(()), Err),
         }
     }
 
@@ -3542,6 +3510,8 @@ mod tests {
     use ananke_env::{ClientOp, Instant, NodeId};
 
     use super::*;
+
+    mod removal;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
@@ -5645,7 +5615,7 @@ mod tests {
     /// A right half's removal ends what its node owes for the split. The node's later starts
     /// each state the parent past the split, and do not open it again. A removal on another
     /// node ends nothing, and neither does one of another range.
-    // D-218
+    // D-107
     #[test]
     fn restating_the_parent_after_collection_does_not_repeat_the_split() {
         for (node, range, released) in [(3, 6, true), (2, 6, false), (3, 7, false)] {
@@ -5667,7 +5637,7 @@ mod tests {
     /// The same where the right half moved off its node before any replica traced the split:
     /// node 1's apply is cut from the trace and its restart states both halves. The control
     /// keeps the right half, and is caught at a restart without it.
-    // D-218
+    // D-107
     #[test]
     fn a_right_half_removed_before_its_split_is_traced_is_not_owed() {
         for moved_off in [true, false] {
@@ -5704,7 +5674,7 @@ mod tests {
     /// half did, and came back in a checkpoint from below the split, so its new replica
     /// applies the split again. It creates no right half this time, and is caught at that
     /// apply, whether the trace holds the first replica's removal or a crash cut it.
-    // D-218
+    // D-107
     #[test]
     fn a_split_applied_again_owes_its_right_half_again() {
         for cut in [false, true] {
@@ -5735,7 +5705,7 @@ mod tests {
     /// applied the split or had been installed past it. And a wait is measured from the
     /// switch of the install that opened it, not from the removal's before it, which names
     /// range 2's Raft keys too.
-    // D-218
+    // D-107
     #[test]
     fn a_parent_put_back_below_a_split_owes_what_its_new_replica_applied() {
         let mut applied = a_split_node_3_lags();
@@ -5777,7 +5747,7 @@ mod tests {
 
     /// Node 1 restarts holding range 2 at `at`, past the split, and the right half where
     /// `with_right`.
-    // D-218
+    // D-107
     fn node_1_restarts(at: u64, with_right: bool) -> Vec<TraceRecord> {
         let mut records = vec![
             crashed(1),
@@ -5797,7 +5767,7 @@ mod tests {
     /// from its apply of the split, or from an install after one put range 2 past it, and
     /// removed it. Put back and lost across a restart, it is caught. Put back and kept, or
     /// never put back, it is not.
-    // D-218
+    // D-107
     #[test]
     fn a_right_half_put_back_is_owed_again() {
         let mut applied = a_split_node_3_lags();
@@ -5827,7 +5797,7 @@ mod tests {
     /// range 2 comes back in a checkpoint from below the split, and only then does node 2
     /// trace the split. Node 1 applies it again, which a crash cuts too, and starts without
     /// the right half: caught.
-    // D-218
+    // D-107
     #[test]
     fn a_parent_put_back_is_not_the_replica_an_earlier_start_stated() {
         let mut records = three_voters();
@@ -5853,7 +5823,7 @@ mod tests {
     /// A split known late is asked of every start closed before it, each as it stood. A right
     /// half a start had lost stays lost where its parent then moves off the node, and where
     /// another move puts it back. One that moved off before the start was not lost in it.
-    // D-218
+    // D-107
     #[test]
     fn a_split_known_late_is_asked_of_each_restatement_as_it_stood() {
         let whole = || node_1_restarts(12, true);
@@ -5886,7 +5856,7 @@ mod tests {
     /// and its start has no right half. Then a switch of range 2 that never landed, or an
     /// install, comes before another start. Or an install had put node 3 past the split, the
     /// right half was made there, and the start has lost it.
-    // D-218
+    // D-107
     #[test]
     fn a_right_half_lost_before_its_split_is_traced_is_caught_once_it_is() {
         let restarts = |at: u64, index: u64| {
@@ -5940,7 +5910,7 @@ mod tests {
     /// same, an index below the split, or nothing. So it is where another start was cut between
     /// the two, and where the split is traced only after them. A start that has the right half
     /// is not caught, and one after a refusal of the store owes nothing.
-    // D-218
+    // D-107
     #[test]
     fn what_a_cut_start_stated_is_asked_with_the_next_that_closes() {
         // Node 3 crashes, and its start states range 2 at this index, if at all.
@@ -5992,7 +5962,7 @@ mod tests {
 
     /// A cut start that states range 2 below the split does not hide the next one, which
     /// closes past it without the right half.
-    // D-218
+    // D-107
     #[test]
     fn a_cut_start_below_a_split_hides_no_later_statement_past_it() {
         let mut records = a_split_node_3_lags();
@@ -6013,7 +5983,7 @@ mod tests {
     }
 
     /// A step of one voter of range 2's split at 9 into 6, or of another voter.
-    // D-218
+    // D-107
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
         /// It applies the split.
@@ -6038,12 +6008,12 @@ mod tests {
 
     /// What node 1 has: range 2 at this index, if at all, and the right half or not. The last
     /// is whether its start is still open, so that a crash has to cut it.
-    // D-218
+    // D-107
     type Has = (Option<u64>, bool, bool);
 
     /// Every step node 1 can take, with what it has after the step. The last says whether a
     /// correct node takes it, which loses no right half at a start.
-    // D-218
+    // D-107
     fn steps((parent, right, open): Has) -> Vec<(Step, Has, bool)> {
         let has = (parent, right, open);
         let mut steps = vec![
@@ -6098,7 +6068,7 @@ mod tests {
     }
 
     /// What `step` traces, where node 1 has range 2 or not before it.
-    // D-218
+    // D-107
     fn traced_by(step: Step, has_parent: bool) -> Vec<TraceRecord> {
         // Range 2 ends at the split's key once it is past the split.
         let span = |at: u64| if at < 9 { (b"z", 1) } else { (b"m", 2) };
@@ -6157,7 +6127,7 @@ mod tests {
     ///
     /// Where no start lost it, node 1 waits for the right half once at most, whatever range 2
     /// is split into later, and waits for none that it has while it is up.
-    // D-218
+    // D-107
     // PROPOSED(D-141): the waits.
     #[test]
     fn the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half() {
@@ -6207,7 +6177,7 @@ mod tests {
     /// traced: its wait is measured from the first. Where a start had stated range 2 at 12,
     /// the crash before it cut an apply, and the install at 24 makes node 1 no installed
     /// voter: no wait opens, and no start is one that reading R excused.
-    // D-218
+    // D-107
     #[test]
     fn a_replica_came_past_a_split_as_the_first_index_past_it_says() {
         let installed = |at: u64, index: u64| {
@@ -6349,7 +6319,7 @@ mod tests {
     /// nothing, and the restart after it is not one that reading R excused. A refusal of the
     /// node's store changes neither. Once another move has put the right half back, and it
     /// is lost with the store, the parent's install waits for it again.
-    // D-218
+    // D-107
     #[test]
     fn an_installed_voter_waits_for_no_right_half_it_removed() {
         let seen = |records: &[TraceRecord]| {
@@ -8089,57 +8059,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn collection_requires_a_prior_higher_generation_excluding_the_removed_node() {
-        let gone = removed(4, 6);
-        let excluded = stated(1, 6, 12, b"a", b"z", 5);
-        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
-        assert!(proof(&[excluded.clone(), gone.clone()]).is_ok());
-        assert!(proof(&[gone.clone(), excluded]).is_err());
-        for premature in [
-            stated(1, 6, 12, b"a", b"z", 4),
-            stated(1, 7, 12, b"a", b"z", 5),
-            created(1, 6, b"a", b"z", 5, &[1, 2, 3]),
-        ] {
-            assert!(proof(&[premature, gone.clone()]).is_err());
-        }
-        let included = stated(2, 6, 12, b"a", b"z", 5);
-        assert!(proof(&[included, removed(3, 6)]).is_err());
-    }
-
-    #[test]
-    fn removal_by_merge_follows_the_merge_of_that_right_range_on_that_node() {
-        let merged = record(
-            1,
-            TraceEvent::RangeMerged {
-                range: 2,
-                right: 6,
-                begun: 7,
-                index: 10,
-                right_index: 8,
-                right_generation: 4,
-                right_applied: 8,
-            },
-        );
-        let gone = record(
-            1,
-            TraceEvent::RangeRemoved {
-                range: 6,
-                generation: 4,
-                incarnation: 9,
-                cause: ananke_env::RangeRemovedCause::Merged,
-            },
-        );
-        let proof = |records: &[TraceRecord]| folded(records).verdict_of(Fold::RemovalProof);
-        assert!(proof(&[merged.clone(), restated(2, &[2]), gone.clone()]).is_ok());
-        assert!(proof(&[merged.clone(), restated(1, &[2]), gone.clone()]).is_err());
-        let mut wrong_range = merged;
-        if let TraceEvent::RangeMerged { right, .. } = &mut wrong_range.event {
-            *right = 7;
-        }
-        assert!(proof(&[wrong_range, gone]).is_err());
     }
 
     #[test]
