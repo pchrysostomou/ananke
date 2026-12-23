@@ -17689,6 +17689,11 @@ mod refusers {
             !refusers.follows(1, 2),
             "another refuser: the operation has followed its one hint"
         );
+        refusers.refused.insert((4, 3));
+        assert!(
+            !refusers.follows(4, 3),
+            "the refuser of another range: the operation has followed its one hint"
+        );
     }
 
     /// K3's question, asked at a refusal from a node with no replica: whether such a node
@@ -18365,6 +18370,11 @@ mod refusers {
     /// client follows server 1's hint back to server 4 once. The second time it goes on to
     /// server 2 instead, which answers. No sweep has reached a second such hint, so this is
     /// what fails if the client stops asking.
+    ///
+    /// It is so where the range's own hint names server 1 too: after a hint that is not
+    /// followed the next target is the next server, and not the range's hint, which would send
+    /// the get to server 1 until its deadline. Each refusal from server 4 leaves the get on its
+    /// range under a fresh number.
     #[test]
     fn a_get_follows_a_hint_back_to_a_refuser_once_and_then_goes_on() {
         fn answers(server: u64, _: usize) -> Vec<(u64, Reply)> {
@@ -18377,23 +18387,35 @@ mod refusers {
             };
             vec![(0, reply)]
         }
-        let (records, counted) = client_against(
-            answers,
-            None,
-            vec![Scripted {
-                op: get(),
-                first: Some(4),
-            }],
-        );
-        let ran = operations(&records);
-        assert_eq!(ran.len(), 1, "one get: {ran:?}");
-        assert_eq!(ran[0].1, [4, 1, 4, 1, 2]);
-        assert_eq!(sends_back_to_a_refuser(&records), Ok(1));
-        assert_eq!(
-            (counted.resent_to_refuser, counted.completed),
-            (1, 1),
-            "one send back, and the get returned: {counted:?}"
-        );
+        for hint in [None, Some(1)] {
+            let (records, counted) = client_against(
+                answers,
+                hint,
+                vec![Scripted {
+                    op: get(),
+                    first: Some(4),
+                }],
+            );
+            let ran = operations(&records);
+            assert_eq!(ran.len(), 1, "hint {hint:?}, one get: {ran:?}");
+            assert_eq!(
+                sends(&records),
+                [
+                    (0, ASKED, 4),
+                    (1, ASKED, 1),
+                    (1, ASKED, 4),
+                    (2, ASKED, 1),
+                    (2, ASKED, 2)
+                ],
+                "hint {hint:?}"
+            );
+            assert_eq!(sends_back_to_a_refuser(&records), Ok(1), "hint {hint:?}");
+            assert_eq!(
+                (counted.resent_to_refuser, counted.completed),
+                (1, 1),
+                "hint {hint:?}: one send back, and the get returned: {counted:?}"
+            );
+        }
     }
 
     /// **K4's one hint is the operation's, and not one for each refuser** (SHARD.md §3;

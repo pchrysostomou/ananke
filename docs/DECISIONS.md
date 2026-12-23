@@ -34271,6 +34271,39 @@ the first range has one. On seeds 467 and 942 a later range has none. The test s
 before it reads any seed's verdict, so seed 833 does not show in it. Both runs left out seed
 0's pin, and the stack's other 50 sharded tests pass in both.
 
+### Corrections to D-195
+
+The last review of D-195 ([the verdict](https://github.com/pchrysostomou/ananke/pull/333#issuecomment-7999706747))
+approved the entry and named these. No rule changes.
+
+1. **Two halves of its list have been run**
+   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51374363255), 200 seeds). D-195
+   says that the fifth way's half with a node that is creating the range was read from the
+   code. The second way has such a half too, which had not been run either.
+   - *The fifth way.* On 92 seeds the late copy reached `L` while it was creating R. This client
+     went on from `L` on all 92. On 62 it asked `M` next, which proposed the write again, and
+     the write took effect twice. On the other 30 node 4 was next and refused, so the write
+     waited, and took effect once. Main's client stayed at `L` on all 92.
+   - *The second way.* On 126 seeds a voter that had been cut off before the split was creating R
+     when the write came. It answered `NotLeader`, later led R, and proposed the late copy. The
+     write took effect twice on all 126. Main's client stayed at the voter, and the late copy
+     was its one proposal.
+2. **A condition was missing in SHARD.md.** §3 and Q10 said that the client goes on after a
+   proposer that has lost the range refuses the late copy. It goes on only where nodes with no
+   replica refused every other send of the write too (K3). Both say so now. The edit is made
+   under the delegation that "SHARD.md" above quotes.
+3. **"Seven ways"** are the ways to propose a write twice under one `seq`. #327's case is one
+   more, under a fresh `seq`. D-195 has it in "A residual recorded, not fixed".
+4. **Three clauses had no test of their own**: that K4's one hint is the operation's and not one
+   for each range; that after a hint which is not followed the next target is the next server and
+   not the range's own hint; and that a get left on its range takes a fresh number (K3). With
+   any one of them broken, every test of its rule passed
+   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51370853630)).
+   `a_hint_naming_a_refuser_is_followed_once` and
+   `a_get_follows_a_hint_back_to_a_refuser_once_and_then_goes_on` ask them now, and each of the
+   three fails one of the two
+   ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51378586203)).
+
 ### Left as it is
 
 - **Routes across restarts and outages of range 0** are #320. A restart still forgets every

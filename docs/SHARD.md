@@ -282,11 +282,12 @@ no record of the write, so it proposes it again. That server can be:
 The client can also send the second copy itself, while it waits on the replica that
 proposed the write. If that replica has lost the lead with its record, it answers a late
 copy `NotLeader`, and the client sends the write on to the leader, which proposes it
-again. If the node has lost the range as well, it refuses the copy, or answers `NotLeader`
-while the range is being created again, and the client goes on in the same way. So it does
-when a `NotLeader` that the replica gave before it led comes late. Wherever the client is
-still waiting when the write is proposed again, a `Cas` can answer that it failed, though
-it took effect. Client sessions close all of these (issue #21; Q10).
+again. If the node has lost the range as well, it refuses the copy, and the client goes on
+where nodes with no replica refused every other send of the write too. While the range is
+being created again the node answers `NotLeader`, and the client goes on in the same way. So
+it does when a `NotLeader` that the replica gave before it led comes late. Wherever the
+client is still waiting when the write is proposed again, a `Cas` can answer that it failed,
+though it took effect. Client sessions close all of these (issue #21; Q10).
 
 A write that gets no answer is abandoned as pending, as today (D-026; client.rs:12-19),
 because a retry across that ambiguity is a second write until client sessions exist,
@@ -3155,14 +3156,14 @@ holds the range since, as a voter does that had not applied a split yet; or the 
 that proposed the write, once it has lost its record, by a restart or because the entry has
 left its log. A client still waiting on that replica can send the second copy itself: when
 the replica, its lead lost too, answers a late copy `NotLeader`; when its node, the range
-lost as well, refuses the copy, or answers `NotLeader` while the range is being created
-again; and when a `NotLeader` comes late, one that the replica gave before it led or, before
-a node with no replica has refused the write, one from any other server. Wherever the client
-is still waiting when the write is proposed again, a `Cas` can answer that it failed though
-it took effect. So a write that goes on past the refusal of a node with no replica can take
-effect twice, where a client that stopped there would have applied it at most once. The hole
-the review found — a refused write forgotten by the
-leader, resent, applied in R, then R merged back so a delayed copy of the original
+lost as well, refuses the copy, where nodes with no replica refused every other send too, or
+answers `NotLeader` while the range is being created again; and when a `NotLeader` comes
+late, one that the replica gave before it led or, before a node with no replica has refused
+the write, one from any other server. Wherever the client is still waiting when the write is
+proposed again, a `Cas` can answer that it failed though it took effect. So a write that
+goes on past the refusal of a node with no replica can take effect twice, where a client that
+stopped there would have applied it at most once. The hole the review found — a refused write
+forgotten by the leader, resent, applied in R, then R merged back so a delayed copy of the original
 applies again — is the same class as seed 42's duplicate-proposal bug (D-026,
 DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt check alone
 lets a split miss proposals in flight, and the apply check makes `RangeMismatch`
