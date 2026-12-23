@@ -10,7 +10,9 @@
 //! adding or has added included, and check 14 catches the answer on every seed of the shapes
 //! whose read reaches a leader that names its asker. Whether the asker then deletes a replica
 //! that the change counts on is a race of the answer against the leader's next append, so that
-//! is a rate, which each tier prints with its seeds and holds to a floor.
+//! is a rate, which each tier prints with its seeds and holds to a floor. The race is one only
+//! where the lease answers (`LeaseAnswersACollector`, D-211). A leader that waits for a round
+//! sends the asker, which it names, a heartbeat before anyone can acknowledge it.
 // D-166
 
 use ananke_env::{CollectionRefusal, RebalancePhase, TraceEvent};
@@ -20,7 +22,9 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
     self, Abandoned, Collection, Dropped, Mark, Moved, Report, Shape, SplitBorn,
 };
-use ananke_sim::{VariantOutcome, assert_decided, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, verdict, write_trace,
+};
 
 /// The seeds a shape runs at this tier: a tenth of the tier's, twenty at the least, as the
 /// sweeps' variants that are caught on every seed run (`high_rate_share`, D-061). A run is one
@@ -141,7 +145,19 @@ const CONFIGURATION: &str = "its configuration in force";
 /// leader's answer to the asker, which one of `names` names. What check 14 says of a run is
 /// taken as any test of a variant takes it (D-204): a run that was not decided is no catch.
 fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
-    let runs = swept(shape, variant(), |report| {
+    caught_with(shape, at, names, variant(), "CollectionAnswersNamedAsker")
+}
+
+/// [`caught`] on the range set `variants`, which has `CollectionAnswersNamedAsker` in it and is
+/// printed as `called`.
+fn caught_with(
+    shape: Shape,
+    at: Mark,
+    names: &[&str],
+    variants: RangeVariants,
+    called: &str,
+) -> Caught {
+    let runs = swept(shape, variants, |report| {
         let Some(&from) = report.marks.get(&at) else {
             return Err(format!(
                 "the run did not reach {at:?}, so the variant was not tried: {:?}",
@@ -183,8 +199,8 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
         outcomes: runs.into_iter().map(|(.., outcome)| outcome).collect(),
     };
     println!(
-        "{} under CollectionAnswersNamedAsker: {} seeds, caught by check 14 on every one ({}); \
-         the asker deleted its replica on {} of them ({:.1} %), seeds {:?}",
+        "{} under {called}: {} seeds, caught by check 14 on every one ({}); the asker deleted its \
+         replica on {} of them ({:.1} %), seeds {:?}",
         shape.name(),
         caught.outcomes.len(),
         by.join(", "),
@@ -196,13 +212,39 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
 }
 
 /// The share of the seeds, in percent, on which the answer has to beat the leader's next append
-/// in a race shape, so that a sweep that passes is known to have had an asker delete its
-/// replica. Measured over seeds 0 to 999, it does on 55.9 % of them in [`Shape::Replayed`] and
-/// on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at every tier, at under
-/// a quarter of the lower rate. Twenty seeds drawn at that rate fall short of the floor with a
-/// chance of 1.4 in 10 000.
+/// in a race shape where the lease answers, so that a sweep that passes is known to have had an
+/// asker delete its replica. Measured over seeds 0 to 999, it does on 55.9 % of them in
+/// [`Shape::Replayed`] and on 44.4 % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted
+/// at every tier, at under a quarter of the lower rate. Twenty seeds drawn at that rate fall
+/// short of the floor with a chance of 1.4 in 10 000.
 // D-061
 const RACE_FLOOR: usize = 10;
+
+/// A race shape under `CollectionAnswersNamedAsker`, both ways the leader may answer. As the
+/// rate was found, the lease answers at once, and the asker deletes its replica on the floor's
+/// share of the seeds. A leader that waits for a round is caught by check 14 on every seed as
+/// well. But it sent its heartbeats before it answered, and one of them to the asker, which it
+/// names. A collector that has heard from its leader deletes nothing, so the answer would have to
+/// overtake that heartbeat over three messages in a row. How often it does is printed.
+// D-166
+// D-211: the round in place of the lease.
+fn raced(shape: Shape, names: &[&str]) {
+    let by_lease = caught_with(
+        shape,
+        Mark::Asked,
+        names,
+        ranges_as_found(variant()),
+        "CollectionAnswersNamedAsker",
+    );
+    won_the_race(&by_lease);
+    caught_with(
+        shape,
+        Mark::Asked,
+        names,
+        variant(),
+        "CollectionAnswersNamedAsker with a round before the answer",
+    );
+}
 
 /// The race of `caught` was won on its floor's share of the seeds.
 fn won_the_race(caught: &Caught) {
@@ -376,13 +418,12 @@ fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
     );
 }
 
-/// R1 under `CollectionAnswersNamedAsker`: check 14 catches the answer on every seed, and on a
-/// rate of them the answer beats the leader's next append and `n` deletes the replica that its
-/// leader is about to count as a voter's.
+/// R1 under `CollectionAnswersNamedAsker`: check 14 catches the answer on every seed. Where the
+/// lease answers, the answer beats the leader's next append on a rate of them, and `n` deletes
+/// the replica that its leader is about to count as a voter's.
 #[test]
 fn a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers() {
-    let caught = caught(Shape::Replayed, Mark::Asked, &[CHANGE, CONFIGURATION]);
-    won_the_race(&caught);
+    raced(Shape::Replayed, &[CHANGE, CONFIGURATION]);
 }
 
 /// #312's review on the correct node: node 4 was fed a checkpoint below two changes, holds the
@@ -424,11 +465,11 @@ fn a_learner_restarted_behind_its_log_keeps_its_replica() {
 }
 
 /// #312's review under `CollectionAnswersNamedAsker`: check 14 catches the answer on every
-/// seed, and on a rate of them node 4 deletes the replica whose word committed the joint entry.
+/// seed. Where the lease answers, on a rate of them node 4 deletes the replica whose word
+/// committed the joint entry.
 #[test]
 fn a_learner_restarted_behind_its_log_collects_when_its_leader_answers() {
-    let caught = caught(Shape::Restarted, Mark::Asked, &[CONFIGURATION]);
-    won_the_race(&caught);
+    raced(Shape::Restarted, &[CONFIGURATION]);
 }
 
 /// CE1: a leader that an install took past the change that dropped node 4 answers it, and

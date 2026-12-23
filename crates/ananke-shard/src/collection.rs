@@ -6,8 +6,10 @@
 //! waiting there. A descriptor it does answer with is committed state, and where that leaves
 //! the node out, nothing after it in the leader's log names the node when it answers. So a
 //! descriptor equal to the replica's own is proof as well as one of a later generation
-//! (`Candidate::exclusion`).
+//! (`Candidate::exclusion`). It answers only once a majority has acknowledged it in a round of
+//! heartbeats that it sent at or after the question. Its lease does not count here.
 // D-166
+// D-211: only a majority may tell a node that it is out.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -129,10 +131,18 @@ pub struct RemovalProof {
 ///
 /// A configuration that an earlier leader left in another log can no longer commit, because
 /// a read waits for the first entry of this leader's own term. One that a later leader
-/// appends can, and that leader can be there before this one answers: this one may still be
-/// applying what it confirmed, or reading by the last of its lease. But the later leader was
-/// elected after the asker fell silent, ten timeouts before it asked, and a collector that
-/// has heard from it by then deletes nothing ([`QuietRanges::still_quiet`]).
+/// appends can, and that leader can be there before this one answers, since this one may still
+/// be applying what it confirmed. But a majority acknowledged this one in a round that it sent
+/// at or after the question, by its own clock (`ServerHost::local_input`). So the later leader
+/// was elected after the question came, when the asker had been silent for ten timeouts, and
+/// the asker has acknowledged nothing of its. A collector that has heard from it by the time it
+/// deletes deletes nothing ([`QuietRanges::still_quiet`]).
+///
+/// **Why the lease may not answer.** It gives no such order. It runs by the leader's own
+/// clock, and a machine that was suspended can wake with a clock that stood still. Its lease is
+/// then good, though the others elected a leader long ago, took the asker back and counted its
+/// word. The asker would delete entries that count. A client that such a lease answers reads
+/// one old value. A deletion cannot be undone.
 ///
 /// **What it does not ask** is whether the range is changing (`Raft::changing`). A change
 /// stuck on a dead target would then keep the replica of every node the range dropped before
@@ -140,6 +150,7 @@ pub struct RemovalProof {
 /// under a `C_new` not yet committed, and while others catch up. A node such a change is
 /// dropping gets no proof of it: the answer names that node until `C_new` applies.
 // D-166
+// D-211: the round in place of the lease.
 pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRefusal> {
     let asker = read.proving()?;
     if read.request.client != crate::server::collection_client(asker) {

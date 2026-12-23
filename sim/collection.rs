@@ -33,7 +33,8 @@
 //! replica. It is added back from a checkpoint of before its removal, and replays the entries
 //! that removed it, so its own descriptor leaves it out, as its leader's does. It is cut off
 //! before the leader hears that it caught up, and the cut heals as its next read leaves for
-//! the leader: the answer races the leader's next append.
+//! the leader. An answer by the lease races the leader's next append. A leader that waits for a
+//! round sends such an append first (D-211).
 //!
 //! **A learner restarted behind its log** ([`Shape::Restarted`], #312's review). Node 4 is fed
 //! a checkpoint that lies below two changes, neither of which names it. It appends and
@@ -41,7 +42,7 @@
 //! applied the first of the two changes and not the second when it crashes, so its replica
 //! comes back at an earlier generation than its leader's, with a commit index below what it
 //! applied. Its links from the leader stay cut until its read leaves for the leader, and heal
-//! then: the same race.
+//! then, with the same race.
 //!
 //! **A leader an install took past the change** ([`Shape::Installed`], CE1). `f` holds the
 //! joint entry that drops node 4 and is cut off. It comes back to a leader that compacted past

@@ -508,6 +508,12 @@ pub enum Input {
         id: u64,
         /// The server's clock, in nanoseconds, when it arrived.
         now: u64,
+        /// Whether the lease may answer it. A client's read lets it. A question whose
+        /// answer lets a server delete what it holds does not: it is answered only once
+        /// a majority acknowledged a heartbeat round sent at or after `now`, by this
+        /// server's clock.
+        // D-211: only a majority may tell a node that it is out.
+        by_lease: bool,
     },
     /// An operator asks for a membership change (RAFT.md §1, thesis §4.3): make
     /// these servers the voters. The leader catches servers being added up as
@@ -689,7 +695,7 @@ struct PendingRead {
     /// The read index.
     index: Index,
     /// When it arrived, by the leader's clock: only acknowledgements of requests
-    /// sent after this confirm it.
+    /// sent at or after this confirm it.
     at: u64,
     /// Followers whose acknowledgement confirmed it.
     acks: Vec<ServerId>,
@@ -1314,7 +1320,7 @@ impl Raft {
             Input::Propose(command) => self.on_propose(command),
             Input::Transfer(to) => self.on_transfer(to),
             Input::Change(voters) => self.on_change(voters),
-            Input::Read { id, now } => self.on_read(id, now),
+            Input::Read { id, now, by_lease } => self.on_read(id, now, by_lease),
             Input::Applied(index) => {
                 self.applied = self.applied.max(index);
                 self.serve_reads();
@@ -1374,9 +1380,16 @@ impl Raft {
         self.role == Role::Leader && self.commit >= self.first_of_term && now < self.lease_end()
     }
 
-    /// A linearizable read (thesis §6.4): served by the lease when it holds, else
-    /// after a heartbeat round acknowledged by a majority; either way not before
-    /// this term's no-op is committed and the read index is applied.
+    /// A linearizable read (thesis §6.4): served by the lease when it holds and may
+    /// answer the read (`by_lease`), else after a heartbeat round acknowledged by a
+    /// majority; either way not before this term's no-op is committed and the read
+    /// index is applied.
+    ///
+    /// The lease rests on this server's own clock. A machine that was suspended may
+    /// wake with a clock that stood still and find its lease good, though the others
+    /// elected a leader and committed since. A client then reads an old value once. A
+    /// server that deletes what it holds on such an answer cannot take it back, so its
+    /// question asks for the round (D-211).
     ///
     /// A leader refuses a read no round can ever confirm: no lease holds, and it and
     /// the followers able to confirm form no majority of some voter set in force
@@ -1387,7 +1400,7 @@ impl Raft {
     /// which a client takes as a reason to back off and try elsewhere. The node takes
     /// the registration back at the same output (`Replica::refuse`, D-076).
     // D-129: a leader refuses a read it can never confirm.
-    fn on_read(&mut self, id: u64, now: u64) {
+    fn on_read(&mut self, id: u64, now: u64, by_lease: bool) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
@@ -1395,7 +1408,8 @@ impl Raft {
             return;
         }
         let index = self.commit.max(self.first_of_term);
-        let lease = self.lease_holds(now);
+        // D-211: only a majority may tell a node that it is out.
+        let lease = by_lease && self.lease_holds(now);
         if !lease
             && !self.can_confirm(&[])
             && !self
@@ -1429,6 +1443,11 @@ impl Raft {
             self.heartbeat_elapsed = 0;
             for peer in self.replication_peers() {
                 self.replicate(peer, true);
+            }
+            if !by_lease {
+                // A leader that is a majority by itself hears no acknowledgement: its
+                // lease never ends, so no other read comes here on such a server.
+                self.serve_reads();
             }
         }
     }
@@ -3169,8 +3188,8 @@ impl Raft {
                     offset_moved: moved,
                 });
             }
-            // A read-index round: an acknowledgement of a request sent after the
-            // read arrived says this server was still leader then.
+            // A read-index round: an acknowledgement of a request sent at or after the
+            // read's arrival, by this server's clock, says it was still leader then.
             for read in &mut self.reads {
                 if !read.confirmed && echo >= read.at && !read.acks.contains(&from) {
                     read.acks.push(from);

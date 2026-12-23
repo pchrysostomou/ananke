@@ -29,6 +29,9 @@ const CLIENT: u64 = 9;
 const ANSWERS_NAMED: RangeVariants =
     RangeVariants::of(&[RangeVariant::CollectionAnswersNamedAsker]);
 
+/// The node whose lease answers a collector.
+const ANSWERS_BY_LEASE: RangeVariants = RangeVariants::of(&[RangeVariant::LeaseAnswersACollector]);
+
 fn servers(ids: &[u64]) -> Vec<ServerId> {
     ids.iter().copied().map(ServerId).collect()
 }
@@ -533,6 +536,94 @@ fn a_leader_that_answers_a_collector_it_names_trips_check_14() {
         };
         assert_eq!(check_14(&trace), answered_while(ASKER, holds), "{what}");
     }
+}
+
+/// Gives `core` a lease at `now`: server 2 has answered a heartbeat every twenty milliseconds
+/// for a second, with a steady clock, which is past the two windows the drift guard needs.
+fn with_a_lease(core: &mut Raft, now: u64) {
+    let (beat, through) = (20_000_000, core.commit());
+    for beats in (0..50).rev() {
+        acknowledged(core, 2, through, now - beats * beat);
+    }
+    assert!(core.lease_holds(now), "a steady majority keeps the lease");
+}
+
+/// The leader holds a lease, and answers a collector only once a majority has acknowledged a
+/// round that began after the question (SHARD.md §7). The lease answers every other read at
+/// once: an operator's descriptor read, a collector's location read and a client's get.
+///
+/// The pair is [`RangeVariant::LeaseAnswersACollector`], whose lease answers the collector too.
+/// The trace says what each answer rested on.
+#[test]
+fn a_lease_answers_every_read_but_the_one_that_proves_a_removal() {
+    let asked = |range_variants: RangeVariants| {
+        let ((), trace) = on_a_node(move |env| async move {
+            let held = described(1, &[1, 2, 5]);
+            let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+            host.range_variants = range_variants;
+            env.clock().sleep(Duration::from_secs(1)).await;
+            let now = now_nanos(&env);
+            let mut core = leading(&[1, 2, 5]);
+            with_a_lease(&mut core, now);
+            let key = || Bytes::from_static(b"k5");
+            let collector = arrived(&asked_by(ASKER, 1, Command::DescribeRange));
+            for (what, local, by_lease) in [
+                (
+                    "an operator's descriptor read",
+                    request(CLIENT, CLIENT, 1, Command::DescribeRange),
+                    true,
+                ),
+                (
+                    "a collector's location read",
+                    arrived(&asked_by(ASKER, 2, Command::Lookup { key: key() })),
+                    true,
+                ),
+                (
+                    "a client's get",
+                    request(CLIENT, CLIENT, 2, Command::Get { key: key() }),
+                    true,
+                ),
+                (
+                    "a collector's descriptor read",
+                    collector,
+                    !range_variants.is_correct(),
+                ),
+            ] {
+                let input = host.local_input(local, &core);
+                let Some(input @ Input::Read { id, .. }) = input else {
+                    panic!("{what} is stepped, not {input:?}")
+                };
+                assert_eq!(
+                    input,
+                    Input::Read { id, now, by_lease },
+                    "{what} says whether the lease may answer it"
+                );
+                let outputs = core.step(input);
+                let at_once = ready(&outputs, id);
+                assert_eq!(at_once, by_lease.then_some((1, true)), "{what}");
+                let (index, lease) = at_once.unwrap_or_else(|| {
+                    let outputs = acknowledged(&mut core, 2, 1, now);
+                    ready(&outputs, id).expect("a majority confirms it")
+                });
+                host.read_ready(X, id, index, lease)
+                    .await
+                    .expect("the store is read");
+            }
+        });
+        let mut leases = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RangeCollectionAnswered {
+                asker: ASKER,
+                lease,
+                ..
+            } => Some(lease),
+            _ => None,
+        });
+        let answered_by_lease = leases.next();
+        assert_eq!(leases.next(), None, "the collector is answered once");
+        answered_by_lease
+    };
+    assert_eq!(asked(RangeVariants::correct()), Some(false));
+    assert_eq!(asked(ANSWERS_BY_LEASE), Some(true));
 }
 
 /// A leader whose log brings node 4 back refuses 4 before that entry commits, whatever it has

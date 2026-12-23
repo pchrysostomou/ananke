@@ -2006,7 +2006,10 @@ impl<E: Environment> Host for ServerHost<E> {
                 None
             }
             // A read: served by the lease or after a heartbeat round, never through
-            // the log. A lookup is one (SHARD.md §1; D-098).
+            // the log. A lookup is one (SHARD.md §1; D-098). A collector's descriptor read
+            // takes the round though the lease holds: on its answer a node deletes what it
+            // holds, and only a majority may tell it that it is out (SHARD.md §7).
+            // D-211: the lease answers no collector.
             command if command.is_read() => {
                 // A core that does not lead refuses the read with `Rejected` and
                 // never names the id again (`core::on_read`), so the id is carried
@@ -2020,6 +2023,10 @@ impl<E: Environment> Host for ServerHost<E> {
                 Some(Input::Read {
                     id,
                     now: now_nanos(&self.env),
+                    by_lease: asker.is_none()
+                        || self
+                            .range_variants
+                            .contains(RangeVariant::LeaseAnswersACollector),
                 })
             }
             // A split's proposal (SHARD.md §5; D-100): the leader's checks,
