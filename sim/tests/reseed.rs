@@ -758,8 +758,10 @@ fn a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_ch
 /// half is split, whichever other node leads the new right half is crashed until `x` does,
 /// and `x` is written to past the threshold several times over.
 ///
-/// On such a node, on every seed: every check of the trace passes, `x` leads and takes
-/// at least two checkpoints, each take's version directory is in the directory the re-seed
+/// On such a node, on every seed: every check of the trace passes but the last, that a server
+/// which lost its store votes no more (D-212), which names `x`'s vote in the right half; `x`
+/// leads and takes at least two checkpoints, each take's version directory is in the directory
+/// the re-seed
 /// built and none is in the refused one, a sweep has emptied an earlier one there, and the
 /// refused directory is untouched. Measured on 200 seeds: the split applied and every clause
 /// held on all 200, with 8 to 10 takes and 1 or 2 versions still holding files at the end.
@@ -782,10 +784,18 @@ fn a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs()
     tier(&format!("the split after a re-seed, {may_lead}"), run);
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_after_reseed(seed, may_lead);
-        report.check()?;
+        report.sound()?;
         report.reached()?;
         report.refused_untouched()?;
-        report.took_where_it_runs()
+        report.took_where_it_runs()?;
+        // D-212: `may_lead` is a broken node, and the check of D-035's promise says how.
+        match report.check() {
+            Err(why) if why.contains("a lost store: ") => Ok(()),
+            other => Err(format!(
+                "seed {seed}: {may_lead}: a node that lost its store led a right half, and the \
+                 check of its votes said {other:?}"
+            )),
+        }
     });
     verdict(&verdicts).expect("a node that leads it takes and sweeps where it runs on every seed");
 
@@ -793,7 +803,7 @@ fn a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs()
     tier(&format!("the split after a re-seed, {variant}"), run);
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_after_reseed(seed, may_lead.with(variant));
-        report.check()?;
+        report.sound()?;
         report.reached()?;
         let right = report
             .second_right

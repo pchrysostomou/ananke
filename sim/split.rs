@@ -749,7 +749,7 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 }
 
 /// A run's verdict, the file's one: checks 1 to 4, the range layer's folds (checks 7 to
-/// 20), and no node stopped.
+/// 20), no node stopped, and no vote after a loss.
 fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
@@ -764,7 +764,9 @@ fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Err(violation) = ananke_shard::invariants::all(records) {
         return Err(format!("seed {seed}: {violation}"));
     }
-    Ok(())
+    // D-212
+    invariants::no_vote_after_a_loss(crate::traced(records))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// The range a key is in, and its generation, as the writer last learnt them.
