@@ -3823,9 +3823,10 @@ mod tests {
         assert!(both.returned.is_empty(), "{:?}", both.returned);
         assert!(traced(&both).is_empty());
         assert_eq!((both.frames.returned, both.frames.unrouted), (0, 0));
-        let queued = Note::Shipped(LEADER, vec![R8, R9, R8, R2]);
-        position(&both.log, &queued);
-        position(&both.log, &Note::Shipped(OTHER, vec![R8]));
+        // The outbox's rotation over the ranges, the pre-vote's answer beside them.
+        let beside = Note::Shipped(LEADER, vec![R2, R8, R9, R8]);
+        assert!(both.log.contains(&beside), "{:?}", both.log);
+        assert!(both.log.contains(&Note::Shipped(OTHER, vec![R8])));
 
         // The pair: the frames are the routed run's, and the host drops them.
         let buggy = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
