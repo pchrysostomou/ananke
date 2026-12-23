@@ -496,8 +496,11 @@ pub enum NodeVariant {
     /// reaches it at its tiers; seed 13283 of the sharded sweep, past the nightly's range,
     /// did on D-126's own tree, failing on #225's window on the correct node too, and on the
     /// Stage C integration's tree reaches it on neither schedule, so it is not pinned and
-    /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7).
+    /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7). Since D-220 such a job waits
+    /// for the host's `Switched`, so the correct node has nothing to forget, and the unit pair
+    /// puts the job's entries into the store past the hold.
     // PROPOSED(D-126)
+    // D-220
     SwitchForgetsLateApplies,
     /// The tree before D-138: a split's apply on a replica that holds no descriptor is
     /// refused, `NotLive`, as a split of a range the node does not hold live. Such a replica
@@ -551,6 +554,24 @@ pub enum NodeVariant {
     /// by `sim/ranges/placeholder.rs`'s three streams.
     // D-180
     UnanswerableStreamTakesASlot,
+    /// The node as it stood before D-220. Of the jobs that its `apply` task runs for a range, a
+    /// split, a change of voters and a registration alone hold the range against its install
+    /// (PROPOSED D-133, D-160), and each only from after the task has asked the applied index.
+    /// Every other entry, a take and a record run inside the switch.
+    ///
+    /// The engine numbers an install when it is asked and switches tens of milliseconds later, so
+    /// what such a job writes between lies on top of the snapshot (#225). A delete takes a key
+    /// that the snapshot has again, and a write puts an older value over the snapshot's. Range
+    /// 0's id counter goes back, and ids are given out twice. A record below the snapshot, whose
+    /// log starts past it, leaves a store that does not open after a crash. An entry that asked
+    /// the applied index before the switch and reaches the store after it is refused, and the
+    /// range applies nothing more.
+    ///
+    /// No sweep catches it: 7 of 306,264 installs in 27,000 runs had an entry inside their
+    /// switch, and none did harm. `server/switch_tests.rs` does, for each kind of job at every
+    /// point of a switch. With this variant on, a run is the run of the node before D-220.
+    // D-220
+    JobsRunInsideTheSwitch,
 }
 
 impl NodeVariant {
@@ -615,6 +636,7 @@ impl NodeVariant {
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
         NodeVariant::UnanswerableStreamTakesASlot,
+        NodeVariant::JobsRunInsideTheSwitch,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
@@ -854,9 +876,11 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // D-180: a slot taken by a stream the node has no route to answer. Five bits
-            // are left.
+            // D-180: a slot taken by a stream the node has no route to answer.
             NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // D-220: the jobs of a range run inside its install's switch. Bits 59 and 60 are
+            // D-212's and D-217's, each on a branch of its own. Two bits are left.
+            NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
         }
     }
 
@@ -923,6 +947,7 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
             NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
+            NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
         }
     }
 }
@@ -1028,7 +1053,8 @@ mod tests {
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
         // request for a range with no core dropped instead of answered. D-180's two are a
         // placeholder's rejection dropped where the node has no route to its leader, and a
-        // receive slot taken by a stream the node has no route to answer.
+        // receive slot taken by a stream the node has no route to answer. D-220's one is a
+        // range's jobs run inside its install's switch.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1041,7 +1067,8 @@ mod tests {
         // PROPOSED(D-127)
         // D-195
         // D-180
-        assert_eq!(NodeVariant::BUGS.len(), 59);
+        // D-220
+        assert_eq!(NodeVariant::BUGS.len(), 60);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

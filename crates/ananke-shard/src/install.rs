@@ -681,12 +681,14 @@ fn switched_spans(
     vec![prefix.span(), span.start.clone()..span.end.clone()]
 }
 
-/// For each range, an install's switch and that range's split's apply exclude each other:
-/// a split applies before the switch reads what it replaces, or after the installed replica
-/// is in place, and never between (PROPOSED D-133). Shared by the `snapshot` task, which
-/// holds a range from its switch's re-check, the `apply` task, which holds the parent from a
-/// split's read of its descriptor to both halves' descriptors in the host's table, and the
-/// host, which lets go of a switched range's hold when it steps `Switched`.
+/// For each range, its install's switch and the jobs that the `apply` task runs for it
+/// exclude each other: an entry, a take or a record runs before the switch reads what it
+/// replaces, or after the installed replica is in place, and never between (D-220; for a split
+/// alone since PROPOSED D-133). Shared by the `snapshot` task, which holds a range from its
+/// switch's re-check, the `apply` task, which holds it from before it asks whether an entry is
+/// applied already until the apply has ended, and the host, which lets go of a switched
+/// range's hold when it steps `Switched`. A collection holds its range for the whole of its
+/// removal, which is a switch of the same kind (`Task::collect`).
 ///
 /// The node's hold stops a range's core and not the `apply` task, so an apply job queued
 /// before the hold still lands while the switch runs (`Task::finish`, the re-checks).
@@ -695,7 +697,11 @@ fn switched_spans(
 /// narrowed the host's table after the switch had read it: the switch removed the right
 /// half's keys, and where the apply carried the store past the snapshot's index the switch
 /// took it back there (seed 13283 of the sharded sweep, #225). A split in flight at the
-/// switch's reads is the same, from the other side.
+/// switch's reads is the same, from the other side. Any other job that lands there leaves what
+/// it wrote on top of the snapshot. A delete takes a key that the snapshot has again (seed 2047
+/// of the node sweep under `SharedSnapshotDir`), a write puts an older value over the
+/// snapshot's, range 0's id counter goes back, and a record below the snapshot is what the
+/// next start opens the store by.
 ///
 /// **The switch's hold ends at `Switched`, not at the switch.** The host restates the
 /// range's applied index, in the store and in the `apply` task's state, to the snapshot's
@@ -703,8 +709,8 @@ fn switched_spans(
 /// the `apply` task applies between the switch and that step is applied again after it.
 /// Let go at the switch, seed 13283's split waited out the switch, was the install's, and
 /// the job's next entry, 168, applied before the host stepped `Switched` and again after it:
-/// "applied index 168 of group 44 after 166". Held to `Switched`, the job's next entry waits
-/// behind the split.
+/// "applied index 168 of group 44 after 166". Held to `Switched`, every entry of the job waits
+/// until the range's applied index is the installed one.
 ///
 /// Each side asks again every `INSTALL_RETRY` (`server.rs`, a millisecond) while the
 /// other holds the range, as a non-voter's split waits out another install
@@ -727,18 +733,49 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+        lock(&self.state).held.insert(range).then(|| Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
+
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
         loop {
-            if lock(&self.state).held.insert(range) {
-                return Inside {
-                    owner: Some(self.clone()),
-                    range,
-                };
+            if let Some(inside) = self.try_enter(range) {
+                return inside;
             }
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
+    }
+
+    /// Holds `range` as [`enter`](Self::enter) does, for one of its jobs on `server` or, with
+    /// `install`, for its install. One that had to wait says so once it holds the range, in a
+    /// record decided where the wait began (D-047).
+    // D-220
+    pub(crate) async fn enter_and_say<E: Environment>(
+        self: &Arc<Self>,
+        env: &E,
+        server: ServerId,
+        range: RangeId,
+        install: bool,
+    ) -> Inside {
+        if let Some(inside) = self.try_enter(range) {
+            return inside;
+        }
+        let asked = env.decision();
+        let inside = self.enter(env, range).await;
+        env.trace_decided(
+            asked,
+            TraceEvent::RaftSwitchWaited {
+                server: server.0,
+                range: range.get(),
+                install,
+            },
+        );
+        inside
     }
 
     /// The host stepped `range`'s `Switched`: the hold its switch handed over is let go. A
@@ -765,6 +802,12 @@ pub(crate) struct Inside {
 }
 
 impl Inside {
+    /// No hold at all, for a variant that takes none where the correct node takes one.
+    // D-220
+    pub(crate) fn of_none(range: RangeId) -> Self {
+        Self { owner: None, range }
+    }
+
     /// A switch made: the hold is the host's to let go of, when it steps `Switched` and
     /// the range's applied index is restated (`SwitchOrSplit::switched`).
     pub(crate) fn until_switched(mut self) {
@@ -1746,20 +1789,28 @@ impl<E: Environment> Task<E> {
         // backwards, and the span is what the host holds now. `InstallReplacesCopiedSpan`
         // asks neither (D-132).
         //
-        // And from here to the host's `Switched` the range is held against its split's apply,
-        // which waits for it, as this waits for a split in flight: the engine numbers the
-        // switch at the call and makes it tens of milliseconds later, and a split's apply that
-        // landed between wrote its batch over the switch and narrowed the table after it was
-        // read, so the switch removed the right half's keys (seed 13283 of the sharded sweep,
-        // #225). `SplitAppliesInsideTheSwitch` holds nothing.
+        // And from here to the host's `Switched` the range is held against every job of it
+        // that the `apply` task runs, an entry, a take or a record. Each waits for this, as this
+        // waits for one that is in flight. The engine numbers the switch at the call and makes
+        // it tens of milliseconds later, and what a job wrote between lay over the switch
+        // (#225). A split narrowed the table after it was read, so the switch removed the right
+        // half's keys (seed 13283 of the sharded sweep), and a delete took a key that the
+        // snapshot had again (seed 2047 of the node sweep under `SharedSnapshotDir`).
+        // `SplitAppliesInsideTheSwitch` holds nothing. Under `JobsRunInsideTheSwitch` this side
+        // is as here, and of the jobs a split and a change of voters alone wait for it.
         // PROPOSED(D-133)
+        // D-220
         let inside = if self
             .variants
             .contains(NodeVariant::SplitAppliesInsideTheSwitch)
         {
-            None
+            Inside::of_none(range)
+        } else if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            self.switching.enter(&self.env, range).await
         } else {
-            Some(self.switching.enter(&self.env, range).await)
+            self.switching
+                .enter_and_say(&self.env, self.id, range, true)
+                .await
         };
         let copied = self
             .variants
@@ -1854,15 +1905,19 @@ impl<E: Environment> Task<E> {
         // replica's term and configuration in it.
         // PROPOSED(D-083): a live install moves the applied state with it.
         //
+        // On the correct node no job of the range has run since the numbering (D-220), so
+        // both stand below the snapshot and both move up to it. What follows is for a node that
+        // lets one in, as D-126 built it.
+        //
         // Up to the snapshot, and never back, as the host's restatement at `Switched`
-        // does. The engine numbered the switch at the call and the hold stops the core,
-        // not the `apply` task, so a job the replaced core queued before the hold can
-        // apply past the snapshot while `install_spans` is in flight: its batches are
-        // numbered above the switch's and survive it, the store's applied-index key
-        // among them (`Engine::install_spans`). Taken back here, both the store and the
-        // task stand at the snapshot, the restatement at `Switched` then finds nothing
-        // past it to keep, and the new replica's first `Apply` hands those entries out a
-        // second time (#113's review, F1). `SwitchForgetsLateApplies` takes it back.
+        // does. The engine numbered the switch at the call, and under
+        // `JobsRunInsideTheSwitch` a job the replaced core queued before the hold can apply
+        // past the snapshot while `install_spans` is in flight: its batches are numbered
+        // above the switch's and survive it, the store's applied-index key among them
+        // (`Engine::install_spans`). Taken back here, both the store and the task stand at
+        // the snapshot, the restatement at `Switched` then finds nothing past it to keep,
+        // and the new replica's first `Apply` hands those entries out a second time (#113's
+        // review, F1). `SwitchForgetsLateApplies` takes it back.
         //
         // That an index past the snapshot was applied after the numbering rests on the
         // re-check before the switch: it sends a store at or past the snapshot to
@@ -1880,12 +1935,11 @@ impl<E: Environment> Task<E> {
         // What no index rule here closes: a late job's entries at or below the snapshot that
         // land between the numbering and this restatement apply again over the installed
         // state, and one that passed the `apply` task's head before it and reaches the store
-        // after it is refused ("applying N after N") and fails the range. That is D-126
-        // section 7's window, D-132's for any apply, which #225 tracks. Seed 13283 of the
-        // sharded sweep, past the nightly's range, reached the late job on this route on
-        // D-126's own tree (D-126 section 6); on the Stage C integration's tree it reaches
-        // it on neither schedule, `SwitchForgetsLateApplies` leaving both runs the correct
-        // node's (D-126 section 7).
+        // after it is refused ("applying N after N") and fails the range. The hold above
+        // closes both (#225; D-220). Seed 13283 of the sharded sweep, past the nightly's
+        // range, reached the late job on this route on D-126's own tree (D-126 section 6); on
+        // the Stage C integration's tree it reaches it on neither schedule,
+        // `SwitchForgetsLateApplies` leaving both runs the correct node's (D-126 section 7).
         // PROPOSED(D-126): the snapshot task's restatement takes nothing back either.
         let below_at_the_numbering = at_the_numbering < install.at.last_index;
         let keeps_the_store = below_at_the_numbering
@@ -1919,12 +1973,10 @@ impl<E: Environment> Task<E> {
             );
         }
         // The hold is the host's from here: it lets go when it steps `Switched` and has
-        // restated the range's applied index, so a split's apply waiting on the range goes in
-        // after that, finds an entry at or below the snapshot's index the install's, and the
-        // job's next entry applies once, after the restate (PROPOSED D-133).
-        if let Some(inside) = inside {
-            inside.until_switched();
-        }
+        // restated the range's applied index. A job that waits on the range goes on after that.
+        // An entry at or below the snapshot's index is the install's, and one past it applies
+        // once, after the restate (PROPOSED D-133, D-220).
+        inside.until_switched();
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -3654,7 +3706,23 @@ mod tests {
     }
 
     /// The follower the directed tests stream from, and the socket its answers reach.
-    const FOLLOWER: ServerId = ServerId(3);
+    pub(crate) const FOLLOWER: ServerId = ServerId(3);
+
+    /// The stream of `range` from [`FOLLOWER`] to `task` ends at `at`, and its install waits for
+    /// the `raft` task's repair. The directory its files are staged in, still empty.
+    // D-220
+    pub(crate) fn completed<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        at: Identity,
+    ) -> PathBuf {
+        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true) else {
+            panic!("the stream completes");
+        };
+        let staged = install.source.clone();
+        task.receiving.entry((range, FOLLOWER)).or_default().pending = Some(install);
+        staged
+    }
 
     /// The socket a task built by [`task_on`] answers [`FOLLOWER`] on.
     type Follower<E> = Arc<<<E as Environment>::Net as Network>::Socket>;
