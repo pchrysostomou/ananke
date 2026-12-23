@@ -90,6 +90,30 @@ a majority whose term is the leader's current term, and to nothing older on its 
 A new leader appends a no-op entry for its term at once (thesis §6.4), so earlier
 entries commit without waiting for a client.
 
+A follower that lost its store counts for this again only behind a *fence* (#348, D-212).
+The lost store may have voted for a candidate of a higher term that this leader has not
+heard of, and the store that the re-seed built (§3) cannot know it. So it says what it
+knows: each of its `AppendEntriesResponse`s carries the *re-seeded mark*. A leader that
+gets the mark in an answer of its own term, from a voter or a learner for which it has no
+fence in this term, appends a no-op, the follower's fence, and traces `RaftFenced`. Only
+then does it take anything else from the answer. Until its commit index reaches the fence,
+the follower is in no majority of this leader, neither for a commit nor for check quorum,
+and it helps no other follower's fence. Once the fence is committed without the follower, a
+majority holds an entry that is younger than the loss. Every candidate that the lost store
+voted for had its log fixed before the loss, so it lacks that entry, and each majority of
+votes has a server that refuses it. From then on the follower counts as any other does.
+
+The leader then says so, with `settled` on its `AppendEntries` to that follower. The
+follower takes the word only from the leader of its own term, stores it beside its
+quarantine in the batch that stores the term, and answers without the mark from then on. No
+later leader needs a fence for that store. The follower stays quarantined: the word says
+that the lost vote is harmless and not what it was. The word belongs to the store. A
+restart keeps it and so does an install into that store, and the next store that a re-seed
+builds starts without it. A leader remembers no fence beyond its term, and none over a
+change of the voters. While no majority can form without the follower, its leader commits
+nothing. So a group of three whose third server is away waits for that server: the lost vote
+and that server's could together have elected somebody (D-212).
+
 **Reads (thesis §6.4).** Two paths, both linearizable by construction and both
 checked by the linearizability checker, never assumed.
 
@@ -102,10 +126,11 @@ its term, it waits for the no-op.
 A leader refuses a read it can never confirm (the owner's ruling, 2026-11-06;
 D-129). It keeps, per follower, whether the follower's latest AppendEntries answer echoed
 zero (below, and §3): it sets that on such an answer, clears it on an answer with any
-other echo, and forgets it at a new store incarnation (D-042), so a store an operator
-replaces can confirm again. A follower that has not answered that way counts as able to
-confirm, a crashed, partitioned or silent one included, since a read waiting on it is the
-transient the node's bound on registered reads was measured over (§3, D-076). While the
+other echo, and forgets it at a new store incarnation (D-042), since it says something of
+the store that answered and not of the next one. A follower that has not answered that way
+counts as able to confirm, a crashed, partitioned or silent one included, since a read
+waiting on it is the transient the node's bound on registered reads was measured over
+(§3, D-076). While the
 leader and the followers able to confirm form no majority of every voter set in force, of
 each set while a change is joint, a read no lease covers is refused at once with no
 leader named, and pending reads no round can confirm are dropped as soon as an answer
@@ -114,9 +139,10 @@ send a client that follows hints straight back. The node takes a refused read's
 registration back at the step (D-076) and answers a dropped one the same `NotLeader`.
 A read the lease or a majority already confirmed still waits only for its state, and one
 whose acknowledgements still make a majority with those able stays. Writes are untouched:
-the same followers count for commits and for check quorum (§3, D-035), which is what keeps
-such a leader in office, and nothing but an operator's replacement or a change of
-membership gets it out of this state.
+the same followers count for commits and for check quorum (§3, D-035), each behind its
+fence (above), which is what keeps such a leader in office, and nothing but a change of
+membership gets it out of this state: an operator replaces such a follower by a server with
+a new id (§3).
 
 *Lease reads* skip the heartbeat round while a lease holds. The lease is granted by
 followers, not assumed from the clock alone: every `AppendEntries` response says "I
@@ -383,7 +409,9 @@ built to. Check quorum runs on the leader's ticks: every minimum election timeou
 asks whether a majority answered since the last time, and steps down
 (`RaftQuorumLost`) if not, so a leader on the wrong side of a partition stops serving
 within two of them. A follower that answered without the refused
-mark counts. A refused server's marked
+mark counts, unless its fence is open (above, D-212): a leader that may commit nothing with
+a follower does not keep its office by it, and `uncounted` in its step-down names that
+follower too. A refused server's marked
 rejection (§3) counts only in a window in which a chunk of the leader's re-seed stream
 to it was acknowledged, the `Installed` answer included: a refused server answers every
 AppendEntries whatever becomes of its re-seed, so its rejections say it is alive, not
@@ -422,7 +450,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftSnapshot` | a snapshot is taken or installed, or a durable prefix is re-stated at an open. A replica's compaction emits none of its own: it writes a record and the core traces `RaftCompacted`, and the record surfaces here only as the re-statement of the next open, with `taken` false (D-065) | `last_index`, `last_term`, `taken` |
 | `RaftRead` | a read is served, traced by the server that serves it, not by the core that confirmed it (D-069) | `index`, `lease`, `key`, `applied`: the applied index of the engine version the value was read at, taken at that one version |
 | `RaftLeaseRevoked` | the guard revoked a lease | `follower`, `offset_moved` |
-| `RaftQuorumLost` | a leader stepped down for want of a majority | `term`, `uncounted`: the refused followers whose rejections went uncounted for want of re-seed progress (D-049) |
+| `RaftQuorumLost` | a leader stepped down for want of a majority | `term`, `uncounted`: the refused followers whose rejections went uncounted for want of re-seed progress (D-049), and the followers that answered behind an open fence (D-212) |
 | `RaftReadsConfirmable` | a follower's latest word showed a leader's reads changing sides: it and the followers able to confirm stopped, or started again, to form a majority of every voter set in force, or that word dropped reads with no change of side (D-129). An AppendEntries answer is one such word; a completed install is the other, which forgets what the follower's old store said (D-042) and so can only widen the side to `true` | `term`, `confirmable`, `follower`: whose word showed it, `dropped`: the pending reads it dropped |
 | `RaftReadRefused` | a leader refused a read no round can ever confirm (D-129) | `term` |
 | `RaftTransfer` | a leader sent TimeoutNow | `to` |
@@ -433,6 +461,8 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftServerFailed` | a server stopped on an I/O error | `reason` |
 | `RaftInboxDropped` | a full inbox dropped a message | `kind` |
 | `RaftReseeded` | a server starts on a store a re-seed rebuilt (D-035) | — |
+| `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term | `term`, `follower`, `index` |
+| `RaftReseedSettled` | a rebuilt store took its leader's word that its loss is settled, and the word is durable (§1, D-212). At most once for a store | `term`: that leader's |
 | `RaftAdopted` | a server adopted a completed install at its start (D-041) | — |
 | `RaftProgressReset` | a leader forgot a follower's progress on a new store incarnation (D-042) | `follower`, `incarnation` |
 | `RaftSnapshotStreams` | a leader opened a snapshot stream (D-043) | `to`, `streams` |
@@ -488,7 +518,10 @@ and their node and no server (`invariants::Traced`).
    group**, which is the set the rescan reads. Also checked, as the property
    that makes rule 2 of moirae's list bite: an entry counted committed must have
    been appended on a majority of the configuration then in force, which the
-   reconstructed logs and `RaftConfig` events show. A group's first configuration —
+   reconstructed logs and `RaftConfig` events show. It asks which *store* of a server
+   holds the entry: a store built after the first one was lost stands in for it only once a
+   leader has committed, without it, an entry made after the loss (D-212).
+   A group's first configuration —
    the one in force on a replica that has traced no `RaftConfig` — is the voters of its
    first `RangeCreated` that names any, and servers 1 through the cluster's count for a
    group whose creation the trace does not hold or holds naming none (PROPOSED D-071,
@@ -543,7 +576,11 @@ seen the first time it is exercised and not only when its consequence happens to
 land: *commit by majority*, every entry a leader commits was durable, as `RaftAppend`
 after the persist says, on a majority when it did; *commit by current term* (§5.4.2),
 a leader's commit index only ever lands on an entry of its own term; *committed
-entries stay*, no server truncates at or below its own commit index. Two checks are
+entries stay*, no server truncates at or below its own commit index. Two more ask what the
+fence of §1 rests on, in every scenario whose servers can lose a store, to the end of the
+run (D-212): *no vote after a loss*, a server that was refused grants no vote and no
+pre-vote afterwards, in any group, and leads none; and *settled once*, no store is told a
+second time that its loss is settled, since one that is has lost the word. Two checks are
 about time and run only on seeds the simulator scheduled uniformly, where no task can
 be starved (D-016), and only of a *range* whose replicas that are neither refused nor on a
 re-seeded store form a majority at the end of the run (PROPOSED D-071; SHARD.md
@@ -682,7 +719,7 @@ this section describes and which the entry decides (Stage A item 6, Q5 and Q40).
 |---|---|
 | `0 / g / 0 / hard` | current term, vote |
 | `0 / g / 0 / applied` | the applied index |
-| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035) |
+| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212); only the presence says quarantined |
 | `0 / g / 0 / incarnation` | the store incarnation (§1, D-042) |
 | `0 / g / 1 / <index: u64 BE>` | the entry: term, payload |
 | `0 / g / 2 / config` | the latest configuration entry's index and content |
@@ -798,19 +835,36 @@ log tail, the quarantine flag and a freshly drawn store incarnation; its answer 
 the snapshot is installed carries that incarnation, and the server starts again on the
 adopted store: the adoption, the marker, the open and a new incarnation. A crash before
 the staged `CURRENT` is written leaves the lost mark, and the next start refuses again.
-On the rebuilt store the server is quarantined for good (D-035): it replicates, applies
-and counts for commit majorities, but grants no vote and no pre-vote, never campaigns
-and makes no lease promise, across any number of restarts and any later install on
-that history, since the state it lost may have included a vote. So it never confirms a
-read on that store, and with two of three quarantined the leader commits and refuses
-reads no lease covers until an operator replaces a store (§1, D-129).
+On the rebuilt store the server is quarantined for good (D-035): it replicates and
+applies, and counts for commit majorities behind its fence, but grants no vote and no
+pre-vote, never campaigns and makes no lease promise, across any number of restarts and
+any later install on that history, since the state it lost may have included a vote. So it
+never confirms a read on that store, and with two of three quarantined the leader commits
+and refuses reads no lease covers until an operator puts a server with a new id in the
+place of one of them (§1, D-129). Every answer of a store that a re-seed built carries the
+re-seeded mark until a leader has told it that its loss is settled (§1, D-212): the
+re-seed mode's own, which has no store and is never told, those of the rebuilt store's
+core, and a placeholder's on a node whose engine a re-seed built, for the engine it lost
+may have held a replica of that range. A placeholder on any other node carries the refused
+mark and not this one.
+
+**A server keeps its id only as long as its disk.** The fence, and D-035 before it, rest
+on one fact: under one server id a group meets one store that can vote, the first, and
+every later one says that it is a later one. A server that starts on an empty disk under an
+id that has been in use breaks it. It is a first start to itself, it votes, and nothing
+tells the leader that it voted before. So an operator who empties a disk or replaces it
+gives the server a new id, and brings it into the group by a change of the voters, as any
+new server (D-212; #43 asks how a cluster could see to it).
 
 **The message codec.** `Message` is `PreVote`, `PreVoteResponse`, `RequestVote`,
 `RequestVoteResponse`, `AppendEntries`, `AppendEntriesResponse`, `InstallSnapshot`,
 `InstallSnapshotResponse` and `TimeoutNow`, for leadership transfer (D-028). The two
 responses a follower's store answers for, `AppendEntriesResponse` and
 `InstallSnapshotResponse`, also carry the responder's store incarnation, stamped by the
-server on the way out like the clock (§1, D-042). The wire form is one frame:
+server on the way out like the clock (§1, D-042). `AppendEntriesResponse` has three flags in
+one byte: success, the refused mark (D-087) and the re-seeded mark (D-212). An
+`AppendEntries` that says `settled` is a frame of a kind of its own, 10, with the body of
+kind 5, so no frame of a group without a re-seed changes (D-212). The wire form is one frame:
 `kind: u8 | from: u64 | term: u64 | fields` (D-053). A fixed-width field is written
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;
 entries are `count: u32 | (term: u64 | index: u64 | payload)*`, a payload a `u8` tag
@@ -1014,7 +1068,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's twenty rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's twenty-two rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1043,7 +1097,9 @@ no known-buggy variant: its crash test,
 | `FollowerNeverCompacts` | §1 above: a replica that is not leading compacts to its own applied index once its log is more than `snapshot_threshold` entries past its prefix (D-065); the variant is the server as it was built before that, whose follower log shrinks only by truncation or install | the follower-log bound, `raft::FOLLOWER_LOG_BOUND`, 768 entries, asked of every replica on every seed: caught on 5 of the first 1 000 seeds (116, 429, 512, 577, 757), by that bound on all five, with 878 entries — 73 × the threshold — the largest, on seed 512. The rate is half a per cent, far under the gate's twenty seeds, so the pair is pinned at seed 512 rather than swept (D-061): `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | a replica that trails its leader and is never streamed a snapshot, over a run long enough for the lag to pass the bound's 768 entries |
 | `UnconfirmableReadKept` | §1: a leader refuses a read it can never confirm and drops the pending ones (the owner's ruling, D-129); the variant keeps them, the leader as built before it | the node's bound on registered reads, `READS_OUTSTANDING`, 38: a leader in the state commits, keeps its office and confirms nothing, and every fresh get adds a registration nothing will answer. Caught by the bound on every seed of the directed run, `reseed::run_unconfirmable_reads`, asserted at every tier (D-061) | a leader with both followers re-seeded and its clients reading, which the directed run builds on every seed. The one-group server holds no such bound, so the pair runs on the node. S10's sweep reaches the state on its own (seeds 128 and 643) |
 | `ReseededRootReplicaVotes` | §3: a re-seeded replica grants no vote and no pre-vote, for the rest of its life on that store (D-035); the variant grants them on the root, range 0, and on no other range (D-119) | the sharded quorum scenario's election clause: the keeper is elected on the root in the hold, where it alone is no majority and the re-seeded replica should not have made it one | a node hosting the root, with the root's leader on the far side of the cut |
-| `ReseededMetaReplicaVotes` | the same rule on the meta range, range 1, and on no other (D-119) | the same clause, on the meta range | the same, with the meta range's leader on the far side |
+| `ReseededMetaReplicaVotes` | the same rule on the meta range, range 1, and on no other (D-119) | the same clause, on the meta range, and *no vote after a loss* (§2) on the runs where the vote elects nobody in the hold (D-212) | the same, with the meta range's leader on the far side |
+| `ReseededCountsAtOnce` | §1: a leader counts a follower that lost its store only behind a fence (D-212); the variant neither marks an answer nor raises a fence, the server as built before it (#348) | two entries committed at one index, by a directed schedule of the cores and by one random schedule of theirs in seven hundred (`sim/cores.rs`); *commit by majority* (§2) names it on one random schedule in seven. No sweep of whole servers has met the two entries. The directed re-seed scenario's early cut tells it from the correct leader on every seed: it keeps its office where the correct one steps down | two leaders in office, the older one not told of the election, and a loss of the store whose vote made the second, before the older one's append reaches it |
+| `ReseededToldAtOnce` | the same rule's last step: the leader tells the follower once the fence is committed; the variant tells it at once (D-212) | two entries committed at one index, by a directed schedule of five cores; *commit by majority* (§2) on one random schedule of the cores in thirty (`sim/cores.rs`) | a third candidate that holds the lost store's vote and wins after a later leader has counted the follower without a fence |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
