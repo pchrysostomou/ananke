@@ -63,6 +63,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(1, 1, "a"), entry(3, 2, "b"), entry(3, 3, "c")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -74,6 +75,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(4, 3, "c'"), entry(4, 4, "d")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -323,6 +325,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
                     append: vec![entry(1, 1, "a"), config_entry],
                     config: Some((2, joint)),
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -408,6 +411,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                 append: vec![entry(5, 1, "two"), entry(5, 2, "two")],
                 config: None,
                 compact_to: None,
+                settled: false,
             })
             .await
             .unwrap();
@@ -432,6 +436,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                     append: vec![entry(9, 1, "three"), entry(9, 2, "three")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -536,6 +541,7 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
                     append: vec![entry(1, 1, "a")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -665,6 +671,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
                     append: (1..=9).map(|index| entry(3, index, "e")).collect(),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -748,6 +755,9 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
 /// (D-130). `RaftStore::quarantined` reads the flag with no I/O, as the store opened or as
 /// the re-seed's mark set it, and both halves' flags are the disk's at the next open, which
 /// is what a restart restates.
+///
+/// The parent has been told that its loss is settled, and the right half does not take that
+/// with the quarantine: the fence that the word speaks of is in the parent's log (D-212).
 // D-130
 #[test]
 fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
@@ -771,6 +781,7 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
                 assert!(!parent.quarantined() && !recovered.quarantined);
                 if reseeded {
                     parent.mark_reseeded(7, true).await.unwrap();
+                    parent.persist(&told(4)).await.unwrap();
                 }
                 assert_eq!(parent.quarantined(), reseeded, "the mark sets the flag");
                 let mut batch = WriteBatch::new();
@@ -786,6 +797,7 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
                 let (right, recovered) =
                     parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
                 assert_eq!(recovered.quarantined, reseeded, "the batch's key");
+                assert!(!recovered.settled, "the word is the parent's alone");
                 assert_eq!(right.quarantined(), reseeded, "and the store's own read");
                 assert_eq!(right.incarnation(), 9);
             })
@@ -797,14 +809,104 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
                         .await
                         .unwrap();
                 assert_eq!(recovered.quarantined, reseeded, "the parent, reopened");
+                assert_eq!(recovered.settled, reseeded, "and its word");
                 assert_eq!(parent.quarantined(), reseeded);
                 let (right, recovered) =
                     parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
                 assert_eq!(recovered.quarantined, reseeded, "the right half, reopened");
+                assert!(!recovered.settled, "still without a word of its own");
                 assert_eq!(right.quarantined(), reseeded);
             })
         });
     }
+}
+
+/// The persist of a step that took a leader's word in `term` (D-212).
+fn told(term: u64) -> Persist {
+    Persist {
+        term,
+        vote: None,
+        truncate_from: None,
+        append: Vec::new(),
+        config: None,
+        compact_to: None,
+        settled: true,
+    }
+}
+
+/// The word that a re-seeded store's loss is settled is one batch with the term it came in
+/// (D-212): a crash at any point of that write leaves both or neither. A store that kept the
+/// word and an older term would answer a leader of that older term without the mark, and
+/// that leader has no fence for it. The next loss ends the word, whatever the store before
+/// it was told.
+// D-212: a re-seeded follower counts behind a fence.
+#[test]
+fn the_word_and_its_term_are_durable_together_and_the_next_mark_ends_the_word() {
+    let (mut neither, mut both) = (0, 0);
+    for seed in 0..60u64 {
+        // An honest disk on which every operation takes time, so a crash can land inside
+        // the write.
+        let mut sim = Sim::new({
+            let mut c = SimConfig::new(seed);
+            c.fs.latency_min = Duration::from_micros(100);
+            c.fs.latency_max = Duration::from_millis(2);
+            c
+        });
+        let node = sim.add_node();
+        on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                let (mut store, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                store.mark_reseeded(7, true).await.unwrap();
+                let mut before = told(3);
+                before.settled = false;
+                store.persist(&before).await.unwrap();
+            })
+        });
+        let began: Out<()> = Arc::default();
+        let env = sim.env(node);
+        env.clone().spawn("told", {
+            let began = began.clone();
+            async move {
+                let (store, recovered) =
+                    RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                assert!(recovered.quarantined && !recovered.settled);
+                *began.lock().unwrap() = Some(());
+                store.persist(&told(6)).await.unwrap();
+            }
+        });
+        while began.lock().unwrap().is_none() {
+            sim.run_for(Duration::from_micros(10));
+        }
+        sim.run_for(Duration::from_micros((seed * 7919) % 6_000));
+        sim.crash(node);
+        sim.restart(node);
+        let (term, settled, next) = on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                let (mut store, recovered) =
+                    RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                assert!(recovered.quarantined);
+                let term = store.term();
+                // The next loss: the store a re-seed builds then is marked anew.
+                store.persist(&told(6)).await.unwrap();
+                store.mark_reseeded(8, true).await.unwrap();
+                let (_, next) = store.open_sibling(prefix()).await.unwrap();
+                (term, recovered.settled, next.settled)
+            })
+        });
+        match (term, settled) {
+            (3, false) => neither += 1,
+            (6, true) => both += 1,
+            split => panic!("seed {seed}: one without the other: {split:?}"),
+        }
+        assert!(
+            !next,
+            "seed {seed}: the word outlived the store it was given to"
+        );
+    }
+    assert!(
+        neither > 0 && both > 0,
+        "{neither} crashes before the batch was durable and {both} after"
+    );
 }
 
 /// **Issue #139**: a split's apply on a node that is not a voter of the parent at the
