@@ -81,7 +81,7 @@ use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::generation_dir;
-use ananke_shard::invariants::Held;
+use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -1828,9 +1828,9 @@ impl AfterSplit {
     }
 
     /// What `x` read back of `range`'s install holds what the take that fed it held
-    /// (D-083): the state it traced at its switch, paired with another server's take by
-    /// `(range, last_index, last_term)`. P's replica on `x` has no descriptor in the
-    /// host's table until the host handles the switch, and until D-128 its
+    /// (D-083). Check 24 compares every install that it can, and [`AfterSplit::check`] asks it.
+    /// What is asked here is that it had this one to compare. P's replica on `x` has no
+    /// descriptor in the host's table until the host handles the switch, and until D-128 its
     /// read-back found none and traced nothing, so this creation alone went uncompared.
     /// The read is the snapshot's span and not configuration's: the right half's keys, if
     /// its install landed first, are no part of what P's take held.
@@ -1839,6 +1839,7 @@ impl AfterSplit {
     ///
     /// What does not hold, with the seed.
     // D-128
+    // D-216: by the check that every scenario shares.
     pub fn state_read_back_is_the_takes(&self, range: u64) -> Result<(), String> {
         let (seed, x) = (self.seed, self.x);
         let Some(floor) = self.install_floor(range) else {
@@ -1846,49 +1847,20 @@ impl AfterSplit {
                 "seed {seed}: node {x} created no replica of range {range} by an install"
             ));
         };
-        let state = |record: &TraceRecord| match record.event {
-            TraceEvent::RaftSnapshotState {
-                server,
-                range: r,
-                last_index,
-                last_term,
-                user_keys,
-                user_digest,
-                ..
-            } if r == range => Some((server, last_index, last_term, user_keys, user_digest)),
-            _ => None,
-        };
-        // The install's own state, by its last index: a later take of the range on `x`
-        // traces the same event, and would answer for an install that traced none.
-        let refused = self.refused_at().unwrap_or(0);
-        let Some((_, last_index, last_term, user_keys, user_digest)) = self.records[refused..]
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, ..)| *server == x && *index == floor)
-        else {
-            return Err(format!(
-                "seed {seed}: node {x}'s install of range {range} traced no state read back"
-            ));
-        };
-        let taken = self
-            .records
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, term, ..)| {
-                *server != x && (*index, *term) == (last_index, last_term)
-            });
-        match taken {
-            Some((_, _, _, keys, digest)) if (keys, digest) == (user_keys, user_digest) => Ok(()),
-            Some((server, _, _, keys, digest)) => Err(format!(
-                "seed {seed}: node {x}'s install of range {range} at {last_index} read back \
-                 {user_keys} keys, digest {user_digest:#x}, and server {server}'s take there \
-                 held {keys} keys, digest {digest:#x}"
-            )),
-            None => Err(format!(
-                "seed {seed}: no server's take of range {range} at {last_index} is traced for \
-                 node {x}'s install"
-            )),
+        // The install that followed the refusal, by its last index.
+        let refused = &self.records[self.refused_at().unwrap_or(0)..];
+        let since = refused.first().map(|record| record.at);
+        let compared = installs_compared(&self.records).iter().any(|install| {
+            (install.server, install.range, install.last_index) == (x, range, floor)
+                && Some(install.at) >= since
+        });
+        if compared {
+            return Ok(());
         }
+        Err(format!(
+            "seed {seed}: check 24 did not compare node {x}'s install of range {range} at \
+             {floor} with a take: one of the two was not read back, or they differ"
+        ))
     }
 
     /// The votes and pre-votes `x` granted `range` after record `at`.
@@ -2522,7 +2494,7 @@ async fn right_writer<E: Environment>(env: E) {
 /// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
 /// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
 // D-128
-fn keys_on_disk(
+pub(crate) fn keys_on_disk(
     sim: &mut Sim,
     at: NodeId,
     dir: &Path,
