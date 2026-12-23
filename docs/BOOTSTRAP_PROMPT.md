@@ -101,6 +101,24 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, undecided histories (D-204, #92).** A run whose history search ran out of
+its budget is neither a catch nor a pass. A test that claims that a variant is not caught
+now fails if one of its runs was undecided, and names it. What a sweep's inputs say is
+printed after the last of them, in input order, from the thread that ran the sweep.
+
+**2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
+input, its simulation's seed and what it said, in input order. The first five leave
+their traces, and the lowest input's panic reaches the test. Inputs take the locks they
+share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
+`ANANKE_DEEP_SEEDS` stops the run instead of selecting another count.
+
+**2026-12-23, Stage D, a node without the range answers a client (D-195, #276).** A node
+that holds no replica of a range now answers a client's request for it at receipt, and
+the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
+only at such a refusal. The network's late copy of a send can still have a write applied
+twice, on three schedules the entry records. They wait for client sessions (#21), and the
+directed test of the first goes red the day sessions close it.
+
 **2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205).** One agent,
 Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
 premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges

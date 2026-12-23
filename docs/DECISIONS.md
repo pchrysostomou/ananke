@@ -32206,4 +32206,1352 @@ dev. There they would keep no pull request waiting.
 
 ---
 
+## D-195 — A node without the range answers a client at receipt, and the client moves past it (SHARD.md §3; #276; decided under the owner's delegation)
+
+A node that holds no core of the range a client's request names counted the request as an
+input for a range not held (D-076) and dropped it, in `Node::local`'s no-core branch.
+SHARD.md §3 item 1 says such a node answers `RangeMismatch`, and so do the cache rule,
+merge convergence, the merge table, D-097's Consequences, the `Gaps` doc and
+`sim/shard.rs`'s header. Only the node path disagreed. PROPOSED D-147 §6 recorded it as
+#276. Silence looks exactly like loss to a client: seed 6937's k5 CAS reached node 5 after
+node 5 had collected range 4, and nothing came back. Stage D's collection and moves, and
+Stage E's merges, make "a node without the range" the ordinary case.
+
+SHARD.md is the owner's text (#165). The owner left choices of this kind to Claude in
+chat on 2026-12-10, relayed on the board in 7602855745:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+Claude ruled on the board in 7889381549. Three readers mapped the node path, the client
+and the drivers; one agent wrote a design, and two adversarial verifiers attacked it, one
+for safety and one for liveness. Both agreed the node should answer and that the server
+half is sound. Both found the design's client half unsound: a kept `seq` could cross
+ranges, and replies were matched on `(client, seq)` alone. The ruling's client rules were
+their fixes. The residual the ruling found is #327.
+
+Claude amended that ruling in 7892685475, under the same delegation, after an adversarial
+review of #333 at `ad4be8b`. The review found:
+
+1. K3 as first ruled does worse than main: it can apply a write twice on a schedule where
+   main applies it once.
+2. K1 as first ruled leaves out an `Outcome` of the write's own, and the client abandons
+   a write that took effect.
+3. K3 had no test. Three plants that break it passed every test written for this entry.
+4. T5, which this entry had said no schedule of the harness could force, can be built.
+
+Claude ruled once more in 7985439253, under the same delegation, after two reviews read
+the amended client at `bee4be1`. That ruling settles where K3 is asked, and "The scope of
+K3" below gives the question, the answer and what it costs. Where the three rulings differ
+the latest governs, and this entry states the rules as they stand after it.
+
+A last review read the branch at `3ca1f27`. That head had the first version of #92's change
+under it, which has left the branch since: the commits above it were replayed without it,
+and `3ca1f27` is `8ab3a3c` here. #92's change alters what a run reports and no schedule. The
+review found the rules kept, three of their clauses that no test held, and that this entry
+was wrong about the proposer's record. "Safety against main" has the schedule it ran.
+
+### The decision
+
+The node answers at receipt, as §3 already says. The client half ships in the same PR, and
+its first commit comes before the node's, because the server half alone, with the client
+as built, opens a double apply:
+
+1. W(s) reaches node 3 before node 3 leads, and is answered `NotLeader` with no leader.
+2. The network's duplicate of W(s) reaches node 3 after it wins, and node 3 proposes it.
+3. The client rotates to node 4, which holds nothing and now answers with nothing.
+4. The client as built takes a fresh `seq` on every `RangeMismatch`, and resends W(s+1) to
+   node 3, which proposes it. W takes effect twice.
+
+T6 runs the client as built on a schedule of this kind, where the network's copy comes
+after the resend. The write takes effect twice on 11 of the gate's twenty seeds.
+
+### The server
+
+- **The hook.** At `Node::local`'s no-core branch, after the D-076 count, the local input
+  goes to `Host::unheld_local`, which sits beside D-109's `unheld` and by default drops it.
+  `NodeVariant::UnheldLocalDropped`, bit 56, restores the drop.
+- **What `ServerHost` answers** (`refuse_unheld`). A `Local::Request` only; every other
+  local with no core stays counted and dropped. While the range is being created here,
+  its descriptor or its store in place and its core not yet, the answer is `NotLeader`
+  with no leader. Two creations pass through that state, and both open it by putting the
+  range's descriptor in the table, before its store: a split's right half from
+  `put_split_descriptors` to `RangeAdded`, which brings its core, and a placeholder's
+  install from the descriptor's insertion in `install_placeholder` to `Switched`.
+  Otherwise it is `RangeMismatch` at receipt with every non-subsumed descriptor the node
+  holds whose span contains the key: often none, never the requested range's own, and none
+  for a command that touches no key (`Command::key`), such as a lookup.
+- **What the guard rests on.** It reads the table and the stores, and cannot tell a range
+  being created from what a removed one left behind. Nothing on this tree removes a
+  replica. A path that does must clear the range's descriptor and its store before the
+  core goes, or with it. Otherwise the node answers `NotLeader` with no leader for a range
+  it no longer holds, for as long as either stays, and the client never bars it, since
+  only a refusal by a node with no replica bars a server (K4). This binds #312's
+  collection, Stage D's moves and Stage E's merge. At `e402d7b` #312's collection clears
+  both before the core goes. The store half of the guard never decides alone here: both
+  windows put the descriptor in first, so no split or install passes through a store in
+  place with no descriptor. It is kept for a later path that would. A node about to hold a
+  range must answer `NotLeader` there too, since a refusal would bar it for the operation
+  (K4). Two paths leave a window open: an install whose store does not open after its
+  switch, and a split whose right half's store does not open. Each keeps the descriptor
+  until a restart opens the replica from its keys.
+- **One lock.** The guard and the descriptors are read under one acquisition of the
+  descriptor table, before the stores, the order both windows write them. Read apart, a
+  node about to hold R could answer naming R, and the client would read that as a
+  replica's refusal.
+- **Trace and counts.** The answer is traced as its own kind, `RangeUnheldAnswered {
+  range, client, seq, creating, descriptors }`, exported as
+  `ananke.range.unheld-answered`. A new event is the smaller change: a new `MismatchAt`
+  value could not truthfully carry the creation window's `NotLeader`, which `answer_later`
+  traced nowhere, and every fold of `RangeMismatchSent` would have had to filter it.
+  `RangeMismatchSent` keeps meaning a replica's refusal, so `shapes_of`, `reached_load`,
+  `mismatches_sent_of` and the node sweep's receipt floor count what they counted.
+  `sim/raft.rs`'s `unheld_answers_of` counts the new kind (empty, carrying, creating), and
+  `Gaps::requests_for_ranges_not_held` counts each answer. The node sweep and the sharded
+  sweep print those counts beside the clients' new ones at every tier, unasserted.
+- **Nothing is created**: no placeholder, core or `replicas` entry, and meta is not read.
+  `ProbeReplica`, peer Raft traffic, D-109's placeholders, snapshot chunks and replicas'
+  refusals are unchanged. `local_input`'s no-replica branch, which main cannot reach,
+  calls the same helper.
+
+### The client
+
+The rules apply from an operation's first refusal by a node with no replica: a
+`RangeMismatch` for a keyed command that carries no descriptor of the range the send named
+(K2). A replica's refusal always carries its own first, so main's nodes send none, and
+each rule below is dormant at main.
+
+- **K1, attribution.** From the first such refusal on, and for such a refusal itself, a
+  refusal or a `NotLeader` counts only if it comes from the send's target and names the
+  send's range (`RangedResponse::range`, now kept by `Cluster::decode_ranged`). An
+  `Outcome` for `(client, seq)` counts from any server, as at main. Within an operation a
+  `seq` names one range, because every move to another range takes a fresh one first, so
+  the `Outcome` is the operation's own effect or read. The replies left out are counted
+  (`ClientStats::unattributed`), but not those K3's wait drops.
+
+  Before the first such refusal, replies match on `(client, seq)` alone, as at main.
+  Attributing every reply would move main's node schedules: main sends one `seq` to
+  several servers on a `NotLeader` hop, after a `NotLeader` with no leader and on a get's
+  retry, and a reply of an earlier target, a network duplicate of the request or the
+  reply, a get's late answer, or one queued during the 20 ms sleep, can arrive while the
+  client waits on the next target. Main acts on it. So a double apply that attributing a
+  write's refusals from its first send would stop is left as it is at main: the residual
+  below.
+
+  As first ruled, an `Outcome` too had to come from the target. The review's probe at
+  `ad4be8b` gave the write's bytes to P's leader before node 4 refused the write's first
+  send. On 92 of 200 seeds the client left out the leader's `Done` and abandoned a write
+  that had taken effect. Main's pair, `ClientRetriesRefuser` with `UnheldLocalDropped`,
+  returned on all 200.
+- **K3, the `seq`.** K3 is asked at each refusal from a node with no replica of the range,
+  and nowhere else. At such a refusal a write goes on, under its `seq` and on the same
+  range, only if every send of that `seq` so far was refused by such a node
+  (`Refusers::every_send_refused`). Otherwise a replica may have proposed the write, or may
+  yet propose the network's late copy of it. The write then sends nothing more, waits out
+  its deadline for an `Outcome` from any server (`wait_out`), and is abandoned as pending if
+  none comes (Q11), which is main's outcome where such a node is silent. A replica's
+  `NotLeader` is handled as it is on main, before such a refusal and after it.
+
+  A replica's `RangeMismatch` for a write that such a node has refused ends the write's
+  sends in the same way: the key has moved, and the `seq` stays on the range. If the
+  descriptors of a refusal from a node with no replica move the key to another range, the
+  write is not sent there, and is abandoned as pending, after the same wait where one is
+  due. A get moves on under a fresh `seq`.
+
+  As first ruled, a write kept its `seq` and moved on whatever its earlier sends had been
+  answered, and only D-026's record could drop a second copy of it. The replica that
+  proposed the write holds that record in memory. It is lost when that replica restarts,
+  when the entry is compacted away, and when it is trimmed past `PROPOSED_REMEMBERED`. A
+  resend under the same `seq` that reaches another leader, after a transfer, or the
+  proposer once its record is gone, is proposed again. In the review's probes at
+  `ad4be8b` the write took effect twice on 4 of 200 seeds with P's lead transferred during
+  the write, and on 134 of 200 with the copy and the transfer before its first send.
+  Main's pair never applied it twice. With the transfer during the write it took effect
+  once on 179 seeds, the four above among them, and not at all on 21. In the other probe it
+  took effect once on all 200. In T6 K3 as first ruled gives two effects on every seed, and
+  main's behaviour one.
+- **K4, targets.** The refuser's hint is cleared and `(refuser, range)` is not sent to
+  again, except that the operation's first `NotLeader` hint naming a refuser is followed.
+  The next target is the range's hint where it names no refuser, and otherwise a server
+  that has not refused, the cached voters first and then every other, chosen with no draw.
+  If every server has refused, the range is marked (`Cache::mark_stale`) for a lookup at
+  the next `route_on`: a write is abandoned as pending, after K3's wait where it has one,
+  and a get looks the range up at once. From the first refusal no send goes past the
+  deadline, and every lookup is bounded by it. A completed operation sets no hint naming a
+  server that refused it the range. One corner is left: when a replica's refusal moves a
+  get to a range every server has already refused it, the get ends there and the range is
+  not marked.
+- **K5, the cache.** An empty refusal keeps the entry; a full one is learned by the
+  generation rule. No lookup can route below what check 17 demands.
+- **K6, lookups.** `ask` rotates on a `RangeMismatch` as on `NotLeader` with no leader.
+  No lookup runs for a write whose `seq` may be pending; a get's old `seq` is dropped with
+  the get's move to a fresh one.
+- **`RangeVariant::ClientRetriesRefuser`**, bit 15, an instrument outside §10's count,
+  keeps the client as built: a fresh `seq`, the entry evicted when the refusal carries
+  nothing, and the hint kept.
+- **`RangeVariant::ClientKeepsSeqPastPending`**, bit 16, an instrument beside it, keeps K3
+  as first ruled: a write moves on under its `seq` whatever its earlier sends were
+  answered, and never waits.
+- **The operator.** `sim/membership.rs`'s `request_change` for one server alone ends on a
+  `RangeMismatch` as on a `NotLeader`, rather than trying another server.
+
+### The scope of K3
+
+Two reviews read the amended client at `bee4be1`. Both found that the amendment's K3 and
+its T1 contradict each other, and that the code follows T1. The schedule:
+
+1. A write is sent to node 4, which holds no replica of the range and refuses it. The
+   client goes on to node 1.
+2. Node 1 is a follower and answers `NotLeader`. The amendment let a write move on "only
+   while every earlier send of that seq was answered by a server with no replica", so the
+   write must now send nothing more. The code sends it on to the leader, which applies it.
+3. The lead moves to node 1, and the network's late copy of the send in step 2 arrives.
+   Node 1 has no record of the write and applies it again.
+
+Claude ruled for the code in 7985439253, under the delegation quoted above: K3 is asked at
+each refusal from a node with no replica of the range, and nowhere else.
+
+- **A write that only nodes without the range have seen is as good as new.** From there the
+  client sends what main's client sends for a new write. So main's client loses on the same
+  schedule whenever a write's first server is a follower. T7 shows both clients on it.
+- **The other reading gives up on a write whenever the server after such a node does not
+  lead**, which was two thirds of T5's thousand seeds. The caller then cannot tell whether
+  its write took effect, which is what #276 set out to end.
+- **Neither reading closes the class.** Only a record of the client's writes that travels
+  with the range does (#21).
+
+What it costs:
+
+- On the schedule above main's client applies the write at most once, because it gives up
+  at node 4. This client applies it twice, the second time after it has returned.
+- The amendment's reason for going on, that nothing can then be pending, is wrong. A
+  refusal is definite for the delivery refused, and not for the send. The refuser can come
+  to hold and lead the range later, and then propose a late copy of the send it refused. A
+  voter that has not applied a split yet is such a node:
+  1. P splits into P and R. Node 3 is a voter of both, and has not applied the split.
+  2. A client that knows R sends W to node 3. Node 3 holds no replica of R and still holds
+     P's old descriptor, whose span has the key, so it refuses W and carries P. The
+     client's entry for R is of a higher generation and stays, and W goes on under its
+     `seq`.
+  3. Node 1 leads R and applies W, and the client has its answer.
+  4. Node 3 applies the split, creates R, and takes R's lead.
+  5. The network's late copy of the send in step 2 reaches node 3, which has no record of W
+     and proposes it again.
+
+  Main's client stops at node 3's silence in step 2. This second schedule is read from the
+  code and not reproduced. Its step 2 is common: at the gate's twenty seeds 149 of the
+  sharded sweep's 3,356 answers from nodes with no replica carried other ranges.
+
+Both are residuals, recorded and not fixed. #21 gets both schedules, and the third below,
+so that sessions are built against them. T7 holds the first, and goes red the day sessions
+close it.
+
+### Safety against main
+
+This entry first said, after the ruling, that every rule either completes an operation
+exactly once or falls back to abandonment as pending, and so that the client half does no
+worse than main. With K3 as first ruled that was false, and with the rules above it is not
+true schedule by schedule. What holds is that the client adds no new kind of double apply.
+A write is proposed a second time under its `seq` where a send of it reaches a server that
+leads and has no record of it. That send can be the network's late copy, or the client's own
+next one. Main's client is open to both wherever a write's first server holds the range.
+
+- **Some send of the `seq` was answered otherwise, or not at all, before the first such
+  refusal.** The write does no worse than main. It has sent what main's client sends, and
+  it sends nothing more, where main's, waiting on a silent node, can still act on an
+  earlier target's late reply. It ends with its `Outcome` if one arrives in time, and
+  otherwise abandoned as pending.
+- **Every send of it so far was refused by a node with no replica.** The write goes on,
+  where main's client waits out its deadline and abandons it. It completes more often for
+  that, and it can take effect twice where main's client applies it at most once: by the
+  late copy of a send that a replica answered `NotLeader`, or that such a node refused,
+  the two schedules above; or by the copy that reaches the proposer once its record is gone,
+  by a restart or because the entry has left its log, which is main's own residual, on
+  writes main's client would have abandoned.
+
+**A proposer without its record.** Where it leads again, it proposes the late copy itself.
+Where it does not, the client's own next send is the second one:
+
+1. A write is sent to node 4, which refuses it with no replica. The client goes on to node
+   1, which leads P and proposes it. Node 1's answer is lost.
+2. P's lead moves to node 2, and node 1 restarts. Node 1 still has the entry in its log, and
+   its record of the write is gone.
+3. The network's late copy of the send in step 1 reaches node 1, where the client is still
+   waiting. With its record node 1 would say nothing. Without it, it answers `NotLeader`, and
+   the client sends the write on to node 2.
+4. Node 2 has no record of the write either, so it proposes it again. A put returns, and has
+   taken effect twice. A compare-and-set finds the value it has set itself, and answers that
+   it failed although it took effect.
+
+K3 is not asked here, since no node without the range answers after node 1 has proposed the
+write. The last review ran this schedule at two hundred seeds, by a probe that is not in the
+tree ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51313738060)):
+
+- The write was proposed by node 1 and by node 2 on every seed. The put returned `Done`. The
+  compare-and-set answered that it failed, and the history check failed on it.
+- With the entry compacted away in place of the restart, the write was proposed twice on 180
+  of the seeds, and on 42 of them the compare-and-set answered that it failed.
+- Main's client, sent first to node 1, had the write proposed twice on every seed with
+  either, and its compare-and-set answered that it failed on all 200 and on 81. Sent first to
+  node 4 it stopped there, and nothing was proposed.
+
+Where node 1 restarted after it had answered, and led again, it proposed the late copy of a
+write that had returned, on every seed of two hundred, with its first entry in its log
+throughout ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51315643602)).
+Main's client sent first to node 1 did the same.
+
+Client sessions (#21) would stop all of these, where their record is replicated with the
+range, so that a restart and a compaction keep it, and where it gives a second copy the
+write's own outcome. They are the schedules read or run so far, and not a list of all there
+are.
+
+### What the network can do
+
+K3 counts sends, so it rests on what the network does with one. The network can duplicate,
+reorder, delay and drop a datagram, but it never delivers one to a server it was not sent
+to. So a write whose every send was refused by a node with no replica had reached no
+replica when it was refused. A late copy can still reach the refuser once it holds the
+range, as above.
+
+A test's copier that hands a write's bytes to a server the client never sent them to
+builds a schedule the network cannot produce. Such a schedule is out of scope by
+construction. Four things behind this entry are built that way:
+
+- **The review's probes of K3**, the 4 and the 134 of 200 above. The copier gave the bytes
+  to P's leader before the client had sent there. On the four seeds, 24, 106, 108 and 126,
+  the client went to node 4 and then to nodes 1, 2 and 1, which are replicas. The rules
+  above would not change those runs: node 4's was the one refusal by a node with no
+  replica, and every send so far had been refused then, so the write goes on. That is read
+  from the code, not run again.
+- **The review's probe of K1**, the 92 of 200. Its case needs no copier: in the sharded
+  sweep the correct client counts `Outcome`s from a server other than the send's target, 26
+  of them at the gate's twenty seeds before the merge below.
+- **T5.** The correct client's write takes effect once there because its resend goes to
+  the leader the copy went to, whose record drops whichever comes second. T5 is kept
+  because the amendment asks for it, and it checks only that.
+- **The late copy's copies (iii) and (iv)** (`run_late_copy`). The client sends W to P's
+  leader alone, and the copiers bring it to P's next leader and to node 4. They test how a
+  server answers such a request.
+
+T6 and T7 are schedules the network can produce, and K3 rests on them. Their late copies
+are of a datagram the client sent, from the address it sent it from, to the server it sent
+it to.
+
+### A residual recorded, not fixed
+
+A duplicate of a write can reach any replica that an earlier send of the same `seq` went
+to, after that replica applied a split that moved the key. The receipt span check runs on
+every replica before any role or record check, so the replica refuses the duplicate with
+the new descriptors. Until the operation has met a node with no replica the client counts
+that refusal from whichever server sends it (K1). It races the write's own outcome, and a
+resend under a fresh `seq` can then apply the write twice, in P before the split and again
+in R. The replica can be the leader that proposed the write, or a follower that answered
+it `NotLeader`.
+
+This exists at main, beside Q10 and #21. "Definite" in Q10 is scoped to the one delivery.
+#327 asks the replica that proposed a request to consult its record before the span check.
+That covers the leader. A follower proposed nothing and has no record, so its refusal has
+to be attributed, by K1 from an operation's first send, and that moves main's schedules.
+#327 records this case too.
+
+### Corrections to the record
+
+1. D-147 §6 put the drop at "a placeholder (D-109)", with stale line numbers. A
+   placeholder has no core; the drop was `Node::local`'s no-core branch.
+2. The no-replica branch of `local_input` cannot be reached at main.
+3. The server half alone would move 6937's CAS off node 5 after one refusal, because the
+   earlier abandonment cleared the hint. The client half is justified by the double apply
+   above, not by 6937.
+4. The tag `phase-3-stage-c` does not name #276. This changes released Stage C
+   behaviour.
+5. D-097 item 4 concerns operator sockets, and stays. `MoveReplica` is refused through
+   `replacement_voters`.
+6. The ruling 7889381549 slipped in two places.
+   - Its §2(i) said that an install's window opens at its store's insertion, and that the
+     window's `NotLeader` is what `inspect_local` answers a probe in that state. Neither is
+     so. Both windows open at the descriptor's insertion, and a probe there is answered
+     with the descriptor: `inspect_local` answers `NotLeader` only for a core or a store
+     with no descriptor. This entry repeated both at `ad4be8b`. The code was right.
+   - Its line 83 rested the client half on a premise, that every rule completes an
+     operation exactly once or falls back to main's outcome, so that it cannot do worse
+     than main on safety. That was false of K3 as ruled there, and "Safety against main"
+     says how far it holds now.
+7. The amendment 7892685475 slipped in two places. Its K3 and its T1 contradict each other,
+   and its reason for letting a write go on, "nothing can be pending", is wrong. "The scope
+   of K3" gives both.
+8. Three things this entry said at `7b5223c` were false, and are corrected above. Main's
+   pair gave one effect on all 200 seeds of both probes of K3: in one of them it gave none
+   on 21. The client had sent to node 4 alone on the probes' four seeds. And one path alone
+   leaves a creation window open.
+9. Two things this entry said at `8ab3a3c`, and one it had put in SHARD.md, were wrong, and
+   are corrected. It said that the proposer's record lasts while the entry is in that
+   replica's log. It is in memory, and a restart loses it with the entry still there. It said
+   that each double apply is a late copy of a send. The client can send the second copy
+   itself, and a compare-and-set is then told that it failed. SHARD.md named two servers that
+   can propose a late copy, and the proposer is a third. D-026 and the comment on
+   `Replica::proposed` say the first of these too, and are not changed here.
+10. Two commit messages of the PR are wrong and stay as they are. `bee4be1`'s calls a store in
+   place with no descriptor the creation guard's install case, which no install passes
+   through, and gives K3 in the amendment's words, which its code does not follow after a
+   `NotLeader`. `7b5223c`'s credits to the amendment three edits of SHARD.md that the
+   review asked for; the list below has their sources.
+
+### SHARD.md
+
+Under the delegation, each edit with its source. "The review" is that of `ad4be8b`, the
+one the amendment answers, "the documents' review" is that of `7b5223c`, and "the last
+review" is that of `3ca1f27`. Claude made the reviews' edits under the same delegation, and
+no edit here has another source.
+
+1. **§3, where a server checks, item 1.** The ruling: a keyed command, "often none", and
+   the creation window's `NotLeader`. The review: the `RangeMismatch` to a command that
+   touches no key, such as a lookup, carries none, and no subsumed descriptor is carried
+   but the refusing replica's own.
+2. **§3, "What `RangeMismatch` guarantees".** The ruling: a refusal from a node with no
+   replica is definite for the one delivery, the same `seq` goes to the same range only,
+   and the write is abandoned if the key moved. The amendment: a replica's refusal is
+   definite for the one delivery too, with a pointer to Q10's residual and #327; and when a
+   write waits. The review: every way a write is abandoned. The scope ruling: the question
+   is asked at each such refusal and nowhere else, a `NotLeader` is followed as it is
+   without one, and the write that goes on can take effect twice. The last review: the
+   proposer that has lost its record, and the `Cas` that answers that it failed.
+3. **§3, the client cache.** The ruling: an empty refusal keeps the entry, and its K4 for
+   the rest, the servers tried and the lookup once every one has refused. The review: the
+   wording of that rest, the cached voters first and then every other server, and the
+   lookup at once for a get and at the client's next route to the range for a write.
+4. **§3, how routing converges.** The ruling: after a move such a node answers with what it
+   holds, and the client moves to another replica. The documents' review: after a merge the
+   client goes on to the other servers and reads meta once every one has refused, where the
+   text had it read meta at the first empty answer.
+5. **§8, the `RangeMismatchSent` row.** The amendment: a replica answered, and a node with
+   no replica traces `RangeUnheldAnswered`. The table gains no row for that event, which is
+   defined here, as several `Raft*` events are defined in their entries.
+6. **§8, the `ClientSend` row.** The documents' review: `invoked` differs from `seq` on a
+   resend after a replica's `RangeMismatch`, and on a get's resend after any.
+7. **§9, History.** The ruling: which `seq` each kind of refusal resends under, and the
+   residual, which `ad4be8b` left out and the amendment asked for again. The scope ruling:
+   the late copy a write that went on can meet, and that the history can miss its effect.
+   The last review: the proposer that has lost its record, and the `Cas` in which the
+   history does show the second effect.
+8. **§13, Q10.** The ruling: which `seq`, and the residual. The review: the residual widened
+   to any replica an earlier send reached, with #327. The documents' review: when a write
+   goes on, waits or is abandoned, as §3 states it, in place of K3 as first ruled. The
+   scope ruling: the second residual, which waits for #21. The last review: the proposer
+   that has lost its record, as in §3.
+
+§3 grows by 38 lines against main, §9 by 11 and Q10 by 21. So the citations of SHARD.md by
+line number, in the code and in earlier entries, point 38 lines too early from §4 on, 49
+from §10 on and 70 after Q10.
+
+### Tests
+
+- `node.rs`: `a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once`,
+  with `UnheldLocalDropped` beside it, counted and not handed.
+- `server.rs`: `a_node_with_no_replica_answers_a_request_at_receipt_and_creates_nothing`:
+  no covering descriptor, an empty answer; holding R, asked P with a key in R, [R] and
+  never P; R's descriptor with no core, the state both creation windows open in,
+  `NotLeader` with no leader; a store of Q with no descriptor of it, `NotLeader` with no
+  leader too, the guard's store half, a state no creation on this tree passes through; a
+  keyless command, an empty answer; other locals, no answer; one trace and one count each;
+  nothing created.
+- `client.rs`: `a_stale_mark_is_taken_once_and_keeps_the_entry`.
+- `sim/raft.rs`'s `refusers` module: the next target; what counts as such a refusal; a hint
+  naming a refuser followed once (`a_hint_naming_a_refuser_is_followed_once`); K3's count of
+  refused sends; what K1 counts
+  (`an_outcome_counts_from_any_server_and_a_refusal_only_from_the_target`); and the K3 check
+  and the K4 count below, on built traces. Seven of its tests run the client's own code on
+  the simulator, against servers that answer what the test tells them to:
+  - **K3's wait on its own**,
+    `a_wait_ends_at_the_writes_outcome_from_any_server_and_otherwise_at_its_deadline`. The
+    write's `Outcome` ends it from a server that is not the send's target. The target's
+    refusal, another server's `NotLeader` and another number's `Outcome` do not, and without
+    the write's own the wait lasts exactly to the deadline.
+  - **The wait where the client uses it**,
+    `a_held_write_returns_on_an_outcome_from_another_server_and_is_abandoned_at_its_deadline`.
+    An `Outcome` in the wait returns the write, and sets no hint naming the server that
+    refused it, whose own hint the refusal had cleared (K4). Without one the write is
+    abandoned at its deadline and not before, and is counted as a wait that lasted.
+  - **K3's one range where the client uses it**,
+    `a_write_whose_key_moved_by_a_refusers_descriptor_is_sent_nowhere_else`. The one refusal
+    carries the range the key moved to. A write is sent nowhere else, and is abandoned with
+    no wait. A get in its place goes there under a fresh `seq`. No sweep has met such a
+    refusal of a write.
+  - **K4's one hint where the client uses it**,
+    `a_get_follows_a_hint_back_to_a_refuser_once_and_then_goes_on`. One server names the
+    refuser as leader each time it is asked. The get goes back to the refuser once, and the
+    second time goes on to the next server. No sweep has met a second such hint.
+  - **The wait where the key has moved**,
+    `a_write_a_replica_answered_waits_out_its_deadline_where_its_key_has_moved`, the two
+    other ways into the wait. Node 4 refuses the write, and then a replica whose span no
+    longer holds the key does; or a replica answers `NotLeader`, and then node 4 refuses the
+    write and moves its key. Each write sends nothing more and waits once, to its deadline,
+    and the next operation starts only then, on the range the key moved to.
+  - **K4's deadline**,
+    `nothing_of_an_operation_a_node_with_no_replica_refused_goes_past_its_deadline`. After the
+    refusal a `NotLeader` with no leader comes so late that the client's 20 ms pause ends past
+    the deadline. No send of the write, or of a get in its place, comes at or after the
+    deadline. Nor does a try of a get's lookup, where every server has refused the get, or
+    where the client knows no range for its key once a replica has refused it. The same write
+    that no such node refused is sent on past its deadline, as on main.
+  - **K4's next target**,
+    `after_a_refusal_a_get_goes_to_the_hint_and_then_to_a_voter_past_the_refuser`. After the
+    refusal a get goes to the range's hint before the first voter. Where the hint's server
+    answers `NotLeader` with no leader, or nothing, or moves the key to another range, the get
+    goes to the next voter, and not where the rotation would take it, back to the refuser. The
+    empty refusal evicts nothing (K5), so nothing is looked up.
+- The late copy (`sim/tests/split.rs`): copy (iv)'s exemption is gone. Node 4 answers it
+  once, traced `RangeUnheldAnswered`, its copier gets one `RangeMismatch` carrying no
+  descriptor of P, on every seed. Under `UnheldLocalDropped` it answers 0 times and the
+  assertion fails on copy (iv), every seed
+  (`a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed`).
+- The directed client (`split::run_unheld_client`), the sweeps' client on one scripted
+  operation, a write and a get, each on every seed: T1, the hint for P names node 4, on
+  the file's lossless network, at 1 to 10 ms with every message duplicated (T3), and at
+  1 to 10 ms with 5 % dropped and 5 % duplicated, the node sweep's network; T2, after
+  P's split, through P's leader's refusal to R and past node 4's, lossless and lossy.
+  On every network no client sends to a server that refused it the range, by its own
+  count, and a write takes effect at most once, exactly once where it returns; the
+  checks, check 17 among them, and the history pass. Where nothing is dropped each
+  operation tries node 4 and is answered, and never goes back to it under that range
+  after its first send there, read from the sends alone: the refusal always lands inside
+  the try. K4 bars a server for the range it refused, so a T2 get whose first try is lost
+  may reach node 4 under P by the rotation and later under R. Lossless, each returns
+  before its deadline. With every message duplicated, the write, which keeps its number,
+  goes to no server twice after the refusal, and the replies the clients leave
+  uncounted, from another server than the send's target, are held above zero over the
+  tier. At 1 to 10 ms a write's 60 ms can run out on the way, so the return rates are
+  printed and held above zero over the tier, and to floors at a thousand seeds and above
+  (`return_floor`); on the lossy network an operation can be lost before it reaches node
+  4, or reach it again before any refusal arrived. Under
+  `ClientRetriesRefuser` both of T1's operations go back to node 4 on every seed
+  (`the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_every_seed`),
+  and under `UnheldLocalDropped` node 4 answers neither operation.
+- **The K3 check** (`writes_keep_their_seq` in `sim/raft.rs`), read off the trace, in two
+  clauses. From the first refusal by a node with no replica that a write's client counted,
+  each later send of that write carries the same `seq` and the same range. And once such a
+  refusal finds a send of that `seq` that no such node refused, or a replica refuses the
+  write after such a node has, no send of the write follows. It is asserted on every seed at
+  every tier, in T1, T2, T5, T6, T7 and the tests of K4 and K6 below, and in the node
+  sweep's and the sharded sweep's verdicts. `ClientRetriesRefuser` fails its first clause on
+  every seed of T1 and T6. `ClientKeepsSeqPastPending` fails its second on every seed of T6,
+  and on 16 of the gate's twenty seeds of the sharded sweep
+  (`a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_on_the_sharded_sweep`),
+  where the catch is held above zero at every tier.
+- **The K4 count** (`sends_back_to_a_refuser` in `sim/raft.rs`), read off the trace: the
+  operations that went back to a server that had refused them the range with no replica. A
+  second such send in one operation is an error, asserted beside the K3 check in T1 and T2
+  and in both sweeps' verdicts. The sharded sweep prints the count.
+- **T5**, `a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once`,
+  lossless. The writer has no hint for P, and its first send goes to node 4. As it leaves,
+  the late copy's copier gives the same bytes to P's leader `L`, which proposes them. On
+  every seed the correct client's write is sent on to `L` after node 4's refusal and takes
+  effect exactly once, by `L`'s proposal. It is not held to returning, since `L` answers the
+  sender of the copy it proposed. `ClientRetriesRefuser` resends under a fresh `seq` to node
+  1, and the write takes effect twice on every seed where node 1 leads P. Those seeds are
+  held above zero at every tier, and to 20 % of the seeds at a thousand and above.
+- **T6**,
+  `a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once`,
+  lossless. Node 3 is cut off from P's leader, and the writer's first send goes to it and
+  is answered `NotLeader` with no leader. Node 4 refuses the second. Once the writer has
+  stopped, the link heals, P's lead moves to node 3, the network's late copy of the first
+  send reaches it from the writer's own address, and node 3 proposes it. On every seed the
+  correct client sends nothing after node 4's refusal, its one wait lasts to the deadline by
+  the client's own count, and the write takes effect exactly once, by node 3's proposal. So
+  it does under `UnheldLocalDropped`, main's behaviour. Under `ClientKeepsSeqPastPending`
+  the kept `seq` reaches P's leader as well and the write takes effect twice, held above
+  zero at every tier and to 90 % of the seeds at a thousand and above. Under
+  `ClientRetriesRefuser`, the client as built, the resend under a fresh `seq` does the same,
+  on every seed where node 1 leads P, held above zero at every tier and to 50 % at a
+  thousand and above. T6 goes red the same day as T7, since sessions drop the copy that the
+  kept `seq` makes a second one, and its doc says what changes there then.
+- **T7**,
+  `a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_sessions_close_it`,
+  lossless: T6 with the two answers in the other order, the first schedule of "The scope of
+  K3". It is a test of a known residual, and not of a property. The writer's first send goes
+  to node 4, which refuses it, the next to node 1, a follower, and by its `NotLeader` to P's
+  leader, which applies the write. The write returns. Then P's lead moves to node 1, the
+  network's late copy of the send to node 1 reaches it from the writer's own address, and
+  node 1 proposes it: two effects, on every seed at every tier. Main's pair,
+  `ClientRetriesRefuser` with `UnheldLocalDropped`, sent first to node 1, gives the same two
+  on every seed. Sent first to node 4 it gives up there, with no effect. The run's other
+  checks pass. The test goes red the day sessions close the residual (#21), and its doc and
+  its message say what to do then.
+- **K4's exhaustion**,
+  `a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next`,
+  lossless. The cache holds, over P's key, a range no server holds. On every seed the
+  write goes to each of the four servers once under one `seq`, each refuses it with no
+  replica, and it is abandoned with no wait and no effect. The writer looks the range up
+  exactly twice, once at its next operation's route, which the write's mark asked for, and
+  once when that get has exhausted the servers in its turn. The reader looks it up once. The
+  writer's first lookup falls between the write's last refusal and the get.
+- **K6**,
+  `a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_next_server`,
+  lossless. After P's split each client starts with an empty cache and with hints for the
+  root and the meta range that name node 4, which holds neither. On every seed node 4
+  refuses both lookups, the client goes on past it and finds R, its first send names R,
+  and it returns.
+- The sweeps: the node sweep and the sharded sweep print the nodes' answers by kind and
+  the clients' new counts at every tier, unasserted. K3's waits are counted where they end:
+  those that lasted to the deadline, and those an `Outcome` ended.
+- The pins (CLAUDE.md's rule): every pin of `sim/tests/shard.rs` and `node.rs` was run on
+  the second commit's tree, on the amendment's, and on the branch brought up to main. The
+  answers change the clients' traffic wherever a client asks a node with no replica of the
+  range, a lagging replica of a new right half among them, and with it the schedule.
+  - Twenty no longer reach their situations, sixteen in `shard.rs` and four in `node.rs`.
+    They run their seeds as found: the same seed and schedule with `UnheldLocalDropped`,
+    the node before this decision, where each still asserts its whole mechanism, its
+    variant's catch included. Each asserts its situation absent from the correct node's
+    run, after checking that the predicate holds on the run as found. So the day the
+    correct node reaches it again the pin says so. A search of the correct node's schedules
+    for seeds that carry each situation, as D-127 and D-143 did, is not done here. #342
+    tracks it.
+  - An absence says something only if its predicate is the situation. The predicates of
+    thirteen seeds named a node, a range, a key or an index, counted the stores refused, or
+    matched one check's exact message. Each is now the situation, wherever it shows: 41, 68,
+    286, 329, 1068, 2147, 2272, 6773, 9535 and 9699 in `shard.rs`, and 12, 137 and 522 in
+    `node.rs`. Seed 6773's pin now also asserts that the correct node's run passes, as the
+    others do.
+  - Four more tests moved with the clients' schedules.
+    - Seed 1969's shape, in `sim/membership.rs`, is built from seed 1973's run, the first
+      from 1969 on that carries it. D-127 had moved it from 1969 to 1972, and three writes'
+      waits (K3) moved 1972's run off the shape. Seed 1969's own run has such a range again,
+      but another range of it is owed a write where the shape is cut, and so fails for
+      itself.
+    - Seed 992's pin, which the second commit had left on the correct node, runs both its
+      halves as found, and is one of the sixteen above. A client now counts an `Outcome`
+      from a server other than its send's target (K1), and on the schedule the pin was
+      found on no asker of the restart arm's split is asked of any more.
+    - Seed 1137's absence predicate was node 3's range 51, made by a split's apply. With
+      the waits the correct node's run gives that id to a split of range 36, so the
+      predicate is now the situation itself: a right half excused from the meta bound by a
+      voter's quarantine under D-130 alone.
+    - `the_node_names_the_same_tied_read_peak_with_one_worker_and_four`, which came with
+      main, runs seeds 2 and 3, which tie at five reads on different ranges. Seeds 0 and 1,
+      which it ran there, do not tie with this client.
+- Not built: T4, a duplicated request with a split between its copies on the real node, and
+  a variant that carries the `seq` across ranges caught by it. The client's own rule has a
+  test above, which that variant, plant P12 below, fails. The late copy's run already puts a
+  split between two copies. What is missing there is a refusal that reaches the client,
+  since a copier's answers go to its own address. It is deferred to #341.
+
+### Plants
+
+Each plant breaks one rule, alone, on a private copy of the tree, at the gate's twenty
+seeds.
+
+These ran on the branch brought up to main, against the client's unit tests, every test of
+`split.rs`, and the sharded sweep with its K3 pair. The first ten are what the two reviews
+of the client asked for. For two of them they asked for a run, T7 and T6's under
+`ClientRetriesRefuser`; F and G are what those runs have to catch.
+
+| plant | what it breaks | what caught it |
+|---|---|---|
+| A | K4: a write that every server has refused does not mark its range | K4's exhaustion |
+| B | K3: the wait ends as it begins | T6, and both tests of the wait |
+| C | K3: the wait drops the write's `Outcome` | both tests of the wait |
+| D | K3: a write sends nothing more after its first such refusal | T1, T2, T5, T7, K4's exhaustion and K6's |
+| E | K4: the client does not ask whether a hint names a refuser | the client's test of K4's one hint |
+| F | K3 is asked at a `NotLeader` too, as the amendment words it | T7, T1, T2, T5 and K6's |
+| G | `ClientRetriesRefuser` runs the correct client | T1's pair, T5 and T6 |
+| the check cut short | the K3 check has no second clause | T6, the sharded pair and the check's unit test |
+| the count always clean | K3: a write goes on whatever its earlier sends were answered | T6, the sharded sweep, the test of the wait in the client and the count's unit test |
+| the count carried over | K3: a fresh `seq` keeps the count of the one before it | T2 and the count's unit test |
+| the wait's hint | K4: an `Outcome` that ends the wait sets a hint naming the refuser | the test of the wait in the client |
+| K3 as first ruled | K3: `ClientKeepsSeqPastPending` for every client | T6, the sharded sweep and the test of the wait in the client |
+| P2 | K4: a hint naming a refuser is followed every time | the unit test of the followed hint and the client's test of K4's one hint |
+| P12 | K3: the write takes its `seq` to the range the key moved to | the client's test of K3's one range |
+
+P12 is the variant T4 needs, and #341 names it. It acts only where the descriptors of a
+refusal by a node with no replica move a write's key, and no write met such a refusal at
+twenty seeds: a probe of that branch counted none in the node sweep, the sharded sweep and
+the split tests. So only the client's own test sees it, and before that test nothing did.
+
+These ran on the third commit's tree, against every `ananke-sim` test, and PS against
+`ananke-shard`'s too. The client has sent and answered in the same way since.
+
+| plant | what it breaks | what caught it |
+|---|---|---|
+| P3 | K3: a write takes a fresh `seq` after the refusal | eight tests: T1, T2, T5, T6, K4's exhaustion, K6's, the node sweep and the sharded sweep |
+| P11 | K3: a replica's refusal after one by a node with no replica is followed under a fresh `seq` | the sharded sweep, by the K3 check |
+| K1 strict on `Outcome`s | K1: an `Outcome` counts only from the send's target | the unit test of what K1 counts, and the pins of seeds 329 and 992 |
+| P7 | K6: `ask` gives up on a `RangeMismatch` | K6's test |
+| P9 | K4: the range is not marked at exhaustion | K4's exhaustion |
+| PS | the guard reads the descriptor and not the store | `server.rs`'s unit test |
+
+Under K1 strict the two pins fail because that client's schedules reach their situations
+again. After that copy was taken only tests and comments changed, and P3, run again on the
+commit's own tree, failed the same six tests of `split.rs`.
+
+The first three of these are the last review's, and the rest are the clauses of K3 to K5 that
+no plant above takes out. They ran on GitHub, on this tree's client, against the `ananke-sim`
+library and every test of `split.rs`, `shard.rs` and `node.rs`
+([the run](https://github.com/pchrysostomou/ananke/actions/runs/51323161390)). Of the last
+three the first failed pins alone there, and the other two passed everything. So the client's
+tests gained a case for each, and every plant of this table was run again against those tests
+as they stand ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51326483904)).
+
+| plant | what it breaks | what caught it |
+|---|---|---|
+| no wait where the key moved | K3: a write whose key the descriptors of a node with no replica move is abandoned at once | the client's test of the wait where the key has moved |
+| no wait after a replica's refusal | K3: a write that a replica refuses after such a node is abandoned at once | the same test, and the pins of seeds 329 and 643 |
+| sends past the deadline | K4: an operation is sent on past its deadline | the client's test of K4's deadline, and the pins of seeds 128, 329 and 9535 |
+| the move not learned | the write drops the descriptors of a replica's refusal after such a node's | the client's test of the wait where the key has moved, and the pins of seeds 329, 643 and 992 |
+| a wait past the deadline | K3: a write whose deadline has passed is counted as a wait | the client's test of K4's deadline |
+| the lookup at exhaustion unbounded | K4: a get that every server refused looks its range up past the deadline | the client's test of K4's deadline |
+| no lookup at exhaustion | K4: such a get gives up at once | the client's test of K4's deadline, and K4's exhaustion |
+| the hint not preferred | K4: the next target is a voter, whatever the hint names | the client's test of K4's next target, and the pins of seeds 41 and 128 |
+| the rotation after a `NotLeader` | K4: after one with no leader the next target is the server after, refuser or not | the client's test of K4's next target |
+| the rotation after silence | K4: the same after a silent server | the client's tests of K4's next target and deadline, T1, T2, the sharded sweep, and the pins of seeds 128 and 1973 |
+| an empty refusal evicts | K5: the cache's entry goes, as with the client as built | three of the client's tests, K4's exhaustion, the sharded sweep by check 17, two of its variants' tests, and the pins of nine seeds |
+| the rotation after a move | K4: the same rotation where a replica's refusal moves a get | the client's test of K4's next target, and the pins of seeds 992 and 2272 |
+| the refuser's hint kept | K4: a refusal leaves the hint that names the refuser | the test of the wait in the client |
+| a moved get's lookup unbounded | K4: a get that a replica's refusal moved looks its key up past the deadline | the client's test of K4's deadline |
+
+A pin fails here because the plant moves its schedule, and says nothing about the rule.
+
+### Measured
+
+Four sets, the oldest first. The first two were taken before the branch was brought up to
+main, and are kept as they were taken.
+
+**Before the amendment.** These figures were taken on the PR's first two commits, locally,
+in release. They describe the client as first ruled, and not the tree this entry now
+describes.
+
+- At a thousand seeds, the premerge's: T1 returned lossless on 1,000 writes and 1,000
+  gets; with every message duplicated on 1,000 and 1,000, its clients leaving 4,994
+  replies uncounted; lossy on 762 and 987. T2 lossless on 1,000 and 1,000, lossy on 546
+  and 981. `ClientRetriesRefuser` was caught on all 2,000 operations and
+  `UnheldLocalDropped` on all 1,000 seeds.
+- At the gate's twenty, the sharded sweep: nodes with no replica answered 3,391 client
+  requests, 3,227 carrying nothing, 152 carrying other ranges and 12 while creating the
+  range; the clients met 2,852 of them, completed 1,584 operations after one, sent once to
+  a refuser after its refusal, on a hint, and left 241 replies uncounted. The node sweep
+  under the raft sweeps' arms: 4 answers, 3 carrying and 1 creating; 2 met, none
+  completed after one, none resent, 1 uncounted. `shard`, `node`, `split`, `raft`,
+  `ranges`, `reseed` and `install` passed whole at twenty seeds.
+- The client's first commit against main (the ruling's §7): one untracked harness, built
+  on each, ran seeds 0 to 99 of ten scenarios, the raft sweep, the node sweep, the
+  membership scenario on one group and on the node, the sharded sweep, `ranges`,
+  `install`, `reseed`, the split shapes and the late copy, and hashed every trace record's
+  `Debug`, times included. All 1,000 traces, 112,541,279 records, came out the same on
+  both trees. The amendment changed that client and this was not run again.
+
+**With the amendment**, locally, in release. The gate tier's run and the sweeps' counts are
+of the third commit's exact tree. The probe and the thousand-seed runs came before its last
+edits, which changed only tests, the shard table and comments. The client sends and answers
+now as it did then: the scope ruling changed its tests, its counters and its documents.
+
+- The gate tier passed: fmt, clippy, the direct-I/O check, doc, every `ananke-sim` and
+  `ananke-shard` test at twenty seeds, and the shard table.
+- At those twenty, the sharded sweep: nodes with no replica answered 3,356 client
+  requests, 3,191 carrying nothing, 149 carrying other ranges and 16 while creating the
+  range; the clients met 2,843 of them, completed 1,612 operations after one, sent 25
+  times to a refuser after its refusal, each on a hint, left 165 replies uncounted, and
+  held 129 writes to K3's wait, none of which returned in it. The node sweep: 5 answers,
+  4 carrying and 1 creating; 3 met, 1 completed after one, none resent, 1 uncounted, 1
+  wait.
+- How often the paths the plants break ran at twenty seeds, by the probe. The sharded
+  sweep: 26 `Outcome`s counted from a server other than the send's target, 28 replicas'
+  refusals of a write after one by a node with no replica, 113 refusals that a lookup went
+  on past, and the 129 waits. The split tests: 215 such refusals in lookups, 60
+  exhaustions, 20 of them writes', and 20 waits. No hint naming a refuser came a second
+  time (P2).
+- At a thousand seeds: T5's correct client took effect once on each and returned on 15;
+  `ClientRetriesRefuser` took effect twice on all 334 seeds where node 1 led P (33.4 %),
+  and on 101 where another did. T6's correct client and `UnheldLocalDropped`'s took effect
+  once on each, and `ClientKeepsSeqPastPending`'s twice on all 1,000. The tests of K4's
+  exhaustion and of K6 passed on all 1,000.
+
+**With the scope ruling**, on the branch brought up to main, with the first version of #92's
+change still under it, locally, in release.
+
+- Fmt, clippy, the direct-I/O check, doc and the shard table's check passed, and so did, at
+  twenty seeds, the `ananke-sim` library, every test of `split`, `shard`, `node` and
+  `reseed`, and the tests of `ananke-env`, `ananke-raft` and `ananke-shard`. The rest of the
+  gate and every larger tier are GitHub's.
+- At those twenty, T1 returned lossless on 20 writes and 20 gets; with every message
+  duplicated on 20 and 20, its clients leaving 102 replies uncounted; lossy on 14 and 20. T2
+  lossless on 20 and 20, lossy on 9 and 20. T5's correct client took effect once on each and
+  returned on none; `ClientRetriesRefuser` took effect twice on the 5 seeds where node 1 led
+  P, and on 3 where another did. T6's correct client and `UnheldLocalDropped`'s took effect
+  once on each, `ClientKeepsSeqPastPending`'s twice on all 20, and `ClientRetriesRefuser`'s
+  twice on 11. T7 gave two effects on all 20 with each client. K4's exhaustion and K6 passed
+  on all.
+- At two hundred, run to weigh the shard table's rows: in T6 `ClientKeepsSeqPastPending`
+  took effect twice on all, and `ClientRetriesRefuser` on 136 (68.0 %), every seed where
+  node 1 leads P among them; T7 gave two effects on all with each client.
+- The sharded sweep's counts are the amendment's, but for the waits, which are counted now
+  where they end: 128 lasted to the deadline and an `Outcome` ended none. The amendment's
+  129 counted one that had not ended when its run did. By the trace too, 25 operations went
+  back to a refuser, once each. `ClientKeepsSeqPastPending` failed the K3 check on 16 of the
+  seeds.
+- The node sweep: 5 answers, 4 carrying and 1 creating; 3 met, 1 completed after one, none
+  resent, 1 uncounted, and 1 wait, to the deadline.
+- `SingleMajorityInJointConsensus` is caught on the node on two of the first twenty seeds, 7
+  and 16.
+- The tree as it stands, without #92's first version, gives each of these twenty-seed figures
+  again, on GitHub
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327456793)). The whole
+  gate passed there too
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51327435269)), and again
+  once main's `sweep` profile (D-197, D-205) was merged in
+  ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51335359166)).
+
+**At a thousand seeds**, on GitHub: the premerge tier, on `3ca1f27`, in release, as the tier
+was built then ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51310844951)).
+It passed.
+
+- T1 returned lossless on 1,000 writes and 1,000 gets; with every message duplicated on 1,000
+  and 1,000, its clients leaving 4,994 replies uncounted; lossy on 762 and 987. T2 lossless
+  on 1,000 and 1,000, lossy on 546 and 981. They are the figures of the PR's first two
+  commits, above.
+- T5's correct client took effect once on each and returned on 15. `ClientRetriesRefuser`
+  took effect twice on the 334 seeds where node 1 led P (33.4 %), and on 101 where another
+  did.
+- T6's correct client and `UnheldLocalDropped`'s took effect once on each,
+  `ClientKeepsSeqPastPending`'s twice on all 1,000, and `ClientRetriesRefuser`'s on 709
+  (70.9 %). T7 gave two effects on all 1,000 with each client. K4's exhaustion and K6 passed
+  on all.
+- The sharded sweep: nodes with no replica answered 163,508 client requests, 156,486 carrying
+  nothing, 6,441 carrying other ranges and 581 while creating the range; the clients met
+  138,265 of them, completed 87,768 operations after one, and left 8,239 replies uncounted.
+  487 operations went back to a refuser, once each. 4,924 writes were held to K3's wait, and
+  every wait lasted to the deadline.
+- `ClientKeepsSeqPastPending` failed the K3 check on 78 of the hundred seeds of its pair on
+  the sharded sweep.
+- The node sweep: 262 answers, 4 carrying nothing, 179 carrying other ranges and 79 while
+  creating the range; 158 met, 70 completed after one, none resent, 8 uncounted, and 2 waits,
+  both to the deadline. Its replicas refused 7,054 requests at receipt, 66 at a read and 90
+  at apply.
+- `SingleMajorityInJointConsensus` is caught on the node on 232 seeds, 16 of them in the first
+  hundred, where D-084's tree had 14.
+- `RefusedAfterRefill` fired on 47 seeds. D-092's check asked of the asker on 2 of them, and
+  caught both, where D-137's tree had 43, 7 and 7. What that test asserts at this tier rests
+  on those two seeds now, and its doc says what to do if a later change leaves none.
+- Check 17 passed on every seed of both sweeps, and every floor and every catch this tier
+  asserts held, §10's among them. No run of the correct system reached `TRACE_CAP`, which
+  fails the run that does. The longest of the seventeen jobs took 7 min 44 s.
+
+Not measured: the weights of T6, of T7 and of the K3 check's pair in the shard table, which
+stay estimates; and `scripts/premerge.sh` on one machine, against #302's 1,894 s. The ten rows
+this change adds to the table come to 509 cpu s, on 14,906. The nightly is to run on the
+branch's last head. `SEED_42_BODY_HASH` is unchanged on every commit of code.
+
+---
+
+## D-198 — A panic escaping a sweep names the input and preserves the simulation evidence (#234, decided under the owner's delegation)
+
+**Question (#234, item 1).** A Rayon worker can panic while polling a simulated task or
+after its scenario has returned and the test checks the report. What trace should a
+failed sweep leave in each case?
+
+**Reproduction.** At the simulation sources of `b65e193`, a probe called `sweep(8, …)`
+with two workers and ran a scenario for seed `40 + input` at input 5. In one run a task
+panicked when polled. In a separate run the correct echo report returned, passed its
+checks, and the closure then panicked. Both failures propagated their original message.
+Both named an unnamed worker, neither named input 5 or simulation seed 45, and neither
+left a trace. The offset matters because existing parallel replay tests run seeds offset
+from the driver input. Another existing caller runs two echo variants at the same seed.
+
+**Recommendation.** Catch an unwind at the boundary of each worker invocation. Name its
+sweep call site and input, keep the original panic payload, and let the test fail. Save the
+actual partial trace when the panic escapes a running simulator. When the closure panics
+after a scenario returns, identify the most recently completed simulation as such and
+save its trace. Name the simulation seed separately from the input. If no simulator
+started, say so and write no trace. A trace-export or file error must be reported beside
+the original failure.
+
+The scope is one invocation. Parallel tests at different call sites and nested sweeps
+must not share a recording or overwrite one another's files. Keep no completed seed
+alive after its invocation. A panic that a test catches intentionally, such as the
+engine fixture's SSTable-order assertion, must still be handled by that test without
+producing a failed-seed artifact. Capture from the original run, since running a closure
+again can increment coverage twice or lock data the first panic poisoned. Export through
+the existing moirae and trace-file paths only on failure. Ordinary runs must preserve
+task destruction, trace bytes and verdicts.
+
+**Verification if accepted.** Exercise a panic in a simulated task, after a returned
+report, and before any simulation exists. Compare the saved events and seed with an
+independent run of the same fixture. Exercise offset seeds, repeated and nested
+scenarios, two simultaneous failures, and the engine's intentional catch. Check that a
+trace-write failure preserves the original message and payload. Compare successful
+parallel and sequential traces and measure the normal-path time and memory.
+
+**Decided 2026-12-20.** Claude accepted this scope under the owner's delegation
+of 2026-12-10 and assigned implementation to Astra. The owner's words in the public
+delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling with verification conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890758506).
+
+Finish every input. Print every escaping panic in input order on stderr, then resume
+the original payload of the lowest panicking input. Keep the harness's lines stable
+across worker counts, naming the call site, input, simulation seed and relative
+artifact path, or saying that no simulation started. Only the first five panicking
+inputs per sweep can write a trace. Distinguish partial and completed simulations,
+keep the recording by reference, and prevent nested or concurrent sweeps from
+overwriting one another's files. Compare one worker with several, including at least
+two panicking inputs. Preserve the echo golden trace and the Raft seed-42 body hash.
+Report normal-path time and memory. If the full premerge or nightly time increases
+by more than 2%, report it on the board before merge.
+
+**Built 2026-12-23.** `sweep` (`sim/parallel.rs`) runs each input through
+`catch_sim_panic` (`crates/ananke-env/src/sim/recording.rs`). A simulation reports its
+start and its end to the input that runs it. So when a panic escapes, the input knows
+which simulation was still running (`partial`), or which one ended last (`completed`).
+It holds that simulation's state by reference until the input returns or starts another
+simulation. The records are copied only when a trace is written.
+`Sim::with_panic_decoder` also says how to decode a scenario's messages, so the trace of
+a panic reads like the trace that the scenario exports itself. Every scenario that a
+sweep runs starts this way. The WAL and engine scenarios were the last to use `Sim::new`,
+which shows a message as its length only. Their exporters do the same, so naming the
+decoder changed no trace.
+
+A malformed seed count now stops the run (#234, item 3). Each of the three getters in
+`sim/lib.rs` panics on a value that is not an unsigned 64-bit number. Before, a typing
+mistake selected another count and the run passed. This replaces D-094's sentence that
+`released_seeds()` is "`ANANKE_RELEASED_SEEDS` when set and a number, else `seeds()`". It is
+now `ANANKE_RELEASED_SEEDS` when set, else `seeds()`.
+
+Building and reviewing it raised three more points. Claude, as the ruling's author,
+decided them on 2026-12-23.
+
+*Inputs take every lock they share through `ananke_sim::tally`.* Thirteen sweeps add each
+report to one tally behind a `Mutex`. A panic under that lock poisons it. With
+`lock().unwrap()`, every input that came to the tally later panicked too. The sweep then
+named those healthy seeds, gave them the traces, and resumed the lowest one's
+`PoisonError` in place of the real panic. Which seeds they were depended on the workers.
+One wrong seed was planted in the WAL sweep to show it. With seed 12 of 20 wrong, eight
+workers named all 20 and gave traces to seeds 0 to 4. With seed 150 of 200 wrong, four
+workers named 198. Through `tally`, one, four and eight workers name the wrong seed
+alone, write its trace and resume its own panic. `tally` ignores the poison. This is safe
+because nobody reads the half-written tally: `sweep` resumes the panic before the test
+gets that far. The poison stays on the lock, so `into_inner().unwrap()` after the sweep
+still fails if a closure caught its own panic under the lock.
+
+*Each line ends with what the panic said.* The ruling left that to the panic hook, so
+that it would be printed once. But the hook runs on one of Rayon's workers, and libtest
+gives a worker's output to the test that started the pool. If that test passes, libtest
+drops the text. CI captures the output of its tests, so its log would have named the seed
+and not what went wrong. The line now gives the payload's text, escaped with `{:?}` so
+that it stays on one line. With `--nocapture` the text appears twice, which is accepted. A
+payload that is neither `String` nor `&'static str` is named as such.
+
+*A trace has the same path on every run.* The writer replaces the file that an earlier run
+left, as `write_trace` does. Otherwise a second failing run in one checkout would print
+another path than the first, or than GitHub's fresh checkout, for the same failure. A test
+can also reach one call site several times and so use one name several times. From the
+second use in a process the name takes a suffix (`-1`, `-2`), so no trace of a run
+replaces another trace of that run. The process keeps the names it has used in a static,
+which is the kind of state that D-040 says the workspace does not have. Only a failed
+sweep touches it and no simulation reads it, so a seed's trace still does not depend on
+what ran before it.
+
+**What it does not do.** The line does not say where in the code the panic happened,
+because the payload does not carry that. The hook's own copy does, under `--nocapture`.
+
+The trace is that of the last simulation the input started. Seven sweeps start more than
+one simulation in an input. So an input must check each report before it starts the next
+simulation, as the documentation of `sweep` says. Two of the seven checked an earlier
+report after a later simulation had started:
+`a_node_that_leaves_a_refused_reads_registration_behind_is_caught` in
+`sim/tests/ranges.rs`, and
+`the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset`
+in `sim/tests/node.rs`. If such a check had panicked, the line would have given the right
+seed and another run's trace. Both now check first. Whatever else a sweep reads of an
+earlier report after that only counts or compares records, or looks for random draws among
+them, and cannot fail. No test holds a new sweep to this rule.
+
+Nested sweeps print in the order in which they end, and that depends on the workers. If a
+closure handles the panic of one simulator while an outer one is alive, and a later panic
+stops the outer one too, the trace is still the inner one's. No sweep does that today.
+
+A destructor that panics during unwinding still aborts the process. A panic at the record
+of a task's poll hangs the sweep (D-205). Nothing is named in either case. Two runs of one
+test in one checkout at the same time can replace each other's traces.
+
+**The normal path.** The Raft sweep `the_correct_server_passes_every_seed` ran at 1,000
+seeds in release, with eight workers on a laptop: three runs with the change and three on
+its parent `5bf60d3`, in turn.
+
+| Runs 1, 2, 3 | With the change | Parent |
+|---|---|---|
+| Instructions, billions | 1,136.4 / 1,133.0 / 1,144.1 | 1,143.4 / 1,137.5 / 1,143.7 |
+| User time, s | 200.3 / 200.0 / 206.1 | 200.5 / 203.1 / 205.4 |
+| Peak memory, MB | 1,946 / 1,877 / 1,758 | 1,768 / 1,815 / 1,673 |
+
+All six runs printed the same coverage, episodes and catches. The change took 0.3 % fewer
+instructions on average, and two runs of one side differ by more than that. With one
+worker, one run a side, it took 0.3 % more. So the normal path costs no time that this can
+measure. Other work kept the laptop busy, so the wall times (53 to 89 s) say nothing.
+
+It does cost memory. A scenario's simulation used to be freed before the checks on its
+report began. Its state now lives until the input returns, beside the report's own copy
+of the records. How much that is depends on the seed. With one worker the seeds run one
+after the other, so the peak is the heaviest seed's. Over the 1,000 seeds it was 1,624 MB
+with the change and 1,210 MB without it, which is 34 % more. Over seeds 0 to 19 it was
+653 MB and 623 MB. With eight workers the peak depends on which seeds run together. In the
+table it is 6 % higher on average, and two runs of one side differ by more than that. The
+10,000-seed nightly passed on GitHub's runners with the same retention (run 50657714962,
+on `0fa10ad`).
+
+**Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` runs sweeps in
+processes of their own, with one worker and with several. It holds the order, the payload,
+the text, the bound of five, the traces, the shared tally, the paths, and what a line says
+when its trace cannot be exported or written.
+`the_panic_text_is_in_the_failing_tests_captured_output` runs a sweep as CI does, with the
+output captured and the pool started by another test.
+`a_trace_is_named_after_the_test_that_ran_the_sweep` holds the test's name in the path. The
+tests in `recording.rs` hold which simulation is kept and where its records end.
+`every_getter_refuses_a_malformed_count` holds the seed counts.
+
+`sim/tests/parallel.rs` already ran seed 42 of the scenarios twice, alone and in a sweep,
+and now does so for the one-group quorum too. The run in a sweep now ends in a panic after
+its report, and the trace that this leaves is compared with the scenario's own export. They
+must be the same, with two exceptions. The split scenarios take their header before their
+last address is bound, so their own export shows the messages from it as unmapped. Only the
+header and those lines may differ there, and the panic's trace must show more of such a
+message than its length. The install and re-seed scenarios have no export, so there the
+test holds only that the messages are decoded. In the `sweep` profile, which CI uses
+(D-205), this makes the test binary 1.3 to 2.5 s slower, which is 8 to 12 %. Each of six
+measurements ran the old and the new binary one after the other on the same runner.
+
+Fifty-three mistakes were planted one at a time, and at least one of these tests failed each
+time:
+
+- *The payload.* The highest input's is resumed, or the first one to arrive, or a new one.
+- *The inputs.* The sweep stops at the first panic.
+- *The lines.* They come in the order of arrival, from a worker, or on stdout. The text is
+  missing, not escaped, or read from a `String` only. The label is always `partial`, or
+  always `completed`. The call site is that of `sweep` itself.
+- *The traces.* Four are written, or six. An input without a simulator leaves its place to
+  another. A panic in the export escapes. Half a file stays when a write fails.
+- *The paths.* The input, the seed, the label, the outer sweep or the test is not in the
+  name. Every run takes new names. A repeated name takes no suffix. An old file is not cut.
+- *The recording.* A nested sweep loses the outer input's. A simulator from outside the
+  input counts, or one that the input gave away does not. Events after the panic are
+  included. The trace is taken after the simulator is torn down. A simulation is kept when
+  a later one starts. Of two live simulators the outer one is kept.
+- *The decoder.* A scenario starts with `Sim::new`. This was planted in each of the fifteen
+  places where one of these tests runs a scenario whose messages are decoded.
+- *The tally.* `tally` unwraps the poison, or clears it.
+- *The counts.* Each of the three getters takes a malformed count for none.
+
+A panic was also planted in the check of an earlier run, in both sweeps that now check
+first. The trace was that run's own. In the old order it was the last run's.
+
+---
+
+## D-204 — An undecided history proves nothing: what a test does with one, and how its message reaches the reader (#92, decided under the owner's delegation)
+
+**Question.** The history search (`sim/lin.rs`) stops after 2,000,000 states of one key.
+A search that stops there has found no order for the operations, and it has not shown
+that there is none. Until #92 a variant's test counted such a run as a catch. #92 gave a
+run three outcomes: passed, violation and undecided. Two points were open. What does a
+test do with an undecided run if it claims that nothing was caught? And how does the
+reader learn which run was undecided?
+
+**What was wrong after #92.** The review planted a budget of 1, so that no history was
+decided ([run](https://github.com/pchrysostomou/ananke/actions/runs/51290936484)).
+
+- `d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold`
+  claims that two variants are caught on no seed. It passed with all 20 seeds undecided.
+- The message could be lost. A sweep's closures run on Rayon's workers, and libtest gives
+  what a worker prints to the test that started the pool (D-198). With two failing sweeps
+  in one process, the second test's 20 messages were in neither test's output. The first
+  test's came in the order in which the workers finished.
+
+**Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+"re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos
+kane to kalitero". The
+[ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7986486910):
+
+1. A search that runs out of its budget ends its run as *undecided*. That is neither a
+   catch of a variant nor a pass of the correct node.
+2. A test of the correct node fails on an undecided run, as it does today.
+3. A test that counts a variant's catches keeps an undecided run in the denominator and
+   out of the catches. That can only make a floor harder to meet.
+4. A test that claims a variant is not caught needs every run it rests on to be decided.
+   It fails if one was not, and names the seed.
+5. The test that ran a sweep prints each undecided run once, with its seed and the
+   search's own message, in seed order. The closures hand their lines to the sweep, which
+   prints them after it has finished, on the thread that called it.
+
+The search and its budget do not change. An undecided run can lower the rate that a test
+prints but never raise it, and it can make a floor fail but never make one pass.
+
+**Built 2026-12-23,** on D-198's sweep driver (`sim/parallel.rs`).
+
+*A closure that has a line to print gives it to `say`.* The sweep keeps the line with the
+input that said it. After the last input, the thread that called the sweep prints the
+lines, the inputs in order, and then D-198's report of the panics. The lines of an input
+that panicked are printed too. An undecided run's message goes this way. Outside a sweep
+`say` prints at once. An input that says nothing allocates nothing and takes no lock.
+
+A sweep can run inside another sweep's closure. Its lines then count as lines of the
+outer input, and so does its report of panics, which a worker printed until now. While
+the outer input waits, Rayon can run another outer input on the same worker. So each
+input has a list of its own, and the one that waited gets its list back.
+
+*A test that claims an absence calls `assert_decided`* with the outcomes of the runs that
+the claim rests on. If some were undecided it fails and names them: "this test rests on
+every run being decided, and 2 of 4 were not: seed 1, seed 3 Blocked". Twenty-one tests
+make such a claim: thirteen in `sim/tests/node.rs`, four in `shard.rs`, three in `raft.rs`
+and one in `ranges.rs`. They say that a variant is caught on no seed, that one check and
+no other catches it, that a pair of bugs is caught on the seeds of one of its halves, or
+that the runs of pinned seeds pass, or do not fail in one certain way. Sixteen of them
+passed on an undecided run. The other five failed on one already, in words of their own.
+
+Three tests of a pinned seed look for the words of one check. For seed 248 that check
+comes after the history, so an undecided run never asked it. For seeds 5620 and 9535 it
+comes before the history, so an undecided run has passed it. These two call the helper all
+the same, so that the claim does not depend on the order of the checks.
+
+*A positive control names every undecided run.* `verdict` gave the message of the first
+failing seed and only the numbers of the others. What the search said of each other
+undecided run now follows, a line for each. A test that takes the verdict through
+`expect` or `unwrap` shows the line breaks as `\n`. The two sweeps of the check-quorum
+scenario do not use `verdict`. They print through `say`, and their positive controls call
+`assert_decided`.
+
+**What it does not do.** A sweep that never ends prints none of its lines, and neither
+does one whose process dies. Two tests in `raft.rs` sweep a list of pinned seeds, and
+their lines come in the order of the list. Ten unit tests of the search itself take any
+error for a violation, and a search that ran out is an error too
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51313710787)). The search is
+outside this decision, so `sim/lin.rs` stays as it is.
+
+**What was checked,** on GitHub and in release.
+
+- *The two defects, again*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51301266157)). With a budget
+  of 1 the D-049 test fails and names its 20 seeds, with one worker and with several. With
+  a budget of 16 the search decides seed 18, and the test names the other 19. With
+  `assert_decided` planted out it passes again. Two failing sweeps in one process each
+  show their own 20 messages, in seed order. With the message printed from the closure
+  again, the second test shows none.
+- *Every test of the node, raft, ranges, shard and split files, at 20 seeds*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322384502)). Each search
+  was made to say how it ended. At its own budget all 193 tests pass and none of the 1,292
+  searches runs out. With a budget of 1 all 1,210 do, 104 tests fail and 89 pass. 27 of
+  the 89 had an undecided run. None of them claims an absence. They ask for at least one
+  catch, at this tier or at a higher one, or they read a fold or only print. 62 tests had
+  no undecided run. 129 name each of theirs once, in the order of the sweep's inputs. The
+  other two are pins of one seed, which fail in words of their own.
+- *The same tests, with each search left undecided in its turn*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51322484036)). 35 of them
+  pass with an undecided run. None of the 35 claims an absence, and none is a pin of a
+  seed.
+- *Each of the twenty-one claims, on an undecided run.* With a budget of 1 thirteen of
+  them fail in `assert_decided`. The other eight do not get that far. In three every run
+  at 20 seeds is caught before the search, and in two the floor fails first. So a plant
+  read every violation of an even seed as undecided
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51302381084)). The five fail
+  and name those seeds. In the pins of seeds 57, 5620 and 9535 the run that must pass is
+  undecided first. So a plant left one search of a test undecided, each in its turn
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321909061)). The three
+  fail and name the seed. With `assert_decided` planted out as well all eight pass.
+- *More seeds* ([run](https://github.com/pchrysostomou/ananke/actions/runs/51299964114)).
+  With `ANANKE_SEEDS` at 1,000 the sixteen tests that called `assert_decided` by then
+  pass. With 10,000 three of them were run, and they pass. No run was undecided. This was
+  before the change to `verdict`, which none of the sixteen uses. The other five run
+  pinned seeds, which `ANANKE_SEEDS` does not change.
+- *Sixteen mistakes planted in the driver, one at a time*
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321496891)). Each one makes
+  a unit test of the driver fail. An undecided run is printed from the closure. `say` prints
+  at once inside a sweep. The lines come in the order in which the inputs finish. Each
+  worker has one list, so a nested sweep's lines go to the wrong input. The input that
+  waited does not get its list back. The lines of an input that panicked are dropped. A
+  worker prints the panic report of a nested sweep. A line said outside a sweep is kept.
+  `assert_decided` lets an undecided run through. `verdict` leaves out the search's words.
+  A message that only quotes the word counts as undecided. The other five passed the unit
+  tests until the review of this change
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51321956925)). `violation`
+  gives the message of an undecided run, and so does `violations`. A sweep keeps the
+  lines of five inputs only. `assert_decided` names five runs only. `verdict` gives the
+  search's words for five others only.
+
+---
+
+## D-203 — Plants and directed tests run on GitHub, a job for each case (decided under the owner's ruling of 2026-12-23)
+
+**Question.** Where does a plant run? A plant is a defect put into the code on purpose, to
+see a test catch it. AGENTS.md §6.2 asks every review to try one.
+
+**Why it matters now.** The laptop runs one heavy job at a time (AGENTS.md §5). On
+2026-12-23 at 08:35Z six jobs waited for it. The oldest had waited 64 minutes, and the
+thirty cases of #343's review were in it: 29 plants and a control. A plant needs a build
+and a few named tests, and GitHub can run many of them at once.
+
+**The owner's ruling,** in chat on 2026-12-23,
+[relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7987305638):
+"rotaton auta ola pou sizitisame kai an simfoni pame na proxorisoume na ta akanoume". That
+is: ask it, Claude's working session, about everything we discussed, and if it agrees, let
+us go ahead and do it. One of the things discussed, the third in that comment, was tests
+started by hand on GitHub instead of the laptop. Claude agreed to it there. The condition
+that the owner had repeated is "xoris na xasoume piotita kai elexous", that is, without
+losing quality and checks.
+
+**Decided 2026-12-23** under that ruling. AGENTS.md §5 allows a workflow change only where
+an owner's entry names and assigns it. This entry names the change and assigns it to
+Claude, in the PR that adds the entry, as D-154 does for the nightly workflow:
+- a new workflow, `.github/workflows/plants.yml`;
+- its two scripts, `scripts/plant.sh` and `scripts/plants-dispatch.sh`;
+- the lines of AGENTS.md and CLAUDE.md that say where a plant runs.
+
+Nothing else in the workflows, Sonar or the repository's settings changes under this
+entry. The number was
+[reserved on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7985995559)
+for the same files. That comment still names the owner's delegation of 2026-12-10. This
+entry does not rest on it.
+
+1. **The workflow.** `.github/workflows/plants.yml` is started by hand on a ref with a list
+   of cases. Each case gets a job of its own, on a fresh runner, for at most 60 minutes, so
+   a plant that aborts or hangs takes no other case with it.
+
+   At most 20 cases of a run go at once, half of the 40 jobs that the account can run. The
+   other half is for CI and the nightly, which a merge waits for. Together they can want more
+   than that half, since CI starts all its test groups at once (D-205). And the cap is each
+   run's own, so two large runs can take every slot. A large run starts when no merge waits.
+2. **A case** gives a name, the arguments of `cargo test`, the outcome it expects, a patch
+   and a seed count. `scripts/plant.sh` runs it and gives the fields. A case without a
+   patch that expects its tests to pass is a control, or a directed run of a test.
+
+   The seed count is 1 to 1000, with no leading zero. With 0 a test can pass and have run
+   nothing, as `a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice`
+   would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
+   alone (CLAUDE.md). A count too large to parse would stand in the log while the tests ran
+   their default of 20.
+
+   The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
+   `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
+   `ANANKE_DEEP_SEEDS`. No field sets that, and without it the test passes and has run
+   nothing. cargo's `--config env.ANANKE_DEEP_SEEDS='20'`, among the arguments, sets it.
+   The arguments can give `ANANKE_SEEDS` any count in the same way, and the log shows them.
+3. **What a green job shows.** The job of a case that expects `fail` is green only if a test
+   started, `cargo test` failed, libtest's list of failures has every test that the case
+   names in `fails`, and the output has every text that it gives in `says`. Such a case must
+   give one of the two. Whatever a case expects, a patch that does not apply, tests that
+   cargo does not build, a run in which no test started and an output that was not kept
+   whole are red, because they show nothing. `--doc` is red too: cargo does not build
+   doctests apart from a run. With `-p ananke-env` alone they run after the other tests. If a
+   crate has plain doctests and also some that rustdoc builds apart, such as `compile_fail`
+   ones, rustdoc runs libtest twice, and `fails` sees only the second list. No crate here has
+   both today, and `says` reads the whole output.
+
+   The list of failures is the one that ends the output of a test binary that failed. Two
+   other lists look the same and do not count. With `--show-output` libtest lists the tests
+   that passed. And two tests of the simulator run their own binary again, and print what
+   it said if it failed. A test that ends its process leaves no list, so `says` has to ask
+   for what cargo prints of it, for example `signal: 6, SIGABRT`.
+
+   A green job does not show why a test failed. A test in `fails` counts when it fails on a
+   full disk. A text in `says` counts wherever the output has it, so a test that passes can
+   print it while another one fails. `fails` does not say which test binary it means, and
+   `same_seed_gives_byte_identical_trace` is in four. At the end of its output cargo names
+   the binary that failed, so `says` can ask for that.
+
+   **What shows the reason is a control:** a case with the same tests, the same seeds and no
+   patch, which is green and does not print the texts in `says`.
+   `scripts/plants-dispatch.sh` refuses a manifest in which a case that expects `fail` has
+   none. No script compares the two outputs. Whoever cites the run reads both.
+
+   A control can answer for `says` only if its output can show the text. libtest hides what
+   a passing test prints, unless the arguments have `--nocapture` or `--show-output` after
+   the `--`. Without one of them the control is silent even about a text that the test
+   prints on every run. The dispatcher does not ask for them, because cargo's own lines are
+   never hidden, and a case can ask for those alone.
+
+   **What stays unproved** is another cause that the control does not show. Each job has a
+   runner of its own, and one runner can fail alone. A test that fails now and then can
+   fail in the plant's job and pass in the control's. A patch can break more than it was
+   meant to.
+4. **Work that is not on GitHub yet** goes in as `base`, a patch applied before every case's
+   own. GitHub takes 65,535 characters of inputs, and the patches are compressed.
+5. **The evidence is the run, and it expires.** Each job prints the commit, the tree and its
+   patches before it builds. GitHub keeps this repository's logs for 90 days, which is also
+   the most that can be set. So a PR, a review or an entry that links a run also states its
+   outcome in words.
+6. **It is no check of a PR.** What a merge needs is AGENTS.md §6.5, unchanged. This adds
+   nothing to it and takes nothing away.
+7. **The laptop keeps** what depends on macOS or measures the machine: D-154's local side,
+   and the measured premerge that a stage records.
+
+`scripts/plants-dispatch.sh` builds the inputs from a manifest, a JSON file beside the
+patches, and starts the run. It refuses a key that it does not know: `bsae` for `base`
+would start the run without the base.
+
+**What it can reach.** Only an account with write access can start it. Its token reads the
+repository and nothing else, and it gets no secret. The inputs reach the script as
+environment values, never as the text of a command. The run is public, with its title, its
+cases and their patches, so `scripts/plants-dispatch.sh` refuses a manifest or a patch that
+holds the path of the home directory (AGENTS.md §3). It does not see that path inside a
+binary file, because the patch of such a file is compressed.
+
+**Not chosen.**
+- **A pushed branch for each plant, under the nightly's tiers.** Each would run every
+  sweep in 17 jobs to show one test, and leave a branch behind.
+- **All the plants of a change in one job.** One that hangs or aborts would end the rest.
+- **A cache of the build.** A cold release build of the simulator took 42 to 59 seconds on
+  four runners, so a cache would save less than its upkeep costs, and a stale one could
+  hide a plant.
+
+**Checked.** The workflow file has to be on main before GitHub starts it under its own name,
+so the trials ran it under the nightly's name, on branches that never merge.
+- *With stand-ins for `cargo` and `gh`,* in bash 3.2 on macOS and
+  [in bash 5.3 on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51328430532),
+  199 calls of the two scripts all ended as they should.
+  - Green are a caught plant, by the name of its test, by a text or by its binary, a plant
+    that ends its process, and a control. The limits of item 3 are green too: the named
+    test fails on a full disk, or a test that passes prints the text while another fails.
+  - Red are a plant that nothing catches, a failure without the named test or the text, a
+    name that only one of item 3's two other lists has, a run in which no test started,
+    tests that do not build, a patch that does not apply, an output that was not kept
+    whole, a control that fails, a seed count outside 1 to 1000, and a case that expects
+    `fail` and gives neither `fails` nor `says`.
+  - Refused before `gh` is called are a plant without a control, or whose control has
+    another test, other seeds or a patch, an unknown key, a seed count outside 1 to 1000,
+    the home directory's path in a text of the manifest or in a patch, and an option in
+    the place of the ref. A manifest from a pipe is checked like one from a file.
+  - With one rule of the scripts at a time taken out or changed, 66 in all, some call
+    ended otherwise each time. Two of the 66 matter to macOS's `sed` and `awk` alone, and
+    were tried there. The others were tried on GitHub.
+- *On GitHub.* [The first run](https://github.com/pchrysostomou/ananke/actions/runs/51289906405)
+  took four cases in 97 seconds: a control, D-199's plant caught by the test written for
+  it, the correct Raft sweep at 1000 seeds, and a case with nothing planted, red as meant.
+  [The last trial](https://github.com/pchrysostomou/ananke/actions/runs/51326200799) ran the
+  scripts as they stand here, in 23 cases. Two were the checks above in an earlier form.
+  - Green were these two, shellcheck, the controls, the deep-levels sweep at 20 seeds,
+    D-199's plant with `--nocapture` and with `--show-output`, a doctest that fails, by its
+    name, and a test that ends its process, by what cargo prints of it.
+  - Red, as meant, were a plant that nothing catches, 10,000 seeds, 0 seeds, `--doc`, and
+    the test that ends its process, by its name. So were two cases in which another test
+    failed and the named one passed, each with one of item 3's two other lists.
+  - One name planted in two binaries was red as meant, because cargo stops at the first
+    that fails. With `--no-fail-fast` it was green.
+- *In use.* Within twenty minutes the work on #343, #92 and #312 had sent it 105 more cases
+  in six runs. [Thirty of them](https://github.com/pchrysostomou/ananke/actions/runs/51290807246)
+  took 2 minutes 46 seconds: 22 were green, and eight were plants that no test caught. The
+  same thirty had been queued on the laptop at 07:30:44Z. They were sent to GitHub 80
+  minutes later and were done at 82.
+- *What use changed.* One of those cases was red although its test had failed: another
+  test's output had split the line `test NAME ... FAILED` that `says` looked for. `fails`
+  now reads the list of names that ends libtest's output. Six of these first seven runs had
+  the script without `fails`. [The seventh](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)
+  was the first with it: thirty cases of D-199's, all green.
+- *What the review changed.* [Its run](https://github.com/pchrysostomou/ananke/actions/runs/51313489524)
+  had a green job for a named test that had passed: with `--show-output` the script took
+  the name from the list of the tests that passed. In another green job the plant had not
+  caused the text in `says`, which the tests print on every run. The control had that text
+  on no line, and on eleven with `--nocapture`. So item 3 now says which list counts and
+  when a control can answer for `says`. The output of 1116 earlier jobs, given to the new
+  script, got the verdict that it had then, but for three jobs: the first of these two,
+  [one made to show the other list](https://github.com/pchrysostomou/ananke/actions/runs/51322752543/job/158549846819),
+  and one at 10,000 seeds, which item 2 refuses.
+- *The 40 jobs.* The ruling's comment counts 39 at 08:09Z on 2026-12-23. By the start and
+  end times that GitHub gives for that day's jobs, 40 ran at 08:50:42Z: 20 of #343's cases,
+  16 of a nightly and four of main's CI. No second until 09:37Z had more.
+
+---
+
 _Next entry: D-209. Add one before implementing anything not covered above._
