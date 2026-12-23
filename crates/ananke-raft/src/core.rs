@@ -417,7 +417,8 @@ pub struct RaftConfig {
     /// Whether a leader appends the joint entry in the step that accepts a change, before
     /// the servers it adds have caught up: the mistake of a leader without RAFT.md §1's
     /// learners-first rule (D-029). Such a change has neither a learner's round nor the
-    /// no-op that D-196 gives the first round as its target. No correct server sets it. The
+    /// no-op that D-196 gives the first round as its target. The leader feeds the servers it
+    /// adds from the joint entry on, as it feeds any voter. No correct server sets this. The
     /// range layer's `JointBeforeCaughtUp` does (SHARD.md §10), and it is not one of
     /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
     // D-169
