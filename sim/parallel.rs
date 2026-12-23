@@ -292,7 +292,7 @@ impl VariantOutcome {
         let Err(message) = result else {
             return Self::Passed;
         };
-        if run_and_check(&message).1.starts_with(crate::lin::UNDECIDED) {
+        if is_undecided(&message) {
             say(message.as_str());
             Self::Undecided(message)
         } else {
@@ -319,6 +319,11 @@ fn run_and_check(message: &str) -> (&str, &str) {
         Some((run, check)) if run.starts_with("seed ") => (run, check),
         _ => (message, message),
     }
+}
+
+/// Whether a scenario's message says that the history search did not decide the run.
+fn is_undecided(message: &str) -> bool {
+    run_and_check(message).1.starts_with(crate::lin::UNDECIDED)
 }
 
 /// Fails if the history search did not decide one of `outcomes`, and names every such run
@@ -360,10 +365,21 @@ pub fn variant_violation(result: Result<(), String>) -> Option<String> {
     }
 }
 
+/// The violations among a sweep's outcomes, in seed order.
+#[must_use]
+pub fn violations(outcomes: &[VariantOutcome]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter_map(VariantOutcome::violation)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The verdict of a positive control over per-seed results in seed order: `Ok`
 /// when every seed passed, else the first violation, which must name its seed,
 /// followed by the other failing seeds so a run that fails on several says so at
-/// once.
+/// once. If the history search did not decide some of those others, what it said of
+/// each stands on a line of its own after that (D-204).
 ///
 /// # Errors
 ///
@@ -376,12 +392,18 @@ pub fn verdict(results: &[Result<(), String>]) -> Result<(), String> {
     let Some((_, first)) = failing.next() else {
         return Ok(());
     };
-    let others: Vec<String> = failing.map(|(seed, _)| seed.to_string()).collect();
+    let (others, messages): (Vec<String>, Vec<&str>) = failing
+        .map(|(seed, message)| (seed.to_string(), message.as_str()))
+        .unzip();
     if others.is_empty() {
-        Err(first.clone())
-    } else {
-        Err(format!("{first} (seeds {} failed too)", others.join(", ")))
+        return Err(first.clone());
     }
+    let mut text = format!("{first} (seeds {} failed too)", others.join(", "));
+    for undecided in messages.into_iter().filter(|message| is_undecided(message)) {
+        text.push('\n');
+        text.push_str(undecided);
+    }
+    Err(text)
 }
 
 #[cfg(test)]
@@ -465,6 +487,37 @@ mod tests {
         assert_eq!(
             verdict(&[Err("seed 0: alone".to_owned())]),
             Err("seed 0: alone".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_verdict_gives_the_words_of_the_search_for_every_undecided_run() {
+        let undecided = |seed| format!("seed {seed}: {}key {seed}", crate::lin::UNDECIDED);
+        // The violations of seeds 1 and 3 quote a key that says "undecided: ". The search
+        // decided both runs.
+        let proven = "seed 1: linearizability: undecided: in a key".to_owned();
+        assert_eq!(
+            verdict(&[
+                Ok(()),
+                Err(proven.clone()),
+                Err(undecided(2)),
+                Err("seed 3: timers: undecided: in a key".to_owned()),
+                Err(undecided(4)),
+            ]),
+            Err(format!(
+                "{proven} (seeds 2, 3, 4 failed too)\n{}\n{}",
+                undecided(2),
+                undecided(4)
+            ))
+        );
+        // The first failing run is undecided itself. Its words stand once.
+        assert_eq!(
+            verdict(&[Err(undecided(0)), Ok(()), Err(undecided(2))]),
+            Err(format!(
+                "{} (seeds 2 failed too)\n{}",
+                undecided(0),
+                undecided(2)
+            ))
         );
     }
 
