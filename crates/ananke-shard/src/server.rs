@@ -4166,15 +4166,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             // on a node that joined, every replica an install made on it
             // (D-109); the anchor holds no descriptor and is no range.
             // D-100
-            // The instrument that drops node 1's right halves at its restart reopens
-            // none of them, nor any replica an install made there (PROPOSED D-141).
+            // The instrument that drops right halves at a restart reopens none of them on
+            // node 1, nor any replica an install made there (PROPOSED D-141). A node that is
+            // no bootstrap node has only replicas that installs made, and reopens none.
             // PROPOSED(D-141)
-            let discovered =
-                if server == 1 && range_variants.contains(RangeVariant::RestartDropsRightHalves) {
-                    Vec::new()
-                } else {
-                    discover_ranges(anchor.engine(), &hosted).await?
-                };
+            // D-216: the node that a move put a replica on.
+            let drops = range_variants.contains(RangeVariant::RestartDropsRightHalves)
+                && (server == 1 || !is_bootstrap);
+            let discovered = if drops {
+                Vec::new()
+            } else {
+                discover_ranges(anchor.engine(), &hosted).await?
+            };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
                     .open_sibling(KeyPrefix::group(range.id.get()))

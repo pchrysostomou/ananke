@@ -263,8 +263,9 @@
 19	engine	0.2	the_seed_42_trace_is_written_for_the_studio	6
 19	echo	0.1	same_seed_gives_byte_identical_trace	4
 19	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 20: 5820.9 cpu s
+# shard 20: 7720.9 cpu s
 20	raft	2082.1	a_server_whose_refusal_is_not_durable_is_caught	3
+20	node	1900.0	a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start	6
 20	engine	1843.7	an_engine_that_acknowledges_before_the_log_is_caught	6
 20	node	1025.2	a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node	6
 20	engine	360.7	an_install_whose_repair_precedes_its_switch_is_caught	1

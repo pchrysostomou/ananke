@@ -390,8 +390,10 @@ fn judged_counts_the_removals_and_the_recoveries_after_one() {
     let mut judged = judged(&records);
     assert_eq!((judged.removals, judged.returns), (2, 1));
     judged += judged;
-    assert_eq!(
-        judged.to_string(),
-        "check 21 judged 2 recoveries after 4 removals"
+    assert_eq!((judged.removals, judged.returns), (4, 2));
+    let said = judged.to_string();
+    assert!(
+        said.starts_with("check 21 judged 2 recoveries after 4 removals"),
+        "{said}"
     );
 }

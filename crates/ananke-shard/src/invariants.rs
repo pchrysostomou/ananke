@@ -23,7 +23,9 @@
 //! (PROPOSED D-141);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
-//! (D-116), SHARD.md §5's "R already initialised here" asked of the trace. The
+//! (D-116), SHARD.md §5's "R already initialised here" asked of the trace. A fifth clause
+//! has a fold of its own ([`Fold::StartStates`]): a start states every replica its node has
+//! (D-216). The
 //! second clause is folded, compared under the equivalence test, and not in the
 //! [`Checker`]'s verdict ([`Fold::RightHalf`]): the node sweep and the sharded sweep
 //! assert it of the correct system beside that verdict (PROPOSED D-141). The installed
@@ -96,9 +98,10 @@
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
-//! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
-//! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`]), and the right half's is
-//! not in the checker's (D-107, D-116, D-128).
+//! on the same write (D-106). Check 8's five clauses are a verdict each ([`Fold::Overlap`],
+//! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`], [`Fold::StartStates`]).
+//! The right half's is not in the checker's (D-107, D-116, D-128), and the start's is asked at
+//! a run's end alone ([`Checker::ended`], D-216).
 //!
 //! The keys the trace carries are user keys; the spans are encoded (§1), so every
 //! comparison encodes the key as the store does (`ananke_raft::apply::user_key`).
@@ -109,12 +112,13 @@
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
 // D-168: check 15.
-// D-216: check 21 by the incarnation.
+// D-216: check 21 by the incarnation, and check 8's start's clause.
 
 mod durable;
 mod factor;
 mod judged;
 mod readd;
+mod stated;
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
 
@@ -3088,7 +3092,7 @@ impl Removals {
 }
 
 /// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17,
-/// 19, 20, 21 and 22, check 18's two clauses and check 8's four, each with a verdict of its own
+/// 19, 20, 21 and 22, check 18's two clauses and check 8's five, each with a verdict of its own
 /// in [`Checker`].
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -3145,14 +3149,20 @@ pub enum Fold {
     /// Check 21, a removal is durable: no start states the incarnation its node removed.
     // D-216: the incarnation decides.
     RemovalDurability,
+    /// Check 8's start's clause: a start states every replica its node has. It is asked at a
+    /// run's end ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
+    // D-216
+    StartStates,
 }
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
     /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15 and 21, then check 19 — and then check
-    /// 8's right half's clause, which it does not ask ([`Fold::VERDICT`]).
+    /// 8's right half's clause and its start's clause, which it does not ask
+    /// ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
-    pub const ALL: [Self; 17] = [
+    // D-216: check 8's start's clause.
+    pub const ALL: [Self; 18] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3170,14 +3180,15 @@ impl Fold {
         Self::RemovalDurability,
         Self::Tiling,
         Self::RightHalf,
+        Self::StartStates,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
     /// then its install clause and its created-twice clause last, so that no violation a
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
-    /// (D-116) — and check 8's right half's clause not at all (D-107,
-    /// D-128). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
+    /// (D-116) — and check 8's right half's clause and its start's clause not at all (D-107,
+    /// D-128, D-216). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
     /// others leave implicit, so where it trips beside one of them — check 8's overlap
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where no other
@@ -3204,12 +3215,16 @@ impl Fold {
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is four folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
             Self::DescriptorAgreement => 7,
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => 8,
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::StartStates => 8,
             Self::ServingWithinSpan => 9,
             Self::GenerationsRise => 10,
             Self::MetaNeverGoesBack => 16,
@@ -3224,7 +3239,7 @@ impl Fold {
         }
     }
 
-    /// The words every violation of the fold begins with: check 8's four clauses share
+    /// The words every violation of the fold begins with: check 8's five clauses share
     /// theirs, and [`Fold`]'s `Display` tells them apart.
     #[must_use]
     pub const fn words(self) -> &'static str {
@@ -3236,9 +3251,11 @@ impl Fold {
             Self::ClientRefreshes => "client refreshes:",
             Self::RangeIds => "range ids:",
             Self::SplitLineage => "descriptor lineage:",
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => {
-                "one owner per key:"
-            }
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::StartStates => "one owner per key:",
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
@@ -3257,6 +3274,7 @@ impl std::fmt::Display for Fold {
             Self::RightHalf => ", the right half's clause",
             Self::InstallSpan => ", the install clause",
             Self::CreatedTwice => ", the created-twice clause",
+            Self::StartStates => ", the start's clause",
             _ => "",
         };
         write!(
@@ -3295,6 +3313,7 @@ pub struct Checker {
     removals: Removals,
     // D-216
     durability: durable::RemovalDurability,
+    starts: stated::StartStates,
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
@@ -3350,6 +3369,7 @@ impl Checker {
         self.changes.push(record);
         self.removals.push(record, &self.descriptors);
         self.durability.push(record, &self.descriptors);
+        self.starts.push(record);
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
@@ -3386,8 +3406,8 @@ impl Checker {
     /// `fold`'s own verdict: its first violation, whatever the other folds found. A fold
     /// latches its message and stops judging at its violation; one whose state another
     /// fold reads goes on folding that state — check 7's map, which every fold here
-    /// reads, and check 18's grants, which the split clause reads ([`IdsUnique`]). Check
-    /// 8's four clauses are one fold's ([`OneOwnerPerKey`]), each latching its own.
+    /// reads, and check 18's grants, which the split clause reads ([`IdsUnique`]). Four of
+    /// check 8's clauses are one fold's ([`OneOwnerPerKey`]), each latching its own.
     ///
     /// # Errors
     ///
@@ -3419,13 +3439,14 @@ impl Checker {
                 .and_then(|factor| factor.error.clone())
                 .map_or(Ok(()), Err),
             Fold::RemovalDurability => self.durability.verdict(),
+            Fold::StartStates => self.starts.verdict(),
         }
     }
 
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 17] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 18] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -3460,14 +3481,19 @@ impl Checker {
 
     /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
     /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
-    /// prefix (D-192).
+    /// prefix (D-192). Then check 8's start's clause ([`Fold::StartStates`]). A start that has
+    /// closed says the same at the run's end as when it closed, so a run is not stopped for
+    /// it, and every scenario asks it here (D-216).
     ///
     /// # Errors
     ///
     /// The first violation.
     // D-192
+    // D-216: and the start's clause.
     pub fn ended(&self) -> Result<(), String> {
-        self.verdict().and_then(|()| self.meta.ended())
+        self.verdict()
+            .and_then(|()| self.meta.ended())
+            .and_then(|()| self.verdict_of(Fold::StartStates))
     }
 }
 
@@ -3494,8 +3520,8 @@ pub fn folded_for_moves(records: &[TraceRecord]) -> Checker {
 
 /// The checks folded over `records`, a whole run, from the first: the whole-trace form
 /// of [`Checker::verdict`], and then check 16's clause for a run's end, which only a
-/// whole run can answer ([`Checker::ended`], D-192). Compare a prefix with
-/// [`folded`]'s verdicts.
+/// whole run can answer, and check 8's start's clause ([`Checker::ended`], D-192, D-216).
+/// Compare a prefix with [`folded`]'s verdicts.
 ///
 /// # Errors
 ///
@@ -3525,6 +3551,7 @@ mod tests {
     use super::*;
 
     mod durable;
+    mod stated;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
@@ -6940,8 +6967,10 @@ mod tests {
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
-            [7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19, 8],
-            "every fold, the verdict's first and check 8's right half's clause last"
+            [
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 19, 8, 8
+            ],
+            "every fold, the verdict's first, then check 8's right half's and start's clauses"
         );
         assert_eq!(
             Fold::GenerationsRise.to_string(),
