@@ -1155,15 +1155,16 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    records the new voters in the apply batch, and X's leader sends the meta update (§1).
 5. `s`'s replica is collected only once some replica of X has applied a descriptor at a
    higher generation than `s`'s own that excludes `s`. Applied means committed, so that
-   is proof `C_new` committed. Until then its state stays: a truncation that reverts
-   `C_new` restores its right to campaign (D-033; RAFT.md:163-168). A replica emptied
-   early is a placeholder on its node, which a leader of X re-seeds (§5); the install
-   carries the stream's term and no vote (RAFT.md:525-526), so the replica could grant a
-   second vote in a term it had voted in. After ten maximum election timeouts with no
-   message from a leader of X, `s`'s replica asks the leader meta names for X for X's
-   descriptor, and collects itself on such proof; CockroachDB's replica GC consults a
-   newer descriptor the same way. The ten timeouts are unmeasured and open to change
-   (Q27). §10's `GcBeforeRemovalCommitted` collects it early.
+   is proof `C_new` committed. Until then its state stays: `s` can be the one server
+   that is able to finish the change (RAFT.md §1, D-213), and a truncation that reverts
+   `C_new` makes it a voter again. A replica emptied early is a placeholder on its node,
+   which a leader of X re-seeds (§5); the install carries the stream's term and no vote
+   (RAFT.md:525-526), so the replica could grant a second vote in a term it had voted
+   in. After ten maximum election timeouts with no message from a leader of X, `s`'s
+   replica asks the leader meta names for X for X's descriptor, and collects itself on
+   such proof; CockroachDB's replica GC consults a newer descriptor the same way. The
+   ten timeouts are unmeasured and open to change (Q27). §10's
+   `GcBeforeRemovalCommitted` collects it early.
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
@@ -1385,7 +1386,7 @@ when its consequence lands.
     `RaftLearnerRound` for `d` with `caught_up` and `ticks` below the minimum election
     timeout, and `d`'s replayed log, entries or floor, reaches that round's `to_index`.
     A violation otherwise. Cheap.
-14. **A replica is collected only after its removal committed** (a rule fold, D-033).
+14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` with check 7's map. A `RangeRemoved { cause: collected }` of
     range X on node `n` at generation g is a violation unless some replica of X traced a
     `RangeDescriptor` above g whose voters exclude `n` before it; check 18 ties those
@@ -1558,12 +1559,14 @@ range's (sim/raft.rs:1148-1198). Today the timer check skips only leaders and re
 servers (sim/raft.rs:1372-1375), and only the raft sweep runs it (sim/raft.rs:1034), not
 the membership scenario, which is the one with servers outside a configuration. The
 sharded sweep has such replicas by design, so the check also skips, per (range, server):
-one that is not a voter of its configuration in force (D-033); a placeholder, from its
-`RangeReplicaCreated` to its `RangeCreated`; one stalled at a merge, from its
-`RangeMergeStalled`; and one after its `RangeRemoved`. A removed replica that waits ten
-maximum election timeouts before asking for a newer descriptor (§7) is the first of
-these. Pre-vote's property takes, for a range created on the isolated node during the
-isolation, the term of its `RangeCreated` as the term the isolation began with.
+one that its configuration in force leaves out and that knows that entry to be committed
+(D-213); a placeholder, from its `RangeReplicaCreated` to its `RangeCreated`; one
+stalled at a merge, from its `RangeMergeStalled`; and one after its `RangeRemoved`. A
+removed replica that waits ten maximum election timeouts before asking for a newer
+descriptor (§7) is the first of these. While it does not know of the commit it stands
+for election as well, and an answer to that is no message from a leader. Pre-vote's
+property takes, for a range created on the isolated node during the isolation, the term
+of its `RangeCreated` as the term the isolation began with.
 
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
 19 and 21 are about what was durable and read durability time or record order: every
@@ -1882,7 +1885,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
-| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it at a higher generation is applied, since a truncation reverting `C_new` restores its rights; the variant collects when the replica appends `C_new` | check 14 | `sim/move.rs` (b) |
+| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it at a higher generation is applied, since until then it can be the server that has to finish the change (D-213); the variant collects when the replica appends `C_new` | check 14 | `sim/move.rs` (b) |
 | `RemovalNotDurable` | §7: a collection's deletion is a synced batch; the variant writes it unsynced | check 21 at the restart: the node restates the collected replica | `sim/move.rs` (c), `Fault::CrashCollecting` |
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
@@ -2758,10 +2761,11 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   the guard (§11, raft 8).
 - The re-add window (§8; Q26): the named sweep assertion, over `RaftMatchStarted`
   (Stage B) and the incarnations `RangeRemoved` and `RangeCreated` carry.
-- The folds: checks 13, 14, 15 and 21; check 22's clause on a leader's first entry; check
-  18's clause for a configuration change; check 8's clause that a node that is not a voter
-  of P at `s` traces no `RangeCreated { cause: split }` of R; the hold check and the move
-  bound; the timer check's skips for a non-voter and a removed replica (§8).
+- The folds: checks 13, 14, 15 and 21; check 22's clause on a leader's first entry;
+  check 18's clause for a configuration change; check 8's clause that a node that is not
+  a voter of P at `s` traces no `RangeCreated { cause: split }` of R; the hold check and
+  the move bound; the timer check's skips for a replica that knows that it is out and
+  for a removed one (§8).
 - `sim/shard.rs` draws moves, among them a move onto a range just after a split, before
   its log is compacted, so the incoming learner replays `s`, and a crash of a range's
   leader while a move's learner catches up (§10). This plan adds two draws to §10's
