@@ -107,9 +107,11 @@ jobs:
       - id: passed
         name: Run shard
         run: |
-          scripts/nightly.sh --ci "$SHARD"
           if [[ "$SHARD" == rest ]]; then
             scripts/check-nightly-shards.sh
+          fi
+          scripts/nightly.sh --ci "$SHARD"
+          if [[ "$SHARD" == rest ]]; then
             cargo test --workspace --all-features --doc
           fi
           echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"

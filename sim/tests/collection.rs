@@ -40,6 +40,8 @@ fn correct<T: Send>(
 ) -> Vec<T> {
     swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
+        // Check 14 is what these runs are for, so a run that fails it says so before the rest.
+        report.removal_proof()?;
         report.check()?;
         holds(report)
     })
