@@ -108,6 +108,9 @@ struct Seen {
     released: Released,
     /// The replicas the timer check asked no election of, since they may hold none (D-174).
     timer_skips: raft::TimerSkips,
+    /// The ranges the majority rule excused with a majority of voters able on each side
+    /// (D-186, #349).
+    dead_ends: usize,
     /// Whether this seed drew `Fault::MetaReorder` (PROPOSED D-135).
     reorder_drawn: bool,
     /// What each reorder arm that found a range came to (PROPOSED D-135).
@@ -367,6 +370,7 @@ fn seen_of(seed: u64) -> Seen {
         placeholders: count(|e| matches!(e, TraceEvent::RangeReplicaCreated { .. })),
         released: released_of(&report),
         timer_skips: checked.timer_skips(),
+        dead_ends: checked.dead_ends().len(),
         shapes: report.shapes(),
         drawn: [
             report
@@ -683,6 +687,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         seen.iter().filter(|s| non_voters(s) > 0).count(),
         seen.iter().map(removed).sum::<usize>(),
         seen.iter().filter(|s| removed(s) > 0).count(),
+    );
+    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes
+    // neither a crash nor a loss. A sweep that moves no range has none. Printed, not asserted:
+    // whether the core may end so is open, and until it is settled no check asks those ranges
+    // anything.
+    println!(
+        "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
+         on {} seeds (D-186, #349)",
+        seen.iter().map(|s| s.dead_ends).sum::<usize>(),
+        seen.iter().filter(|s| s.dead_ends > 0).count(),
     );
 
     // D-131: each shape, seeds that drew it and seeds that reached its window, each

@@ -3487,6 +3487,9 @@ struct Electorate {
     live: bool,
     /// The voters that could neither be elected nor help elect.
     impaired: BTreeSet<u64>,
+    /// Whether it is not live though a majority of its voters is able on each side
+    /// ([`Report::dead_ends`]).
+    dead_end: bool,
 }
 
 /// What one replica's log looks like as the trace tells it, and whether the
@@ -3862,6 +3865,12 @@ impl Report {
     ///   replica acknowledges, which does not count, as before (D-035). With no leader no log
     ///   changes, and so no configuration, and the range stays as it is.
     ///
+    /// **So it excuses a range that a change has left at a dead end** (#349), with a majority of
+    /// voters able on each side. The server whose log is ahead of every other is one that its
+    /// own configuration leaves out. It never asks (D-033), and nobody wins without its vote.
+    /// That takes neither a crash nor a loss. [`Report::dead_ends`] names those ranges, and the
+    /// sweeps print how many there are.
+    ///
     /// The range's latest `RaftConfig`, whoever traced it, would fail both ways. A server
     /// that lags restates an older configuration at its restart, after everyone else. And a
     /// joint entry that only a lost leader held asks for a side that no server left knows
@@ -3878,6 +3887,22 @@ impl Report {
         self.electorates()
             .into_iter()
             .filter(|(_, electorate)| electorate.live)
+            .map(|(range, _)| range)
+            .collect()
+    }
+
+    /// The ranges [`Report::ranges_with_a_majority_up`] excuses though a majority of voters is
+    /// able on each side, by the configuration of the able server whose log is the most up to
+    /// date. Each of those voters would grant that server its vote, so it can only be one that
+    /// its own configuration leaves out and that leads no more: it never asks (D-033). Whether
+    /// that should change is open (#349). Until it is settled the sweeps print how many ranges
+    /// end so, since no check asks them anything.
+    // D-186: the majority is the configuration in force's, as an election counts it.
+    #[must_use]
+    pub fn dead_ends(&self) -> BTreeSet<u64> {
+        self.electorates()
+            .into_iter()
+            .filter(|(_, electorate)| electorate.dead_end)
             .map(|(range, _)| range)
             .collect()
     }
@@ -3899,7 +3924,8 @@ impl Report {
     }
 
     /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
-    /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
+    /// which argues it), the voters it found unable ([`Report::impaired_voters`]) and whether
+    /// the range is at a dead end ([`Report::dead_ends`]).
     fn electorates(&self) -> BTreeMap<u64, Electorate> {
         let ranges = self.ranges();
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -4100,10 +4126,17 @@ impl Report {
                     .iter()
                     .max_by_key(|standing| (serves(standing), end(standing.0)));
                 let live = first.is_some_and(serves);
+                let dead_end = !live
+                    && first.is_some_and(|(_, voters)| voters.majority(|voter| able(range, voter)));
                 let mut impaired =
                     first.map_or_else(|| unstated(range).all(), |(_, voters)| voters.all());
                 impaired.retain(|&voter| !able(range, voter));
-                (range, Electorate { live, impaired })
+                let electorate = Electorate {
+                    live,
+                    impaired,
+                    dead_end,
+                };
+                (range, electorate)
             })
             .collect()
     }
@@ -12742,6 +12775,33 @@ mod tests {
             removed: BTreeSet::from([(OTHER, 1)]),
         };
         assert_eq!(report(all.clone(), Vec::new()).timer_skips(), expected);
+        // A trace with a record of any one kind is replayed for the count.
+        let one = BTreeSet::from([(SINGLE_GROUP, 1)]);
+        let mut learner = range_created(SINGLE_GROUP, 1);
+        if let TraceEvent::RangeCreated { voters, .. } = &mut learner {
+            *voters = vec![2, 3];
+        }
+        let removed = TimerSkips {
+            removed: one.clone(),
+            ..TimerSkips::default()
+        };
+        let non_voter = TimerSkips {
+            non_voters: one,
+            ..TimerSkips::default()
+        };
+        for (alone, event, expected) in [
+            ("a removal", range_removed(SINGLE_GROUP), &removed),
+            ("a creation without the node", learner, &non_voter),
+            (
+                "a configuration without it",
+                config_in(SINGLE_GROUP, 1, &[2, 3], &[]),
+                &non_voter,
+            ),
+        ] {
+            let follows = term_of(1, SINGLE_GROUP, 1, "follower");
+            let run = report(records(vec![event, follows]), Vec::new());
+            assert_eq!(&run.timer_skips(), expected, "{alone}, and nothing else");
+        }
         // The check is asked of a uniform run alone.
         let unfair = Report {
             policy: Policy::Pct { depth: 2 },
@@ -14479,6 +14539,24 @@ mod tests {
         );
     }
 
+    /// Half of a side is no majority of it: a range of four voters is live with one of them
+    /// lost and not with two.
+    // D-186
+    #[test]
+    fn two_voters_of_four_are_no_majority() {
+        let without = |lost: &[u64]| {
+            let mut events: Vec<_> = (1..=4)
+                .map(|server| (server, config_of(server, &[1, 2, 3, 4], &[])))
+                .collect();
+            for &server in lost {
+                events.push((server, replica_refused(server, SINGLE_GROUP)));
+            }
+            electorate_of(&events)
+        };
+        assert_eq!(without(&[4]), (BTreeSet::from([4]), true));
+        assert_eq!(without(&[3, 4]), (BTreeSet::from([3, 4]), false));
+    }
+
     /// Servers can hold different configurations, since one is in force from its append. The
     /// same move, each server's log given by how many of three entries it holds: a no-op,
     /// the joint entry and the final one.
@@ -14698,6 +14776,30 @@ mod tests {
         assert_eq!(live.len(), 1_856, "live, of 4,096 states");
     }
 
+    /// Whether `core` is in the middle of a change.
+    // D-186
+    fn moving(core: &Raft) -> bool {
+        core.membership().new_voters.is_some()
+    }
+
+    /// Runs the cores on for twenty election timeouts, every message carried within its tick,
+    /// and says whether a voter of its own configuration came to lead.
+    // D-186
+    fn served(mut cores: BTreeMap<u64, Raft>, mut inbox: VecDeque<(u64, Input)>) -> bool {
+        for _ in 0..20 * RaftConfig::default().election_ticks.1 {
+            while let Some((server, input)) = inbox.pop_front() {
+                step(&mut cores, &mut inbox, server, input);
+            }
+            let leads =
+                |core: &Raft| core.role() == Role::Leader && core.membership().is_voter(core.id());
+            if cores.values().any(leads) {
+                return true;
+            }
+            inbox.extend(cores.keys().map(|&server| (server, Input::Tick)));
+        }
+        false
+    }
+
     /// The rule against the core where a leader's own configuration leaves it out. Server 1
     /// leads its range's move from {1, 2, 3} to {2, 3, 4} with server 3 lost. It has
     /// committed the joint entry and appended the final one, which no other server has yet.
@@ -14716,7 +14818,6 @@ mod tests {
             .map(|server| (server, core_on(server, 1, log.clone(), false)))
             .into();
         let mut inbox = VecDeque::from([(1, Input::Campaign)]);
-        let moving = |core: &Raft| core.membership().new_voters.is_some();
         while moving(&cores[&1]) {
             let (server, input) = inbox.pop_front().expect("the change goes on");
             step(&mut cores, &mut inbox, server, input);
@@ -14724,23 +14825,6 @@ mod tests {
         assert_eq!(cores[&1].role(), Role::Leader);
         assert!(moving(&cores[&2]) && moving(&cores[&4]));
 
-        // Runs the cores on for twenty election timeouts, every message carried within its
-        // tick, and says whether a voter of its own configuration came to lead.
-        let served = |mut cores: BTreeMap<u64, Raft>, mut inbox: VecDeque<(u64, Input)>| {
-            for _ in 0..20 * RaftConfig::default().election_ticks.1 {
-                while let Some((server, input)) = inbox.pop_front() {
-                    step(&mut cores, &mut inbox, server, input);
-                }
-                let leads = |core: &Raft| {
-                    core.role() == Role::Leader && core.membership().is_voter(core.id())
-                };
-                if cores.values().any(leads) {
-                    return true;
-                }
-                inbox.extend(cores.keys().map(|&server| (server, Input::Tick)));
-            }
-            false
-        };
         let term = cores[&1].term();
         for (why, later, crashed, live) in [
             ("server 1 leads", vec![], false, true),
@@ -14771,6 +14855,75 @@ mod tests {
             );
             assert_eq!(served(cores, inbox), live, "the cores, where {why}");
         }
+    }
+
+    /// The dead end of #349, on the cores and in the rule. Server 3 leads its range's move
+    /// from {1, 3, 4} to {1, 5, 6}. Server 4's answers are late, and server 3 commits the joint
+    /// entry without them and appends the final one. The first late answer has it send that
+    /// entry to server 4. Every other copy is lost, and then server 3 hears from nobody for an
+    /// election timeout and leaves office. The two servers whose logs are ahead are now no
+    /// voters of their own configuration and never ask (D-033). The others need the vote of
+    /// one of them for the old side. No server crashed and no store was lost, yet nobody can be
+    /// elected again. The rule excuses the range, and counts it.
+    // D-186
+    #[test]
+    fn a_change_can_leave_every_voter_up_and_nobody_to_elect() {
+        let log = vec![
+            entry(1, 1, Payload::Noop),
+            entry(1, 2, Payload::Config(joint([1, 3, 4], [1, 5, 6]))),
+        ];
+        let mut cores: BTreeMap<u64, Raft> = [1, 3, 4, 5, 6]
+            .map(|server| (server, core_on(server, 1, log.clone(), false)))
+            .into();
+        let mut inbox = VecDeque::from([(3, Input::Campaign)]);
+        let late = |input: &Input| matches!(input, Input::Message { from, .. } if from.0 == 4);
+        while moving(&cores[&3]) {
+            let next = inbox.iter().position(|(_, input)| !late(input));
+            let next = next.expect("the change goes on without server 4's answers");
+            let (server, input) = inbox.remove(next).expect("the message found");
+            step(&mut cores, &mut inbox, server, input);
+        }
+        inbox.retain(|(_, input)| late(input));
+        while let Some((server, input)) = inbox.pop_front() {
+            step(&mut cores, &mut inbox, server, input);
+            inbox.retain(|(to, _)| [3, 4].contains(to));
+        }
+        assert!(!moving(&cores[&4]) && [1, 5, 6].iter().all(|server| moving(&cores[server])));
+
+        // Whether the rule calls the range live, and whether it counts it as a dead end.
+        let judged = |cores: &BTreeMap<u64, Raft>, lost: &[u64]| {
+            let stated = |core| stated_by(core, SINGLE_GROUP);
+            let mut events: Vec<_> = cores.values().flat_map(stated).collect();
+            for &server in lost {
+                events.push((server, replica_refused(server, SINGLE_GROUP)));
+            }
+            let run = report(traced_by(events), Vec::new());
+            let one = BTreeSet::from([SINGLE_GROUP]);
+            (
+                run.ranges_with_a_majority_up() == one,
+                run.dead_ends() == one,
+            )
+        };
+        assert_eq!(judged(&cores, &[]), (true, false), "server 3 leads");
+        assert!(served(cores.clone(), VecDeque::new()), "server 3 leads");
+
+        while cores[&3].role() == Role::Leader {
+            step(&mut cores, &mut inbox, 3, Input::Tick);
+            inbox.clear();
+        }
+        assert_eq!(judged(&cores, &[]), (false, true), "nobody leads");
+        assert!(!served(cores.clone(), VecDeque::new()), "nobody leads");
+        assert_eq!(
+            judged(&cores, &[5, 6]),
+            (false, false),
+            "the new side has lost its majority, and that is no dead end of the core's"
+        );
+
+        let log = cores[&3].log().to_vec();
+        cores.insert(5, core_on(5, cores[&5].term(), log, false));
+        let why = "server 5 has the final entry, and with server 1 two of the new three";
+        assert_eq!(judged(&cores, &[]), (true, false), "{why}");
+        assert!(served(cores, VecDeque::new()), "{why}");
     }
 
     /// A log's end is folded from the records that move it: an append, a truncation, a start's

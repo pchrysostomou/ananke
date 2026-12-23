@@ -368,6 +368,9 @@ struct Coverage {
     /// scenario moves no range, so it has none of either.
     timer_skipped_non_voters: usize,
     timer_skipped_removed: usize,
+    /// Ranges the majority rule excused with a majority of voters able on each side (D-186,
+    /// #349). This scenario moves no range, so it has none.
+    dead_ends: usize,
     /// The split arm (SHARD.md §5; D-100): splits the admins asked, answered
     /// done, refused by reason and unanswered; and, read off the trace, splits that
     /// took effect, right halves' replicas created, terms a right half led in and
@@ -527,6 +530,7 @@ impl std::fmt::Debug for Coverage {
             .field("live_install_holds_first", &self.live_install_holds_first)
             .field("timer_skipped_non_voters", &self.timer_skipped_non_voters)
             .field("timer_skipped_removed", &self.timer_skipped_removed)
+            .field("dead_ends", &self.dead_ends)
             .field("splits", &self.splits)
             .field("split_coverage", &self.split_coverage)
             .field("live_half_install_seeds", &self.live_half_install_seeds)
@@ -811,6 +815,7 @@ impl Coverage {
         let skips = report.timer_skips();
         self.timer_skipped_non_voters += skips.non_voters.len();
         self.timer_skipped_removed += skips.removed.len();
+        self.dead_ends += report.dead_ends().len();
         self.multi_range_frames += report.frames_of_several_ranges();
         let (hit, fired) = report.arms_hit_their_ranges();
         self.arms_hit += hit;
