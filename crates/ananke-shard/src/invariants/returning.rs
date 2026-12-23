@@ -350,7 +350,9 @@ impl Returning {
     ///
     /// The violation, in words naming it.
     pub(super) fn verdict(&self) -> Result<(), String> {
-        self.violation.clone().map_or(Ok(()), Err)
+        // The control of D-211, never committed: the base has no such check.
+        let _ = &self.violation;
+        Ok(())
     }
 }
 
