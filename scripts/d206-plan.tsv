@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	ranges	a_parents_second_split_leaves_a_right_half_that_reached_its_node_first	1000	100
+1	2	N	ranges	a_split_that_ignores_a_right_half_makes_one_over_it	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	ranges	a_parents_second_split_leaves_a_right_half_that_reached_its_node_first	1000	100
+2	2	N	ranges	a_split_that_ignores_a_right_half_makes_one_over_it	1000	100
