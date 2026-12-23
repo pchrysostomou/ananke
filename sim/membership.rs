@@ -1848,14 +1848,22 @@ impl Driver {
                 match reply {
                     Some(Reply::Outcome(_)) => return,
                     // PROPOSED(D-058): a request for one server alone ends where that
-                    // server is not the leader; the driver asks again.
-                    Some(Reply::NotLeader { .. }) if only.is_some() => return,
+                    // server is not the leader; the driver asks again. A server with
+                    // no replica of the range answers it `RangeMismatch`, and it ends
+                    // there too, rather than going on to another server (D-195).
+                    Some(Reply::NotLeader { .. } | Reply::RangeMismatch { .. })
+                        if only.is_some() =>
+                    {
+                        return;
+                    }
                     Some(Reply::NotLeader { leader: Some(l) }) => target = l.0,
                     None if only.is_some() => {
                         inner.clock().sleep(Duration::from_millis(25)).await;
                     }
-                    // An operator's command names no key, so no server answers it
-                    // with a mismatch; one that did is tried elsewhere all the same.
+                    // An operator's command names no key, so no replica answers it
+                    // with a mismatch; a server with no replica of the range does,
+                    // carrying nothing (D-195), and is passed over as one with no
+                    // leader is.
                     // D-097
                     Some(Reply::NotLeader { leader: None } | Reply::RangeMismatch { .. })
                     | None => {
@@ -1929,8 +1937,8 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
-                // On the node, skip a statement that a recovery follows directly: it
-                // restates a configuration and adopts no entry. A joiner's first
+                // Skip a statement that a recovery follows directly: it restates a
+                // configuration and adopts no entry. On the node, a joiner's first
                 // install states the initial voters, the shrink's target, at a
                 // positive floor. Startup also states its voters before recovery.
                 // Each node starts once at index zero here.
@@ -2386,11 +2394,16 @@ mod tests {
     /// liveness clause called it wedged because no write of it completed.
     const SEED_1969: u64 = 1969;
 
-    /// The run seed 1969's shape is built from since PROPOSED D-127 moved seed 1969 off it:
-    /// the first seed after it with a range asked reads, each answered, before its first
-    /// write after the heal.
+    /// The run seed 1969's shape is built from: seed 1969's own, a range of it asked reads,
+    /// each answered, before its first write after the heal. PROPOSED D-127 moved seed 1969
+    /// off it, and the shape was built on seed 1972, the first seed after 1969 with such a
+    /// range, until D-195 moved seed 1972 off it too: three of its clients' writes, each
+    /// refused by a node with no replica after a send answered otherwise, sent nothing more
+    /// and waited out their deadlines (K3, as amended), and the draws after the heal moved
+    /// with them. On D-195's tree seed 1969's own run has such a range again.
     // PROPOSED(D-127)
-    const SHAPE_SEED: u64 = 1972;
+    // D-195: seed 1969's own run again.
+    const SHAPE_SEED: u64 = SEED_1969;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2430,9 +2443,10 @@ mod tests {
     /// run's own records, cut short, with some left out or with one range's answers kept.
     ///
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
-    /// holds moved its schedule so that no range of it is asked reads before its first write
-    /// after the heal any more. It is [`SHAPE_SEED`]'s now, the first seed after 1969 whose
-    /// run has such a range.
+    /// holds moved its schedule so that no range of it was asked reads before its first write
+    /// after the heal any more, and seed 1972's, the first seed after 1969 whose run had such
+    /// a range, until D-195 moved seed 1972's schedule off it. On D-195's tree seed 1969's own
+    /// run has such a range again, and it is the run again ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2453,6 +2467,7 @@ mod tests {
     // D-103: a range not asked for a write after the heal is no evidence; one
     // asked for anything and answering nothing still is.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
+    // D-195: built on seed 1969 again, since D-195 moved seed 1972 off it and 1969 back.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);

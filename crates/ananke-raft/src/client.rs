@@ -20,8 +20,15 @@
 //! not resend a write: the entry may yet commit, and a second copy would be a second
 //! write. It abandons the operation as pending (RAFT.md §4) and continues as a new
 //! process. Exactly-once retries need client sessions (thesis §6.3), which are
-//! deferred (issue #21). A write answered `RangeMismatch` did not take effect, and is
-//! sent again under a fresh sequence number (SHARD.md §3, Q10).
+//! deferred (issue #21). A delivery of a write that a replica answered `RangeMismatch`
+//! did not take effect, and the write is sent again under a fresh sequence number
+//! (SHARD.md §3); another delivery of it may have taken effect (Q10, issue #327). One a
+//! node with no replica of the range answered so did not take effect either. The write is
+//! then sent again, under the same number and to the same range only, if every send of
+//! that number so far was refused by such a node. Otherwise it waits out its deadline for
+//! its outcome, and is abandoned as pending if none comes. With nothing to wait for, it is
+//! abandoned at once when the key has moved to another range or every server has refused
+//! it (D-195).
 
 use std::io;
 
@@ -66,8 +73,10 @@ pub enum Reply {
     // D-097: `RangeMismatch` beside `NotLeader` (SHARD.md §11, raft 5).
     RangeMismatch {
         /// The descriptors the node holds whose span contains the key, each encoded
-        /// by the range layer (`ananke_shard::descriptor::RangeDescriptor`); empty
-        /// when it holds none, which tells the client to look the key up again.
+        /// by the range layer (`ananke_shard::descriptor::RangeDescriptor`): a
+        /// replica's own first. A node with no replica of the range carries none of
+        /// the range's own, and often nothing; the client then tries another server
+        /// of the range (D-195).
         descriptors: Vec<Bytes>,
     },
 }
