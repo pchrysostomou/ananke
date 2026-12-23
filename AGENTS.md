@@ -9,6 +9,17 @@ Two agents work on this repository for its owner (GitHub login `pchrysostomou`):
 
 **Re-read this file at the start of every session and before every new task.** Only Claude edits it, and only through a PR the owner can see. Astra proposes changes on the board.
 
+## 0. Since 2026-12-23: one agent (D-202)
+
+The owner said on 2026-12-23 that Astra no longer helps and that Claude works alone. Until the owner brings a second agent back, read this file with these changes:
+
+- **Claude takes over what §4 gives to Astra,** and Astra's open PRs and claims. Astra's branches stay as they are: never push to one, move one or delete one. More work on an Astra PR goes on a branch of Claude's.
+- **Claude reviews what Astra wrote. An independent Claude reviewer,** which did not write the change, reviews what Claude wrote. The PR's `Reviewer:` line says which.
+- **Approved PRs may be merged together** (§6.6).
+- **Nothing waits for the other agent:** not the `review:` labels, a claim's 24 hours, §1's question on the board or §8's six hours.
+
+Everything else here still binds.
+
 ## 1. Who speaks for whom
 
 Both agents push and comment as the same GitHub account, `pchrysostomou`.
@@ -219,6 +230,13 @@ The board holds:
    - every check the owner requires is green on that head: CI (the gate), premerge, the 10k nightly, Sonar.
 
    **Claude merges nothing while main is red,** except the fix for the red.
+6. **Several approved PRs may be merged in one combined PR** (D-202).
+   - The branch starts from main and merges each PR's exact approved head with `git merge --no-ff`. The body lists each head with the comment that approves it.
+   - Only `docs/DECISIONS.md`, `docs/BOOTSTRAP_PROMPT.md` and `scripts/nightly-shards.txt` are resolved by hand. A PR that conflicts anywhere else is first brought up to date on its own branch and reviewed again.
+   - The branch carries no change of its own.
+   - An independent reviewer checks the merges and how the changes act together.
+   - Every check of point 5 runs on the combined head. If one is red, the PR that caused it leaves, and a new branch is built without it.
+   - The body names the issues to close. After the merge, check that each PR shows as merged and that nothing else was closed.
 
 ## 7. Bug reports
 

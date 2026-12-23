@@ -13,8 +13,9 @@ order, before doing anything:
 
 Deferred ideas are GitHub issues labelled by phase; [docs/BACKLOG.md](docs/BACKLOG.md) says how.
 
-Two agents, Claude and Astra (Codex), work on this repository at once. [AGENTS.md](AGENTS.md)
-says how they share the work, sign what they write and review each other, and it binds every
+Two agents, Claude and Astra (Codex), worked on this repository at once until 2026-12-23. Since
+then Claude works alone (D-202). [AGENTS.md](AGENTS.md)
+says how agents share the work, sign what they write and review each other, and it binds every
 agent session alongside this file. Where it narrows a rule here (the authorship check, the next
 DECISIONS.md number), it says so.
 

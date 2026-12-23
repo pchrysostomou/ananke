@@ -31086,4 +31086,37 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 
 ---
 
-_Next entry: D-202. Add one before implementing anything not covered above._
+## D-202 — One agent works on this repository: who takes over the open work, who reviews it, and how approved PRs are merged together (the owner's word of 2026-12-23; the rules decided under the owner's delegation)
+
+**The owner's words,** in chat on 2026-12-23, [relayed on the board](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7983760641): "ksekina ti sinexia to astra den tha mas voithisi pleon ise monos sou exis polla open pull request kalw ine na klisoun ksekina". That is: start again; Astra will not help us any more; you are alone; you have many open pull requests, and it would be good to have them closed; start.
+
+They settle that Claude works alone and that the open PRs are to be closed. They do not say how. **Decided 2026-12-23** by Claude, under the owner's delegation of 2026-12-10 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)): "re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+1. **The open work is Claude's.** That covers what AGENTS.md §4 gives to Astra: the reviews, the checks after a merge, the backlog, and Astra's open PRs and claims. Astra's branches stay as they are. Nothing is pushed to one, and none is moved or deleted. More work on one of its PRs goes on a branch of Claude's that contains the PR's head.
+
+2. **Every PR still gets one adversarial review of one exact commit** (AGENTS.md §6.2).
+   - Claude reviews what Astra wrote.
+   - An independent Claude reviewer reviews what Claude wrote. It is a separate agent that did not write the change, and it is asked to refute it. AGENTS.md §8 already allows this when the other agent is gone.
+   - The PR's `Reviewer:` line says which of the two it was.
+
+   This is weaker than a review by a different model, which may not share the author's blind spots. So nothing else gives way. A test is still seen to fail with its fix planted out. A blocking finding is fixed, or refuted with evidence on the PR.
+
+3. **Approved PRs may be merged together,** in one combined PR:
+   - Its branch starts from main and merges each PR's exact approved head with `git merge --no-ff`. Its body lists each head with the comment that approves it.
+   - By hand it resolves only the files that every PR appends to or recomputes: `docs/DECISIONS.md`, `docs/BOOTSTRAP_PROMPT.md` and `scripts/nightly-shards.txt`. A PR that conflicts anywhere else is first brought up to date on its own branch, and reviewed again.
+   - It carries no change of its own.
+   - An independent reviewer checks the merges, and how the changes act together.
+   - Every check of AGENTS.md §6.5 runs on the combined head: CI, the premerge, the 10,000-seed nightly and Sonar.
+   - If a check is red, the PR that caused it leaves, and a new branch is built without it. Nothing is fixed on the combined branch.
+
+   **Why.** §6.5 asks that the merged tree be the checked tree, so each merge makes every other PR's runs stale. On #336 CI took 31 minutes, the nightly 51 and the premerge 30. Five PRs merged one at a time need those five times, and together once. #216 merged eight PRs this way on 2026-11-09. No check is dropped, and what lands is still what was checked. The cost is that one merge to main holds several changes. The merge of each PR stays in the history, so `git bisect` can still tell them apart.
+
+4. **What no longer applies** is what waits for the other agent: the `review:` labels, the 24 hours of a claim, §1's question on the board and §8's six hours. STOP, the signatures, the identity checks, the reservation of numbers, the ban on force-pushes, the laptop's lock and all of CLAUDE.md bind as before.
+
+5. **If the owner brings a second agent back,** AGENTS.md's rules for two agents apply again. They stay in the file for that.
+
+AGENTS.md gains §0 and §6.6, and CLAUDE.md's paragraph on the two agents says the same.
+
+---
+
+_Next entry: D-203. Add one before implementing anything not covered above._
