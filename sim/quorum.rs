@@ -277,7 +277,8 @@ fn run_until_record(
 // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
 const FENCE_WAIT: Duration = Duration::from_millis(500);
 
-/// Whether `leader` has committed the fence of `victim` in the term it leads `range` in.
+/// Whether `leader` has committed the fence of `victim`, in this term or in an older one
+/// that it still remembers.
 // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
 fn fenced(records: &[TraceRecord], range: Option<u64>, leader: u64, victim: u64) -> bool {
     let mut waits: Option<u64> = None;
@@ -285,6 +286,9 @@ fn fenced(records: &[TraceRecord], range: Option<u64>, leader: u64, victim: u64)
     for record in records {
         match &record.event {
             TraceEvent::RaftLeader {
+                server, range: of, ..
+            } if *server == leader && range.is_none_or(|r| r == *of) => waits = None,
+            TraceEvent::RaftRecovered {
                 server, range: of, ..
             } if *server == leader && range.is_none_or(|r| r == *of) => {
                 waits = None;

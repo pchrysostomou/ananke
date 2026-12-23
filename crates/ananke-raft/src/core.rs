@@ -13,7 +13,7 @@
 //! a small generator seeded by the server from its protocol stream, so the core stays
 //! a function of its inputs and its seed.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use ananke_env::TraceEvent;
@@ -935,6 +935,13 @@ pub struct Raft {
     /// store. It still replicates, applies and counts for commit majorities.
     // D-035: re-seeded servers are quarantined from voting for good.
     quarantined: bool,
+    /// The followers whose fence this server has committed as a leader, in this term or an
+    /// older one ([`Raft::fence`]). Every leader of a later term holds that entry, and no
+    /// candidate the lost store voted for does, so such a follower needs no second fence.
+    /// It lives as long as this core: a server that restarts fences again, and so does
+    /// another server that becomes leader.
+    // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
+    settled: BTreeSet<ServerId>,
     commit: Index,
     applied: Index,
     /// Votes or pre-votes granted in the round under way, this server included.
@@ -1067,6 +1074,7 @@ impl Raft {
             taken: (snap_index > 0).then_some((snap_index, snap_term)),
             take_pending: false,
             quarantined,
+            settled: BTreeSet::new(),
             // Everything the snapshot covers is committed and applied by
             // construction (RAFT.md §1).
             commit: snap_index,
@@ -2169,9 +2177,14 @@ impl Raft {
     /// The entry goes out at once and not with the next proposal: an idle group would
     /// otherwise wait for one, and lose the follower's count if another server went away
     /// first.
+    ///
+    /// A leader that has committed such an entry for `from` in an older term appends none:
+    /// every leader above that term holds the first one.
     // Issue 348: a re-seeded store counts once an entry made after its loss is committed.
     fn fence(&mut self, from: ServerId) {
-        if self.config.variants.contains(Variant::ReseededCountsAtOnce) {
+        if self.config.variants.contains(Variant::ReseededCountsAtOnce)
+            || self.settled.contains(&from)
+        {
             return;
         }
         let index = self.last_index() + 1;
@@ -3295,7 +3308,14 @@ impl Raft {
             let before = self.commit;
             self.commit_once();
             let passed = |p: &Progress| p.fence.is_some_and(|f| before < f && f <= self.commit);
-            if self.role != Role::Leader || !self.progress.values().any(passed) {
+            let settled: Vec<ServerId> = self
+                .progress
+                .iter()
+                .filter(|(_, p)| passed(p))
+                .map(|(&follower, _)| follower)
+                .collect();
+            self.settled.extend(&settled);
+            if self.role != Role::Leader || settled.is_empty() {
                 return;
             }
         }

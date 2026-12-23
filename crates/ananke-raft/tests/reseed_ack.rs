@@ -3672,8 +3672,77 @@ fn a_follower_behind_an_open_fence_keeps_no_leader_in_office() {
     }
 }
 
-/// The leader of a group with a store lost long ago: a new leader fences it once more, and
-/// from that commit on goes on without the third server.
+/// A leader that has committed a follower's fence needs none for it in a later term. It
+/// goes on through that follower although the third server has none of its new entries: here
+/// it goes away again right after its vote, and a server that has a snapshot to install
+/// would be as slow.
+#[test]
+fn a_leader_that_is_elected_again_needs_no_second_fence() {
+    for kind in [Kind::Node, Kind::OneGroup] {
+        let mut world = settled(Plan {
+            variants: Variants::of(MENDED),
+            ..Plan::lan(kind)
+        });
+        world.crash(3);
+        world.at(
+            world.now + 20 * MS,
+            Event::Restart {
+                server: 3,
+                lost: true,
+            },
+        );
+        world.run_for(SECOND);
+        assert!(world.fence(1, 3).is_some_and(|(_, _, done)| done.is_some()));
+        // An entry server 2 lacks, so that server 1 wins the next election.
+        world.partition(&[&[1, 3], &[2]]);
+        world.propose(1, "without server 2");
+        world.run_for(100 * MS);
+        world.partition(&[&[1], &[2], &[3]]);
+        assert!(
+            world.run_while(SECOND, |w| !w.leads(1)),
+            "it hears nobody and leaves office"
+        );
+        world.partition(&[&[1, 2], &[3]]);
+        assert!(world.run_while(5 * SECOND, |w| w.leads(1)));
+        world.partition(&[&[1, 3], &[2]]);
+        let elected = world.now;
+        world.propose(1, "without server 2 again");
+        assert!(
+            world.run_while(SECOND, |w| {
+                w.facts
+                    .told
+                    .iter()
+                    .any(|told| told.value == "without server 2 again")
+            }),
+            "{kind:?}: the leader waits for server 2 to settle what it has settled before"
+        );
+        println!(
+            "== {kind:?}: elected again, the leader answers a write through the settled follower alone {:.1} ms after the election",
+            (world.now - elected) as f64 / 1e3
+        );
+        world.run_for(SECOND);
+        assert!(world.leads(1), "check quorum counts the settled follower");
+        let fences = world
+            .trace
+            .iter()
+            .filter(|(_, _, event)| {
+                matches!(
+                    event,
+                    TraceEvent::RaftFenced {
+                        server: 1,
+                        follower: 3,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(fences, 1);
+        assert!(world.verdicts().iter().all(|(_, verdict)| verdict.is_ok()));
+    }
+}
+
+/// The leader of a group with a store lost long ago: another server that becomes leader
+/// fences it once more, and from that commit on goes on without the third server.
 #[test]
 fn a_new_leader_fences_a_follower_that_lost_its_store_long_ago() {
     for kind in [Kind::Node, Kind::OneGroup] {
