@@ -9,10 +9,10 @@
 //! (`Candidate::exclusion`). It answers only once a majority has acknowledged it in a round of
 //! heartbeats that it sent at or after the question. Its lease does not count here.
 //!
-//! Before the replica goes, the node writes down for good what it may not forget ([`Mark`]): the
+//! Before the replica goes, the node writes down for good what it may not forget (`Mark`): the
 //! generation of the answer, and the replica's last term and vote. Whoever makes a replica of the
-//! range on this node again asks that first ([`Marks`]). So the node comes back into the range
-//! only at or above its removal, in no lower term, and with no second vote in one term.
+//! range on this node again asks that first (`Marks`). So the node comes back into the range only
+//! at or above its removal, in no lower term, and with no second vote in one term.
 // D-166
 // D-211: only a majority may tell a node that it is out, and it comes back at or above that.
 
@@ -841,9 +841,11 @@ mod tests {
         }
     }
 
-    /// The marks that a node's directory names after a crash, read as a start reads them, with
-    /// the files that are left once they are settled.
-    async fn read_back(env: &SimEnv, base: &Path) -> (Marks, Vec<PathBuf>) {
+    /// The marks that a start finds, and the files that are left once they are settled.
+    type Found = (Marks, Vec<PathBuf>);
+
+    /// The marks that a node's directory names after a crash, read as a start reads them.
+    async fn read_back(env: &SimEnv, base: &Path) -> Found {
         let directory = inventory_dir(base).to_path_buf();
         let read = env
             .fs()
@@ -911,7 +913,7 @@ mod tests {
             sim.restart(node);
             let was_written = *lock(&written);
             let names = sim.durable_names(node, Path::new("/n1")).len();
-            let read: Arc<Mutex<Option<(Marks, Vec<PathBuf>)>>> = Arc::default();
+            let read: Arc<Mutex<Option<Found>>> = Arc::default();
             sim.env(node).spawn("starts again", {
                 let (env, read) = (sim.env(node), read.clone());
                 async move {

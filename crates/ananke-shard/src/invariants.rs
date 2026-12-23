@@ -83,10 +83,9 @@
 //! **Check 21**: recovery and restatement can only report a removed replica after a new
 //! creation.
 //!
-//! **Check 23** ([`returning`]): a range comes back to a node only at or above the generation at
-//! which the node left it, in no lower term and with no second vote in one term. The answer
-//! behind each removal was confirmed by a round, and each start states what its node has left
-//! (D-211).
+//! **Check 23**: a range comes back to a node only at or above the generation at which the node
+//! left it, in no lower term and with no second vote in one term. The answer behind each removal
+//! was confirmed by a round, and each start states what its node has left (D-211).
 //!
 //! **Check 15** holds every configuration in force on a range's leader, both sides of a
 //! joint one, to the replication factor once the range has had it. A scenario that moves
@@ -3305,7 +3304,7 @@ pub enum Fold {
     /// Check 21, a removed replica stays absent until a new creation.
     RemovalDurability,
     /// Check 23, a range comes back to a node only at or above its removal, and the new replica
-    /// goes on in the old one's term with its vote ([`returning`]).
+    /// goes on in the old one's term with its vote.
     // D-211
     ReturnAfterRemoval,
 }
