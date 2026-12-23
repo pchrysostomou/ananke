@@ -558,8 +558,8 @@ pub enum Input {
     /// rather than at its timer, and to repeat it every heartbeat interval until it
     /// hears from a leader or its own timer fires (SHARD.md §5, Q21): the right
     /// half's replica on the node whose parent led at the split's apply. A pre-vote
-    /// changes no term, so a repeat disturbs nothing; a quarantined server, a
-    /// non-voter and a server that knows a leader do nothing with it.
+    /// changes no term, so a repeat disturbs nothing; a server that may not stand
+    /// (RAFT.md §1) and a server that knows a leader do nothing with it.
     // D-100
     Campaign,
     /// The snapshot task completed a [`SnapshotAction::Take`]: a checkpoint at
@@ -1577,8 +1577,9 @@ impl Raft {
 
     /// The leader asked this server to take over: an election now, no pre-vote,
     /// with vote requests marked as the leader's wish. A server that is not a
-    /// voter of the configuration in force cannot win and does not try; a
-    /// quarantined server never campaigns (RAFT.md §3).
+    /// voter of the configuration in force does not try: a leader is in office,
+    /// and the lead would not stay with that server (D-213). A quarantined
+    /// server never campaigns (RAFT.md §3).
     fn on_timeout_now(&mut self, from: ServerId) {
         if self.quarantined
             || self.role == Role::Leader

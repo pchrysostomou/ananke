@@ -5,7 +5,8 @@
 //!   breaks no check of Raft's. The server that never stands outside its configuration leaves
 //!   some live worlds without a leader, and the one that counts its own vote there elects two
 //!   leaders of one term. A server that may not stand and vouches for a leader it no longer
-//!   hears makes a few of them wait for longer than the bound.
+//!   hears is caught at that on every seed, and makes a few worlds wait for longer than the
+//!   bound.
 //! - The dead end built on purpose, on both clusters: the change ends without its leader on
 //!   every seed, and under `LeftOutNeverStands` on no seed.
 //! - The lead handed over with the new leader unheard, on both clusters: it stays where it was
@@ -26,6 +27,8 @@ struct Seed {
     live: usize,
     left_out_ahead: usize,
     left_out_led: usize,
+    /// The worlds in which a server went on naming a leader that it no longer heard.
+    vouched: usize,
     slowest: u64,
     /// The live worlds without a leader.
     dead: Vec<u64>,
@@ -41,6 +44,7 @@ fn seed_of(seed: u64, variants: impl Into<Variants>) -> Seed {
         sum.live += usize::from(world.live);
         sum.left_out_ahead += usize::from(world.left_out_ahead);
         sum.left_out_led += usize::from(world.left_out_led > 0);
+        sum.vouched += usize::from(world.vouched.is_some());
         sum.slowest = sum.slowest.max(world.settled_in.unwrap_or(0));
         if world.dead() {
             sum.dead.push(world.number);
@@ -61,7 +65,8 @@ fn figures(what: &str, sums: &[Seed]) {
     println!(
         "left out, {what}: {} worlds of {} seeds, {} live, the best log is left out in {}, a \
          left-out server led in {}; live without a leader {} worlds on {} seeds; a check broke \
-         in {} worlds on {} seeds; the slowest leader came after {} ticks of {PATIENCE}",
+         in {} worlds on {} seeds; a server named a leader it no longer heard in {} worlds on {} \
+         seeds; the slowest leader came after {} ticks of {PATIENCE}",
         sums.len() as u64 * WORLDS,
         sums.len(),
         total(|s| s.live),
@@ -71,12 +76,14 @@ fn figures(what: &str, sums: &[Seed]) {
         sums.iter().filter(|s| !s.dead.is_empty()).count(),
         total(|s| s.broken.len()),
         sums.iter().filter(|s| !s.broken.is_empty()).count(),
+        total(|s| s.vouched),
+        sums.iter().filter(|s| s.vouched > 0).count(),
         sums.iter().map(|s| s.slowest).max().unwrap_or(0),
     );
 }
 
-/// A world gets a leader exactly where the majority rule calls it live, and none breaks a
-/// check of Raft's.
+/// A world gets a leader exactly where the majority rule calls it live, none breaks a check of
+/// Raft's, and no server goes on naming a leader that it no longer hears.
 #[test]
 fn a_world_gets_a_leader_exactly_where_the_majority_rule_calls_it_live() {
     let sums = sweep(seeds(), |seed| seed_of(seed, Variants::default()));
@@ -112,9 +119,9 @@ fn a_left_out_server_that_counts_its_own_vote_breaks_election_safety() {
     assert!(first.iter().any(|why| why.contains("election safety")));
 }
 
-/// A server that may not stand and vouches for the leader it last heard keeps an election
-/// waiting that needs its vote. Few worlds need several such votes at once, so the catch is
-/// asserted from 1000 seeds.
+/// A server that may not stand and vouches for the leader it last heard is caught at that, and
+/// it keeps an election waiting that needs its vote. Few worlds need several such votes at
+/// once, so a live world without a leader is asserted from 1000 seeds.
 #[test]
 fn a_silent_server_that_vouches_for_a_dead_leader_makes_an_election_late() {
     let sums = sweep(seeds(), |seed| {
@@ -122,6 +129,9 @@ fn a_silent_server_that_vouches_for_a_dead_leader_makes_an_election_late() {
     });
     figures("the one that vouches for a dead leader", &sums);
     assert!(sums.iter().all(|sum| sum.broken.is_empty()));
+    assert!(sums.iter().any(|sum| sum.vouched > 0));
+    let first = sums.iter().find_map(|sum| sum.wrong.as_ref());
+    println!("the first: {first:?}");
     if seeds() >= 1000 {
         assert!(sums.iter().any(|sum| !sum.dead.is_empty()));
     }
