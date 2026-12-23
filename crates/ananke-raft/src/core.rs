@@ -221,6 +221,16 @@ pub enum Variant {
     /// it), and the core ignores this variant.
     // D-215: an append waits for the ticks of a late loop.
     LateTicksAfterMessages,
+    /// A leader takes an answer to an append that it sent in an earlier term for an answer to
+    /// its present office: the core as built before D-215. So it counts the moment at which
+    /// that append was sent as the follower's promise, and as the confirmation of a read. A
+    /// server's clock starts with its process, and if the append is from an earlier process,
+    /// that moment can lie far ahead of what the clock reads now. Then the lease lasts about as
+    /// long as the earlier process was up. And if the append began where the log begins, the
+    /// leader takes the follower for a server without a log. It waits for a snapshot to send
+    /// it, and a new group has none to send, so nothing is committed any more (#374).
+    // D-215: a leader takes nothing from an answer to an append of an earlier term.
+    AnswerToAnEarlierTermCounts,
 }
 
 impl Variant {
@@ -254,6 +264,7 @@ impl Variant {
         Variant::PromiseForgottenAtStart,
         Variant::PromiseForgottenAtAnswer,
         Variant::LateTicksAfterMessages,
+        Variant::AnswerToAnEarlierTermCounts,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -290,6 +301,7 @@ impl Variant {
             Variant::PromiseForgottenAtAnswer => 1 << 25,
             // Bits 26 to 30 are D-213's and D-219's.
             Variant::LateTicksAfterMessages => 1 << 31,
+            Variant::AnswerToAnEarlierTermCounts => 1 << 32,
         }
     }
 }
@@ -2904,6 +2916,7 @@ impl Raft {
                                     success: false,
                                     prev_index,
                                     match_index: 0,
+                                    // Nowhere to resume from: see `answers_an_earlier_term`.
                                     hint: 0,
                                     echo,
                                     local: 0,
@@ -2917,6 +2930,19 @@ impl Raft {
                     return;
                 }
             }
+        }
+        // The term rule passes this answer, since the follower refused the append in the present
+        // term. But the append is from an earlier office of this server, so the answer is no
+        // promise to the present one, no confirmation of a read and no word of the log, and its
+        // echo is of a clock that may have ended with its process.
+        // D-215: a leader takes nothing from an answer to an append of an earlier term.
+        if message.answers_an_earlier_term()
+            && !self
+                .config
+                .variants
+                .contains(Variant::AnswerToAnEarlierTermCounts)
+        {
+            return;
         }
         match message {
             Message::PreVote {

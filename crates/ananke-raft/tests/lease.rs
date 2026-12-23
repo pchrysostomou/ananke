@@ -4,8 +4,9 @@
 //!
 //! The cores are the real ones, and the test delivers every message, so a schedule is what the
 //! test says. The network may hold a message for any time or lose it. A process may be slow,
-//! so its ticks may come late, but it never gets more ticks than the clock has counted. At the
-//! end random schedules look for what no directed one thought of.
+//! so its ticks may come late, but it never gets more ticks than the time that has passed. A
+//! server's clock starts with its process, as a real one does (D-013), and no clock drifts. At
+//! the end random schedules look for what no directed one thought of.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -13,7 +14,7 @@ use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::{Message, SnapshotStatus};
-use ananke_raft::types::{Configuration, Entry, Index, ServerId, Term};
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
 /// How many ticks a follower keeps its promise: the shortest election timeout.
@@ -61,8 +62,12 @@ struct Group {
     stores: BTreeMap<u64, Store>,
     /// What was sent and is neither delivered nor lost: from, to and the message.
     wire: Vec<(u64, u64, Message)>,
-    /// The clock that every server reads, in nanoseconds.
+    /// The time, in nanoseconds. No server knows it ([`Group::clock_of`]).
     clock: u64,
+    /// When each server's process began.
+    began: BTreeMap<u64, u64>,
+    /// When each append was sent, by its leader, its term and what the leader's clock read.
+    sent: BTreeMap<(u64, Term, u64), u64>,
     /// The last index that any server has known to be committed.
     committed: Index,
     served: Vec<Served>,
@@ -70,7 +75,7 @@ struct Group {
     /// The first moment at which a leader's lease held although another server knew of a
     /// commit that the leader lacked. A read asked at that moment is stale.
     stale: Option<String>,
-    /// Each server's last promise: to which leader, in which term, and for how long the lease
+    /// Each server's last promise: to which leader, in which term, and until when the lease
     /// counts on it.
     promises: BTreeMap<u64, (u64, Term, u64)>,
     /// The leaders that handed over, each with its term.
@@ -80,6 +85,11 @@ struct Group {
     /// The first vote that a server gave another one, or itself, while a lease could count on
     /// its promise.
     broken: Option<String>,
+    /// The first snapshot that a leader wanted. No log here is long enough for one, and every
+    /// server has its own log, so nobody needs any.
+    snapshot: Option<String>,
+    /// How many answers to an append of an earlier office a leader got.
+    late_answers: usize,
     /// How many processes have started, so that each one draws timeouts of its own.
     starts: u64,
 }
@@ -105,6 +115,8 @@ impl Group {
             stores: BTreeMap::new(),
             wire: Vec::new(),
             clock: 1_000_000_000,
+            began: BTreeMap::new(),
+            sent: BTreeMap::new(),
             committed: 0,
             served: Vec::new(),
             events: Vec::new(),
@@ -113,6 +125,8 @@ impl Group {
             handed_over: BTreeSet::new(),
             elected: 0,
             broken: None,
+            snapshot: None,
+            late_answers: 0,
             starts: 0,
         };
         for &id in voters.iter().chain(spares) {
@@ -141,10 +155,22 @@ impl Group {
             store.log,
         );
         self.cores.insert(id, core);
+        self.began.insert(id, self.clock);
+    }
+
+    /// What the clock of `id` reads: the time since its process began. It never reads 0, which
+    /// in an answer stands for no promise.
+    fn clock_of(&self, id: u64) -> u64 {
+        self.clock - self.began[&id] + 1
     }
 
     fn core(&self, id: u64) -> &Raft {
         &self.cores[&id]
+    }
+
+    /// Whether `id` has a lease now, by its own clock.
+    fn lease_holds(&self, id: u64) -> bool {
+        self.core(id).lease_holds(self.clock_of(id))
     }
 
     fn leads(&self, id: u64) -> bool {
@@ -159,15 +185,20 @@ impl Group {
     }
 
     fn step(&mut self, id: u64, input: Input) {
-        let clock = self.clock;
+        let clock = self.clock_of(id);
         let mut inputs = VecDeque::from([input]);
         while let Some(input) = inputs.pop_front() {
             for output in self.cores.get_mut(&id).expect("a server").step(input) {
                 match output {
                     Output::Persist(persist) => self.persist(id, persist),
                     Output::Send { to, mut message } => {
+                        // An answer to an append of an earlier term promises nothing.
+                        let promises = !message.answers_an_earlier_term();
                         match &mut message {
-                            Message::AppendEntries { sent, .. } => *sent = clock,
+                            Message::AppendEntries { term, sent, .. } => {
+                                *sent = clock;
+                                self.sent.insert((id, *term, clock), self.clock);
+                            }
                             Message::AppendEntriesResponse {
                                 term,
                                 echo,
@@ -176,8 +207,9 @@ impl Group {
                                 ..
                             } => {
                                 (*incarnation, *local) = (1, clock);
-                                if self.core(id).leader() == Some(to) {
-                                    let until = *echo + self.config.lease_span_nanos();
+                                if promises && self.core(id).leader() == Some(to) {
+                                    let sent = self.sent[&(to.0, *term, *echo)];
+                                    let until = sent + self.config.lease_span_nanos();
                                     self.promises.insert(id, (to.0, *term, until));
                                 }
                             }
@@ -206,7 +238,10 @@ impl Group {
                         self.look_for_a_broken_promise(&event);
                         self.events.push(event);
                     }
-                    Output::Snapshot(action) => panic!("no log here is that long: {action:?}"),
+                    Output::Snapshot(action) => {
+                        let wants = || format!("server {id} wants a snapshot: {action:?}");
+                        self.snapshot.get_or_insert_with(wants);
+                    }
                     Output::ReadDropped { .. } | Output::Rejected { .. } => {}
                 }
             }
@@ -225,11 +260,11 @@ impl Group {
     }
 
     fn look_for_a_stale_lease(&mut self) {
-        let (clock, committed) = (self.clock, self.committed);
+        let committed = self.committed;
         let stale = self
             .cores
             .values()
-            .find(|core| core.commit() < committed && core.lease_holds(clock));
+            .find(|core| core.commit() < committed && self.lease_holds(core.id().0));
         if let (None, Some(core)) = (&self.stale, stale) {
             self.stale = Some(format!(
                 "the lease of server {} in term {} holds at commit {}, and {committed} is committed",
@@ -296,8 +331,10 @@ impl Group {
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
-        let now = self.clock;
+        let now = self.clock_of(to);
         let from = ServerId(from);
+        let in_office = self.leads(to) && self.core(to).term() == message.term();
+        self.late_answers += usize::from(in_office && message.answers_an_earlier_term());
         self.step(to, Input::Message { from, message, now });
     }
 
@@ -343,18 +380,21 @@ impl Group {
     /// Server `id` is elected by these servers, who have heard no leader for as long as they
     /// promised.
     fn elect(&mut self, id: u64, by: &[u64]) {
+        assert!(self.stands(id, by), "server {id} was not elected by {by:?}");
+    }
+
+    /// These servers hear no leader for as long as they promised, and then `id` until it leads.
+    /// Whether it does in the end.
+    fn stands(&mut self, id: u64, by: &[u64]) -> bool {
         let others: Vec<u64> = by.iter().copied().filter(|&other| other != id).collect();
         self.pass(&[], &others, PROMISE);
         // One whose own timer fired asks in vain.
         self.take(|from, _, _| others.contains(&from));
-        for _ in 0..PATIENCE {
+        (0..PATIENCE).any(|_| {
             self.pass(&[id], &[], 1);
             self.settle_among(by);
-            if self.leads(id) {
-                return;
-            }
-        }
-        panic!("server {id} was not elected by {by:?}");
+            self.leads(id)
+        })
     }
 
     /// `leader` appends a command, and commits it with these servers.
@@ -365,10 +405,22 @@ impl Group {
         assert_eq!(core.commit(), core.last_index(), "the write is answered");
     }
 
+    /// Time passes for `leader` alone, until it sends `to` an append. That stays under way.
+    fn next_append(&mut self, leader: u64, to: u64) -> (u64, u64, Message) {
+        for _ in 0..PATIENCE {
+            self.pass(&[], &[leader], 1);
+            let sent = self.take(|_, at, message| at == to && is_append(message));
+            if let Some(append) = sent.into_iter().next() {
+                return append;
+            }
+        }
+        panic!("server {leader} sends no heartbeat");
+    }
+
     /// `leader` stays in office until a lease of it holds.
     fn trust(&mut self, leader: u64, by: &[u64]) {
         for _ in 0..PATIENCE {
-            if self.core(leader).lease_holds(self.clock) {
+            if self.lease_holds(leader) {
                 return;
             }
             self.pass(by, &[], 1);
@@ -380,13 +432,15 @@ impl Group {
     /// served by the lease.
     fn read(&mut self, at: u64, read: u64) {
         self.clock += TICK / 10;
-        let now = self.clock;
+        let now = self.clock_of(at);
         self.step(at, Input::Read { id: read, now });
     }
 
-    /// Whether the lease held somewhere against a commit, and what the trace says of the rest.
+    /// Whether the lease held somewhere against a commit, whether a leader wanted a snapshot, and
+    /// what the trace says of the rest.
     fn verdict(&self) -> Result<(), String> {
-        self.stale.clone().map_or(Ok(()), Err)?;
+        let first = self.stale.as_ref().or(self.snapshot.as_ref());
+        first.cloned().map_or(Ok(()), Err)?;
         invariants::all(&self.events)
     }
 }
@@ -646,7 +700,7 @@ fn a_follower_that_restarts_keeps_its_promise() {
         [2, 3].into_iter().find(|&id| group.leads(id))
     });
     group.write(elected.expect("the promise runs out"), &[2, 3]);
-    assert!(!group.core(1).lease_holds(group.clock));
+    assert!(!group.lease_holds(1));
     assert_eq!(group.verdict(), Ok(()), "the lease ran out before");
 
     let group = a_vote_asked_of_a_server_that_restarted(Variant::PromiseForgottenAtStart);
@@ -852,6 +906,18 @@ fn a_promise_keeps_every_kind_of_answer_out() {
             incarnation: 1,
             refused: false,
         },
+        // The append was of an earlier term. A leader takes nothing else from this one.
+        Message::AppendEntriesResponse {
+            term,
+            success: false,
+            prev_index: 1,
+            match_index: 0,
+            hint: 0,
+            echo: 1,
+            local: 1,
+            incarnation: 1,
+            refused: false,
+        },
         Message::InstallSnapshotResponse {
             term,
             last_index: 1,
@@ -881,6 +947,307 @@ fn a_promise_keeps_every_kind_of_answer_out() {
         group.deliver(3, 2, answer.clone());
         assert_eq!(group.core(2).term(), term, "{answer:?}");
     }
+}
+
+fn is_append(message: &Message) -> bool {
+    matches!(message, Message::AppendEntries { .. })
+}
+
+/// Server 1 has led for eight seconds when a heartbeat to server 3 stays under way. Then its
+/// process ends and starts again, and it is elected again. Its lease holds when the old
+/// heartbeat arrives, and server 3 refuses it, since it is in the new term. Its answer is what
+/// is returned beside the group: it is under way, and from an office and a process that ended.
+fn an_answer_to_an_earlier_office(variants: impl Into<Variants>) -> (Group, Message) {
+    let all = [1, 2, 3];
+    let mut group = led_by_one(&all, variants);
+    group.pass(&all, &[], 800);
+    let (from, to, late) = group.next_append(1, 3);
+    group.lose_all();
+
+    group.start(1);
+    group.elect(1, &all);
+    group.write(1, &all);
+    group.trust(1, &all);
+    group.lose_all();
+    assert_eq!((group.core(1).term(), group.core(3).term()), (2, 2));
+    let (old, new) = (late.clone(), group.clock_of(1));
+    assert!(
+        matches!(old, Message::AppendEntries { term: 1, sent, .. } if sent > new + 500 * TICK),
+        "it was sent at a time that the clock of server 1 does not read for five seconds yet"
+    );
+    group.deliver(from, to, late);
+    let [(3, 1, answer)] = &group.take(|_, _, _| true)[..] else {
+        panic!("server 3 answers it");
+    };
+    assert!(answer.answers_an_earlier_term(), "{answer:?}");
+    assert_eq!(answer.term(), 2, "the leader's own term");
+    (group, answer.clone())
+}
+
+/// The answer arrives, and server 1 goes on for a second and a half. Then it hears nothing any
+/// more. Server 2 is elected and commits a write, and a client asks server 1 for a read.
+fn a_lease_from_an_earlier_process(variants: impl Into<Variants>) -> Group {
+    let (mut group, answer) = an_answer_to_an_earlier_office(variants);
+    group.deliver(3, 1, answer);
+    group.pass(&[1, 2, 3], &[], 150);
+    group.elect(2, &[2, 3]);
+    group.write(2, &[2, 3]);
+    group.read(1, 7);
+    group
+}
+
+/// A server that leads again can get an answer to an append of its earlier office (#374). It
+/// carries the leader's own term, so the term rule passes it, and it carries the moment at which
+/// that append was sent, by the clock of a process that ended. The leader counts it for nothing.
+/// As built it took it for a promise, and had a lease until its own clock read that late.
+// D-215
+#[test]
+fn an_answer_to_an_earlier_office_is_no_promise() {
+    let group = a_lease_from_an_earlier_process(Variant::Correct);
+    assert!(group.leads(1), "nobody has told it");
+    assert!(group.served.is_empty(), "the read takes a round");
+    assert_eq!(group.verdict(), Ok(()));
+
+    let group = a_lease_from_an_earlier_process(Variant::AnswerToAnEarlierTermCounts);
+    let [read] = group.served[..] else {
+        panic!("one read was asked: {:?}", group.served);
+    };
+    assert!(read.lease && read.index < group.committed, "{read:?}");
+    assert!(group.verdict().is_err());
+}
+
+/// The answer stays under way, and so does server 3's answer to the next heartbeat. Server 1
+/// hears nothing any more, and server 2 is elected and commits a write. A client asks server 1
+/// for a read, which takes a round, and then the two answers arrive.
+fn a_round_from_an_earlier_process(variants: impl Into<Variants>) -> Group {
+    let (mut group, answer) = an_answer_to_an_earlier_office(variants);
+    let (from, to, next) = group.next_append(1, 3);
+    group.lose_all();
+    group.deliver(from, to, next);
+    let late = [vec![(3, 1, answer)], group.take(|_, _, _| true)].concat();
+    group.elect(2, &[2, 3]);
+    group.write(2, &[2, 3]);
+    group.read(1, 7);
+    assert!(group.served.is_empty(), "no lease holds");
+    assert_eq!(late.len(), 2);
+    for (from, to, answer) in late {
+        group.deliver(from, to, answer);
+    }
+    group
+}
+
+/// Nor does such an answer confirm a read (#374). A round counts the answers to what was sent
+/// after the read was asked, and by the clock of the earlier process this one was. The next
+/// answer that fits serves the read then.
+// D-215
+#[test]
+fn an_answer_to_an_earlier_office_confirms_no_read() {
+    let group = a_round_from_an_earlier_process(Variant::Correct);
+    assert!(group.served.is_empty(), "{:?}", group.served);
+    assert_eq!(group.verdict(), Ok(()));
+
+    let group = a_round_from_an_earlier_process(Variant::AnswerToAnEarlierTermCounts);
+    let [read] = group.served[..] else {
+        panic!("one read was asked: {:?}", group.served);
+    };
+    assert!(!read.lease && read.index < group.committed, "{read:?}");
+}
+
+/// Nor is it a sign of life or a word about the log, and it says nothing of the store behind it:
+/// the leader is afterwards what it was before.
+// D-215
+#[test]
+fn a_leader_is_what_it_was_after_an_answer_to_an_earlier_office() {
+    let after = |variant: Variant| {
+        let (mut group, answer) = an_answer_to_an_earlier_office(variant);
+        let Message::AppendEntriesResponse {
+            mut incarnation, ..
+        } = answer
+        else {
+            panic!("an answer to an append");
+        };
+        // The store may have been built anew since, which the next answer of this term tells.
+        incarnation += 1;
+        let mut told = answer.clone();
+        if let Message::AppendEntriesResponse {
+            incarnation: store, ..
+        } = &mut told
+        {
+            *store = incarnation;
+        }
+        let before = format!("{:?}", group.core(1));
+        group.deliver(3, 1, answer);
+        let same = format!("{:?}", group.core(1)) == before;
+        group.deliver(3, 1, told);
+        (same, format!("{:?}", group.core(1)) == before)
+    };
+    assert_eq!(after(Variant::Correct), (true, true));
+    assert_eq!(after(Variant::AnswerToAnEarlierTermCounts), (false, false));
+}
+
+/// A new group. Server 1 is elected with server 2's vote, and its first append to it, the one
+/// from the start of the log, stays under way. Server 1 hears nobody, leaves its office, and is
+/// elected again. Then the append arrives. Nobody but these two is up. How many ticks pass until
+/// the first commit, if one comes within ten seconds.
+fn a_first_append_that_comes_late(voters: &[u64], variants: impl Into<Variants>) -> Option<u64> {
+    let mut group = Group::new(voters, variants);
+    let office = |group: &mut Group| {
+        group.lose_all();
+        group.pass(&[], &[2], PROMISE);
+        group.lose_all();
+        group.until_it_asks(1, &[]);
+        group.settle(|_, to, message| to != 3 && !is_append(message));
+        assert!(group.leads(1), "server 2 votes for it");
+        let mut firsts = group.take(|_, to, message| to == 2 && is_append(message));
+        (
+            firsts.pop().expect("its first append"),
+            group.core(1).term(),
+        )
+    };
+    let ((from, to, late), first) = office(&mut group);
+    assert!(matches!(late, Message::AppendEntries { prev_index: 0, .. }));
+    for _ in 0..PATIENCE {
+        if group.leads(1) {
+            group.pass(&[], &[1], 1);
+        }
+    }
+    assert!(!group.leads(1), "it hears from no majority");
+    let (_, second) = office(&mut group);
+    assert!(second > first);
+    assert_eq!(group.committed, 0);
+
+    group.lose_all();
+    group.deliver(from, to, late);
+    group.settle_among(&[1, 2]);
+    (0..1_000).find(|_| {
+        group.pass(&[1, 2], &[], 1);
+        group.committed > 0
+    })
+}
+
+/// A rejection of an append from the start of the log is how a server without one asks for a
+/// snapshot (RAFT.md §3). An answer to an earlier office is no such thing. As built the leader
+/// of a new group took it for one and waited for a snapshot, which it could not take, since
+/// nothing was committed. It needed that follower, so nothing ever was (#374).
+// D-215
+#[test]
+fn a_group_commits_after_a_first_append_that_comes_late() {
+    for voters in [&[1, 2][..], &[1, 2, 3]] {
+        let commits = a_first_append_that_comes_late(voters, Variant::Correct);
+        assert!(commits.is_some_and(|ticks| ticks < 5), "{commits:?}");
+        let never = a_first_append_that_comes_late(voters, Variant::AnswerToAnEarlierTermCounts);
+        assert_eq!(never, None);
+    }
+}
+
+/// The logs of up to `len` entries whose terms do not fall and are `term` at most.
+fn logs(len: usize, term: Term) -> Vec<Vec<Term>> {
+    let mut all = vec![Vec::new()];
+    let mut last = all.clone();
+    for _ in 0..len {
+        let longer = last.iter().flat_map(|log: &Vec<Term>| {
+            let least = log.last().copied().unwrap_or(1);
+            (least..=term).map(|next| [&log[..], &[next]].concat())
+        });
+        last = longer.collect();
+        all.extend(last.iter().cloned());
+    }
+    all
+}
+
+/// A rejection with a hint of 0 means one thing, that the append was of an earlier term, and no
+/// other answer of a core has it. Here is every append of up to two entries for every log of up
+/// to three, whole or behind a snapshot, on a server like any other and on one whose store was
+/// built anew. The two answers that no core gives have a hint of 1: a refused server's
+/// (`node.rs`), and a node's that holds no replica of the range.
+// D-215
+#[test]
+fn only_an_answer_to_an_earlier_term_has_a_hint_of_0() {
+    let mut told = BTreeMap::new();
+    for (term, log) in
+        (1..=3).flat_map(|term| logs(3, term).into_iter().map(move |log| (term, log)))
+    {
+        let entries: Vec<Entry> = (1..)
+            .zip(&log)
+            .map(|(index, &term)| Entry {
+                index,
+                term,
+                payload: Payload::Command(Bytes::from_static(b"w")),
+            })
+            .collect();
+        for (compacted, quarantined) in
+            (0..=log.len()).flat_map(|compacted| [(compacted, false), (compacted, true)])
+        {
+            let snap_term = if compacted == 0 {
+                0
+            } else {
+                log[compacted - 1]
+            };
+            let core = Raft::restore_compacted(
+                ServerId(1),
+                Configuration::of(&ids(&[1, 2, 3])),
+                RaftConfig::default(),
+                7,
+                term,
+                None,
+                compacted as Index,
+                snap_term,
+                (compacted > 0).then(|| Configuration::of(&ids(&[1, 2, 3]))),
+                entries[compacted..].to_vec(),
+                quarantined,
+            );
+            for of in term - 1..=term + 1 {
+                for prev_index in 0..=4 {
+                    for (prev_term, new) in (0..=of)
+                        .flat_map(|prev| logs(2, of).into_iter().map(move |new| (prev, new)))
+                    {
+                        if new.first().is_some_and(|&first| first < prev_term) {
+                            continue;
+                        }
+                        let new = (prev_index + 1..).zip(new).map(|(index, term)| Entry {
+                            index,
+                            term,
+                            payload: Payload::Command(Bytes::from_static(b"w")),
+                        });
+                        let append = Message::AppendEntries {
+                            term: of,
+                            prev_index,
+                            prev_term,
+                            entries: new.collect(),
+                            commit: 0,
+                            sent: 5,
+                        };
+                        let outputs = core.clone().step(Input::Message {
+                            from: ServerId(2),
+                            message: append.clone(),
+                            now: 9,
+                        });
+                        let answers = outputs.iter().filter_map(|output| match output {
+                            Output::Send { message, .. } => Some(message),
+                            _ => None,
+                        });
+                        let answers: Vec<&Message> = answers.collect();
+                        let [answer] = answers[..] else {
+                            panic!("{append:?} gets {answers:?}");
+                        };
+                        let Message::AppendEntriesResponse { success, .. } = answer else {
+                            panic!("{append:?} gets {answer:?}");
+                        };
+                        assert_eq!(
+                            answer.answers_an_earlier_term(),
+                            of < term,
+                            "{append:?} gets {answer:?} from {core:?}"
+                        );
+                        *told.entry((of < term, *success)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let [earlier, refused, taken] =
+        [(true, false), (false, false), (false, true)].map(|kind| told[&kind]);
+    println!("{earlier} answers to an earlier term, {refused} other rejections, {taken} successes");
+    assert_eq!(told.len(), 3, "an append of an earlier term is never taken");
 }
 
 /// A small generator, so that a schedule is a number and the same everywhere.
@@ -933,8 +1300,8 @@ const CHANGING: World = World {
 
 /// How many random schedules each world gets under the correct core.
 const SCHEDULES: u64 = 400;
-/// How many a variant gets. Each is found in a few per cent of them, so there are a thousand
-/// (D-061).
+/// How many a variant gets. The rarest is found in less than one in a hundred, so there are a
+/// thousand (D-061).
 const SCHEDULES_OF_A_VARIANT: u64 = 1_000;
 
 /// What random schedules did, so that one that did nothing shows.
@@ -943,6 +1310,8 @@ struct Tally {
     hand_overs: usize,
     restarts: usize,
     elections: usize,
+    /// Answers to an append of an earlier office that a leader got.
+    late_answers: usize,
     by_a_lease: usize,
     by_a_round: usize,
     /// Servers that took on the voters in which a change ended.
@@ -1079,8 +1448,8 @@ impl Group {
 /// What went wrong in a schedule.
 #[derive(Debug, Default)]
 struct Wrong {
-    /// A lease that held against a commit, a read that missed one, or a violation of what every
-    /// trace must satisfy.
+    /// A lease that held against a commit, a read that missed one, a snapshot that nobody needs,
+    /// or a violation of what every trace must satisfy.
     harm: Option<String>,
     /// A vote within a promise, which is what does the harm.
     broken: Option<String>,
@@ -1107,8 +1476,12 @@ fn random_schedule(
     };
     let mut group = Group::with(config, world.voters, world.spares);
     group.starts = dice.below(1 << 40);
+    // The first processes have been up for up to a minute, and a later one starts its clock anew.
+    let up = dice.below(6_000) * TICK;
+    group.clock += up;
     for &id in &all {
         group.start(id);
+        group.began.insert(id, group.clock - up);
     }
     let calm = Weather::default();
     group.pass_at_random(&calm, 5 * PROMISE, &mut dice);
@@ -1118,7 +1491,7 @@ fn random_schedule(
         let leaders: Vec<u64> = all.iter().copied().filter(|&id| group.leads(id)).collect();
         let leader = dice.one_of(&leaders);
         let any = dice.one_of(&all).expect("a server");
-        let what = match (dice.below(20), leader) {
+        let what = match (dice.below(22), leader) {
             (0..=8, _) => {
                 let weather = Weather::at_random(&all, leader, &mut dice);
                 let ticks = if dice.one_in(2) {
@@ -1167,6 +1540,22 @@ fn random_schedule(
                 group.step(leader, Input::Change(ids(&voters)));
                 format!("server {leader} is asked for the voters {voters:?}")
             }
+            (20, Some(leader)) => {
+                // What it has sent stays under way meanwhile.
+                let sent = group.take(|from, _, message| from == leader && is_append(message));
+                group.start(leader);
+                tally.restarts += 1;
+                let leads = group.stands(leader, &all);
+                group.wire.extend(sent);
+                format!("server {leader} restarts and stands, and it leads again: {leads}")
+            }
+            (21, Some(leader)) => {
+                // The others can elect another one before it leaves its office.
+                let others: Vec<u64> = all.iter().copied().filter(|&id| id != leader).collect();
+                let ticks = PROMISE + dice.below(PROMISE);
+                group.pass(&others, &[leader], ticks);
+                format!("server {leader} is cut off for {ticks} ticks")
+            }
             (16..=19, Some(leader)) => {
                 asked.push(group.committed);
                 let read = asked.len() as u64 - 1;
@@ -1186,7 +1575,7 @@ fn random_schedule(
                     core.leader(),
                     core.commit(),
                     core.last_index(),
-                    core.lease_holds(group.clock)
+                    group.lease_holds(core.id().0)
                 );
             }
         }
@@ -1209,6 +1598,7 @@ fn random_schedule(
             _ => {}
         }
     }
+    tally.late_answers += group.late_answers;
     let mut harm = group.verdict().err();
     for read in &group.served {
         if read.lease {
@@ -1243,9 +1633,10 @@ fn random_schedules(world: World, variant: Variant, count: u64) -> (Tally, Vec<(
 /// Random schedules on three voters, on five, and on three that change: links that hold or
 /// lose what is sent, slow servers, restarts, hand-overs, writes and reads. No server votes
 /// within its promise, no lease holds against a commit that its leader lacks, and no read
-/// misses one. The same schedules find the lease that outlived a hand-over and the promise that
-/// a start forgot. What the other two variants do needs messages that are held for longer, in
-/// an order that these find too seldom.
+/// misses one. The same schedules find the lease that outlived a hand-over, the promise that a
+/// start forgot, and the leader that counts an answer to an earlier office. What the other two
+/// variants of a core do needs messages that are held for longer, in an order that these find
+/// too seldom.
 // D-215
 #[test]
 fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
@@ -1263,12 +1654,14 @@ fn no_random_schedule_finds_a_broken_promise_or_a_stale_lease() {
             wrong.len()
         );
         assert!(tally.hand_overs > 0 && tally.restarts > 0 && tally.elections > 0);
+        assert!(tally.late_answers > 0);
         assert!(tally.by_a_lease > 0 && tally.by_a_round > 0);
         assert_eq!(tally.changes > 0, !world.spares.is_empty());
     }
     for variant in [
         Variant::LeaseOutlivesHandOver,
         Variant::PromiseForgottenAtStart,
+        Variant::AnswerToAnEarlierTermCounts,
     ] {
         let (_, wrong) = random_schedules(THREE, variant, SCHEDULES_OF_A_VARIANT);
         let harm = wrong.iter().filter(|(_, wrong)| wrong.harm.is_some());
