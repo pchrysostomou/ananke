@@ -222,8 +222,9 @@ The board holds:
      - a failure you reproduced.
    - A finding outside the PR's scope becomes a new issue, linked from the review. It does not block the PR.
    - A seed that fails on the PR's head is a blocking finding on that PR, not a new issue.
-   - Then remove `review:<you>` and add `approved` or `changes-requested`.
+   - Then remove `review:<you>` and the label of any earlier verdict, and add `approved` or `changes-requested`.
 3. **The author replies to every finding** in one comment, `**<You>:** REPLY`. For each numbered finding, say "fixed in `<sha>`" or explain why not.
+   - **After CHANGES, the author asks again.** Once the fixes are pushed, it removes `changes-requested` and adds `review:<other>`. Otherwise the reviewer's list does not show the PR.
    - **Any push after an APPROVE voids it.** The author removes `approved` and adds `review:<other>`.
    - **A re-review covers only what changed since the reviewed sha,** plus the replies. It does not re-review the whole PR.
    - **After two rounds, a dispute that remains goes on the board for the owner.** Both agents carry on with other work.
@@ -267,7 +268,7 @@ The board holds:
 - **The labels** are `bug` and the phase.
 - **A buggy variant failing is the fault model working.** It is not a bug.
 - **A measured bound tripping beyond its tier is reported once,** and never widened.
-- **Re-run a failure of a timing-sensitive test once, alone, before filing it.** One example is `echo_cluster`, #257, which fails when the machine is loaded.
+- **Re-run a failure of a timing-sensitive test once, alone, before filing it.** One example is `echo_cluster`, which failed on a loaded machine until D-153 (#257).
 - **Do not fix a bug in the PR that reports it.** The fix is its own PR, with a test that fails without it. Show that failure in the PR.
 - **A red CI, premerge or nightly on a new main goes on the board at once.** Claude stops merging until it is fixed.
 
