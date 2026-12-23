@@ -1587,13 +1587,16 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             serial.add(report);
         }
         assert_eq!(format!("{coverage:?}"), format!("{serial:?}"));
-        // The sweep asserts that no placeholder answers for a replica. No correct run raises
-        // that count, so comparing correct runs cannot show that `merge` lost it (D-206).
-        let mut answered = Coverage::default();
-        answered.placeholders.answered_for_a_replica = 1;
+        // The sweep asserts that no placeholder answers for a replica, and that no two takes of
+        // a range at one index share a directory. No correct run raises these two counts, so
+        // comparing correct runs cannot show that `merge` lost one of them (D-206).
+        let mut raised = Coverage::default();
+        raised.placeholders.answered_for_a_replica = 1;
+        raised.retook_into_one_directory = 1;
         let mut merged = Coverage::default();
-        merged.merge(answered);
+        merged.merge(raised);
         assert_eq!(merged.placeholders.answered_for_a_replica, 1);
+        assert_eq!(merged.retook_into_one_directory, 1);
         // Force seed 3 first. The correct histories have no refusals. Add enough
         // distinct rows to detect reordering within a seed as well as across seeds.
         let refusals: Vec<_> = (0..32)
@@ -1605,8 +1608,39 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
             report.refused.clone_from(&refusals);
             let mut mine = Coverage::default();
             mine.add(&report);
+            // No node without the range answers a client on these two seeds (D-195), and this
+            // scenario moves no range (D-174, D-186). Give each count a value of its own, so
+            // that one `merge` drops or mixes up is seen.
+            mine.unheld_answers = raft::UnheldAnswers {
+                empty: 1,
+                carrying: 2,
+                creating: 3,
+            };
+            mine.unheld_refused = 4;
+            mine.completed_after_unheld = 5;
+            mine.resent_to_refuser = 6;
+            mine.unattributed = 7;
+            mine.waited_out = 8;
+            mine.returned_waiting = 9;
+            mine.timer_skipped_non_voters = 10;
+            mine.timer_skipped_removed = 11;
+            mine.dead_ends = 12;
             reversed.merge(mine);
         }
+        let merged = format!("{reversed:?}");
+        assert!(
+            merged.contains(
+                "unheld_answers: UnheldAnswers { empty: 2, carrying: 4, creating: 6 }, \
+                 unheld_refused: 8, completed_after_unheld: 10, resent_to_refuser: 12, \
+                 unattributed: 14, waited_out: 16, returned_waiting: 18"
+            ),
+            "{merged}"
+        );
+        assert!(
+            merged
+                .contains("timer_skipped_non_voters: 20, timer_skipped_removed: 22, dead_ends: 24"),
+            "{merged}"
+        );
         reversed.installed_open = vec![Duration::from_millis(3), Duration::from_millis(1)];
         assert!(format!("{reversed:?}").contains("installed_open: [1ms, 3ms]"));
         assert_eq!(coverage.reads_outstanding_worst, Some((FIRST, 3, 4, 5)));
@@ -6614,10 +6648,12 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     const RANGE: u64 = 22;
     let report = buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast);
     // D-195: the situation, absent from the node as it stands.
+    let now = buggy(SEED, Variant::SnapshotWithoutCurrentLast);
+    assert_decided([&VariantOutcome::reported(checked(&now))]);
     moved_by_d195(
         SEED,
         &report,
-        &buggy(SEED, Variant::SnapshotWithoutCurrentLast),
+        &now,
         "the variant's restart onto a range's switch, named by state machine safety",
         |report| {
             checked(report).is_err_and(|violation| {

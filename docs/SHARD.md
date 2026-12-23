@@ -274,15 +274,19 @@ of its sends reaches the server that send went to, which leads the range by then
 no record of the write, so it proposes it again. That server can be:
 
 - a replica that had answered the send `NotLeader`;
-- the node that had refused it, once that node holds the range, as a voter does that had
-  not applied a split yet;
+- the node that had refused it, or had answered it while creating the range, once that
+  node holds the range, as a voter does that had not applied a split yet;
 - the replica that proposed the write. It holds its record in memory, and loses it when it
   restarts, and once the entry has left its log.
 
-If that last replica has lost the lead too, it answers the copy `NotLeader`, and a client
-still waiting there sends the write on to the leader, which proposes it again. A `Cas` can
-then answer that it failed, though it took effect. Client sessions close all of these
-(issue #21; Q10).
+The client can also send the second copy itself, while it waits on the replica that
+proposed the write. If that replica has lost the lead with its record, it answers a late
+copy `NotLeader`, and the client sends the write on to the leader, which proposes it
+again. If the node has lost the range as well, it refuses the copy, or answers `NotLeader`
+while the range is being created again, and the client goes on in the same way. So it does
+when a `NotLeader` that the replica gave before it led comes late. Wherever the client is
+still waiting when the write is proposed again, a `Cas` can answer that it failed, though
+it took effect. Client sessions close all of these (issue #21; Q10).
 
 A write that gets no answer is abandoned as pending, as today (D-026; client.rs:12-19),
 because a retry across that ambiguity is a second write until client sessions exist,
@@ -1591,10 +1595,11 @@ either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` 
 of a late duplicate can still race the write's own outcome, and the resend can then apply
 the one operation twice: Q10's residual, left open (D-195, issue #327). So can a late copy
 of a send, under the same `seq`, at a server that leads the range by then and has no record
-of the operation: a replica that answered the send `NotLeader`, a node that refused it with
-no replica, or the replica that proposed the operation and has lost its record. If that last
-one no longer leads, the client can be what sends the operation on (issue #21; §3, Q10,
-D-195). The history holds that operation once, so it shows the second effect only where
+of the operation: a replica that answered the send `NotLeader`, a node that had no replica
+when it answered, or the replica that proposed the operation and has lost its record. The
+client can be what sends the operation on, where that last one no longer leads, or its node
+has lost the range, or a late `NotLeader` reaches the client (issue #21; §3, Q10, D-195).
+The history holds that operation once, so it shows the second effect only where
 another operation on the key met it, or where the operation is a `Cas` that was given its
 second proposal's answer, a failure that nothing else on the key explains. The trace
 closes pending operations as today, by their entries' fate, with two changes. Today
@@ -3145,14 +3150,18 @@ own outcome, so a resend under a fresh number can apply the write twice. That re
 is recorded and left open (D-195, issue #327). A second one waits for client sessions
 (D-195, issue #21): the network's late copy of a send, proposed again by the server that
 send went to, which leads the range by then and has no record of the write. It can be a
-replica that answered the send `NotLeader`; a node that refused it with no replica and
+replica that answered the send `NotLeader`; a node that had no replica when it answered and
 holds the range since, as a voter does that had not applied a split yet; or the replica
 that proposed the write, once it has lost its record, by a restart or because the entry has
-left its log. If that replica has lost the lead too, its `NotLeader` to the copy sends a
-client still waiting there on to the leader, which proposes the write again, and a `Cas` can
-answer that it failed though it took effect. So a write that goes on past the refusal of a
-node with no replica can take effect twice, where a client that stopped there would have
-applied it at most once. The hole the review found — a refused write forgotten by the
+left its log. A client still waiting on that replica can send the second copy itself: when
+the replica, its lead lost too, answers a late copy `NotLeader`; when its node, the range
+lost as well, refuses the copy, or answers `NotLeader` while the range is being created
+again; and when a `NotLeader` comes late, one that the replica gave before it led or, before
+a node with no replica has refused the write, one from any other server. Wherever the client
+is still waiting when the write is proposed again, a `Cas` can answer that it failed though
+it took effect. So a write that goes on past the refusal of a node with no replica can take
+effect twice, where a client that stopped there would have applied it at most once. The hole
+the review found — a refused write forgotten by the
 leader, resent, applied in R, then R merged back so a delayed copy of the original
 applies again — is the same class as seed 42's duplicate-proposal bug (D-026,
 DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt check alone
