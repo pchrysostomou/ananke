@@ -69,6 +69,7 @@ use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
+use ananke_shard::invariants::{Installed, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -114,15 +115,12 @@ pub struct StateKey {
     pub last_term: u64,
 }
 
-/// What a replica held when it made that claim.
+/// What this scenario asks of a replica when it made that claim. What user keys it held is
+/// check 24's to compare (D-216).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     /// The applied index.
     pub applied: u64,
-    /// The range's user keys.
-    pub user_keys: u64,
-    /// An order-free digest of those keys and their values.
-    pub user_digest: u64,
     /// The Raft log keys it holds.
     pub log_keys: u64,
 }
@@ -287,9 +285,8 @@ impl Report {
                     last_index,
                     last_term,
                     applied,
-                    user_keys,
-                    user_digest,
                     log_keys,
+                    ..
                 } => Some((
                     StateKey {
                         server: *server,
@@ -299,8 +296,6 @@ impl Report {
                     },
                     Held {
                         applied: *applied,
-                        user_keys: *user_keys,
-                        user_digest: *user_digest,
                         log_keys: *log_keys,
                     },
                 )),
@@ -379,7 +374,8 @@ impl Report {
         // seven folds — over this node scenario's trace (Q40; D-097, D-098).
         // Every node scenario folds them, the sharded quorum scenario since
         // D-106 (#140).
-        if let Err(violation) = ananke_shard::invariants::all(&self.records) {
+        // D-168: the operator places replicas on nodes 4 and 5, so check 15 is asked too.
+        if let Err(violation) = ananke_shard::invariants::all_for_moves(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
         self.reached()?;
@@ -470,9 +466,13 @@ impl Report {
         // And the part no count of events can reach: **what landed**. Each installed
         // (server, range) is compared with the take that fed it, paired by the
         // snapshot's identity. A take that dropped the range's user keys, or carried
-        // the leader's log with them, emits every event a correct one does.
+        // the leader's log with them, emits every event a correct one does. The range
+        // layer's check 24, asked above, compares the keys. What is asked here is that
+        // it had each owed install to compare.
         // PROPOSED(D-083): what an install installed is read back and checked.
+        // D-216: by the check that every scenario shares.
         let states = self.states();
+        let compared = installs_compared(&self.records);
         for (server, range) in &owed {
             let installed = states
                 .iter()
@@ -501,30 +501,15 @@ impl Report {
                 ));
             }
             // The bytes that landed are the bytes that were taken.
-            let taken = states.iter().find(|(other, _)| {
-                other.server != *server
-                    && other.range == *range
-                    && other.last_index == last_index
-                    && other.last_term == last_term
-            });
-            let Some((source, want)) = taken else {
+            let is_it = |install: &Installed| {
+                (install.server, install.range) == (*server, *range)
+                    && (install.last_index, install.last_term) == (last_index, last_term)
+            };
+            if !compared.iter().any(is_it) {
                 return Err(format!(
                     "seed {seed}: server {server}'s range {range} installed a snapshot at \
-                     ({last_index}, {last_term}) that no take on any other server reported \
-                     writing, so there is nothing to compare it with"
-                ));
-            };
-            if held.user_keys != want.user_keys || held.user_digest != want.user_digest {
-                return Err(format!(
-                    "seed {seed}: server {server}'s range {range} installed the snapshot \
-                     server {} took at ({last_index}, {last_term}) and holds {} user keys \
-                     (digest {}) where the take held {} (digest {}): the bytes that landed \
-                     are not the bytes that were taken",
-                    source.server,
-                    held.user_keys,
-                    held.user_digest,
-                    want.user_keys,
-                    want.user_digest
+                     ({last_index}, {last_term}) that check 24 compared with no take of it, so \
+                     nothing says that the bytes that landed are the bytes that were taken"
                 ));
             }
             // A live install streams no log key, so what the receiver holds is its
@@ -972,7 +957,8 @@ impl JoinerReseed {
             .count()
     }
 
-    /// The run's checks: no node stopped, checks 1 to 4 and the range layer's folds.
+    /// The run's checks: no node stopped, checks 1 to 4 and the range layer's folds, check 15
+    /// among them (D-168).
     ///
     /// # Errors
     ///
@@ -987,7 +973,7 @@ impl JoinerReseed {
         }
         ananke_raft::invariants::all(crate::traced(&self.records))
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
-        ananke_shard::invariants::all(&self.records)
+        ananke_shard::invariants::all_for_moves(&self.records)
             .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 }
@@ -1122,5 +1108,29 @@ pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
             .enumerate()
             .map(|(at, node)| (*node, at as u64 + 1))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::run_end::two_voters_in_force;
+
+    /// Both runs take the user ranges from three voters to five, and both checks ask check
+    /// 15: seed 0 of each run passes, and fails once its records end with a configuration of
+    /// two voters in force on a leader. No other check sees that.
+    // D-168
+    #[test]
+    fn both_checks_ask_for_the_replication_factor() {
+        let mut installs = run(0, Variants::default(), NodeVariants::correct());
+        let mut reseeded = run_joiner_reseed(0);
+        assert_eq!(installs.check(), Ok(()));
+        assert_eq!(reseeded.check(), Ok(()));
+        installs.records = two_voters_in_force(&installs.records);
+        reseeded.records = two_voters_in_force(&reseeded.records);
+        for why in [installs.check(), reseeded.check()] {
+            let why = why.expect_err("two voters are too few");
+            assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+        }
     }
 }
