@@ -31921,11 +31921,25 @@ entry does not rest on it.
    would. The most is the premerge's 1000, because ten thousand seeds run in the nightly
    alone (CLAUDE.md). A count too large to parse would stand in the log while the tests ran
    their default of 20.
+
+   The rule holds for this field alone, which sets `ANANKE_SEEDS`. The nightly's
+   `the_correct_engine_passes_every_seed_with_deep_levels` counts its seeds by
+   `ANANKE_DEEP_SEEDS`. No field sets that, and without it the test passes and has run
+   nothing. cargo's `--config env.ANANKE_DEEP_SEEDS='20'`, among the arguments, sets it.
+   The arguments can give `ANANKE_SEEDS` any count in the same way, and the log shows them.
 3. **What a green job shows.** The job of a case that expects `fail` is green only if a test
    started, `cargo test` failed, libtest's list of failures has every test that the case
    names in `fails`, and the output has every text that it gives in `says`. Such a case must
-   give one of the two. Whatever a case expects, a patch that does not apply, tests that do
-   not build and a run in which no test started are red, because they show nothing.
+   give one of the two. Whatever a case expects, a patch that does not apply, tests that
+   cargo does not build, a run in which no test started and an output that was not kept
+   whole are red, because they show nothing. `--doc` is red too: cargo does not build
+   doctests apart from a run. With `-p ananke-env` alone they run after the other tests.
+
+   The list of failures is the one that ends the output of a test binary that failed. Two
+   other lists look the same and do not count. With `--show-output` libtest lists the tests
+   that passed. And two tests of the simulator run their own binary again, and print what
+   it said if it failed. A test that ends its process leaves no list, so `says` has to ask
+   for what cargo prints of it, for example `signal: 6, SIGABRT`.
 
    A green job does not show why a test failed. A test in `fails` counts when it fails on a
    full disk. A text in `says` counts wherever the output has it, so a test that passes can
@@ -31937,6 +31951,12 @@ entry does not rest on it.
    patch, which is green and does not print the texts in `says`.
    `scripts/plants-dispatch.sh` refuses a manifest in which a case that expects `fail` has
    none. No script compares the two outputs. Whoever cites the run reads both.
+
+   A control can answer for `says` only if its output can show the text. libtest hides what
+   a passing test prints, unless the arguments have `--nocapture` or `--show-output` after
+   the `--`. Without one of them the control is silent even about a text that the test
+   prints on every run. The dispatcher does not ask for them, because cargo's own lines are
+   never hidden, and a case can ask for those alone.
 
    **What stays unproved** is another cause that the control does not show. Each job has a
    runner of its own, and one runner can fail alone. A test that fails now and then can
@@ -31961,7 +31981,8 @@ would start the run without the base.
 repository and nothing else, and it gets no secret. The inputs reach the script as
 environment values, never as the text of a command. The run is public, with its title, its
 cases and their patches, so `scripts/plants-dispatch.sh` refuses a manifest or a patch that
-holds the path of the home directory (AGENTS.md §3).
+holds the path of the home directory (AGENTS.md §3). It does not see that path inside a
+binary file, because the patch of such a file is compressed.
 
 **Not chosen.**
 - **A pushed branch for each plant, under the nightly's tiers.** Each would run every
@@ -31973,28 +31994,37 @@ holds the path of the home directory (AGENTS.md §3).
 
 **Checked.** The workflow file has to be on main before GitHub starts it under its own name,
 so the trials ran it under the nightly's name, on branches that never merge.
-- *With stand-ins for `cargo` and `gh`,* in bash 3.2 on macOS and in bash 5.3 on GitHub, 166
-  calls of the two scripts all ended as they should.
+- *With stand-ins for `cargo` and `gh`,* in bash 3.2 on macOS and
+  [in bash 5.3 on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51328430532),
+  199 calls of the two scripts all ended as they should.
   - Green are a caught plant, by the name of its test, by a text or by its binary, a plant
     that ends its process, and a control. The limits of item 3 are green too: the named
     test fails on a full disk, or a test that passes prints the text while another fails.
   - Red are a plant that nothing catches, a failure without the named test or the text, a
-    run in which no test started, tests that do not build, a patch that does not apply, a
-    control that fails, a seed count outside 1 to 1000, and a case that expects `fail` and
-    gives neither `fails` nor `says`.
+    name that only one of item 3's two other lists has, a run in which no test started,
+    tests that do not build, a patch that does not apply, an output that was not kept
+    whole, a control that fails, a seed count outside 1 to 1000, and a case that expects
+    `fail` and gives neither `fails` nor `says`.
   - Refused before `gh` is called are a plant without a control, or whose control has
     another test, other seeds or a patch, an unknown key, a seed count outside 1 to 1000,
-    and the home directory's path in a text of the manifest or in a patch.
-  - With one rule of the scripts at a time taken out or changed, 46 in all, some call
-    ended otherwise each time.
+    the home directory's path in a text of the manifest or in a patch, and an option in
+    the place of the ref. A manifest from a pipe is checked like one from a file.
+  - With one rule of the scripts at a time taken out or changed, 66 in all, some call
+    ended otherwise each time. Two of the 66 matter to macOS's `sed` and `awk` alone, and
+    were tried there. The others were tried on GitHub.
 - *On GitHub.* [The first run](https://github.com/pchrysostomou/ananke/actions/runs/51289906405)
   took four cases in 97 seconds: a control, D-199's plant caught by the test written for
   it, the correct Raft sweep at 1000 seeds, and a case with nothing planted, red as meant.
-  [The last trial](https://github.com/pchrysostomou/ananke/actions/runs/51306188544) ran the
-  scripts as they stand here, in twelve cases. Green were the checks above, a control and
-  D-199's plant. Red, as meant, were a plant that nothing catches, 10,000 seeds, 0 seeds,
-  and one name planted in two binaries, because cargo stops at the first that fails. With
-  `--no-fail-fast` that case was green.
+  [The last trial](https://github.com/pchrysostomou/ananke/actions/runs/51326200799) ran the
+  scripts as they stand here, in 23 cases. Two were the checks above in an earlier form.
+  - Green were these two, shellcheck, the controls, the deep-levels sweep at 20 seeds,
+    D-199's plant with `--nocapture` and with `--show-output`, a doctest that fails, by its
+    name, and a test that ends its process, by what cargo prints of it.
+  - Red, as meant, were a plant that nothing catches, 10,000 seeds, 0 seeds, `--doc`, and
+    the test that ends its process, by its name. So were two cases in which another test
+    failed and the named one passed, each with one of item 3's two other lists.
+  - One name planted in two binaries was red as meant, because cargo stops at the first
+    that fails. With `--no-fail-fast` it was green.
 - *In use.* Within twenty minutes the work on #343, #92 and #312 had sent it 105 more cases
   in six runs. [Thirty of them](https://github.com/pchrysostomou/ananke/actions/runs/51290807246)
   took 2 minutes 46 seconds: 22 were green, and eight were plants that no test caught. The
@@ -32005,6 +32035,15 @@ so the trials ran it under the nightly's name, on branches that never merge.
   now reads the list of names that ends libtest's output. Six of these first seven runs had
   the script without `fails`. [The seventh](https://github.com/pchrysostomou/ananke/actions/runs/51292917913)
   was the first with it: thirty cases of D-199's, all green.
+- *What the review changed.* [Its run](https://github.com/pchrysostomou/ananke/actions/runs/51313489524)
+  had a green job for a named test that had passed: with `--show-output` the script took
+  the name from the list of the tests that passed. In another green job the plant had not
+  caused the text in `says`, which the tests print on every run. The control had that text
+  on no line, and on eleven with `--nocapture`. So item 3 now says which list counts and
+  when a control can answer for `says`. The output of 1116 earlier jobs, given to the new
+  script, got the verdict that it had then, but for three jobs: the first of these two,
+  [one made to show the other list](https://github.com/pchrysostomou/ananke/actions/runs/51322752543/job/158549846819),
+  and one at 10,000 seeds, which item 2 refuses.
 - *The 40 jobs.* The ruling's comment counts 39 at 08:09Z on 2026-12-23. By the start and
   end times that GitHub gives for that day's jobs, 40 ran at 08:50:42Z: 20 of #343's cases,
   16 of a nightly and four of main's CI. No second until 09:37Z had more.
