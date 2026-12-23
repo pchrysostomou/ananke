@@ -285,8 +285,8 @@ pub enum RangeVariant {
     /// with a client's write, also where the request is a refill or a meta update and its
     /// entry has applied. That entry gave its answer when it applied. If the network lost the
     /// answer, the node that asked sends the same request again and hears nothing, until the
-    /// leader changes or compacts past the entry. A node with no replica of range 0 gets no
-    /// block of range ids for as long, and a node's update of the meta range is never
+    /// leader changes or compacts past the entry. For as long, a node with no replica of range
+    /// 0 gets no block of range ids, and a node's update of the meta range is not
     /// acknowledged. D-210 has the leader propose such a copy again. A test instrument
     /// outside §10's count: D-210's directed tests catch it.
     // D-210
@@ -294,9 +294,10 @@ pub enum RangeVariant {
     /// The node's `meta` task keeps the leader an answer named although that server answers
     /// nothing: every resend of an update or of a refill goes there. If the server is gone for
     /// good, the update never lands and the refill never gets its block (issue #355). D-209 has
-    /// the task drop such a name after one resend period. A test instrument outside §10's
-    /// count: D-209's directed tests catch it. With [`RangeVariant::RefillTurnMovesTwice`] on
-    /// as well, the task is the one before D-209 in everything (`meta_sender`).
+    /// the task drop such a name at the end of a resend period in which no answer came. A test
+    /// instrument outside §10's count: D-209's directed tests catch it. With
+    /// [`RangeVariant::RefillTurnMovesTwice`] on as well, the task is the one before D-209 in
+    /// everything (`meta_sender`).
     // D-209
     MetaHintOutlivesItsLeader,
     /// The node's `meta` task moves to the next voter when an answer names no leader, and once
