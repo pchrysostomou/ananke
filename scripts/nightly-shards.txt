@@ -919,15 +919,15 @@
 #
 # D-166's directed runs of the collector, `collection`, are nineteen rows, each weighed alone
 # from the built release binary at ANANKE_SEEDS=1000 and ANANKE_DEEP_SEEDS=100 with
-# ANANKE_RELEASED_SEEDS unset, on an Apple M2 of 8 cores under load average 13.2 from other
-# agents' jobs: 2.80 to 14.07 cpu s a row and 102.5 in all. A row runs each of its shapes over
-# a tenth of the seeds, so it costs ten times as much at ten thousand. Placed heaviest first
-# into the lightest nightly group and the lightest CI group. The parallel driver's test of the
-# node scenarios runs the seventeen shapes too, five runs of each. It weighed 38.70 user + 3.54
-# sys = 42.3 cpu s with them on the same tree, and keeps its row's 45.2.
+# ANANKE_RELEASED_SEEDS unset, on an Apple M2 of 8 cores under load averages of 31 to 39 from
+# other agents' jobs: 2.54 to 12.09 cpu s a row and 95.4 in all. A row runs each of its shapes
+# over a tenth of the seeds, so it costs ten times as much at ten thousand. Placed heaviest
+# first into the lightest nightly group and the lightest CI group. The parallel driver's test
+# of the node scenarios runs the seventeen shapes too, five runs of each. It weighed 41.47 user
+# + 1.69 sys = 43.2 cpu s with them on the same tree, and keeps its row's 45.2.
 # Check 14's arm of the fold-by-fold comparison in `node` compares at most a hundred seeds, so
-# its row does not grow past them: 23.18 user + 2.07 sys = 25.3 cpu s, weighed and placed the
-# same way under load average 19.4.
+# its row does not grow past them: 26.96 user + 1.57 sys = 28.6 cpu s, weighed and placed the
+# same way under load average 35.2.
 #
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
 # D-166 reweighs the four pins whose executed schedules changed with collection.
@@ -960,18 +960,18 @@
 2	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 2	echo	0.1	trace_hash_matches_the_pinned_golden	3
 2	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 3: 942.6 cpu s
+# shard 3: 940.4 cpu s
 3	node	641.5	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 3	raft	122.6	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 3	node	40.5	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
 3	engine	42.9	a_span_checkpoint_without_syncs_is_caught	6
 3	reseed	28.8	a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first	1
 3	node	20.8	a_placeholder_that_grants_votes_is_caught_by_check_20	5
-3	collection	14.1	a_replica_that_its_range_dropped_is_collected_whatever_it_applied	5
+3	collection	12.1	a_replica_that_its_range_dropped_is_collected_whatever_it_applied	5
 3	install	10.6	a_receiver_silent_while_it_installs_has_its_streams_given_up	6
-3	collection	7.8	a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left	5
-3	collection	4.9	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
-3	collection	2.9	a_change_that_outlives_its_move_keeps_the_replica_of_node_4	3
+3	collection	7.6	a_learner_restarted_behind_its_log_keeps_its_replica	5
+3	collection	4.4	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
+3	collection	3.4	a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed	4
 3	node	2.2	seeds_272_and_516_are_a_live_installs_hold_and_the_fourth_arm_answers_for_them	4
 3	shard	1.1	seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read	5
 3	node	0.6	seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	5
@@ -980,7 +980,7 @@
 3	shard	0.3	seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it	5
 3	node	0.1	seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry	5
 3	ranges	0.1	a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_again	2
-# shard 4: 941.7 cpu s
+# shard 4: 941.4 cpu s
 4	node	493.8	a_server_that_installs_without_current_last_is_caught_on_the_node	3
 4	raft	163.8	a_server_that_resets_its_timer_on_any_message_is_caught	4
 4	engine	101.2	the_correct_engine_passes_every_seed	4
@@ -989,9 +989,9 @@
 4	node	32.6	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_overlaps_replica	6
 4	shard	20.0	a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep	4
 4	reseed	8.7	a_node_that_queues_no_compaction_record_is_caught	4
-4	collection	7.7	a_learner_restarted_behind_its_log_keeps_its_replica	5
+4	collection	7.3	a_learner_restarted_behind_its_log_collects_when_its_leader_answers	5
 4	raft	3.4	a_server_that_sends_before_it_persists_is_caught	2
-4	collection	3.1	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	4
+4	collection	3.2	a_success_of_a_collected_replica_ends_no_round_of_the_new_one	5
 4	node	0.8	a_server_that_sends_before_it_persists_is_caught_on_the_node	4
 4	raft	0.6	seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge	3
 4	shard	0.5	seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split	6
@@ -999,7 +999,7 @@
 4	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 4	raft	0.2	seed_7381_which_the_first_nightly_found_stays_green	6
 4	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
-# shard 5: 941.9 cpu s
+# shard 5: 940.9 cpu s
 5	engine	424.5	the_live_install_crash_test_passes_every_seed	2
 5	split	176.0	a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape	4
 5	raft	133.2	the_correct_server_passes_the_membership_scenario_on_every_seed	5
@@ -1007,9 +1007,9 @@
 5	node	51.0	a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node	5
 5	shard	35.4	a_server_that_resets_its_timer_on_any_message_is_caught_on_the_sharded_sweep	5
 5	wal	25.7	a_log_that_skips_sync_dir_on_rotation_is_caught	6
-5	collection	7.5	a_learner_restarted_behind_its_log_collects_when_its_leader_answers	4
 5	shard	6.7	a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_sharded_sweep	5
-5	collection	3.5	a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed	2
+5	collection	6.6	a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left	4
+5	collection	3.4	a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed	3
 5	install	3.2	every_wiring_variant_is_caught	3
 5	node	0.8	seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	5
 5	node	0.5	seed_358_takes_a_term_received_before_its_isolation_and_stepped_inside_it_and_is_not_flagged	5
@@ -1018,7 +1018,7 @@
 5	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1
 5	raft	0.2	the_membership_scenario_has_byte_identical_traces_for_one_seed	3
 5	ranges	0.1	every_frame_between_two_nodes_may_carry_several_ranges	2
-# shard 6: 943.2 cpu s
+# shard 6: 940.1 cpu s
 6	shard	397.8	a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect	3
 6	raft	179.9	the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one	5
 6	engine	137.2	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
@@ -1028,9 +1028,8 @@
 6	split	26.2	a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once	2
 6	wal	15.4	a_log_that_skips_the_checksum_is_caught	1
 6	shard	6.5	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
-6	collection	5.0	a_move_whose_joint_entry_stayed_behind_leaves_a_replica_that_collects	5
-6	collection	3.8	a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends	3
-6	collection	2.8	a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed	5
+6	collection	4.5	a_change_that_leaves_the_read_it_finds_waiting_is_caught	3
+6	collection	4.0	a_leader_that_answers_the_node_it_is_adding_back_is_caught_on_every_seed	4
 6	reseed	1.1	seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape	6
 6	node	1.4	seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second	6
 6	raft	0.5	a_replica_that_never_compacts_outgrows_the_follower_log_bound	6
@@ -1039,26 +1038,26 @@
 6	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 6	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
 6	ranges	0.1	no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server	2
-# shard 7: 965.9 cpu s
+# shard 7: 968.6 cpu s
 7	node	387.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split	6
 7	raft	182.8	a_server_that_installs_without_current_last_is_caught	1
 7	engine	143.1	the_seek_crash_test_passes_every_seed	3
 7	node	80.0	the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node	6
 7	node	52.3	the_node_folds_agree_with_their_whole_trace_readings	4
 7	reseed	36.9	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
+7	node	28.6	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
 7	reseed	25.7	a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so	5
-7	node	25.3	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
 7	node	14.3	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span	5
 7	raft	6.3	a_follower_that_truncates_on_every_append_is_caught	1
-7	collection	5.9	a_learner_that_replayed_its_own_removal_keeps_its_replica	3
-7	collection	3.8	a_success_of_a_collected_replica_ends_no_round_of_the_new_one	5
+7	collection	5.6	a_learner_that_replayed_its_own_removal_keeps_its_replica	5
+7	collection	3.5	a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends	3
 7	shard	0.7	seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_entries	6
 7	shard	0.5	seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice	4
 7	node	0.3	seed_1817_a_placeholders_install_straddles_an_isolation_and_keeps_its_term	5
 7	engine	0.2	seed_44_never_opens_empty_in_either_mode	1
 7	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 7	ranges	0.1	the_ranges_of_one_node_draw_their_own_election_timeouts	2
-# shard 8: 941.0 cpu s
+# shard 8: 940.2 cpu s
 8	engine	345.0	an_install_in_two_switches_is_caught	1
 8	raft	188.3	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 8	engine	143.3	a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught	2
@@ -1068,8 +1067,8 @@
 8	engine	29.8	a_checkpoint_that_copies_each_span_at_its_own_version_is_caught	2
 8	reseed	21.2	a_node_that_serves_before_its_refused_mark_is_caught_by_the_order	4
 8	wal	11.7	a_log_that_acknowledges_before_syncing_is_caught	3
-8	collection	5.5	a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers	5
-8	collection	4.6	a_leader_that_answers_the_node_it_is_adding_back_is_caught_on_every_seed	4
+8	collection	5.4	a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers	3
+8	collection	3.9	a_change_that_outlives_its_move_keeps_the_replica_of_node_4	5
 8	node	1.5	seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone	6
 8	node	0.9	a_server_that_trusts_a_stale_descriptor_is_caught_by_check_9_on_the_node	6
 8	raft	0.6	seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant	6
@@ -1078,7 +1077,7 @@
 8	engine	0.2	the_seed_42_trace_is_written_for_the_studio	6
 8	ranges	0.2	a_seed_replays_to_the_same_trace	2
 8	split	0.1	a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why	5
-# shard 9: 940.9 cpu s
+# shard 9: 942.4 cpu s
 9	shard	296.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_on_the_sharded_sweep	4
 9	split	193.8	every_seed_of_the_overlap_shape_passes_on_the_correct_node	5
 9	raft	167.4	a_server_whose_adoption_is_as_built_is_caught	6
@@ -1088,8 +1087,9 @@
 9	shard	29.1	a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep	5
 9	wal	24.1	the_correct_log_passes_every_seed	4
 9	engine	8.1	the_correct_engine_passes_every_seed_with_deep_levels	2
-9	collection	5.0	a_change_takes_away_the_read_it_finds_waiting	3
-9	collection	4.9	a_leader_that_an_install_took_past_a_removal_answers_the_node_it_dropped	3
+9	collection	4.6	a_leader_that_an_install_took_past_a_removal_answers_the_node_it_dropped	5
+9	collection	4.2	a_change_takes_away_the_read_it_finds_waiting	5
+9	collection	2.6	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	2
 9	echo	2.1	every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults	5
 9	node	1.0	seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_moved	5
 9	shard	0.7	seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so	6
@@ -1098,7 +1098,7 @@
 9	install	0.2	a_stream_flows_and_an_install_completes_on_every_range_and_every_follower	6
 9	shard	0.3	seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound	3
 9	wal	0.1	same_seed_gives_byte_identical_trace	6
-# shard 10: 940.6 cpu s
+# shard 10: 940.0 cpu s
 10	split	295.0	a_leader_that_never_retakes_after_an_overlap_refusal_leaves_x_without_its_right_half	3
 10	engine	214.5	an_engine_that_acknowledges_before_the_log_is_caught	6
 10	raft	147.3	a_leader_that_commits_an_older_terms_entry_by_count_is_caught	5
@@ -1108,8 +1108,8 @@
 10	shard	30.9	a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered	5
 10	node	20.3	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_meta_reorder	5
 10	engine	13.0	a_seek_that_counts_tombstones_is_caught	5
-10	collection	5.1	a_leader_elected_again_answers_the_node_its_lost_change_was_adding	4
-10	collection	4.6	a_change_that_leaves_the_read_it_finds_waiting_is_caught	5
+10	collection	4.9	a_move_whose_joint_entry_stayed_behind_leaves_a_replica_that_collects	4
+10	collection	4.2	a_leader_elected_again_answers_the_node_its_lost_change_was_adding	3
 10	shard	1.1	seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_half_its_keys	4
 10	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
 10	reseed	0.5	seed_1_pins_the_cap_holding_a_re_seed_back	6
