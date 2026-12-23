@@ -926,6 +926,10 @@ impl OneOwnerPerKey {
         self.accounts
             .retain(|(of, range), _| *of != node || closed.held.contains(range));
         for (range, statement) in &closed.stated {
+            // What a cut start stated and this one does not is asked for, and is gone.
+            if !closed.held.contains(range) {
+                continue;
+            }
             let account = self.accounts.entry((node, *range)).or_default();
             account.reach(statement.at, None);
         }
