@@ -101,7 +101,20 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
+Check 13 reads the log that a new voter had under its leader, so a cut under a
+later term no longer fails it. Check 21 goes by the incarnation: a start with the
+one its node removed is a deletion that did not last, and a start with another one
+is a new replica. A start must state every replica its node has, which is a fifth
+clause of check 8, and an install must hold what its take held, which is check 24.
+Every sweep of the correct server prints how often these had something to judge.
+The node's clean-up of old snapshot versions now lists the directories before it
+reads the record. That moves some of the sweeps' schedules. A pin found before it
+runs as it was found with `node_as_found`, and the pins that moved are repaired by
+the batch's one audit. An entry of an old core can still apply under an install's
+switch (#225), and check 24 fails a run where that changes what the install leaves.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +127,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
