@@ -4,7 +4,11 @@
 //! walk is healed at its end: everybody is up and nothing is lost, and the group has to elect
 //! a leader, commit, and take back every server that ever left it.
 //!
-//! `ANANKE_SEEDS` times 25 walks a test, of 2000 steps each.
+//! Two things are drawn that the other walk leaves out: a leader hands its office on, whose
+//! `TimeoutNow` lets a server stand without a pre-vote and at any later time; and a server that
+//! has just come back is given, as it stands, the votes that are on the wire for it.
+//!
+//! `ANANKE_SEEDS` times 200 walks a test, of 2000 steps each.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -868,7 +872,31 @@ impl Walk {
             for _ in 0..25 {
                 self.step(stands, Input::Tick);
             }
+            if self.below(2) == 0 {
+                self.late_votes(stands);
+            }
             self.settle(&with);
+        }
+    }
+
+    /// Every vote and pre-vote on the wire for `to`, however old, reaches it.
+    fn late_votes(&mut self, to: ServerId) {
+        let votes: Vec<(ServerId, Wire)> = self
+            .wire
+            .iter()
+            .filter(|(_, at, wire)| {
+                *at == to
+                    && matches!(
+                        wire,
+                        Wire::Core(
+                            Message::PreVoteResponse { .. } | Message::RequestVoteResponse { .. }
+                        )
+                    )
+            })
+            .map(|(from, _, wire)| (*from, wire.clone()))
+            .collect();
+        for (from, wire) in votes {
+            self.deliver(from, to, wire);
         }
     }
 
@@ -886,6 +914,14 @@ impl Walk {
         }
         let awake: Vec<ServerId> = self.awake.iter().copied().collect();
         let leaders: Vec<ServerId> = awake.iter().copied().filter(|id| self.leads(*id)).collect();
+        if self.below(40) == 0
+            && let Some(leader) = self.one_of(&leaders)
+        {
+            let voters = self.core(leader).expect("it leads").membership().voters.clone();
+            let to = self.one_of(&voters).expect("there are voters");
+            self.step(leader, Input::Transfer(to));
+            return;
+        }
         match self.below(100) {
             0..30 => {
                 let some = self.some();
@@ -1003,7 +1039,7 @@ fn number(name: &str, default: u64) -> u64 {
 
 /// The walks of one part under one set of rules, and what each seed broke or left stuck.
 fn walks(name: &str, rules: Rules, part: u64, safe: bool) {
-    let (seeds, steps) = (number("ANANKE_SEEDS", 20) * 25, 2000);
+    let (seeds, steps) = (number("ANANKE_SEEDS", 20) * 200, 2000);
     let from = (1 + part) * 1_000_000;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
     let done: Vec<_> = std::thread::scope(|scope| {
@@ -1076,6 +1112,10 @@ const DESIGN: Rules = Rules {
     vote: true,
     round: true,
 };
+const NO_ROUND: Rules = Rules {
+    round: false,
+    ..DESIGN
+};
 const TERM_ONLY: Rules = Rules {
     vote: false,
     ..DESIGN
@@ -1109,4 +1149,8 @@ parts! {
     walk_term_only_3: "the term and not the vote", TERM_ONLY, 3, true;
     walk_generation_only_0: "the generation alone", GENERATION_ONLY, 0, false;
     walk_generation_only_1: "the generation alone", GENERATION_ONLY, 1, false;
+    walk_generation_only_2: "the generation alone", GENERATION_ONLY, 2, false;
+    walk_no_round_0: "the design without the round", NO_ROUND, 0, false;
+    walk_no_round_1: "the design without the round", NO_ROUND, 1, false;
+    walk_no_round_2: "the design without the round", NO_ROUND, 2, false;
 }
