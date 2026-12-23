@@ -43,12 +43,18 @@
 //! - a crash inside the re-seed leaves no replica without its refused mark: the next start
 //!   refuses the node again, with the refused directory beside the unfinished one and with
 //!   that one cleared away. A start that opens the unfinished directory is caught
-//!   (`reseed_cut_short`, #99, D-212).
+//!   (`reseed_cut_short`, #99, D-212);
+//! - after a restart of the whole cluster, a leader counts the replicas of a node that lost
+//!   its store long ago at once, though the third server is far behind (`far_behind`, #348,
+//!   D-212).
+
+use std::time::Duration;
 
 use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_shard::invariants::Fold;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::far_behind::{self, Order};
 use ananke_sim::reseed::{self, Report};
 use ananke_sim::reseed_cut_short::{self, Crash};
 use ananke_sim::{seeds, sweep, verdict};
@@ -1064,7 +1070,7 @@ const EVERY_MILLISECOND: u64 = 61;
 fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
     let runs = sweep(EVERY_MILLISECOND, |after| {
         let crash = Crash {
-            after: std::time::Duration::from_millis(after),
+            after: Duration::from_millis(after),
             cleared: false,
         };
         let run = reseed_cut_short::run(3, crash, NodeVariants::correct());
@@ -1162,4 +1168,81 @@ fn a_start_that_opens_an_unfinished_reseed_is_caught() {
             "{variant}: no replica without a mark voted, so the promise is asked about nothing"
         );
     }
+}
+
+/// The most runs of [`far_behind`]'s sweep, at any tier. A run is about 15 simulated seconds.
+/// The times it measures are asserted over all runs together, and two hundred runs give some
+/// six hundred of them.
+// D-212
+const FAR_BEHIND_CAP: u64 = 200;
+
+/// Nine ranges in ten commit within this time of their first election after the restart. A
+/// round trip and a sync on the disk of this scenario take about a tenth of it, and a snapshot
+/// of a range takes several times as long.
+// D-212
+const AT_ONCE: Duration = Duration::from_millis(100);
+
+/// How long the ranges of these runs waited for their first commit after the restart, the
+/// shortest first.
+// D-212
+fn waits_after_a_restart(run: u64, order: Order) -> Vec<Duration> {
+    let runs = sweep(run, |seed| {
+        let run = far_behind::run(seed, order);
+        let waits: Vec<Duration> = run.waits.values().copied().flatten().collect();
+        (run.check(), waits, run.behind.len())
+    });
+    let verdicts: Vec<Result<(), String>> = runs.iter().map(|(v, ..)| v.clone()).collect();
+    let mut waits: Vec<Duration> = runs.iter().flat_map(|(_, w, _)| w.clone()).collect();
+    waits.sort_unstable();
+    let behind: usize = runs.iter().map(|(.., behind)| behind).sum();
+    let at = |tenths: usize| waits.get((waits.len() * tenths).div_ceil(10).max(1) - 1);
+    println!(
+        "far behind, {order:?}: {run} runs, {} ranges; half committed within {:?} of their \
+         election, nine in ten within {:?}, the slowest within {:?}; the server that was away \
+         needed {behind} snapshots",
+        waits.len(),
+        at(5),
+        at(9),
+        at(10)
+    );
+    verdict(&verdicts).expect("every range commits after the restart, on every seed");
+    assert!(
+        2 * behind > waits.len(),
+        "the server that was away is not far behind: {behind} of {} ranges",
+        waits.len()
+    );
+    waits
+}
+
+/// The word outlives the leader that said it. Server 3 lost its store and was told that the
+/// loss is settled. Later all three servers restart, and one of the other two is far behind.
+/// The new leader of each range counts server 3 on the first round trip. A leader that needed
+/// a fence of its own would wait until the other server has its snapshot.
+// D-212
+#[test]
+fn a_leader_after_a_restart_counts_a_told_replica_at_once() {
+    let waits = waits_after_a_restart(seeds().min(FAR_BEHIND_CAP), Order::LossFirst);
+    let slow = waits.iter().filter(|wait| **wait > AT_ONCE).count();
+    assert!(
+        10 * slow <= waits.len(),
+        "{slow} of {} ranges waited longer than {AT_ONCE:?}",
+        waits.len()
+    );
+}
+
+/// The control of the measure, on the same correct node: the other server was away when
+/// server 3 lost its store, so the loss could not be settled, and the ranges wait for that
+/// server's snapshots. No safe rule goes on here: the votes of a lost store and of a server
+/// that is away may together have elected somebody.
+// D-212
+#[test]
+fn a_leader_after_a_restart_waits_where_nobody_could_settle_the_loss() {
+    let waits = waits_after_a_restart(HIGH_RATE_SHARE, Order::AwayFirst);
+    let slow = waits.iter().filter(|wait| **wait > AT_ONCE).count();
+    assert!(
+        2 * slow > waits.len(),
+        "only {slow} of {} ranges waited longer than {AT_ONCE:?}: the measure no longer sees \
+         the wait",
+        waits.len()
+    );
 }
