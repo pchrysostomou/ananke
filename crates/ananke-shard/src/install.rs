@@ -1243,8 +1243,8 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        match self.plan.route(range, to, &encoded) {
-            Ok(Route::OwnFrame(frame)) => self.ship(to, frame).await,
+        let frame = match self.plan.route(range, to, &encoded) {
+            Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
                 // no outbox handle here, so what the variant costs is measured where it
@@ -1253,8 +1253,7 @@ impl<E: Environment> Task<E> {
                 // stream still runs and the check reads a count, not a hang.
                 let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
                 builder.push(range, &encoded);
-                let frame = builder.finish();
-                self.ship(to, frame).await;
+                builder.finish()
             }
             Err(_) => {
                 // A chunk that does not fit a frame at all: nothing splits a message
@@ -1264,7 +1263,8 @@ impl<E: Environment> Task<E> {
                 self.plan.sent(range, to);
                 return self.give_up(range, to);
             }
-        }
+        };
+        self.ship(to, frame).await;
         let timeout = self.chunk_timeout();
         if let Some(out) = self.sending.get_mut(&(range, to)) {
             out.deadline = self.env.clock().now() + timeout;
@@ -2608,14 +2608,17 @@ impl<E: Environment> Task<E> {
         self.ship(to, builder.finish()).await;
     }
 
+    /// The address this task's frames to `to` go to, and a lookup asked for where the
+    /// node has none ([`crate::registry::route`]).
+    // D-180
+    fn route(&self, to: ServerId) -> Option<SocketAddr> {
+        let now = self.env.clock().now();
+        crate::registry::route(&self.addrs, self.peer_lookup.as_ref(), to, now)
+    }
+
     /// Puts one frame on this task's handle of the node's socket.
     async fn ship(&self, to: ServerId, frame: Bytes) {
-        let addr = self.addrs.get(&to).copied().or_else(|| {
-            self.peer_lookup
-                .as_ref()?
-                .address(to, self.env.clock().now())
-        });
-        if let Some(addr) = addr {
+        if let Some(addr) = self.route(to) {
             let _ = self.sock.send(addr, frame).await;
         }
     }
