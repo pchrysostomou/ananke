@@ -109,7 +109,7 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
 /// changed in the cores is off as well: such a run takes its cores from [`raft_as_found`].
-// D-195, D-213
+// D-195, D-213, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
 }

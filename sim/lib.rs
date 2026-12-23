@@ -69,11 +69,13 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 /// them on, a run is the one its seed was found on, record for record. A decision that moves
 /// schedules, and whose old behaviour is a variant of the cores, adds that variant here. This is
 /// the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it.
-// D-213
+// D-213, D-219
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-213
     Variant::LeftOutNeverStands,
     Variant::SilentServerKeepsItsLeader,
+    // D-219
+    Variant::DeposedLeaderStandsAtOnce,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as

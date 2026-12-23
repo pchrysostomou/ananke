@@ -2284,7 +2284,7 @@ fn pinned_to_the_end(
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
 /// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed in the
 /// cores is off as well: such a run takes its cores from [`raft_as_found`].
-// D-195, D-213
+// D-195, D-213, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
 }
