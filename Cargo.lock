@@ -12,7 +12,6 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "getrandom",
- "libc",
  "moirae-sched",
  "moirae-trace",
  "siphasher",
