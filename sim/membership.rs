@@ -2867,6 +2867,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zz_look_1973() {
+        for seed in [1969, 1972, 1973] {
+            let report = run_on(Cluster::Node, seed, Variant::Correct);
+            let key_range = Cluster::Node.key_range();
+            println!("LOOK {seed}: healed {:?}", report.last_heal);
+            for range in report.ranges() {
+                let mut line = String::new();
+                for record in &report.records {
+                    if record.at < report.last_heal {
+                        continue;
+                    }
+                    if let TraceEvent::ClientInvoke { client, seq, op } = &record.event
+                        && key_range(op.key()) == range
+                    {
+                        let back = report.records.iter().find_map(|r| match &r.event {
+                            TraceEvent::ClientReturn {
+                                client: c,
+                                seq: s,
+                                result,
+                            } if c == client && s == seq => {
+                                Some((r.at.duration_since(report.last_heal), result.clone()))
+                            }
+                            _ => None,
+                        });
+                        line.push_str(&format!(
+                            "\n   {client}/{seq} {op:?} at {:?} back {back:?}",
+                            record.at.duration_since(report.last_heal)
+                        ));
+                        if line.lines().count() > 12 {
+                            break;
+                        }
+                    }
+                }
+                println!("LOOK {seed} range {range}:{line}");
+            }
+        }
+    }
+
     /// `report`'s verdict with its trace replaced by `records` and its history read from
     /// them again.
     fn verdict(report: &mut Report, records: Vec<TraceRecord>) -> Option<String> {
