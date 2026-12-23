@@ -52,6 +52,7 @@
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
+//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -1444,6 +1445,23 @@ fn convert(
         TraceEvent::RangeReplicaCreated { range } => log(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
+        ),
+        // D-180
+        TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            term,
+            prev_index,
+        } => log(
+            "ananke.range.refusal-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("leader", int(*leader)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("prev_index", int(*prev_index)),
+            ])),
         ),
         TraceEvent::RangeSplit {
             range,
