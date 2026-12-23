@@ -145,7 +145,7 @@ const CLIENTS: u64 = RANGES;
 
 /// How long the three run before the loss: long enough to elect on every range,
 /// write past the threshold on every range, and compact.
-const BEFORE: Duration = Duration::from_secs(5);
+pub(crate) const BEFORE: Duration = Duration::from_secs(5);
 /// How long the node is gone before its store's marker is written and it is started
 /// again.
 ///
@@ -155,9 +155,9 @@ const BEFORE: Duration = Duration::from_secs(5);
 /// past it and every one of the four re-seeds is a *stream* rather than a catch-up by
 /// entries. Without it the shape asserts four installs and gets the two or three the
 /// seed happened to compact past, which is correct behaviour reported as a failure.
-const GONE: Duration = Duration::from_secs(4);
+pub(crate) const GONE: Duration = Duration::from_secs(4);
 /// How long the arm keeps the node down after its crash.
-const DOWN: Duration = Duration::from_millis(300);
+pub(crate) const DOWN: Duration = Duration::from_millis(300);
 /// How long the run goes on after the arm's restart: long enough for four streams
 /// through two slots, and the installs they complete.
 const AFTER: Duration = Duration::from_secs(7);
@@ -668,8 +668,17 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
-        Ok(())
+        // D-212: last, so a run that breaks one of the clauses names that one.
+        no_vote_after_a_loss(seed, &self.records)
     }
+}
+
+/// That no server voted after it lost its store ([`ananke_raft::invariants`]), of a whole
+/// run of this module.
+// D-212
+fn no_vote_after_a_loss(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// What the shape's trace is read for.
@@ -963,7 +972,12 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
 
 /// A writer of one range, which keeps that range's log growing so it passes its
 /// threshold and its leader compacts.
-async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<Mutex<u64>>) {
+pub(crate) async fn writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
@@ -1435,7 +1449,9 @@ fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn spawn(
+/// Starts server `id` on `at`; with `lose_the_store`, it first marks its configured
+/// directory lost, so its start is refused.
+pub(crate) fn spawn(
     sim: &Sim,
     at: NodeId,
     id: u64,
@@ -1904,7 +1920,7 @@ impl AfterSplit {
     }
 
     /// The run's verdict: checks 1 to 4, the commit majority, the range layer's folds
-    /// (checks 7 to 18) and no node stopped.
+    /// (checks 7 to 18), no node stopped, and no vote after a loss.
     ///
     /// # Errors
     ///
@@ -1929,7 +1945,7 @@ impl AfterSplit {
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        Ok(())
+        no_vote_after_a_loss(seed, &self.records)
     }
 
     /// The case the run is for, per seed: `x` held the right half, was refused, and was
@@ -3177,7 +3193,7 @@ impl UnconfirmableReads {
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        Ok(())
+        no_vote_after_a_loss(seed, &self.records)
     }
 
     /// The state, per seed. The leader led throughout, both followers were refused and
@@ -3344,7 +3360,12 @@ pub const READS_HELD_AT_MOST: u64 = 22;
 
 /// A reader of [`READS_RANGE`]: a fresh get whenever the last is answered or times out,
 /// always at the one leader, recording what it hears.
-async fn reader<E: Environment>(env: E, client: u64, target: u64, heard: Arc<Mutex<ReadersHeard>>) {
+pub(crate) async fn reader<E: Environment>(
+    env: E,
+    client: u64,
+    target: u64,
+    heard: Arc<Mutex<ReadersHeard>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
