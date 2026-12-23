@@ -499,7 +499,7 @@ pub fn run(seed: u64, variant: Variant) -> Report {
 pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
     let mut config = config(seed);
     config.run_length_hint = SimConfig::run_length_hint_for(NODES, schedule.total());
-    let mut sim = Sim::new(config);
+    let mut sim = Sim::with_panic_decoder(config, &decoder);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let stats: Vec<SharedStats> = (0..NODES).map(|_| SharedStats::default()).collect();
     let spawn = |sim: &Sim, n: u32, incarnation: u32| {
