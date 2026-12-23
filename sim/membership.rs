@@ -1309,8 +1309,8 @@ impl Report {
     /// # Errors
     ///
     /// A second live switch began on the same replica before recovery, recovery
-    /// lacked its preceding membership statement, or the trace ended between
-    /// snapshot read-back and recovery.
+    /// reported another floor or lacked its preceding membership statement, or a run
+    /// that was not stopped ended between snapshot read-back and recovery.
     pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
         let mut pending = BTreeMap::new();
         let mut completed = BTreeSet::new();
