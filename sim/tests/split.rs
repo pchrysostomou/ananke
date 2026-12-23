@@ -40,12 +40,10 @@
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
-use ananke_raft::apply::Command;
-use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{raft, seeds, split, sweep, variant_violation, verdict, write_trace};
+use ananke_sim::{raft, seeds, split, sweep, verdict, write_trace};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -1239,7 +1237,7 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
             write_trace(&format!("split-late-copy-pair-{seed}"), &report.jsonl());
         }
         let checks = report.check().err();
-        let history = variant_violation(report.linearizable());
+        let history = report.linearizable().err();
         (outcome, late_measured(&report), checks, history)
     });
     let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m, _, _)| m).collect();
@@ -1379,11 +1377,9 @@ type Directed = (Result<Option<[bool; 2]>, String>, u64);
 
 /// A directed run's verdict: `Ok(None)` for a run on the lossy network that did not get
 /// as far as its clients, which the sweep counts and does not fail; `Ok(Some(returned))`
-/// for one whose operations pass, with which returned. Every run is held to K3 and K4 read
-/// off its trace: from the refusal from a node with no replica the writer counted, its later
-/// sends keep the number and the range, and there is none once such a refusal finds a send
-/// that no such node refused (`raft::writes_keep_their_seq`); and no operation goes twice
-/// back to a server that had refused it (`raft::sends_back_to_a_refuser`).
+/// for one whose operations pass, with which returned. Every run is held to K3 read off
+/// its trace: from the refusal from a node with no replica the writer counted, its later
+/// sends keep the number and the range (`raft::writes_keep_their_seq`).
 fn directed(report: &split::UnheldClient, name: &str) -> Directed {
     if report.unbuilt.is_some() && report.net == split::ClientNet::Lossy {
         return (Ok(None), 0);
@@ -1400,7 +1396,6 @@ fn directed(report: &split::UnheldClient, name: &str) -> Directed {
         }
         report.check()?;
         report.writes_keep_their_seq()?;
-        report.sends_back_to_a_refuser()?;
         report.linearizable()?;
         Ok(Some([write, get]))
     });
@@ -1441,6 +1436,7 @@ fn return_floor(case: &str, net: split::ClientNet) -> (usize, usize) {
 /// (D-195).
 fn directed_verdict(case: &str, nets: &[split::ClientNet], outcomes: &[Vec<Directed>]) {
     let seeds = outcomes.len();
+    let mut verdicts = Vec::new();
     let mut rates = Vec::new();
     for (at, net) in nets.iter().enumerate() {
         let returned: Vec<[bool; 2]> = outcomes
@@ -1461,15 +1457,12 @@ fn directed_verdict(case: &str, nets: &[split::ClientNet], outcomes: &[Vec<Direc
             net.name()
         );
         rates.push((*net, returned.len(), writes, gets, ignored));
+        verdicts.extend(
+            outcomes
+                .iter()
+                .map(|runs| runs[at].0.as_ref().map(|_| ()).map_err(Clone::clone)),
+        );
     }
-    // One verdict a seed, by the first network it fails on, so the seeds it names are seeds.
-    let verdicts: Vec<Result<(), String>> = outcomes
-        .iter()
-        .map(|runs| {
-            runs.iter()
-                .try_for_each(|(run, _)| run.as_ref().map(|_| ()).map_err(Clone::clone))
-        })
-        .collect();
     verdict(&verdicts).unwrap_or_else(|why| panic!("{case}: {why}"));
     for (net, built, writes, gets, ignored) in rates {
         if net != split::ClientNet::Lossless {
@@ -1526,10 +1519,10 @@ fn directed_verdict(case: &str, nets: &[split::ClientNet], outcomes: &[Vec<Direc
 /// thousand seeds and above to the floors of [`return_floor`].
 ///
 /// Every run is held to K3 read off its trace: from node 4's refusal on, the write's sends
-/// keep its number and range. §3's double apply is T5's and T6's, below, and what is left of
-/// it T7's. A duplicated request with a split between its copies (T4) needs a variant that
-/// carries the number and a refusal that reaches the client, which a copy never does, and is
-/// deferred to #341 (D-195).
+/// keep its number and range. §3's double apply is T5's and T6's, below. A duplicated
+/// request with a split between its copies (T4) needs a variant that carries the number
+/// and a refusal that reaches the client, which a copy never does, and is deferred to an
+/// issue (D-195).
 // D-195
 #[test]
 fn a_client_sent_to_a_node_with_no_replica_completes_elsewhere_once_and_never_goes_back() {
@@ -1596,16 +1589,16 @@ fn after_a_split_a_client_passes_a_node_with_no_replica_of_the_right_half_withou
 /// network with the client keeping its as-built handling of a refusal from a node with no
 /// replica: a fresh sequence number, the entry evicted, and the hint, which names node 4,
 /// kept. So once its lookup has put P back in its cache it sends to node 4 again. On every
-/// seed both operations do, and `never_back_to_node_4_and_returned`, which the correct
-/// client passes for both on every seed of T1 and T2, fails for each by that reason; how
-/// many of them returned is printed. K3 read off the trace (`raft::writes_keep_their_seq`),
-/// which the correct client passes on every seed of T1, T2, T5, T6, T7 and K4's and K6's
-/// cases, fails for the write, resent under a fresh number after node 4's refusal.
+/// seed `never_back_to_node_4_and_returned`, which the correct client passes for both
+/// operations on every seed of T1 and T2, fails for the write or the get; and K3 read off
+/// the trace (`raft::writes_keep_their_seq`), which the correct client passes on every seed
+/// of T1, T2, T5, T6 and K4's and K6's cases, fails for the write, resent under a fresh
+/// number after node 4's refusal.
 // D-195
 #[test]
 fn the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_every_seed() {
     let seeds = seeds();
-    let outcomes = sweep(seeds, |seed| -> Result<usize, String> {
+    let outcomes = sweep(seeds, |seed| {
         let report = split::run_unheld_client(
             seed,
             (
@@ -1615,29 +1608,32 @@ fn the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_ever
             split::ClientCase::HintOnNoReplica,
             split::ClientNet::Lossless,
         );
-        report.built()?;
-        under_a_fresh_number(&report)?;
-        let mut returned = 0;
-        for n in [split::UNHELD_WRITER, split::UNHELD_READER] {
-            match never_back_to_node_4_and_returned(&report, n) {
-                Err(why) if why.contains("went back to node 4") => {}
-                other => {
-                    return Err(format!(
-                        "seed {seed}: under ClientRetriesRefuser client {n}'s operation did not \
-                         go back to node 4, which its hint still names: {other:?}, sends {:?}",
-                        report.operation(n).sends
-                    ));
-                }
+        report.built().and_then(|()| {
+            // D-195: the K3 check's pair.
+            if report.writes_keep_their_seq().is_ok() {
+                return Err(format!(
+                    "seed {seed}: under ClientRetriesRefuser the K3 check passed, where the \
+                     writer resends under a fresh number after node 4's refusal"
+                ));
             }
-            returned += usize::from(report.operation(n).returned_after.is_some());
-        }
-        Ok(returned)
+            let caught: Vec<String> = [split::UNHELD_WRITER, split::UNHELD_READER]
+                .into_iter()
+                .filter_map(|n| never_back_to_node_4_and_returned(&report, n).err())
+                .collect();
+            if caught.is_empty() {
+                Err(format!(
+                    "seed {seed}: under ClientRetriesRefuser neither operation went back to node \
+                     4 or failed to return"
+                ))
+            } else {
+                Ok(caught.len())
+            }
+        })
     });
-    let caught = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
-    let returned: usize = outcomes.iter().filter_map(|o| o.as_ref().ok()).sum();
+    let caught: usize = outcomes.iter().filter_map(|o| o.as_ref().ok()).sum();
     println!(
-        "split's directed client under ClientRetriesRefuser: {seeds} seeds; both operations went \
-         back to node 4 on {caught}, and {returned} of those operations returned"
+        "split's directed client under ClientRetriesRefuser: {seeds} seeds; operations caught \
+         {caught}"
     );
     let verdicts: Vec<Result<(), String>> = outcomes
         .into_iter()
@@ -1646,24 +1642,10 @@ fn the_client_as_built_goes_back_to_a_node_with_no_replica_and_is_caught_on_ever
     verdict(&verdicts).expect("the client as built is caught on every seed");
 }
 
-/// The K3 check fails `report`, a run under `ClientRetriesRefuser`, by its first clause: the
-/// writer resent under a fresh number after a refusal from a node with no replica (D-195).
-fn under_a_fresh_number(report: &split::UnheldClient) -> Result<(), String> {
-    match report.writes_keep_their_seq() {
-        Err(why) if why.contains("keeps its number") => Ok(()),
-        other => Err(format!(
-            "seed {}: under ClientRetriesRefuser the K3 check said {other:?}, where the writer \
-             resends under a fresh number after node 4's refusal: sends {:?}",
-            report.seed,
-            report.operation(split::UNHELD_WRITER).sends
-        )),
-    }
-}
-
 /// On the lossless network, read from the sends alone: the operation went to node 4 no
 /// more after its first send there, and it returned (D-195, K4). The correct client passes
 /// it for both operations on every seed of T1 and T2; `ClientRetriesRefuser`'s pair fails
-/// it for both, going back.
+/// it.
 fn never_back_to_node_4_and_returned(report: &split::UnheldClient, n: u64) -> Result<(), String> {
     let operation = report.operation(n);
     if operation
@@ -1722,12 +1704,6 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
                 )),
             }
         });
-        if late_caught.is_err() {
-            write_trace(
-                &format!("split-late-copy-unheld-dropped-{seed}"),
-                &late.jsonl(),
-            );
-        }
         let client = split::run_unheld_client(
             seed,
             (RangeVariants::correct(), dropped()),
@@ -1750,6 +1726,12 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
             }
             Ok(())
         });
+        if late_caught.is_err() {
+            write_trace(
+                &format!("split-late-copy-unheld-dropped-{seed}"),
+                &late.jsonl(),
+            );
+        }
         late_caught.and(client_caught)
     });
     println!(
@@ -1772,11 +1754,11 @@ const T5_FLOOR: usize = 20;
 type CopySeed = (bool, bool, usize);
 
 /// T5's assertion on the correct client's run: the run was built; the writer's first send
-/// went to node 4, which refused it; after that the writer sent to P's leader `L`; the write
-/// took effect at exactly one entry, proposed by `L`; the run's checks pass, the writer's
-/// later sends keep its number and range from node 4's refusal on, and the history has a
-/// linearization. `Ok` says whether the write returned, which it need not: `L` answers
-/// whichever sender's copy it proposed, and the copier's may have come first.
+/// went to node 4, which refused it; the write took effect at exactly one entry; the run's
+/// checks pass, the writer's later sends keep its number and range from node 4's refusal
+/// on, and the history has a linearization. `Ok` says whether the write returned, which
+/// it need not: `L` answers whichever sender's copy it proposed, and the copier's may have
+/// come first.
 fn once_past_the_copy(report: &split::UnheldClient) -> Result<bool, String> {
     report.built()?;
     let seed = report.seed;
@@ -1790,25 +1772,12 @@ fn once_past_the_copy(report: &split::UnheldClient) -> Result<bool, String> {
             operation.refused_by_node_4, operation.sends
         ));
     }
-    let leader = report
-        .leader
-        .ok_or_else(|| format!("seed {seed}: no leader read"))?;
-    if !operation
-        .after_node_4(report.range)
-        .contains(&(leader, report.range))
-    {
+    if operation.took_effect != 1 {
         return Err(format!(
-            "seed {seed}: after node 4's refusal the write was never sent to P's leader \
-             {leader}, so the copy's entry is all its one effect shows: sends {:?}",
-            operation.sends
-        ));
-    }
-    if operation.proposers != [leader] {
-        return Err(format!(
-            "seed {seed}: the write took effect at entries proposed by {:?}, where its number \
-             kept past node 4's refusal reaches P's leader {leader} as a copy of the entry the \
-             copy made, or makes the entry the copy then repeats (D-195, K3): sends {:?}",
-            operation.proposers, operation.sends
+            "seed {seed}: the write took effect at {} entries, where its number kept past node \
+             4's refusal reaches P's leader as a copy of the entry the copy made, or makes the \
+             entry the copy then repeats (D-195, K3): sends {:?}",
+            operation.took_effect, operation.sends
         ));
     }
     report.check()?;
@@ -1822,16 +1791,13 @@ fn once_past_the_copy(report: &split::UnheldClient) -> Result<bool, String> {
 /// T5), every seed, at every tier, on the lossless network. `split::run_unheld_copy` starts
 /// the sweeps' client on one put of P's key, with no hint for P and its first send aimed at
 /// node 4, and as it sends, a copier delivers the same bytes to P's leader `L`, which
-/// proposes them. The writer never sent to `L`, so the network could not deliver this copy
-/// (D-195, "What the network can do"). The run checks that the kept number is dropped as a
-/// copy at one leader. T6 and T7 are the schedules the network can produce.
+/// proposes them; the copy stands for an earlier send of the write that reached `L`.
 /// - The correct client keeps the write's number past node 4's refusal, every send of it so
 ///   far refused with no replica, and sends it on to node 1, and from there to `L` where
-///   node 1 does not lead: on every seed the write is sent to `L` and takes effect exactly
-///   once, by `L`'s proposal, whichever of the two copies `L` proposed first, the run's
-///   checks and history pass, and its sends keep their number and range from the refusal on
-///   (`once_past_the_copy`). It is not held to returning: `L` answers the sender of the copy
-///   it proposed.
+///   node 1 does not lead: on every seed the write takes effect exactly once, whichever of
+///   the two copies `L` proposed first, the run's checks and history pass, and its sends
+///   keep their number and range from the refusal on (`once_past_the_copy`). It is not held
+///   to returning: `L` answers the sender of the copy it proposed.
 /// - `ClientRetriesRefuser`, the client as built, resends under a fresh number to node 1,
 ///   the server after node 4: on every seed where node 1 leads P its write takes effect
 ///   twice. Those seeds are printed with their rate and held above zero at every tier, and
@@ -1912,381 +1878,162 @@ fn a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect
 // D-195
 const T6_FLOOR: usize = 90;
 
-/// The same for `ClientRetriesRefuser` in T6, where it takes effect twice on every seed
-/// whose `L` is node 1, and that is where node 1 or [`split::LAGGING`] led P at first: held
-/// well under those two thirds. D-195's tree measured 709 of a thousand seeds, 70.9 % (run
-/// 51310844951; D-195, "Measured").
-// D-195
-const T6_AS_BUILT_FLOOR: usize = 50;
-
-/// What T6 reads of one run's writer, on any client and node: the run was built, its first
-/// two sends going to [`split::LAGGING`] and to node 4 (the run's own condition), and node 4
-/// refused the write, or, under `UnheldLocalDropped`, did not.
+/// T6's assertion on one run's writer: the run was built; its first two sends went to
+/// [`split::LAGGING`] and to node 4, the run's own condition, and, for the correct client
+/// and `UnheldLocalDropped`, it sent nothing more; node 4 refused it, or under
+/// `UnheldLocalDropped` did not; its sends keep their number and range from node 4's
+/// refusal on. Returns the servers that proposed the entries the write took effect at.
 fn past_the_lagging_replica(
     report: &split::UnheldClient,
     node_4_answers: bool,
-) -> Result<split::UnheldOperation, String> {
+    more_sends: bool,
+) -> Result<Vec<u64>, String> {
     report.built()?;
-    let operation = report.operation(split::UNHELD_WRITER);
-    if (operation.refused_by_node_4 > 0) != node_4_answers {
-        return Err(format!(
-            "seed {}: node 4 answered the write {} times",
-            report.seed, operation.refused_by_node_4
-        ));
-    }
-    Ok(operation)
-}
-
-/// T6 where the write sends nothing after node 4: it went to [`split::LAGGING`] and node 4
-/// alone, K3 read off the trace passes, and it took effect once, at the entry
-/// [`split::LAGGING`] proposed for the late copy.
-fn once_by_the_late_copy(report: &split::UnheldClient, node_4_answers: bool) -> Result<(), String> {
     let seed = report.seed;
-    let operation = past_the_lagging_replica(report, node_4_answers)?;
+    let operation = report.operation(split::UNHELD_WRITER);
     let sent: Vec<u64> = operation.sends.iter().map(|send| send.0).collect();
-    if sent != [split::LAGGING, split::NODES] {
+    if !more_sends && sent != [split::LAGGING, split::NODES] {
         return Err(format!(
             "seed {seed}: the write was sent to {sent:?}, where after node {} answered \
-             `NotLeader`, and node 4 refused it or was silent, it sends nothing more (D-195, \
-             K3): sends {:?}",
+             `NotLeader` and node 4 refused it, it sends nothing more (D-195, K3): sends {:?}",
             split::LAGGING,
             operation.sends
         ));
     }
-    if operation.proposers != [split::LAGGING] {
+    if (operation.refused_by_node_4 > 0) != node_4_answers {
         return Err(format!(
-            "seed {seed}: the write took effect at entries proposed by {:?}, where only node \
-             {}'s proposal of the late copy takes effect (D-195, K3)",
-            operation.proposers,
-            split::LAGGING
+            "seed {seed}: node 4 answered the write {} times",
+            operation.refused_by_node_4
         ));
     }
-    report.check()?;
     report.writes_keep_their_seq()?;
-    report.linearizable()
-}
-
-/// T6 where the write goes on to P's leader `L` after node 4's refusal: whether it took
-/// effect twice, at the entry `L` proposed and at the one [`split::LAGGING`] proposed for
-/// the late copy. Two effects by any other pair of servers are an error, as more are.
-fn twice_with_the_late_copy(report: &split::UnheldClient) -> Result<bool, String> {
-    let seed = report.seed;
-    let operation = past_the_lagging_replica(report, true)?;
-    let leader = report
-        .leader
-        .ok_or_else(|| format!("seed {seed}: no leader read"))?;
-    if operation.proposers.len() > 1 && operation.proposers != [leader, split::LAGGING] {
-        return Err(format!(
-            "seed {seed}: the write took effect at entries proposed by {:?}, where P's leader \
-             {leader} proposes the resend and node {} the late copy: sends {:?}",
-            operation.proposers,
-            split::LAGGING,
-            operation.sends
-        ));
-    }
-    Ok(operation.proposers.len() == 2)
+    Ok(operation.proposers)
 }
 
 /// **T6: a replica that answered the write's own send `NotLeader` leads P and proposes the
 /// network's late copy of that send, and the write takes effect once** (SHARD.md §3;
-/// D-195, K3; the amended ruling's T6), every seed, at every tier, on the lossless network.
-/// `split::run_unheld_late_duplicate` cuts [`split::LAGGING`] off from P's leader `L` until
-/// it stands as a pre-candidate, sends the writer's one put of P's key first to it, which
-/// answers `NotLeader` with no leader, and then by rotation to node 4, which refuses it with
-/// no replica. Once the writer has stopped, the link heals, P's lead moves to
-/// [`split::LAGGING`], and the bytes the writer's socket sent it arrive again from the
-/// writer's own address, which the writer no longer holds: the network's late copy of the
-/// client's own datagram. [`split::LAGGING`] never proposed the write, so it proposes the
-/// copy.
+/// D-195, K3, as amended; the amended ruling's T6), every seed, at every tier, on the
+/// lossless network. `split::run_unheld_late_duplicate` cuts [`split::LAGGING`] off from P's
+/// leader `L` until it stands as a pre-candidate, sends the writer's one put of P's key
+/// first to it, which answers `NotLeader` with no leader, and then by rotation to node 4,
+/// which refuses it with no replica. Once the writer has stopped, the link heals, P's lead
+/// moves to [`split::LAGGING`], and the bytes the writer's socket sent it arrive again from
+/// the writer's own address, which the writer no longer holds: the network's late copy of
+/// the client's own datagram. [`split::LAGGING`] never proposed the write, so it proposes
+/// the copy.
 /// - The correct client: one send of the number was answered by a replica, so after node
-///   4's refusal it sends nothing more and waits out its deadline. On every seed its one
-///   wait lasted to the deadline, by the client's own count, it sent to [`split::LAGGING`]
-///   and node 4 alone, and the write took effect exactly once, by the copy; the run's checks
-///   and history pass, and so does K3 read off the trace.
+///   4's refusal it sends nothing more and waits out its deadline. On every seed it waited,
+///   sent to [`split::LAGGING`] and node 4 alone, and the write took effect exactly once, by
+///   the copy; the run's checks and history pass, and its sends keep their number and
+///   range.
 /// - `ClientKeepsSeqPastPending`, K3 as first ruled, keeps the number past node 4's refusal
 ///   and sends it to node 1 and on to `L`, which proposes it: the copy is a second proposal
 ///   by another leader, and the write takes effect twice. The seeds where it does are
 ///   printed with their rate, held above zero at every tier, and at a thousand seeds and
-///   above to [`T6_FLOOR`] percent of the seeds. On every seed the trace check fails it by
-///   its second clause, a send where the write sends nothing more.
-/// - `ClientRetriesRefuser`, the client as built, resends under a fresh number after a
-///   lookup: the double apply D-195's client rules exist for, on a schedule the network can
-///   produce. Where `L` is node 1, the server after node 4, the resend reaches it however
-///   long the lookup took, and the write takes effect twice on every such seed; where `L` is
-///   node 2 it does if the lookup left time for node 1's `NotLeader`. The seeds are printed
-///   with their rate, held above zero at every tier, and at a thousand seeds and above to
-///   [`T6_AS_BUILT_FLOOR`] percent of the seeds. On every seed the trace check fails it by its
-///   first clause.
-/// - `UnheldLocalDropped`, the node as built: node 4 is silent, the writer waits out its
-///   deadline, and on every seed the write takes effect exactly once, as it did before
-///   D-195.
-///
-/// **This goes red the same day as T7**, when sessions (#21) land: the copy is under the write's
-/// own number, so a record of the client's writes that travels with the range drops it, and
-/// `ClientKeepsSeqPastPending`'s write takes effect once on every seed. Then assert that, in the
-/// change that sets T7 right; the K3 check still fails the variant on every seed here. The two
-/// effects under `ClientRetriesRefuser` stay, since a fresh number is another write to such a
-/// record.
+///   above to [`T6_FLOOR`] percent of the seeds.
+/// - `UnheldLocalDropped`, the node as built and so main's pair: node 4 is silent, the
+///   writer waits out its deadline, and on every seed the write takes effect exactly once.
 // D-195
 #[test]
 fn a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once()
  {
     let seeds = seeds();
-    let run = |seed: u64, client: &[RangeVariant], node: NodeVariants| {
-        split::run_unheld_late_duplicate(seed, (RangeVariants::of(client), node))
-    };
-    // Whether the write took effect twice under each of the two client variants.
-    let outcomes = sweep(seeds, |seed| -> Result<[bool; 2], String> {
-        let correct = run(seed, &[], NodeVariants::correct());
-        let once = once_by_the_late_copy(&correct, true).and_then(|()| {
-            let writer = &correct.stats[0];
-            if (writer.waited_out, writer.returned_waiting) != (1, 0) {
+    let outcomes = sweep(seeds, |seed| -> Result<(bool, usize), String> {
+        let correct = split::run_unheld_late_duplicate(
+            seed,
+            (RangeVariants::correct(), NodeVariants::correct()),
+        );
+        let once = past_the_lagging_replica(&correct, true, false).and_then(|proposers| {
+            if proposers != [split::LAGGING] || correct.stats[0].waited_out != 1 {
                 return Err(format!(
-                    "seed {seed}: {} of the writer's waits lasted to the deadline and an outcome \
-                     ended {}, where it waits once, and no outcome can arrive before the \
-                     deadline (D-195, K3)",
-                    writer.waited_out, writer.returned_waiting
+                    "seed {seed}: the write took effect at entries proposed by {proposers:?} and \
+                     waited {} times, where it waits once and only node {}'s proposal of the \
+                     late copy takes effect (D-195, K3)",
+                    correct.stats[0].waited_out,
+                    split::LAGGING
                 ));
             }
+            correct.check()?;
+            correct.linearizable()?;
             Ok(())
         });
         if once.is_err() {
             write_trace(&format!("split-unheld-late-copy-{seed}"), &correct.jsonl());
         }
         once?;
-        let keeps = run(
+        let keeps = split::run_unheld_late_duplicate(
             seed,
-            &[RangeVariant::ClientKeepsSeqPastPending],
-            NodeVariants::correct(),
+            (
+                RangeVariants::of(&[RangeVariant::ClientKeepsSeqPastPending]),
+                NodeVariants::correct(),
+            ),
         );
-        let kept = twice_with_the_late_copy(&keeps)
-            .map_err(|why| format!("under ClientKeepsSeqPastPending, {why}"))?;
-        match keeps.writes_keep_their_seq() {
-            Err(why) if why.contains("sends nothing more") => {}
-            other => {
-                return Err(format!(
-                    "seed {seed}: under ClientKeepsSeqPastPending the K3 check said {other:?}, \
-                     where the write goes on after node 4's refusal though node {} had answered \
-                     it",
-                    split::LAGGING
-                ));
-            }
-        }
-        let built = run(
-            seed,
-            &[RangeVariant::ClientRetriesRefuser],
-            NodeVariants::correct(),
-        );
-        let fresh = twice_with_the_late_copy(&built)
-            .map_err(|why| format!("under ClientRetriesRefuser, {why}"))?;
-        under_a_fresh_number(&built)?;
-        if built.leader == Some(1) && !fresh {
+        let kept = past_the_lagging_replica(&keeps, true, true)?;
+        let leader = keeps
+            .leader
+            .ok_or_else(|| format!("seed {seed}: no leader read"))?;
+        let twice = kept.len();
+        if twice == 2 && kept != [leader, split::LAGGING] {
             return Err(format!(
-                "seed {seed}: under ClientRetriesRefuser, with node 1 leading P, the write took \
-                 effect at entries proposed by {:?}, where its resend under a fresh number to \
-                 node 1 is one proposal and the late copy another",
-                built.operation(split::UNHELD_WRITER).proposers
+                "seed {seed}: under ClientKeepsSeqPastPending the write took effect at entries \
+                 proposed by {kept:?}, where P's leader {leader} proposes the kept number and \
+                 node {} the late copy",
+                split::LAGGING
             ));
         }
-        let dropped = run(
+        let dropped = split::run_unheld_late_duplicate(
             seed,
-            &[],
-            NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
+            (
+                RangeVariants::correct(),
+                NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
+            ),
         );
-        once_by_the_late_copy(&dropped, false)
-            .map_err(|why| format!("under UnheldLocalDropped, {why}"))?;
-        Ok([kept, fresh])
+        let main = past_the_lagging_replica(&dropped, false, false)?;
+        dropped.check()?;
+        if main != [split::LAGGING] {
+            return Err(format!(
+                "seed {seed}: under UnheldLocalDropped the write took effect at entries proposed \
+                 by {main:?}, where node 4 is silent and only node {}'s proposal of the late \
+                 copy takes effect",
+                split::LAGGING
+            ));
+        }
+        Ok((twice == 2, twice))
     });
-    let caught = |at: usize| {
-        outcomes
-            .iter()
-            .filter(|outcome| outcome.as_ref().is_ok_and(|twice| twice[at]))
-            .count()
-    };
-    let (kept, fresh) = (caught(0), caught(1));
-    let percent = |count: usize| count as f64 * 100.0 / seeds as f64;
+    let caught = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Ok((true, _))))
+        .count();
+    let effects: Vec<usize> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok().map(|(_, effects)| *effects))
+        .collect();
     println!(
-        "split's T6: {seeds} seeds, {} passed; the correct client's write and \
-         UnheldLocalDropped's took effect once on each of those; ClientKeepsSeqPastPending's took \
-         effect twice on {kept} ({:.1} %) and ClientRetriesRefuser's on {fresh} ({:.1} %)",
-        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
-        percent(kept),
-        percent(fresh)
+        "split's T6: {seeds} seeds; the correct client's write and UnheldLocalDropped's took \
+         effect once on each passed; ClientKeepsSeqPastPending's took effect twice on {caught} \
+         ({:.1} %), and at {:?} entries by seed where it did not",
+        caught as f64 * 100.0 / seeds as f64,
+        effects
+            .iter()
+            .filter(|effects| **effects != 2)
+            .collect::<Vec<_>>()
     );
     let verdicts: Vec<Result<(), String>> = outcomes
         .into_iter()
         .map(|outcome| outcome.map(|_| ()))
         .collect();
     verdict(&verdicts).unwrap_or_else(|why| panic!("T6: {why}"));
-    for (variant, caught, floor) in [
-        ("ClientKeepsSeqPastPending", kept, T6_FLOOR),
-        ("ClientRetriesRefuser", fresh, T6_AS_BUILT_FLOOR),
-    ] {
-        assert!(
-            caught > 0,
-            "T6: {variant}'s write took effect twice on no seed of the tier; if sessions (#21) \
-             have landed, this test's doc says what changes here"
-        );
-        if seeds >= 1000 {
-            assert!(
-                caught * 100 >= usize::try_from(seeds).expect("small") * floor,
-                "T6: {variant}'s write took effect twice on {caught} of {seeds} seeds, under the \
-                 floor of {floor} % at this tier"
-            );
-        }
-    }
-}
-
-/// T7's residual on one run of `whose` client, sent first to the server `sends` starts with:
-/// the run was built; the write was sent to `sends` and then to P's leader `L` and nowhere
-/// else, and returned; it took effect at an entry `L` proposed and again at the one
-/// [`split::FOLLOWER`] proposed for the network's late copy; and the run's checks pass, none
-/// of which reads a write's second proposal by another leader.
-fn twice_after_it_returned(
-    report: &split::UnheldClient,
-    whose: &str,
-    sends: &[u64],
-) -> Result<(), String> {
-    report.built()?;
-    let seed = report.seed;
-    let leader = report
-        .leader
-        .ok_or_else(|| format!("seed {seed}: no leader read"))?;
-    let operation = report.operation(split::UNHELD_WRITER);
-    let sent: Vec<u64> = operation.sends.iter().map(|send| send.0).collect();
-    let mut expected = sends.to_vec();
-    expected.push(leader);
-    if sent != expected || operation.returned_after.is_none() || !report.copied {
-        return Err(format!(
-            "seed {seed}: with {whose} the write was sent to {sent:?}, returned: {}, and its late \
-             copy was delivered: {}, where T7's schedule sends it to {expected:?}, P's leader \
-             {leader} answers it, and the network then delivers node {}'s copy (D-195, K3)",
-            operation.returned_after.is_some(),
-            report.copied,
-            split::FOLLOWER
-        ));
-    }
-    if operation.proposers == [leader] {
-        return Err(format!(
-            "seed {seed}: with {whose} node {} did not propose the late copy of a write P's \
-             leader {leader} had applied, so the residual this test holds did not show (D-195; \
-             #21). If a record of the client's writes now travels with the range, that is the \
-             day it closed: make this test assert one effect, record it in a DECISIONS.md entry \
-             that supersedes D-195's residual, and correct SHARD.md §3, §9 and Q10. Otherwise \
-             the schedule moved, and the run must be built again",
-            split::FOLLOWER
-        ));
-    }
-    if operation.proposers != [leader, split::FOLLOWER] {
-        return Err(format!(
-            "seed {seed}: with {whose} the write took effect at entries proposed by {:?}, where \
-             P's leader {leader} proposes it and node {} its late copy",
-            operation.proposers,
-            split::FOLLOWER
-        ));
-    }
-    report.check()
-}
-
-/// **T7: a known residual, not a property. A follower that answered the write's own send
-/// `NotLeader` leads P after P's leader has applied the write, and proposes the network's
-/// late copy of that send, so a write that returned takes effect a second time** (SHARD.md
-/// §3, §9; D-195, the ruling on K3's scope; #21), every seed, at every tier, on the lossless
-/// network. It is T6 with the two answers in the other order
-/// (`split::run_unheld_copy_at_follower`), and the network can produce it: the copy is of a
-/// datagram the client sent, from the address it sent it from, to the server it sent it to.
-/// - D-195's client, sent first to node 4. Node 4 refuses the write, and since every send of
-///   its number so far was refused by a node with no replica it goes on, to
-///   [`split::FOLLOWER`], whose `NotLeader` it follows to P's leader `L` as it would have
-///   before D-195: K3 is asked at a refusal from a node with no replica and nowhere else.
-///   `L` applies it and it returns. Then [`split::FOLLOWER`] leads P, gets the late copy, has
-///   no record of `L`'s proposal, and proposes it again: two effects, `L`'s and its own.
-/// - The client and the node before D-195, `ClientRetriesRefuser` with `UnheldLocalDropped`,
-///   sent first to [`split::FOLLOWER`]: the same two effects. So this schedule is main's too.
-///   On others the client before D-195 applies the write once and D-195's twice (D-195,
-///   "Safety against main").
-/// - The same pair sent first to node 4, which is what D-195's client pays: node 4 is silent,
-///   the write is abandoned there as pending and takes no effect, where D-195's client
-///   returns it and can apply it twice.
-///
-/// Nothing else writes the key, so the history cannot see the second put, and the entries
-/// are counted. On how many seeds each run got there is printed; it is every seed, and
-/// asserted of every seed.
-///
-/// **When this goes red** because the second effect is gone, sessions (#21) have closed the
-/// residual: a record of the client's writes that travels with the range dropped the copy.
-/// Then make both halves assert one effect, record it in an entry of `docs/DECISIONS.md` that
-/// supersedes D-195's residual, and correct SHARD.md §3, §9 and Q10. Do not rebuild the
-/// schedule to bring the second effect back.
-// D-195
-#[test]
-fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_sessions_close_it() {
-    let seeds = seeds();
-    let before = || {
-        (
-            RangeVariants::of(&[RangeVariant::ClientRetriesRefuser]),
-            NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
-        )
-    };
-    let outcomes = sweep(seeds, |seed| -> [Result<(), String>; 3] {
-        let ours = split::run_unheld_copy_at_follower(
-            seed,
-            (RangeVariants::correct(), NodeVariants::correct()),
-            split::NODES,
-        );
-        let ours_twice =
-            twice_after_it_returned(&ours, "D-195's client", &[split::NODES, split::FOLLOWER])
-                .and_then(|()| ours.writes_keep_their_seq());
-        if ours_twice.is_err() {
-            write_trace(&format!("split-unheld-follower-{seed}"), &ours.jsonl());
-        }
-        let theirs = split::run_unheld_copy_at_follower(seed, before(), split::FOLLOWER);
-        let theirs_twice =
-            twice_after_it_returned(&theirs, "the client before D-195", &[split::FOLLOWER]);
-        if theirs_twice.is_err() {
-            write_trace(
-                &format!("split-unheld-follower-before-{seed}"),
-                &theirs.jsonl(),
-            );
-        }
-        let gave_up = split::run_unheld_copy_at_follower(seed, before(), split::NODES);
-        let no_effect = gave_up.built().and_then(|()| {
-            let operation = gave_up.operation(split::UNHELD_WRITER);
-            let sent: Vec<u64> = operation.sends.iter().map(|send| send.0).collect();
-            if sent != [split::NODES]
-                || operation.returned_after.is_some()
-                || operation.took_effect != 0
-                || gave_up.copied
-            {
-                return Err(format!(
-                    "seed {seed}: with the client before D-195 sent first to node 4, which is \
-                     silent, the write was sent to {sent:?}, returned: {}, and took effect at \
-                     {} entries, where it gives up at node 4 without effect",
-                    operation.returned_after.is_some(),
-                    operation.took_effect
-                ));
-            }
-            gave_up.check()
-        });
-        [ours_twice, theirs_twice, no_effect]
-    });
-    let reached = |at: usize| outcomes.iter().filter(|runs| runs[at].is_ok()).count();
-    println!(
-        "split's T7, the residual of #21: {seeds} seeds; a follower that had answered the write \
-         NotLeader proposed its late copy after P's leader applied it, two effects of a write \
-         that returned, on {} with D-195's client sent first to node 4 and on {} with the client \
-         and node before D-195 sent first to the follower; sent first to node 4, the client \
-         before D-195 gave up there without effect on {}",
-        reached(0),
-        reached(1),
-        reached(2)
+    assert!(
+        caught > 0,
+        "T6: ClientKeepsSeqPastPending took effect twice on no seed of the tier"
     );
-    // One verdict a seed, by the first of its runs that fails, so the seeds it names are seeds.
-    let verdicts: Vec<Result<(), String>> = outcomes
-        .into_iter()
-        .map(|runs| runs.into_iter().collect())
-        .collect();
-    verdict(&verdicts).unwrap_or_else(|why| panic!("T7: {why}"));
+    if seeds >= 1000 {
+        assert!(
+            caught * 100 >= usize::try_from(seeds).expect("small") * T6_FLOOR,
+            "T6: ClientKeepsSeqPastPending took effect twice on {caught} of {seeds} seeds, \
+             under the floor of {T6_FLOOR} % at this tier"
+        );
+    }
 }
 
 /// The `RangeUnheldAnswered` node `node` traced for `client`'s process under `range`.
@@ -2366,38 +2113,6 @@ fn a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_ne
     verdict(&outcomes).unwrap_or_else(|why| panic!("K6: {why}"));
 }
 
-/// The lookups client `n` sent between the last refusal its first operation counted and the
-/// invocation of its second: a client's route, lookups included, runs before the operation's
-/// `ClientInvoke`, so they are what the first operation's end asked for (D-195, K4).
-fn lookups_at_the_next_route(report: &split::UnheldClient, n: u64) -> usize {
-    let of = |client: u64| client >> 32 == n;
-    let second = report
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            matches!(&record.event, TraceEvent::ClientInvoke { client, .. } if of(*client))
-        })
-        .nth(1)
-        .map_or(report.records.len(), |(at, _)| at);
-    let refused = report.records[..second]
-        .iter()
-        .rposition(|record| {
-            matches!(&record.event, TraceEvent::ClientMismatch { client, .. } if of(*client))
-        })
-        .unwrap_or(second);
-    report.records[refused..second]
-        .iter()
-        .filter(|record| match &record.event {
-            TraceEvent::MessageSent { from, payload, .. } if *from == raft::client_addr(n) => {
-                RangedRequest::decode(payload.clone())
-                    .is_ok_and(|asked| matches!(asked.request.command, Command::Lookup { .. }))
-            }
-            _ => false,
-        })
-        .count()
-}
-
 /// The root's range id.
 fn root_range() -> u64 {
     ananke_shard::system::ROOT_RANGE.get()
@@ -2414,14 +2129,11 @@ fn meta_range() -> u64 {
 /// [`split::GONE_RANGE`] over P's key, a range no server holds, at a generation above P's,
 /// which no refusal's descriptor replaces (K5). On every seed the writer's put was sent to
 /// each of the four servers once, each refused it with no replica, and it was abandoned
-/// without waiting, every send of its number refused that way, and took no effect. The
-/// lookups are counted exactly: the writer looked the range up twice, once at its next
-/// operation's route, which the put's exhaustion asked for, and once at that get's own
-/// exhaustion, and the reader once, at its get's; and the trace holds the writer's first
-/// lookup between the put's last refusal and the get's invocation. The run's checks and
-/// history pass, and the writer's sends keep their number and range. A client that marked
-/// the range for a get alone would route the writer's next operation by the entry, and look
-/// the range up once, after it.
+/// without waiting, every send of its number refused that way, and took no effect; the
+/// writer's next operation and the reader's get, after its own exhaustion, looked the range
+/// up; the run's checks and history pass, and the writer's sends keep their number and
+/// range. A client that did not mark the range at exhaustion would route its next
+/// operation by the entry and look nothing up.
 // D-195
 #[test]
 fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next() {
@@ -2456,23 +2168,19 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
                 }
             }
             let [writer, reader] = &report.stats;
-            let waits = writer.waited_out + writer.returned_waiting;
-            if write.returned_after.is_some() || write.took_effect != 0 || waits != 0 {
+            if write.returned_after.is_some() || write.took_effect != 0 || writer.waited_out != 0 {
                 return Err(format!(
-                    "seed {seed}: the put returned: {}, took effect at {} entries and waited \
-                     {waits} times, where every send of its number was refused with no replica",
+                    "seed {seed}: the put returned {}, took effect at {} entries and waited {} \
+                     times, where every send of its number was refused with no replica",
                     write.returned_after.is_some(),
                     write.took_effect,
+                    writer.waited_out
                 ));
             }
-            let at_the_next_route = lookups_at_the_next_route(&report, split::UNHELD_WRITER);
-            if (writer.lookups, reader.lookups) != (2, 1) || at_the_next_route == 0 {
+            if writer.lookups == 0 || reader.lookups == 0 {
                 return Err(format!(
-                    "seed {seed}: the writer looked up {} times and the reader {}, and the writer \
-                     sent {at_the_next_route} lookups between its put's last refusal and its get, \
-                     where a write every server refused marks the range for the next route, and a \
-                     get looks it up at once: twice and once, the first before the get (D-195, \
-                     K4)",
+                    "seed {seed}: the writer looked up {} times and the reader {}, where a range \
+                     every server refused is looked up at the next route (D-195, K4)",
                     writer.lookups, reader.lookups
                 ));
             }

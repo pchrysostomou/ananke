@@ -608,7 +608,9 @@ pub enum TraceEvent {
         // PROPOSED(D-069)
         applied: u64,
     },
-    /// The range leader served its applied descriptor through a confirmed Raft read (Q31).
+    /// The range leader served its applied descriptor through a confirmed Raft read (Q31), to
+    /// whoever asked under a client's tag: the operator's record. The answer to a node that
+    /// asks about its own replica is [`TraceEvent::RangeCollectionAnswered`].
     RangeDescriptorRead {
         /// The serving leader.
         server: u64,
@@ -624,6 +626,49 @@ pub enum TraceEvent {
         generation: Option<u64>,
         /// The voters in the returned descriptor.
         voters: Vec<u64>,
+    },
+    /// The range leader served its applied descriptor to the collector of node `asker`, which
+    /// asks whether the range dropped its replica (SHARD.md §7, Q27). Traced in place of
+    /// `RangeDescriptorRead`, where the read is served and before the answer is sent. Voters
+    /// that leave `asker` out are what it can delete that replica on, so check 14 asks of every
+    /// one of these what the leader held then.
+    // D-166
+    RangeCollectionAnswered {
+        /// The serving leader.
+        server: u64,
+        /// The range asked about.
+        range: u64,
+        /// The node whose collector asked.
+        asker: u64,
+        /// The read's number. A run's reads are numbered from the nonce its `RangesRestated`
+        /// states, the first with the number after it, so this says which run of `asker` the
+        /// answer is for.
+        seq: u64,
+        /// The index confirmed by the lease or heartbeat round.
+        index: u64,
+        /// Whether the lease confirmed the read.
+        lease: bool,
+        /// The applied index of the engine version that supplied the descriptor.
+        applied: u64,
+        /// The returned generation, or none when this version carries no descriptor.
+        generation: Option<u64>,
+        /// The voters in the returned descriptor.
+        voters: Vec<u64>,
+    },
+    /// A node refused the descriptor read of `asker`'s collector, or took back one it had
+    /// admitted: the asker hears `NotLeader`, naming nobody (SHARD.md §7, Q27). A core that does
+    /// not lead refuses such a read at its step as it does any other, and that is not one of
+    /// these.
+    // D-166
+    RangeCollectionRefused {
+        /// The refusing server.
+        server: u64,
+        /// The range asked about.
+        range: u64,
+        /// The node the read names as its asker.
+        asker: u64,
+        /// Why.
+        cause: CollectionRefusal,
     },
     /// A Raft leader's drift guard stopped trusting a follower's promise (RAFT.md
     /// §1): the follower's clock moved against the leader's by more than the bound.
@@ -1176,7 +1221,9 @@ pub enum TraceEvent {
         ranges: Vec<u64>,
         /// The run nonce this start drew (SHARD.md §5, Q17), which every refill the run
         /// sends carries and every `RangeIdsLeased` granted to the run names: check 18
-        /// holds a split's right half to a block of the run that led it.
+        /// holds a split's right half to a block of the run that led it. The run's collection
+        /// reads are numbered from it too, and check 14 reads which run an answer is for
+        /// (D-166).
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
     },
@@ -1290,8 +1337,7 @@ pub enum TraceEvent {
         /// Why it went.
         cause: RangeRemovedCause,
     },
-    /// A replica answered `RangeMismatch` (SHARD.md §3). A node with no replica of the
-    /// range traces [`TraceEvent::RangeUnheldAnswered`] instead (D-195).
+    /// A server answered `RangeMismatch` (SHARD.md §3).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
     RangeMismatchSent {
@@ -1323,8 +1369,7 @@ pub enum TraceEvent {
         /// with no leader and carried no descriptor.
         creating: bool,
         /// The descriptors the `RangeMismatch` carried, as (range, generation): every
-        /// one the node holds, but a subsumed one, whose span contains the key, often
-        /// none, and none for a command that touches no key.
+        /// one the node holds whose span contains the key, often none.
         descriptors: Vec<(u64, u64)>,
     },
     /// A replica of the meta range applied a `MetaUpdate`, and at bootstrap for
@@ -1408,9 +1453,8 @@ pub enum TraceEvent {
     ClientSend {
         /// The client process.
         client: u64,
-        /// The number this send carries. A resend after a replica's `RangeMismatch` raises
-        /// it, and so does a get's resend after any; a write's resend after a node with no
-        /// replica of the range refused it keeps it (Q10, SHARD.md §9; D-195).
+        /// The number this send carries, which a resend after a definite
+        /// `RangeMismatch` raises (Q10, SHARD.md §9).
         seq: u64,
         /// The range it is addressed to.
         range: u64,
@@ -1418,8 +1462,7 @@ pub enum TraceEvent {
         generation: u64,
         /// The server it is sent to.
         to: u64,
-        /// The `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend
-        /// that raised the number.
+        /// The `seq` of the operation's `ClientInvoke`.
         invoked: u64,
     },
     /// A client received `RangeMismatch` (SHARD.md §8).
@@ -1676,7 +1719,8 @@ impl StartOver {
 pub enum RangeRemovedCause {
     /// The range was merged into its left neighbour.
     Merged,
-    /// The replica was collected once its removal committed (D-033).
+    /// The replica was collected, once its range's leader answered with a committed descriptor
+    /// that leaves the node out (D-033, D-166).
     Collected,
 }
 
@@ -1687,6 +1731,39 @@ impl RangeRemovedCause {
         match self {
             RangeRemovedCause::Merged => "merged",
             RangeRemovedCause::Collected => "collected",
+        }
+    }
+}
+
+/// Why a node refused a silent replica's descriptor read (SHARD.md §7, Q27): the `cause` of
+/// [`TraceEvent::RangeCollectionRefused`]. The asker hears the same whatever it is, and asks
+/// again after another ten timeouts.
+// D-166
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum CollectionRefusal {
+    /// The leader's configuration in force names the asker, on either side of it while it
+    /// is joint.
+    Named,
+    /// The leader's change in flight names the asker: it is one of the learners the change
+    /// adds, and no entry of the log names it yet.
+    InChange,
+    /// The leader had admitted the read and still held it when a change of the range was
+    /// asked, whomever that change names.
+    Voided,
+    /// The request does not carry the asker's collection client.
+    Mismatch,
+}
+
+impl CollectionRefusal {
+    /// The name the moirae bridge writes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CollectionRefusal::Named => "named",
+            CollectionRefusal::InChange => "in-change",
+            CollectionRefusal::Voided => "voided",
+            CollectionRefusal::Mismatch => "mismatch",
         }
     }
 }

@@ -22,7 +22,6 @@
 mod clock;
 mod fs;
 mod net;
-mod recording;
 mod rng;
 mod state;
 #[cfg(test)]
@@ -40,7 +39,6 @@ use moirae_sched::Policy;
 pub use self::clock::{SimClock, SimSleep};
 pub use self::fs::{SimFile, SimFs};
 pub use self::net::{SimNet, SimRecv, SimSocket};
-pub use self::recording::{PanicTrace, SimulationPanic, catch_sim_panic};
 pub use self::rng::SimRng;
 use self::state::{BoxFuture, Shared, SimTask, State};
 use crate::{Decision, Environment, Instant, NodeId, TaskHandle, TraceEvent, WallTime};
@@ -245,19 +243,6 @@ pub struct RunHeader {
 }
 
 impl RunHeader {
-    fn from_state(st: &State) -> Self {
-        Self {
-            config: st.config.clone(),
-            policy: st.policy,
-            clocks: st
-                .nodes
-                .iter()
-                .map(|(id, n)| (*id, n.skew_nanos, n.drift_ppm))
-                .collect(),
-            addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
-        }
-    }
-
     /// What `node`'s clock read when global virtual time was `global`, by the skew and
     /// drift the run drew for it; `None` for a node the run never added. A harness task
     /// reads its own node's clock, and the records carry global time: this puts one of
@@ -295,16 +280,6 @@ impl Sim {
     /// of a million ppm or more.
     #[must_use]
     pub fn new(config: SimConfig) -> Self {
-        Self::with_panic_decoder(config, &crate::moirae::bytes_decoder)
-    }
-
-    /// Starts a simulation with the message decoder its panic trace should use.
-    ///
-    /// # Panics
-    ///
-    /// If the configuration is inconsistent, as for [`Sim::new`].
-    #[must_use]
-    pub fn with_panic_decoder(config: SimConfig, decoder: &'static crate::moirae::Decoder) -> Self {
         assert!(
             config.net.delay_min <= config.net.delay_max,
             "delay_min must not exceed delay_max"
@@ -339,9 +314,9 @@ impl Sim {
             "run_length_hint must be positive"
         );
         assert!(config.poll_budget > 0, "poll_budget must be positive");
-        let shared = Arc::new(Shared::new(State::new(config)));
-        recording::started(&shared, decoder);
-        Self { shared }
+        Self {
+            shared: Arc::new(Shared::new(State::new(config))),
+        }
     }
 
     /// The seed this run was started with.
@@ -674,7 +649,16 @@ impl Sim {
     #[must_use]
     pub fn run_header(&self) -> RunHeader {
         let st = self.shared.lock();
-        RunHeader::from_state(&st)
+        RunHeader {
+            config: st.config.clone(),
+            policy: st.policy,
+            clocks: st
+                .nodes
+                .iter()
+                .map(|(id, n)| (*id, n.skew_nanos, n.drift_ppm))
+                .collect(),
+            addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
+        }
     }
 
     fn enqueue_wakes(&self) {
@@ -760,7 +744,6 @@ impl Drop for Sim {
     fn drop(&mut self) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
-            recording::finishing(&self.shared, &st);
             let ids: Vec<_> = st.tasks.keys().copied().collect();
             ids.into_iter()
                 .filter_map(|id| st.remove_task(id))
