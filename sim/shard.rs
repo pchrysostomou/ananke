@@ -5391,6 +5391,48 @@ mod tests {
         assert!(half.excused());
     }
 
+    /// The review's: node 1's parent is installed past the split, node 2 alone can vote, and
+    /// node 3 lost its store and applied the split on a quarantined replica of the parent. As
+    /// built that made a quarantined right half there. Beside a part of the right half it makes
+    /// none (D-214). Is the range excused either way?
+    #[test]
+    fn review_the_exception_beside_a_part_of_the_right_half() {
+        const PART: u64 = 20;
+        let start = vec![
+            created(1, 1, PARENT),
+            created(1, 2, PARENT),
+            created(1, 3, PARENT),
+            reseeded(5, 3, PARENT),
+            applied_the_split(10, 2),
+            created(10, 2, RIGHT),
+            installed(20, 1, PARENT, 60),
+        ];
+        let mut built = start.clone();
+        built.extend([applied_the_split(30, 3), made_by_the_split(30, 3)]);
+        let impaired = BTreeMap::from([(RIGHT, BTreeSet::from([3]))]);
+        let half = read_impaired(&built, &impaired);
+        println!(
+            "REVIEW exception, the right half made: able {:?} stuck {:?} others {:?} quarantined \
+             {:?} excused {}",
+            half.able, half.stuck, half.others, half.quarantined, half.excused()
+        );
+        assert!(half.excused());
+
+        let mut left = start;
+        let mut part = created(25, 3, PART);
+        if let TraceEvent::RangeCreated { cause, .. } = &mut part.event {
+            *cause = RangeCause::Snapshot;
+        }
+        left.extend([part, applied_the_split(30, 3)]);
+        let half = read(&left);
+        println!(
+            "REVIEW exception, a part of it left: able {:?} stuck {:?} others {:?} quarantined \
+             {:?} excused {}",
+            half.able, half.stuck, half.others, half.quarantined, half.excused()
+        );
+        assert!(!half.excused());
+    }
+
     /// A run's report with its trace replaced by `records`: the last fault healed at [`HEAL`],
     /// and the liveness window opening `later` ms past it, as the driver's drain leaves it.
     fn report_over(records: Vec<TraceRecord>, later: u64) -> Report {
