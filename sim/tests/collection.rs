@@ -20,7 +20,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
     self, Abandoned, Collection, Dropped, Mark, Moved, Report, Shape, SplitBorn,
 };
-use ananke_sim::{seeds, sweep, verdict, write_trace};
+use ananke_sim::{VariantOutcome, assert_decided, seeds, sweep, verdict, write_trace};
 
 /// The seeds a shape runs at this tier: a tenth of the tier's, twenty at the least, as the
 /// sweeps' variants that are caught on every seed run (`high_rate_share`, D-061). A run is one
@@ -128,7 +128,7 @@ fn collected_nothing(report: &Report, from: usize) -> Result<(), String> {
 /// What the runs of the variant showed: check 14's violation on each, and the seeds whose
 /// asker deleted its replica on such an answer.
 struct Caught {
-    seeds: u64,
+    outcomes: Vec<VariantOutcome>,
     collected: Vec<usize>,
 }
 
@@ -138,9 +138,10 @@ const CHANGE: &str = "its change in flight";
 const CONFIGURATION: &str = "its configuration in force";
 
 /// `shape` under `CollectionAnswersNamedAsker`: every run reaches `at`, and check 14 refuses the
-/// leader's answer to the asker, which one of `names` names.
+/// leader's answer to the asker, which one of `names` names. What check 14 says of a run is
+/// taken as any test of a variant takes it (D-204): a run that was not decided is no catch.
 fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
-    let outcomes = swept(shape, variant(), |report| {
+    let runs = swept(shape, variant(), |report| {
         let Some(&from) = report.marks.get(&at) else {
             return Err(format!(
                 "the run did not reach {at:?}, so the variant was not tried: {:?}",
@@ -148,8 +149,11 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
             ));
         };
         let (range, asker) = (report.range, report.asker);
-        let Err(words) = report.removal_proof() else {
-            return Err("check 14 passed a leader that answers a node it names".to_owned());
+        let outcome = VariantOutcome::reported(report.removal_proof());
+        let Some(words) = outcome.violation() else {
+            return Err(format!(
+                "check 14 did not catch a leader that answers a node it names: {outcome:?}"
+            ));
         };
         let by = names.iter().position(|name| {
             words.contains(&format!(
@@ -158,34 +162,34 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
             ))
         });
         match by {
-            Some(by) => Ok((by, !report.collections(from).is_empty())),
+            Some(by) => Ok((by, !report.collections(from).is_empty(), outcome)),
             None => Err(format!("check 14 tripped on something else: {words}")),
         }
     });
-    let caught = Caught {
-        seeds: outcomes.len() as u64,
-        collected: outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(seed, (_, collected))| collected.then_some(seed))
-            .collect(),
-    };
     let by: Vec<String> = names
         .iter()
         .enumerate()
         .map(|(which, name)| {
-            let count = outcomes.iter().filter(|(by, _)| *by == which).count();
+            let count = runs.iter().filter(|(by, ..)| *by == which).count();
             format!("{name} on {count}")
         })
         .collect();
+    let caught = Caught {
+        collected: runs
+            .iter()
+            .enumerate()
+            .filter_map(|(seed, (_, collected, _))| collected.then_some(seed))
+            .collect(),
+        outcomes: runs.into_iter().map(|(.., outcome)| outcome).collect(),
+    };
     println!(
         "{} under CollectionAnswersNamedAsker: {} seeds, caught by check 14 on every one ({}); \
          the asker deleted its replica on {} of them ({:.1} %), seeds {:?}",
         shape.name(),
-        caught.seeds,
+        caught.outcomes.len(),
         by.join(", "),
         caught.collected.len(),
-        100.0 * caught.collected.len() as f64 / caught.seeds as f64,
+        100.0 * caught.collected.len() as f64 / caught.outcomes.len() as f64,
         caught.collected
     );
     caught
@@ -202,7 +206,7 @@ const RACE_FLOOR: usize = 10;
 
 /// The race of `caught` was won on its floor's share of the seeds.
 fn won_the_race(caught: &Caught) {
-    let seeds = usize::try_from(caught.seeds).expect("small");
+    let seeds = caught.outcomes.len();
     assert!(
         caught.collected.len() * 100 >= seeds * RACE_FLOOR,
         "the asker deleted its replica on {} of {seeds} seeds, under the floor of {RACE_FLOOR} %: \
@@ -606,6 +610,7 @@ fn a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed(
         Mark::Asked,
         &[CONFIGURATION],
     );
+    assert_decided(&caught.outcomes);
     assert!(
         caught.collected.is_empty(),
         "node 4 deleted its replica on an answer that names it, seeds {:?}",
