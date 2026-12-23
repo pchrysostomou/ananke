@@ -1053,7 +1053,7 @@ fn a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_cau
 
 /// The most runs of [`reseed_cut_short`]'s sweep of the correct node, at any tier. A run is
 /// about 17 simulated seconds and 0.44 CPU seconds, so ten thousand would be a whole nightly
-/// shard. The defect that the sweep looks for shows on four runs of five.
+/// shard. The defect that the sweep looks for shows on 19 of the first 20 seeds.
 // D-212
 const CUT_SHORT_CAP: u64 = 1_000;
 

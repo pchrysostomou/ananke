@@ -19,8 +19,9 @@
 //! follower matching older entries and matching the leader's own, is a few
 //! milliseconds wide and needs no crash to be seen.
 //!
-//! One more fold, [`no_vote_after_a_loss`], asks the promise of a server that lost its
-//! store: it votes in no group again and leads none (D-035, D-212).
+//! Two more ask what a leader rests on when it counts a server that lost its store (D-212):
+//! [`no_vote_after_a_loss`], that such a server votes in no group again and leads none
+//! (D-035), and [`settled_once`], that no store is told twice that its loss is settled.
 //!
 //! # Every check is keyed by its group
 //!
@@ -53,10 +54,11 @@
 //! across calls — the reconstructed logs, the leaders per term, the committed set,
 //! the applied map, the snapshot floors, the configuration in force — so a slice
 //! costs only its own new events. It is the one implementation: every function in
-//! this module but one drives a [`Checker`] and reads one of its verdicts, so what the
+//! this module but two drives a [`Checker`] and reads one of its verdicts, so what the
 //! sweep sees at a slice boundary and what [`all`] says over the whole trace are
-//! the same fold reporting the same violation in the same words. The one is
-//! [`no_vote_after_a_loss`], which is asked of a whole run and never at a slice.
+//! the same fold reporting the same violation in the same words. The two are
+//! [`no_vote_after_a_loss`] and [`settled_once`], which are asked of a whole run and never
+//! at a slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 

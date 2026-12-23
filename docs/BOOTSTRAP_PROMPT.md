@@ -101,6 +101,19 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
+store lost the votes it gave, and one of them could elect a leader that lacks a
+committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
+no-op, the fence, and counts it for nothing until the others have committed that.
+Then the leader tells it so, and no later leader needs a fence for that store. It
+still never votes. A re-seed marks its directory whole at its end, and a start
+opens a re-seed's directory only with that mark (#99). The commit check asks which
+stores hold an entry, and two new checks ask that a refused server votes no more
+and that a store is told once. `sim/cores.rs` runs the real cores on random
+schedules. Every run that loses a store moves. A pin found before this turns the
+variants on with `raft_as_found` and `node_as_found`. The pins that moved are
+repaired by the batch's one audit.
+
 **2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node

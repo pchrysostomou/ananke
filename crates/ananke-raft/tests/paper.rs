@@ -1317,9 +1317,9 @@ fn quorum_lost(cluster: &Cluster) -> Option<Vec<u64>> {
 /// makes none steps down within two windows, naming the follower it did not
 /// count; progress in one window does not carry into the next; and progress with
 /// no answer is no answer. A quarantined follower, echo 0 on its own store, is
-/// not a refused one and counts as any follower does — **and a refused one on a
-/// store of its own, which is what a node's re-seed builds, is refused and does
-/// not** (PROPOSED D-087). The leader as built
+/// not a refused one and counts as any follower does, once its fence is committed
+/// (D-212) — **and a refused one on a store of its own, which is what a node's
+/// re-seed builds, is refused and does not** (PROPOSED D-087). The leader as built
 /// (`RefusedCountsForQuorum`) keeps its office on the rejections alone; the
 /// rejected alternative (`RefusedNeverCounts`) steps down though the stream
 /// progresses.
@@ -1962,10 +1962,9 @@ fn an_echo_that_is_not_zero_makes_a_follower_able_again() {
     );
 }
 
-/// A new store forgets what the old one said (D-042), which is what lets a store an
-/// operator replaces confirm again. On an AppendEntries answer the answer itself decides
-/// straight after, so an install's answer is the case the reset is for: it carries an
-/// incarnation and no echo, and the follower counts as able until it next answers.
+/// A new store forgets what the old one said (D-042). On an AppendEntries answer the answer
+/// itself decides straight after, so an install's answer is the case the reset is for: it
+/// carries an incarnation and no echo, and the follower counts as able until it next answers.
 ///
 /// The install is a change of side like an answer's and is traced like one (#198's
 /// review, B1): `sides()` below is the whole sequence, and the install's `true` is the

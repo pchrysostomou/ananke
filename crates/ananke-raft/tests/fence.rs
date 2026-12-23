@@ -614,9 +614,11 @@ fn follower(quarantined: bool) -> Raft {
 }
 
 /// A replica takes the word from the leader of its own term, in one batch with that term, and
-/// the batch comes before the answer. It is stored once. A word of an older term is not taken:
-/// that leader may be deposed, and its fence need not be in the log of the one that rules now.
-/// A store that lost nothing has nothing to settle.
+/// the batch comes before the answer. It is stored once. A word of an older term is not taken,
+/// as nothing of such an append is: its sender hears the term and no more. This test alone
+/// holds that. The older word is true as well, since a fence that was committed is in the log
+/// of every later leader, so no schedule of the cores breaks by it. A store that lost nothing
+/// has nothing to settle.
 #[test]
 fn the_word_is_stored_with_its_term_before_the_answer_leaves() {
     let mut told = follower(true);

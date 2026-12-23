@@ -1242,7 +1242,8 @@ impl Raft {
     /// The two conjuncts are each necessary and neither is sufficient.
     /// `quarantined` alone is **permanent** (D-035, and durable): a re-seeded
     /// replica that has long since been caught up is still quarantined, and D-049
-    /// says in as many words that such a follower "counts as any follower does".
+    /// says in as many words that such a follower "counts as any follower does",
+    /// which it does once its fence is committed (D-212).
     /// An empty log alone is a server that never had anything, which is a re-seed
     /// ask (RAFT.md §3) and not a refusal. Together they are exactly the window the
     /// one-group server spends answering from no store at all, and exactly the
