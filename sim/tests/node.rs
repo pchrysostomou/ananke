@@ -79,6 +79,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
+use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, node_as_found, ranges_as_found, seeds, sweep, tally,
     variant_violation, verdict, violations, write_trace,
@@ -537,6 +538,8 @@ struct Coverage {
     overlap_refusal_seeds: usize,
     /// The ranges that nodes left and came back to (D-211).
     returns: collection::Returns,
+    /// The jobs and the installs of a range that waited for each other (D-220).
+    waits: SwitchWaits,
 }
 
 /// Everything but the two sample vectors, which are summarised.
@@ -685,6 +688,7 @@ impl std::fmt::Debug for Coverage {
             .field("placeholder_install_seeds", &self.placeholder_install_seeds)
             .field("overlap_refusal_seeds", &self.overlap_refusal_seeds)
             .field("returns", &self.returns)
+            .field("waits", &self.waits)
             .finish()
     }
 }
@@ -781,6 +785,7 @@ impl Coverage {
         self.placeholders.installed_voters_never += placeholders.installed_voters_never;
         self.placeholders.answered_for_a_replica += placeholders.answered_for_a_replica;
         self.returns.add(collection::Returns::of(&report.records));
+        self.waits.add(SwitchWaits::of(&report.records));
         self.uniform_seeds += u64::from(report.uniform());
         self.partitions += report.count(|e| matches!(e, TraceEvent::PartitionStarted { .. }));
         self.crashes += report.count(|e| matches!(e, TraceEvent::NodeCrashed { .. }));
@@ -1079,6 +1084,7 @@ impl Coverage {
             placeholder_install_seeds,
             overlap_refusal_seeds,
             returns,
+            waits,
         } = other;
         self.seeds += seeds;
         self.uniform_seeds += uniform_seeds;
@@ -1250,6 +1256,7 @@ impl Coverage {
         self.placeholder_install_seeds += placeholder_install_seeds;
         self.overlap_refusal_seeds += overlap_refusal_seeds;
         self.returns.add(returns);
+        self.waits.add(waits);
     }
 
     /// Everything the sweep must have seen, at every tier.
@@ -1912,6 +1919,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         placeholders.installed_voters_never,
     );
     println!("node: {} (D-211)", coverage.returns);
+    println!("node: {} (D-220)", coverage.waits);
     // No placeholder answers for a replica its node holds: the install puts the range's
     // descriptor in place at the creation's trace, before its store is opened, as a
     // split's apply does, so the host drops the range's messages in between (D-109
@@ -9604,6 +9612,8 @@ struct NodeMembershipCoverage {
     longest_run: f64,
     /// The ranges that nodes left and came back to (D-211).
     returns: collection::Returns,
+    /// The jobs and the installs of a range that waited for each other (D-220).
+    waits: SwitchWaits,
 }
 
 impl NodeMembershipCoverage {
@@ -9672,10 +9682,12 @@ impl NodeMembershipCoverage {
         let end = report.records.last().map_or(0, |r| r.at.as_nanos());
         self.longest_run = self.longest_run.max(end as f64 / 1e9);
         self.returns.add(collection::Returns::of(&report.records));
+        self.waits.add(SwitchWaits::of(&report.records));
     }
 
     fn merge(&mut self, other: Self) {
         self.returns.add(other.returns);
+        self.waits.add(other.waits);
         self.seeds += other.seeds;
         self.uniform_seeds += other.uniform_seeds;
         self.grows_completed += other.grows_completed;

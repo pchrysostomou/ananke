@@ -47,6 +47,7 @@ pub mod reseed;
 pub mod returning;
 pub mod shard;
 pub mod split;
+pub mod switch;
 pub mod wal;
 
 pub use parallel::{

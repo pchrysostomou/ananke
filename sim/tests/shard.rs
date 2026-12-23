@@ -33,6 +33,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
+use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, lin, node_as_found, ranges_as_found, seeds, sweep,
     variant_violation, verdict, write_trace,
@@ -132,6 +133,8 @@ struct Seen {
     went_back: usize,
     /// The ranges that nodes left and came back to (D-211).
     returns: Returns,
+    /// The jobs and the installs of a range that waited for each other (D-220).
+    waits: SwitchWaits,
 }
 
 /// What PROPOSED D-134's record did on one run: the holds an install let go with no replica
@@ -429,6 +432,7 @@ fn seen_of(seed: u64) -> Seen {
         clients: checked.clients.clone(),
         went_back: back.unwrap_or_default(),
         returns: Returns::of(&checked.records),
+        waits: SwitchWaits::of(&checked.records),
         seed,
         verdict,
     }
@@ -516,6 +520,9 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
     let mut returns = Returns::default();
     seen.iter().for_each(|s| returns.add(s.returns));
     println!("shard: {returns} (D-211)");
+    let mut waits = SwitchWaits::default();
+    seen.iter().for_each(|s| waits.add(s.waits));
+    println!("shard: {waits} (D-220)");
 
     // #45: the refusals by the loss that made them, and what a dropped table touches.
     let mut losses: BTreeMap<Loss, usize> = BTreeMap::new();
