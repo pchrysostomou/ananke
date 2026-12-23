@@ -62,11 +62,11 @@
 3	shard	0.4	seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound	5
 3	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 3	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 4: 5923.7 cpu s
+# shard 4: 5925.0 cpu s
 4	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 4	collection	97.0	a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers	3
 4	shard	69.7	a_placeholder_that_grants_votes_is_caught_by_check_20_on_the_sharded_sweep	5
-4	parallel	52.9	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	5
+4	parallel	54.2	a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace	5
 4	reseed	23.6	a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught	5
 4	node	2.4	seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse	5
 4	shard	1.2	seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read	5
@@ -107,11 +107,12 @@
 6	raft	0.4	the_seed_42_trace_is_written_for_the_studio	3
 6	engine	0.2	seed_3123_which_the_nightly_found_supersedes_a_resurrected_segment	3
 6	shard	0.2	seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote	5
-# shard 7: 5867.4 cpu s
+# shard 7: 5996.7 cpu s
 7	node	3850.1	replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash	3
 7	split	1083.9	a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once	2
 7	raft	415.2	a_server_that_applies_before_commit_compacts_past_its_commit_index	5
 7	shard	297.8	a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep	5
+7	ranges	129.3	a_split_makes_no_right_half_that_its_node_left_since_it_started	2
 7	shard	95.8	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
 7	node	49.5	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_restart_drops_right_halves	4
 7	collection	46.4	a_move_whose_joint_entry_stayed_behind_leaves_a_replica_that_collects	4
