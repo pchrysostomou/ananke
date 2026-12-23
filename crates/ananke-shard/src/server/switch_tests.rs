@@ -76,6 +76,8 @@ struct Met {
     inside: usize,
     /// How often a job waited for the switch, and the switch for a job.
     waited: (usize, usize),
+    /// The waits that the trace says something else of than it should ([`misplaced`]).
+    misplaced: Vec<TraceRecord>,
     /// How long the core was held.
     hold: Duration,
 }
@@ -384,18 +386,40 @@ fn append(
     }
 }
 
+/// The waits in `trace` that are not what they say. One takes time, and is decided where it began
+/// (D-047). A job that waited goes on once the replica that the switch built is there, which is at
+/// `built` in the trace. A switch that waited goes on before the engine numbers it, at `numbered`.
+/// An install that finds the store at the snapshot after its wait numbers none.
+fn misplaced(
+    trace: &[TraceRecord],
+    numbered: Option<usize>,
+    built: Option<usize>,
+) -> Vec<TraceRecord> {
+    let wrong = trace.iter().enumerate().filter(|(at, record)| {
+        let TraceEvent::RaftSwitchWaited { install, .. } = record.event else {
+            return false;
+        };
+        let in_its_place = if install {
+            numbered.is_none_or(|numbered| *at < numbered)
+        } else {
+            built.is_some_and(|built| *at > built && record.decided < trace[built].at)
+        };
+        !in_its_place || record.decided >= record.at
+    });
+    wrong.map(|(_, record)| record.clone()).collect()
+}
+
 /// What `trace` says of server 1's run, which ended as `end`.
 fn summed(trace: &[TraceRecord], end: End) -> Met {
-    let first = |want: &dyn Fn(&TraceEvent) -> bool| {
-        trace
-            .iter()
-            .position(|record| want(&record.event))
-            .unwrap_or(0)
-    };
+    let first =
+        |want: &dyn Fn(&TraceEvent) -> bool| trace.iter().position(|record| want(&record.event));
     let numbered = first(
         &|event| matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install"),
     );
     let built = first(&|event| matches!(event, TraceEvent::RaftRecovered { server: 1, .. }));
+    let misplaced = misplaced(trace, numbered, built);
+    // Where nothing was switched nothing was applied inside.
+    let (numbered, built) = (numbered.unwrap_or(0), built.unwrap_or(0));
     let applies: Vec<(usize, Index)> = trace
         .iter()
         .enumerate()
@@ -430,6 +454,7 @@ fn summed(trace: &[TraceRecord], end: End) -> Met {
             .filter(|(at, _)| (numbered..built).contains(at))
             .count(),
         waited: (waited(false), waited(true)),
+        misplaced,
         hold: installed.map_or(Duration::ZERO, |installed| {
             trace[built].at.duration_since(installed.decided)
         }),
@@ -437,7 +462,8 @@ fn summed(trace: &[TraceRecord], end: End) -> Met {
 }
 
 /// [`met`] at every point of the install. On the correct node each run must end as the leader
-/// stands, with each entry applied once and none inside the switch.
+/// stands, with each entry applied once and none inside the switch, and the trace says of each
+/// wait whose it was and when.
 fn everywhere(
     range: &Range,
     log: fn(Index) -> Command,
@@ -463,6 +489,11 @@ fn everywhere(
                 "{run}: each entry is applied once"
             );
             assert_eq!(met.inside, 0, "{run}: none inside the switch");
+            assert_eq!(
+                met.misplaced,
+                [],
+                "{run}: the trace says who waited, and when"
+            );
         }
         *seen.ends.entry(met.end).or_default() += 1;
         seen.inside += usize::from(met.inside > 0);
