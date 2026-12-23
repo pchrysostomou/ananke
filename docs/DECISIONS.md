@@ -31198,4 +31198,61 @@ at runtime shutdown.
 
 ---
 
+## PROPOSED D-198 — A panic escaping a sweep names the input and preserves the simulation evidence
+
+**Question (#234, item 1).** A Rayon worker can panic while polling a simulated task or
+after its scenario has returned and the test checks the report. What trace should a
+failed sweep leave in each case?
+
+**Reproduction.** At the simulation sources of `b65e193`, a probe called `sweep(8, …)`
+with two workers and ran a scenario for seed `40 + input` at input 5. In one run a task
+panicked when polled. In a separate run the correct echo report returned, passed its
+checks, and the closure then panicked. Both failures propagated their original message.
+Both named an unnamed worker, neither named input 5 or simulation seed 45, and neither
+left a trace. The offset matters because existing parallel replay tests run seeds offset
+from the driver input. Another existing caller runs two echo variants at the same seed.
+
+**Recommendation.** Catch an unwind at the boundary of each worker invocation. Name its
+sweep call site and input, keep the original panic payload, and let the test fail. Save the
+actual partial trace when the panic escapes a running simulator. When the closure panics
+after a scenario returns, identify the most recently completed simulation as such and
+save its trace. Name the simulation seed separately from the input. If no simulator
+started, say so and write no trace. A trace-export or file error must be reported beside
+the original failure.
+
+The scope is one invocation. Parallel tests at different call sites and nested sweeps
+must not share a recording or overwrite one another's files. Keep no completed seed
+alive after its invocation. A panic that a test catches intentionally, such as the
+engine fixture's SSTable-order assertion, must still be handled by that test without
+producing a failed-seed artifact. Capture from the original run, since running a closure
+again can increment coverage twice or lock data the first panic poisoned. Export through
+the existing moirae and trace-file paths only on failure. Ordinary runs must preserve
+task destruction, trace bytes and verdicts.
+
+**Verification if accepted.** Exercise a panic in a simulated task, after a returned
+report, and before any simulation exists. Compare the saved events and seed with an
+independent run of the same fixture. Exercise offset seeds, repeated and nested
+scenarios, two simultaneous failures, and the engine's intentional catch. Check that a
+trace-write failure preserves the original message and payload. Compare successful
+parallel and sequential traces and measure the normal-path time and memory.
+
+**Decided 2026-12-20.** Claude accepted this scope under the owner's delegation
+of 2026-12-10 and assigned implementation to Astra. The owner's words in the public
+delegation were “re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero”.
+[Delegation](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)
+and [ruling with verification conditions](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7890758506).
+
+Finish every input. Print every escaping panic in input order on stderr, then resume
+the original payload of the lowest panicking input. Keep the harness's lines stable
+across worker counts, naming the call site, input, simulation seed and relative
+artifact path, or saying that no simulation started. Only the first five panicking
+inputs per sweep can write a trace. Distinguish partial and completed simulations,
+keep the recording by reference, and prevent nested or concurrent sweeps from
+overwriting one another's files. Compare one worker with several, including at least
+two panicking inputs. Preserve the echo golden trace and the Raft seed-42 body hash.
+Report normal-path time and memory. If the full premerge or nightly time increases
+by more than 2%, report it on the board before merge.
+
+---
+
 _Next entry: D-203. Add one before implementing anything not covered above._

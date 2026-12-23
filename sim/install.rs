@@ -785,7 +785,7 @@ async fn operator<E: Environment>(env: E) {
 #[must_use]
 pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<_> = (0..NODES as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
@@ -1059,7 +1059,7 @@ fn busiest_leader(records: &[TraceRecord]) -> Option<u64> {
 pub fn run_joiner_reseed(seed: u64) -> JoinerReseed {
     let variants = Variants::default();
     let node_variants = NodeVariants::correct();
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<_> = (0..NODES as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
