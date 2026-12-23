@@ -1277,7 +1277,7 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 22 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
+checks 7 to 22 and 24 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
 with their state keyed by range first:
 
 1. **Election safety**, from a map of (range, term) to server. Today the key is the term
@@ -1304,7 +1304,7 @@ with their state keyed by range first:
    on every seed and a test that runs each drift-exceeded seed with the guard and
    without it (sim/tests/raft.rs:1433-1500). It carries over the same way.
 
-The new checks. Checks 7 to 12, 16, 18 and 19 are properties; 13, 14, 15, 17 and 20 to
+The new checks. Checks 7 to 12, 16, 18, 19 and 24 are properties; 13, 14, 15, 17 and 20 to
 22 are rule folds, which see a broken rule the first time it is exercised and not only
 when its consequence lands.
 
@@ -1335,7 +1335,11 @@ when its consequence lands.
    no replica it holds: a `RangeCreated` of a range on a node whose spans hold it —
    created there, or restated there since its last crash, with no `RangeRemoved` of it and
    no `RaftRefused` on the node between — is a violation, whatever the cause of either
-   creation (§5's "R already initialised here"). Incremental: an interval map per node.
+   creation (§5's "R already initialised here"). And a start states every replica its node
+   has. A node has each range that a `RangeCreated` or a `RangeDescriptor` of its own has
+   named, until a `RangeRemoved` of it or a `RaftRefused` on that node. A `RangesRestated`
+   that leaves one out is a violation, asked at the run's end (D-216). Incremental: an
+   interval map per node.
 9. **Serving within span.** Fold `RaftApply` and `RaftRead` with check 7's map. A
    `RaftApply` whose effect is `applied` and whose key lies outside the span of its
    range's descriptor in force before its index, or whose descriptor is subsumed, is a
@@ -1376,10 +1380,12 @@ when its consequence lands.
     not traced, so an unfreeze proposed early whose apply happens to follow the abort is
     seen only if the merge wins. Cheap.
 13. **Incoming voters are caught up** (a rule fold, D-029). Fold `RaftLearnerRound`, the
-    leader's `RaftConfig` and check 2's replayed logs. At a leader's `RaftConfig` that
-    is joint and adds voter `d`, the same leader in the same term traced a
+    leader's `RaftConfig`, each learner's terms and check 2's replayed logs. At a leader's
+    `RaftConfig` that is joint and adds voter `d`, the same leader in the same term traced a
     `RaftLearnerRound` for `d` with `caught_up` and `ticks` below the minimum election
     timeout, and `d`'s replayed log, entries or floor, reaches that round's `to_index`.
+    The log is the one `d` had under that leader: as it stands while `d` is at the leader's
+    term or an earlier one, and otherwise as it was when `d` left the leader's term (D-216).
     A violation otherwise. Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033).
     Fold `RangeRemoved` with check 7's map. A `RangeRemoved { cause: collected }` of
@@ -1450,15 +1456,28 @@ when its consequence lands.
     replica's (Q15): what it holds after is what its re-seed restates or an install
     creates (D-136). Cheap, exact.
 21. **A removal is durable** (a rule fold). Fold `RangeRemoved`, `RangeCreated`,
-    `RangeDescriptor` restatements and `RaftRecovered` per node. A restatement or a
-    `RaftRecovered` of range X on node `n` after `n`'s `RangeRemoved` of X, with no
-    `RangeCreated` of X on `n` between, is a violation: the deletion did not survive the
-    crash. Cheap, exact.
+    `RangeDescriptor` restatements and `RaftRecovered` per node. After `n`'s `RangeRemoved`
+    of X, a `RaftRecovered` of X on `n` at the incarnation removed is a violation: the
+    deletion did not survive the crash. One at another incarnation is a new replica, whose
+    `RangeCreated` a crash can cut from the trace (D-216). A `RangeDescriptor` names no
+    incarnation, so a restatement of X is a violation while the removal has been followed by
+    neither a `RangeCreated` of X nor a `RaftRecovered` of X at another incarnation. Cheap,
+    exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
     first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with check 7's map,
     `RaftLeader`, and each leader's `RaftApply`s. A `RaftChangeAccepted` whose range's
     descriptor at its `applied` is `Merging` or `Subsumed`, or whose leader has traced no
     `RaftApply` of an entry of its own term, is a violation. Cheap, exact.
+24. **An install holds what its take held** (D-216; number 23 is D-211's). Fold
+    `RaftSnapshot`, `RaftSnapshotState`, `SpanInstalled`, `RaftApply`, `RangeRemoved`,
+    `RangesRestated` and `NodeCrashed`. A snapshot is known by its range, its last index and
+    that entry's term. Every take of one snapshot holds the same user keys, on whichever node,
+    since what a range holds at an index follows from its log. So an install whose user keys
+    differ from those of the first take of its snapshot is a violation, and so is a later
+    take that does. A take read back while its replica was applied elsewhere, or beside an
+    install of the range, says nothing. An install read back at an applied index past the
+    snapshot may differ. Such an install, and one whose take was never read back, is counted
+    and not judged. Asked at the run's end. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -1562,7 +1581,7 @@ these. Pre-vote's property takes, for a range created on the isolated node durin
 isolation, the term of its `RangeCreated` as the term the isolation began with.
 
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
-19 and 21 are about what was durable and read durability time or record order: every
+19, 21 and 24 are about what was durable and read durability time or record order: every
 event they fold is traced once its apply batch is durable. Check 20 folds `RaftVote`,
 traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`
 and the rebalancer's `RebalanceMove` are traced as they happen, so their two times are
@@ -1661,7 +1680,7 @@ near fifteen minutes (Q39).
 
 **What is asserted.** Every key linearizable, for the correct system on every seed,
 across the splits, merges and moves each scenario makes under its faults. Checks 7 to 22
-are the earlier and cheaper catch of every variant in §10; linearizability is the
+and 24 are the earlier and cheaper catch of every variant in §10; linearizability is the
 property SPEC names, so each variant whose named scenario can make it serve or write a
 key wrongly — `TrustStaleDescriptor`, `ApplyIgnoresSpan`, `ServeAfterSubsume`,
 `MergeBeforeRightApplied`, `SplitNotAtomicWithDescriptor` — is also asserted caught here
