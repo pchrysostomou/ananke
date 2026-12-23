@@ -254,6 +254,9 @@ pub enum Variant {
     /// election that needs several such servers can wait for many timeouts.
     // D-213: a server that may not stand forgets a leader it no longer hears.
     SilentServerKeepsItsLeader,
+    /// Trial only: a server that its configuration leaves out waits one maximum election
+    /// timeout longer before it stands.
+    LeftOutWaitsLonger,
 }
 
 impl Variant {
@@ -293,6 +296,7 @@ impl Variant {
         Variant::LeftOutForgetsItsTail,
         Variant::DeposedLeaderStandsAtOnce,
         Variant::SilentServerKeepsItsLeader,
+        Variant::LeftOutWaitsLonger,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -334,6 +338,7 @@ impl Variant {
             Variant::LeftOutForgetsItsTail => 1 << 28,
             Variant::DeposedLeaderStandsAtOnce => 1 << 29,
             Variant::SilentServerKeepsItsLeader => 1 << 30,
+            Variant::LeftOutWaitsLonger => 1 << 31,
         }
     }
 }
@@ -2103,7 +2108,14 @@ impl Raft {
                         self.become_pre_candidate();
                     }
                 }
-                if self.election_elapsed >= self.election_timeout {
+                let longer = self.config.variants.contains(Variant::LeftOutWaitsLonger)
+                    && !self.quarantined
+                    && !self.membership.is_voter(self.id);
+                if longer && self.election_elapsed >= self.election_timeout {
+                    self.leader = None;
+                }
+                let patience = if longer { self.config.election_ticks.1 } else { 0 };
+                if self.election_elapsed >= self.election_timeout + patience {
                     self.hurry = false;
                     // A quarantined server never campaigns: leading takes a vote
                     // for itself, and it grants none (RAFT.md §3).

@@ -218,6 +218,9 @@ tally!(
     stood_unknown,
     stood_tail,
     stood_learner,
+    worlds_with_a_tail,
+    worlds_with_an_outsider,
+    worlds_with_a_silent_tail,
     changes_asked,
     configs_committed,
     configs_cut,
@@ -257,6 +260,11 @@ struct Group {
     calm: bool,
     delay: u64,
     lossy: u64,
+    /// How many messages arrive in a tick at most.
+    budget: u64,
+    /// Messages stop arriving as soon as this server leads.
+    stop_at: Option<u64>,
+    tail_seen: bool,
     /// One in how many ticks a leader that may is asked for another change; 0 for never.
     eager: u64,
     committed: BTreeMap<Index, Entry>,
@@ -305,6 +313,9 @@ impl Group {
             calm: true,
             delay: 0,
             lossy: 0,
+            budget: 400,
+            stop_at: None,
+            tail_seen: false,
             eager: 0,
             committed: BTreeMap::new(),
             leaders: BTreeMap::new(),
@@ -447,6 +458,7 @@ impl Group {
         let stands = class(core);
         let quarantined = core.quarantined();
         let outputs = core.step(input);
+        self.tail_seen |= !quarantined && class(core) == Class::Tail;
         if self.crashes == Some(id) && outputs.iter().any(|o| matches!(o, Output::Persist(_))) {
             // The batch is a step's first output, so nothing of this step has happened.
             self.crashes = None;
@@ -928,7 +940,10 @@ impl Group {
 
     /// What is due between these servers arrives, and what it causes.
     fn mail(&mut self, among: &[u64], frozen: &[u64]) {
-        for _ in 0..400 {
+        for _ in 0..self.budget {
+            if self.stop_at.is_some_and(|id| self.leads(id)) {
+                break;
+            }
             let now = self.now;
             let ready: Vec<usize> = self
                 .wire
@@ -971,6 +986,26 @@ impl Group {
                 self.places[&id].up && self.core(id).is_some_and(|core| core.role() == Role::Leader)
             })
             .collect()
+    }
+
+    fn leads(&self, id: u64) -> bool {
+        self.places[&id].up && self.core(id).is_some_and(|core| core.role() == Role::Leader)
+    }
+
+    /// Only so many messages arrive, and no time passes.
+    fn trickle(&mut self, count: u64, among: &[u64]) {
+        let budget = std::mem::replace(&mut self.budget, count);
+        self.mail(among, &[]);
+        self.budget = budget;
+    }
+
+    fn set_up(&mut self, id: u64, up: bool) {
+        let place = self.places.get_mut(&id).expect("a place");
+        let was = std::mem::replace(&mut place.up, up);
+        if up && !was {
+            self.restart(id);
+        }
+        self.note(|| format!("server {id} is up: {up}"));
     }
 
     fn newest_leader(&self) -> Option<u64> {
@@ -1179,8 +1214,11 @@ impl Group {
 #[derive(Clone, Debug, Default)]
 struct End {
     number: u64,
-    /// The majority rule at the start of the calm.
+    /// The majority rule at the start of the calm, and at its end.
     live: bool,
+    live_end: bool,
+    /// The longest time without a leader in the calm.
+    gap: u64,
     /// A leader was there at the end, and committed a write.
     leads: bool,
     /// The best log was on a server that is left out: by an entry it does not know to be
@@ -1199,12 +1237,186 @@ struct End {
     said: Vec<String>,
 }
 
+/// A change removes a server, which holds the new configuration and does not know that it is
+/// committed. Perhaps the leader starts to add it back. The leader falls silent, and the
+/// server wins a term from outside. Its first entry reaches some of the others, or none.
+fn outsider(group: &mut Group, dice: &mut Dice) {
+    let all = ALL.to_vec();
+    group.calm = true;
+    let Some(leader) = group.newest_leader() else {
+        group.calm = false;
+        return;
+    };
+    let voters: Vec<u64> = group.core(leader).map_or_else(Vec::new, |core| {
+        core.membership().voters.iter().map(|id| id.0).collect()
+    });
+    let spares: Vec<u64> = group
+        .pool
+        .iter()
+        .copied()
+        .filter(|id| !voters.contains(id))
+        .collect();
+    let out = voters.iter().copied().filter(|&id| id != leader).max();
+    let (Some(out), Some(spare)) = (out, dice.one_of(&spares)) else {
+        group.calm = false;
+        return;
+    };
+    let mut target: Vec<u64> = voters.iter().copied().filter(|&id| id != out).collect();
+    if !dice.one_in(4) {
+        target.push(spare);
+    }
+    target.sort_unstable();
+    group.step(leader, Input::Change(ids(&target)));
+    for _ in 0..60 {
+        group.pass(1, &all, &[]);
+        let done = group.core(leader).is_some_and(|core| {
+            core.membership().new_voters.is_none()
+                && !core.membership().is_voter(ServerId(out))
+                && core.commit() >= core.membership_index()
+        });
+        if done {
+            break;
+        }
+    }
+    group.say_state(&format!("server {out} was replaced"));
+    if dice.one_in(2) {
+        // It is added again, and some of the messages of that arrive.
+        let mut back = target.clone();
+        if dice.one_in(2) && back.len() > 1 {
+            back.retain(|&id| id != spare);
+        }
+        back.push(out);
+        back.sort_unstable();
+        group.step(leader, Input::Change(ids(&back)));
+        let some = dice.below(16);
+        group.trickle(some, &all);
+        group.say_state("some messages of a change that adds it back");
+    }
+    if dice.one_in(2) {
+        group.wire.clear();
+    }
+    group.stop_at = Some(out);
+    for _ in 0..45 {
+        group.pass(1, &all, &[leader]);
+        if group.leads(out) {
+            break;
+        }
+    }
+    group.stop_at = None;
+    if group.leads(out) {
+        group.tally.worlds_with_an_outsider += 1;
+        if !dice.one_in(4) {
+            group.wire.retain(|mail| mail.from != out);
+        }
+        group.say_state(&format!("server {out} won from outside"));
+        group.calm = false;
+        let rest: Vec<u64> = all.iter().copied().filter(|&id| id != out).collect();
+        group.budget = if dice.one_in(2) { 1 + dice.below(8) } else { 400 };
+        let ticks = dice.below(30);
+        group.pass(ticks, &rest, &[]);
+        group.budget = 400;
+        group.say_state("the others go on without it");
+    }
+    group.calm = false;
+}
+
+/// Changes of which some messages arrive. Then something ends, and there is time for an
+/// election among some of the servers.
+fn cuts(group: &mut Group, dice: &mut Dice, losses: &mut u64) {
+    let all = ALL.to_vec();
+    for _ in 0..3 + dice.below(8) {
+        if group.wrong.is_some() {
+            return;
+        }
+        let leading = group.leading();
+        if let Some(leader) = dice.one_of(&leading) {
+            if dice.one_in(6) {
+                group.step(leader, Input::Propose(Bytes::from_static(b"w")));
+            }
+            if dice.one_in(8) {
+                let to = dice.one_of(&all).expect("a server");
+                group.tally.transfers += 1;
+                group.step(leader, Input::Transfer(ServerId(to)));
+                group.note(|| format!("server {leader} is asked to hand over to {to}"));
+            }
+            if !dice.one_in(5) {
+                group.change(leader);
+            }
+            for _ in 0..dice.below(4) {
+                let among = if dice.one_in(2) {
+                    all.clone()
+                } else {
+                    let size = 2 + dice.at(4);
+                    dice.pick(&all, size)
+                };
+                let some = dice.below(9);
+                group.trickle(some, &among);
+                if dice.one_in(3) {
+                    group.pass(1, &among, &[]);
+                }
+            }
+            group.say_state("some messages arrived");
+        }
+        let any = dice.one_of(&all).expect("a server");
+        match (dice.below(9), group.newest_leader()) {
+            (0..=2, Some(leader)) => group.set_up(leader, false),
+            (3, Some(leader)) => {
+                group.tally.restarts += 1;
+                group.restart(leader);
+                group.note(|| format!("server {leader} restarts"));
+            }
+            (4, _) => {
+                group.tally.restarts += 1;
+                group.restart(any);
+                group.note(|| format!("server {any} restarts"));
+            }
+            (5, _) => {
+                let up = group.places[&any].up;
+                group.set_up(any, !up);
+            }
+            (6, _) if *losses > 0 => {
+                *losses -= 1;
+                group.lose(any);
+                group.note(|| format!("server {any} loses its disk"));
+            }
+            (7, _) => group.crashes = Some(any),
+            _ => {}
+        }
+        if dice.one_in(2) {
+            group.wire.retain(|_| !dice.one_in(2));
+        }
+        let size = 2 + dice.at(5);
+        let among = dice.pick(&all, size);
+        let frozen: Vec<u64> = all
+            .iter()
+            .copied()
+            .filter(|id| !among.contains(id) && dice.one_in(2))
+            .collect();
+        let ticks = [2, 12, 22, 35][dice.at(4)];
+        group.budget = if dice.one_in(3) { 1 + dice.below(10) } else { 400 };
+        group.pass(ticks, &among, &frozen);
+        group.budget = 400;
+        group.say_state(&format!("{ticks} ticks among {among:?}, frozen {frozen:?}"));
+        if group.shard && dice.one_in(3) {
+            group.collect();
+        }
+        for id in ALL {
+            if !group.places[&id].up && dice.one_in(2) {
+                group.set_up(id, true);
+            }
+        }
+        let over = group.wire.len().saturating_sub(60);
+        group.wire.drain(..over);
+    }
+}
+
 fn world(number: u64, variants: Variants, say: bool) -> End {
     let mut dice = Dice(number ^ 0x00a7_7ac4);
     let shard = dice.one_in(2);
+    let kind = dice.below(3);
     // A third of the worlds stay close to the shapes that need three things at once: few
     // servers, one entry a message.
-    let narrow = dice.one_in(3);
+    let narrow = dice.one_in(3) || kind == 2;
     let voters: Vec<u64> = match dice.below(8) {
         0 => vec![1],
         1 => vec![1, 2],
@@ -1240,7 +1452,14 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
     group.eager = [0, 0, 6, 25][dice.at(4)];
     let mut losses = if dice.one_in(3) { 1 + dice.below(2) } else { 0 };
     group.say_state("the start");
-    let steps = 6 + dice.below(26);
+    if kind == 2 {
+        outsider(&mut group, &mut dice);
+    }
+    if kind > 0 {
+        group.eager = 0;
+        cuts(&mut group, &mut dice, &mut losses);
+    }
+    let steps = if kind == 0 { 6 + dice.below(26) } else { 0 };
     for _ in 0..steps {
         let leading = group.leading();
         let leader = dice.one_of(&leading);
@@ -1334,6 +1553,8 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
     group.calm = true;
     group.delay = 0;
     group.eager = 0;
+    group.budget = 400;
+    group.stop_at = None;
     let everybody = dice.one_in(2);
     for id in ALL {
         let up = everybody || !dice.one_in(4);
@@ -1359,6 +1580,7 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
         ..End::default()
     };
     let mut leads: Option<u64> = None;
+    let mut without = 0;
     for tick in 1..=CALM as u64 {
         if group.wrong.is_some() {
             break;
@@ -1368,6 +1590,8 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
             group.collect();
         }
         let now = group.newest_leader();
+        without = if now.is_none() { without + 1 } else { 0 };
+        end.gap = end.gap.max(without);
         if now != leads {
             if let Some(leader) = now {
                 if end.first.is_none() {
@@ -1392,9 +1616,11 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
                 && core.membership().is_voter(core.id())
         });
     }
-    group.say_state("the end");
+    end.live_end = group.live();
+    group.say_state(&format!("the end, live: {}", end.live_end));
     end.wrong = group.wrong.clone();
     group.tally.worlds = 1;
+    group.tally.worlds_with_a_tail = u64::from(group.tail_seen);
     end.tally = group.tally.clone();
     end.said = std::mem::take(&mut group.said);
     end
@@ -1437,6 +1663,11 @@ struct Sum {
     tally: Tally,
     live_led: u64,
     live_dead: Vec<u64>,
+    /// Live at the start of the calm, and not at its end: the leader moved the group to a
+    /// configuration in which nobody can be elected.
+    moved_dead: Vec<u64>,
+    gaps: Vec<u64>,
+    longest: (u64, u64),
     dead_dead: u64,
     dead_led: Vec<u64>,
     wrong: Vec<(u64, String)>,
@@ -1466,6 +1697,14 @@ fn sum(name: &str, variants: impl Into<Variants>) -> Sum {
         sum.ahead_unknown += u64::from(end.ahead_unknown);
         sum.ahead_tail += u64::from(end.ahead_tail);
         sum.left_out_first += u64::from(end.left_out_first);
+        if end.leads {
+            sum.gaps.push(end.gap);
+            sum.longest = sum.longest.max((end.gap, end.number));
+        }
+        if end.live_end && !end.leads {
+            sum.live_dead.push(end.number);
+            continue;
+        }
         match (end.live, end.leads) {
             (true, true) => {
                 sum.live_led += 1;
@@ -1476,19 +1715,22 @@ fn sum(name: &str, variants: impl Into<Variants>) -> Sum {
                     sum.most_moves = (end.moves, end.number);
                 }
             }
-            (true, false) => sum.live_dead.push(end.number),
+            (true, false) => sum.moved_dead.push(end.number),
             (false, true) => sum.dead_led.push(end.number),
             (false, false) => sum.dead_dead += 1,
         }
     }
     sum.firsts.sort_unstable();
     sum.lasts.sort_unstable();
+    sum.gaps.sort_unstable();
     println!("== {name}, {variants:?}");
     println!("   did: {}", sum.tally.line());
     println!(
-        "   live and led {}, live and dead {}, dead and dead {}, dead and led {}, a check broke {}",
+        "   live and led {}, STUCK (live at the end, no leader) {}, live and then moved to voters \
+         that cannot elect {}, dead and dead {}, dead and led {}, a check broke {}",
         sum.live_led,
         sum.live_dead.len(),
+        sum.moved_dead.len(),
         sum.dead_dead,
         sum.dead_led.len(),
         sum.wrong.len()
@@ -1499,13 +1741,22 @@ fn sum(name: &str, variants: impl Into<Variants>) -> Sum {
         sum.ahead_unknown, sum.ahead_tail, sum.left_out_first
     );
     println!(
+        "   longest time without a leader: {}, world {}",
+        spreads(&sum.gaps),
+        sum.longest.1
+    );
+    println!(
         "   first leader: {}; last leader: {}; moves of the lead in the calm: {:?}, the most {:?}",
         spreads(&sum.firsts),
         spreads(&sum.lasts),
         sum.moves,
         sum.most_moves
     );
-    for (what, list) in [("live and dead", &sum.live_dead), ("dead and led", &sum.dead_led)] {
+    for (what, list) in [
+        ("STUCK", &sum.live_dead),
+        ("moved to voters that cannot elect", &sum.moved_dead),
+        ("dead and led", &sum.dead_led),
+    ] {
         if !list.is_empty() {
             println!("   {what}: {:?}", &list[..list.len().min(12)]);
         }
@@ -1567,6 +1818,9 @@ fn a_design_as_it_is() {
     if sum.most_moves.0 > 4 {
         replay(sum.most_moves.1, Variants::default());
     }
+    if sum.longest.0 > 80 {
+        replay(sum.longest.1, Variants::default());
+    }
     assert!(sum.wrong.is_empty(), "a check broke");
     assert!(sum.live_dead.is_empty(), "a live group has no leader");
 }
@@ -1590,6 +1844,13 @@ fn d_forgets_its_tail() {
         replay(*number, Variant::LeftOutForgetsItsTail);
     }
     assert!(sum.wrong.is_empty(), "a check broke");
+}
+
+#[test]
+fn d_waits_longer() {
+    let sum = sum("a left-out server waits longer", Variant::LeftOutWaitsLonger);
+    assert!(sum.wrong.is_empty(), "a check broke");
+    assert!(sum.live_dead.is_empty(), "a live group has no leader");
 }
 
 #[test]
@@ -1642,6 +1903,7 @@ fn g_a_pause_of_the_leader() {
         for (name, variants) in [
             ("before", Variants::from(Variant::LeftOutNeverStands)),
             ("design", Variants::default()),
+            ("longer", Variants::from(Variant::LeftOutWaitsLonger)),
         ] {
             let runs = spread(count, |number| {
                 let (mut group, leader, out) = replaced(number, variants)?;
@@ -1687,6 +1949,7 @@ fn h_the_leader_ends_after_a_removal() {
         for (name, variants) in [
             ("before", Variants::from(Variant::LeftOutNeverStands)),
             ("design", Variants::default()),
+            ("longer", Variants::from(Variant::LeftOutWaitsLonger)),
         ] {
             let runs = spread(count, |number| {
                 let (mut group, leader, out) = replaced(number, variants)?;
