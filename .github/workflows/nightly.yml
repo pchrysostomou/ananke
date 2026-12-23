@@ -1,58 +1,56 @@
-name: Nightly sweep
+name: Plants
 
-# The full sweep: every simulation scenario over 10 000 seeds, in release mode, the
-# only place ten thousand run (D-040: the gate runs 20, CI 100, scripts/premerge.sh
-# 1000 on a developer's machine). Seeds run in parallel within each sweep, and every
-# sweep's catch rates are printed into the job log (`--nocapture`). A failing seed
-# leaves its trace in sim/out, which is uploaded so it can be opened in the moirae
-# studio (sim/lib.rs).
+# Runs chosen tests on a ref, each case in a job of its own, with a patch applied first
+# if the case has one (D-203). A plant is a defect put into the code on purpose, to see a
+# test catch it: the case expects its tests to fail, and the job is green only if they
+# do. A case that expects its tests to pass is a control, or a directed run of one test.
 #
-# PROPOSED(D-156): sixteen simulation groups and the workspace group share sixteen
-# runner slots. Every simulation test runs whole at the full seed count (D-064).
+# scripts/plants-dispatch.sh builds the inputs from a manifest and starts the run.
+# scripts/plant.sh runs one case. It is no check of a pull request: CI, the premerge and
+# the nightly are (AGENTS.md, section 6.5).
+run-name: "plants on ${{ github.ref_name }}: ${{ inputs.title }}"
+
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      title:
+        description: "What the cases are for."
+        required: true
+        type: string
+      base:
+        description: "A patch applied before every case's own, or nothing: base64 of its gzip."
+        required: false
+        type: string
+      cases:
+        description: "The cases, a JSON list: scripts/plant.sh gives the fields."
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  ANANKE_SEEDS: 10000
-  # The deep-levels engine sweep (sim/tests/engine.rs) runs only here.
-  ANANKE_DEEP_SEEDS: 1000
+  CARGO_TERM_COLOR: never
 
 jobs:
-  sweep:
-    name: 10 000 seeds (${{ matrix.shard }})
+  case:
+    name: ${{ matrix.case.name }}
     runs-on: ubuntu-latest
-    # A shard's tests took 27 to 39 minutes on the first sharded run (D-064); the limit is
-    # there so a hung run fails the night instead of holding a runner for five hours.
-    timeout-minutes: 150
+    timeout-minutes: 60
     strategy:
-      # A failing shard does not cancel the others: the night's result is every
-      # sweep's verdict, not the first one.
       fail-fast: false
-      max-parallel: 16
+      # Half of the 40 jobs that the account runs at once. The rest is for CI and the nightly,
+      # which a merge waits for (D-203).
+      max-parallel: 20
       matrix:
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
+        case: ${{ fromJSON(inputs.cases) }}
     steps:
       - uses: actions/checkout@v7
+      - run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # One cache for every shard, since they build the same release target; one
-          # job saves it, so the jobs do not race to write the same key.
-          shared-key: nightly
-          save-if: ${{ matrix.shard == 'rest' }}
-      - run: scripts/nightly.sh ${{ matrix.shard }}
-      - name: Upload the traces of failing seeds
-        # A job that reaches its limit is cancelled, not failed; its traces still upload.
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failing-traces-${{ matrix.shard }}
-          path: sim/out/*.jsonl
-          if-no-files-found: ignore
+      # No RUSTFLAGS and so no `-D warnings`: a plant often leaves something unused. The
+      # inputs reach the script as environment values, never as text of a command.
+      - run: scripts/plant.sh
+        env:
+          CASE: ${{ toJSON(matrix.case) }}
+          BASE: ${{ inputs.base }}
