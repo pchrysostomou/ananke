@@ -212,6 +212,11 @@ pub enum SnapshotStatus {
     /// split or merge, since only a newer snapshot can stop overlapping, and otherwise
     /// from the same checkpoint, since the overlap is the receiver's to clear.
     ///
+    /// A receiver that has left the range answers the same to a checkpoint from before that,
+    /// whatever its span (SHARD.md §7). The sender does with it what it does with an overlap,
+    /// and its fresh take is what ends it, so the two share a status. The receiver's own trace
+    /// says which of them it was.
+    ///
     /// A status of its own for the reason [`Waiting`](SnapshotStatus::Waiting) is one:
     /// the checkpoint is sound, so counting the refusal against RAFT.md:210-212's restart
     /// bound would declare it unusable and force a retake that cannot help (#177). The
@@ -219,6 +224,7 @@ pub enum SnapshotStatus {
     /// were it to hear one, ends the stream with no retake and no wait, and its core asks
     /// again at its next replication (`node.rs`). That arm is reached by no run.
     // D-110: the overlap rule's refusal is its own status.
+    // D-211: and a checkpoint's from before the receiver's removal.
     Overlaps,
 }
 
