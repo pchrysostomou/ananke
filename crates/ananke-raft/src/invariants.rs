@@ -396,28 +396,60 @@ struct Verdicts {
     incoming_voters: Verdict,
 }
 
-/// What the trace says of one replica's terms, and of how far its log reached in each.
+/// What the trace says of the terms of one node's replicas of one group, and of how far the
+/// log reached in each. The node can have several, one after the other: each is a store of its
+/// own, with its own incarnation.
 // D-216
 #[derive(Default)]
 struct Terms {
-    /// The term the replica is at: `None` until the trace names one, and again from a
-    /// refusal of its store or a creation, each of which is followed by another store.
+    /// The term the replica is at, or was at when its store ended. `None` until the trace names
+    /// one, and again once the trace speaks of another store.
     now: Option<Term>,
-    /// Per term the replica has left, how far its log reached there. A replica leaves a
-    /// term when it goes on to a later one, and when its node's store is refused. Of two
-    /// stores that left one term, the longer log counts: a leader of it may have heard
-    /// either.
+    /// Per term that a replica has left, how far its log reached there. A replica leaves a term
+    /// when it goes on to a later one, and when its store ends: the node refuses its store, or
+    /// removes the replica. Of two stores that left one term, the longer log counts, since a
+    /// leader of it may have heard either.
     left: BTreeMap<Term, Index>,
-    /// How far the log reached when the node crashed, until the node restates it. A crash
-    /// can cut a later term, and the cut of the log under it, from the trace once both are
-    /// durable. The restart then restates the shorter log first and the later term after it.
+    /// How far the log reached when the node crashed, until the trace says what became of it.
+    /// A crash can cut a later term, and the cut of the log under it, from the trace once both
+    /// are durable. The restart then restates the shorter log first and the later term after
+    /// it. It can cut a removal too, and the next word on the replica is of another store.
     crashed: Option<Index>,
+    /// The incarnation that a creation or a recovery named last. Each store has one of its own
+    /// (Q26), so a recovery at another one speaks of another store.
+    incarnation: Option<u64>,
 }
 
 impl Terms {
-    /// The replica leaves the term it is at, its log reaching `reach` there.
+    /// The replica is at `term`. If it was at an earlier one, it has left that one with the log
+    /// it had at the crash before this record, or with the one it has, which reaches `reach`.
+    fn at(&mut self, term: Term, reach: impl FnOnce() -> Index) {
+        let crashed = self.crashed.take();
+        if self.now.is_some_and(|now| now < term) {
+            self.leave(crashed.unwrap_or_else(reach));
+        }
+        self.now = Some(term);
+    }
+
+    /// The replica's store is gone, and the replica leaves the term it is at in the same way.
+    /// That term stays the last word on it until the trace speaks of another store.
+    fn ended(&mut self, reach: impl FnOnce() -> Index) {
+        let crashed = self.crashed.take();
+        self.leave(crashed.unwrap_or_else(reach));
+    }
+
+    /// The trace speaks of another store from here on. If nothing said that the last one ended,
+    /// a crash cut that from the trace.
+    fn another_store(&mut self) {
+        if let Some(reach) = self.crashed.take() {
+            self.leave(reach);
+        }
+        self.now = None;
+    }
+
+    /// Keeps how far the log reached in the term that the replica is at.
     fn leave(&mut self, reach: Index) {
-        if let Some(now) = self.now.take() {
+        if let Some(now) = self.now {
             let left = self.left.entry(now).or_default();
             *left = reach.max(*left);
         }
@@ -463,8 +495,13 @@ impl std::fmt::Display for IncomingJudged {
 /// learner's log does under a later term than the leader's says nothing about that leader:
 /// no cut there counts against it, and no append there counts for it. The log compared is
 /// the one the learner has, while it is at the leader's term or an earlier one, and the one
-/// it had when it left the leader's term, once it is at a later one or its store is refused.
-/// A cut under the leader's own term counts, since no leader cuts what it has matched.
+/// it had when it left the leader's term, once it is at a later one. A cut under the leader's
+/// own term counts, since no leader cuts what it has matched.
+///
+/// A learner's store can end after it has answered. Its node refuses the store, or a later
+/// leader has the replica removed, and then puts another one there. The leader that hears the
+/// answer late knows of neither. So a store that ends leaves the term it was at, as a store that
+/// goes on to a later term does, and what the next one holds says nothing of the last.
 // D-164
 // D-216: the log is the learner's under that leader.
 #[derive(Default)]
@@ -490,19 +527,23 @@ impl IncomingVoters {
                 range,
                 term,
                 ..
+            } => {
+                let terms = self.terms.entry((*range, *server)).or_default();
+                terms.at(*term, || logs.reach(*range, *server));
             }
-            | TraceEvent::RaftRecovered {
+            TraceEvent::RaftRecovered {
                 server,
                 range,
                 term,
+                incarnation,
                 ..
             } => {
                 let terms = self.terms.entry((*range, *server)).or_default();
-                let reach = terms.crashed.take();
-                if terms.now.is_some_and(|now| now < *term) {
-                    terms.leave(reach.unwrap_or_else(|| logs.reach(*range, *server)));
+                if terms.incarnation.is_some_and(|last| last != *incarnation) {
+                    terms.another_store();
                 }
-                terms.now = Some(*term);
+                terms.incarnation = Some(*incarnation);
+                terms.at(*term, || logs.reach(*range, *server));
             }
             TraceEvent::NodeCrashed { node } => {
                 let node = u64::from(node.get());
@@ -519,18 +560,25 @@ impl IncomingVoters {
             TraceEvent::RaftRefused { server: node, .. } => {
                 for (&(range, server), terms) in &mut self.terms {
                     if server == *node {
-                        let reach = terms.crashed.take();
-                        terms.leave(reach.unwrap_or_else(|| logs.reach(range, server)));
+                        terms.ended(|| logs.reach(range, server));
                     }
                 }
             }
-            TraceEvent::RangeCreated { range, .. } => {
-                if let Some(terms) = traced
-                    .node
-                    .and_then(|server| self.terms.get_mut(&(*range, server)))
+            // So did a replica that its node removes.
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(server) = traced.node
+                    && let Some(terms) = self.terms.get_mut(&(*range, server))
                 {
-                    terms.now = None;
-                    terms.crashed = None;
+                    terms.ended(|| logs.reach(*range, server));
+                }
+            }
+            TraceEvent::RangeCreated {
+                range, incarnation, ..
+            } => {
+                if let Some(server) = traced.node {
+                    let terms = self.terms.entry((*range, server)).or_default();
+                    terms.another_store();
+                    terms.incarnation = Some(*incarnation);
                 }
             }
             _ => {}
