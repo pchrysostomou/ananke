@@ -57,7 +57,7 @@ fi
 : > "$work/exists"
 for file in sim/tests/*.rs; do
     binary=$(basename "$file" .rs)
-    cargo test -q -p ananke-sim --all-features --test "$binary" -- --list 2> "$work/err" |
+    cargo test -q --profile sweep -p ananke-sim --all-features --test "$binary" -- --list 2> "$work/err" |
         sed -n 's/: test$//p' | awk -v binary="$binary" '{ print binary "\t" $0 }' >> "$work/exists" ||
         { echo "check-nightly-shards: could not list the tests of sim/tests/$binary.rs:" >&2; cat "$work/err" >&2; exit 1; }
 done
@@ -75,7 +75,7 @@ if [ -s "$work/missing" ]; then
     fail=1
 fi
 
-cargo test -q --workspace --all-features --all-targets -- --list 2> "$work/err" |
+cargo test -q --profile sweep --workspace --all-features --all-targets -- --list 2> "$work/err" |
     sed -n 's/: test$//p' | sort > "$work/everywhere" ||
     { echo "check-nightly-shards: could not list the workspace's tests:" >&2; cat "$work/err" >&2; exit 1; }
 cut -f2 "$work/table" | sort > "$work/names"
