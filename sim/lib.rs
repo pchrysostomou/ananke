@@ -131,6 +131,46 @@ pub fn write_trace(name: &str, jsonl: &str) {
     });
 }
 
+/// Writes one new D-198 artifact. Two invocations reaching the same call site and
+/// input cannot truncate one another's evidence, even across test processes.
+fn write_new_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
+    RealEnv::run(|env| async move {
+        let fs = env.fs();
+        fs.create_dir_all(Path::new("out")).await?;
+        let mut suffix = 0u64;
+        loop {
+            let path = if suffix == 0 {
+                format!("out/{name}.jsonl")
+            } else {
+                format!("out/{name}-{suffix}.jsonl")
+            };
+            let file = match fs
+                .open(
+                    Path::new(&path),
+                    OpenOptions::new().write(true).create_new(true),
+                )
+                .await
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    continue;
+                }
+                result => result?,
+            };
+            let result = async {
+                file.write_at(0, Bytes::from(jsonl)).await?;
+                file.sync().await
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = fs.remove_file(Path::new(&path)).await;
+                return Err(error);
+            }
+            return Ok(path);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_seed_count;

@@ -21,12 +21,164 @@
 //! simulator runs next, and `scripts/check-direct-io.sh` allows `rayon` in this
 //! file alone.
 
+use std::any::Any;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
+use std::path::Path;
+use std::sync::Mutex;
+
+use ananke_env::sim::{PanicTrace, SimulationPanic, catch_sim_panic};
 use rayon::prelude::*;
 
-/// Runs `run` for every seed in `0..count`, seeds in parallel, and returns the
-/// results in seed order.
+const TRACE_LIMIT: usize = 5;
+
+thread_local! {
+    // Includes the outer sweep and its current input when a closure starts another sweep.
+    static PARENT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+struct CallSite {
+    file: &'static str,
+    line: u32,
+    column: u32,
+    invocation: u64,
+}
+
+impl CallSite {
+    fn new(location: &'static Location<'static>) -> Self {
+        let path = Path::new(location.file());
+        let file = if path.is_absolute() {
+            path.strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                .ok()
+                .and_then(Path::to_str)
+                .or_else(|| path.file_name().and_then(|name| name.to_str()))
+                .unwrap_or("unknown")
+        } else {
+            location.file()
+        };
+        let mut id = DefaultHasher::new();
+        (file, location.line(), location.column()).hash(&mut id);
+        if let Some(parent) = PARENT.get() {
+            parent.hash(&mut id);
+        } else {
+            // libtest names its test threads. Two tests may call the same sweep helper.
+            std::thread::current().name().hash(&mut id);
+        }
+        Self {
+            file,
+            line: location.line(),
+            column: location.column(),
+            invocation: id.finish(),
+        }
+    }
+
+    fn trace_name(&self, input: u64, seed: u64, label: &str) -> String {
+        let leaf = self.file.rsplit(['/', '\\']).next().unwrap_or("sweep");
+        format!(
+            "panic-{leaf}-{}-{}-{:016x}-input-{input}-seed-{seed}-{label}",
+            self.line, self.column, self.invocation
+        )
+    }
+}
+
+#[derive(Default)]
+struct Failures {
+    by_input: BTreeMap<u64, Option<(u64, &'static str)>>,
+    // Even an input that started no simulator consumes one of the first five slots.
+    traces: BTreeMap<u64, Option<Box<PanicTrace>>>,
+    first: Option<(u64, Box<dyn Any + Send>)>,
+}
+
+impl Failures {
+    fn add(&mut self, input: u64, panic: SimulationPanic) {
+        let seed = panic.trace.as_ref().map(|trace| {
+            (
+                trace.seed(),
+                if trace.partial() {
+                    "partial"
+                } else {
+                    "completed"
+                },
+            )
+        });
+        if self.first.as_ref().is_none_or(|(first, _)| input < *first) {
+            self.first = Some((input, panic.payload));
+        }
+        self.by_input.insert(input, seed);
+        self.traces.insert(input, panic.trace);
+        if self.traces.len() > TRACE_LIMIT {
+            self.traces.pop_last();
+        }
+    }
+
+    fn report(mut self, site: &CallSite, payload: Box<dyn Any + Send>) -> ! {
+        let mut lines = String::new();
+        use std::fmt::Write as _;
+        for (input, simulation) in self.by_input {
+            let prefix = format!(
+                "sweep {}:{}:{} input {input}",
+                site.file, site.line, site.column
+            );
+            let Some((seed, label)) = simulation else {
+                writeln!(lines, "{prefix}: no simulator started").unwrap();
+                continue;
+            };
+            let detail = match self.traces.remove(&input).flatten() {
+                None => "trace omitted (first five panicking inputs only)".to_owned(),
+                Some(trace) => {
+                    let name = site.trace_name(input, seed, label);
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        let jsonl = trace.jsonl().map_err(std::io::Error::other)?;
+                        crate::write_new_panic_trace(&name, jsonl)
+                    })) {
+                        Ok(Ok(path)) => path,
+                        Ok(Err(error)) => format!("trace unavailable: {error}"),
+                        Err(_) => "trace unavailable: export or I/O panicked".to_owned(),
+                    }
+                }
+            };
+            writeln!(lines, "{prefix}: seed {seed} {label}: {detail}").unwrap();
+        }
+        eprint!("{lines}");
+        resume_unwind(payload)
+    }
+}
+
+/// Runs `run` for every input in `0..count` and returns results in input order.
+///
+/// # Panics
+///
+/// Finishes the sweep, names every escaping panic in input order, writes up to five
+/// traces, and resumes the lowest panicking input's original payload (D-198).
+#[track_caller]
 pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T> {
-    (0..count).into_par_iter().map(run).collect()
+    let site = CallSite::new(Location::caller());
+    let failures = Mutex::new(Failures::default());
+    let results: Vec<_> = (0..count)
+        .into_par_iter()
+        .filter_map(|input| {
+            let parent = PARENT.replace(Some((site.invocation, input)));
+            let result = catch_sim_panic(AssertUnwindSafe(|| run(input)));
+            PARENT.set(parent);
+            match result {
+                Ok(value) => Some(value),
+                Err(panic) => {
+                    failures
+                        .lock()
+                        .expect("seed panic collection")
+                        .add(input, panic);
+                    None
+                }
+            }
+        })
+        .collect();
+    let mut failures = failures.into_inner().expect("seed panic collection");
+    if let Some((_, payload)) = failures.first.take() {
+        failures.report(&site, payload);
+    }
+    results
 }
 
 /// The verdict of a positive control over per-seed results in seed order: `Ok`
@@ -83,6 +235,207 @@ mod tests {
         assert_eq!(
             verdict(&[Err("seed 0: alone".to_owned())]),
             Err("seed 0: alone".to_owned())
+        );
+    }
+
+    const PANIC_CASE: &str = "ANANKE_TEST_SWEEP_PANIC_CASE";
+
+    fn diagnostic_fixture(case: &str) {
+        use ananke_env::Environment;
+        use ananke_env::sim::{Sim, SimConfig};
+        use std::panic::{catch_unwind, panic_any};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let finished = AtomicU64::new(0);
+        let payload = catch_unwind(|| {
+            sweep(9, |input| {
+                finished.fetch_add(1, Ordering::Relaxed);
+                match input {
+                    0 => (),
+                    1 => panic_any(12345_u32),
+                    2 if case == "nested" => {
+                        let marker = catch_unwind(|| {
+                            sweep(1, |_| {
+                                let _sim = Sim::new(SimConfig::new(777));
+                                panic!("nested failure")
+                            })
+                        });
+                        assert!(marker.is_err());
+                        panic!("outer failure without its own simulation");
+                    }
+                    2 => {
+                        let mut sim = Sim::new(SimConfig::new(40 + input));
+                        let node = sim.add_node();
+                        sim.env(node)
+                            .spawn("task", async { panic!("failed in task") });
+                        sim.run_for(crate::echo::PING_INTERVAL);
+                    }
+                    _ => {
+                        // Only the most recently completed scenario describes this panic.
+                        let _ = crate::echo::run(80 + input, crate::echo::Variant::Correct);
+                        let _ = crate::echo::run(40 + input, crate::echo::Variant::Correct);
+                        panic!("failed after report");
+                    }
+                }
+            })
+        })
+        .expect_err("the sweep must re-raise the lowest input's original payload");
+        assert_eq!(payload.downcast_ref::<u32>(), Some(&12345));
+        assert_eq!(finished.load(Ordering::Relaxed), 9);
+    }
+
+    fn trace_files() -> Vec<(String, String)> {
+        use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
+        RealEnv::run(|env| async move {
+            let fs = env.fs();
+            let paths = fs.read_dir(Path::new("out")).await.unwrap();
+            let mut files = Vec::new();
+            for name in paths {
+                let path = Path::new("out").join(name);
+                let file = fs.open(&path, OpenOptions::new().read(true)).await.unwrap();
+                let data = file
+                    .read_at(0, usize::try_from(file.size().await.unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                files.push((
+                    path.to_string_lossy().into_owned(),
+                    String::from_utf8(data.to_vec()).unwrap(),
+                ));
+            }
+            files
+        })
+    }
+
+    #[test]
+    fn panicking_inputs_are_ordered_and_leave_the_original_traces() {
+        use ananke_env::{Environment, FileSystem, OpenOptions, RealEnv};
+        use std::process::Command;
+
+        if let Ok(case) = std::env::var(PANIC_CASE) {
+            if case == "unwritable" {
+                RealEnv::run(|env| async move {
+                    env.fs()
+                        .open(
+                            Path::new("out"),
+                            OpenOptions::new().write(true).create_new(true),
+                        )
+                        .await
+                        .unwrap();
+                });
+            }
+            if case == "collision" {
+                // Both outer inputs call the same nested site with the same seed. A
+                // repeat in the same directory must preserve both earlier files.
+                for _ in 0..2 {
+                    sweep(2, |_| {
+                        let escaped = catch_unwind(|| {
+                            sweep(1, |_| {
+                                let _sim =
+                                    ananke_env::sim::Sim::new(ananke_env::sim::SimConfig::new(777));
+                                panic!("same nested site");
+                            })
+                        });
+                        assert!(escaped.is_err());
+                    });
+                }
+                let files = trace_files();
+                assert_eq!(files.len(), 4);
+                assert!(
+                    files
+                        .iter()
+                        .all(|(name, data)| name.contains("-input-0-seed-777-partial")
+                            && data == &files[0].1)
+                );
+                return;
+            }
+            diagnostic_fixture(&case);
+            if case == "unwritable" {
+                return;
+            }
+            let files = trace_files();
+            // The first panic has no simulator. Only the next four have artifacts.
+            assert_eq!(files.len(), 4);
+            let expected = crate::echo::run(43, crate::echo::Variant::Correct);
+            let (_, actual) = files
+                .iter()
+                .find(|(path, _)| path.contains("-input-3-seed-43-completed"))
+                .unwrap();
+            assert_eq!(actual, &expected.jsonl);
+            if case == "nested" {
+                assert!(
+                    files
+                        .iter()
+                        .any(|(path, _)| path.contains("-input-0-seed-777-partial"))
+                );
+            } else {
+                let (_, actual) = files
+                    .iter()
+                    .find(|(path, _)| path.contains("-input-2-seed-42-partial"))
+                    .unwrap();
+                // Independently stop an identical simulator at its first task poll.
+                use ananke_env::moirae::{Export, bytes_decoder};
+                use ananke_env::sim::{Sim, SimConfig};
+                let mut sim = Sim::new(SimConfig::new(42));
+                let node = sim.add_node();
+                sim.env(node).spawn("task", std::future::pending());
+                sim.run_steps(1);
+                assert_eq!(
+                    actual,
+                    &sim.to_moirae(&Export::new(&bytes_decoder)).unwrap()
+                );
+            }
+            return;
+        }
+
+        let run = |case, workers| {
+            let dir = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "parallel::tests::panicking_inputs_are_ordered_and_leave_the_original_traces",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(PANIC_CASE, case)
+                .env("RAYON_NUM_THREADS", workers)
+                .output()
+                .unwrap();
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{err}");
+            err.lines()
+                .filter(|line| line.starts_with("sweep "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let single = run("basic", "1");
+        assert_eq!(single, run("basic", "4"));
+        assert_eq!(single.len(), 8);
+        for (index, line) in single.iter().enumerate() {
+            assert!(line.contains(&format!(" input {}:", index + 1)), "{line}");
+        }
+        assert!(single[0].ends_with("no simulator started"));
+        assert!(single[1].contains("seed 42 partial: out/"));
+        assert!(single[2].contains("seed 43 completed: out/"));
+        assert!(
+            single[5..]
+                .iter()
+                .all(|line| line.contains("trace omitted"))
+        );
+        let nested = run("nested", "4");
+        assert_eq!(nested.len(), 9);
+        assert!(
+            nested
+                .iter()
+                .any(|l| l.contains("input 2: no simulator started"))
+        );
+        let collisions = run("collision", "4");
+        assert_eq!(collisions.len(), 4);
+        let names: std::collections::BTreeSet<_> = collisions.iter().collect();
+        assert_eq!(names.len(), 4);
+        let errors = run("unwritable", "2");
+        assert!(
+            errors
+                .iter()
+                .any(|l| l.contains("seed 42 partial: trace unavailable:"))
         );
     }
 }
