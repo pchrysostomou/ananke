@@ -917,17 +917,17 @@
 # Measured alone in release, it took 10.39 user + 0.41 system CPU s. The node replay
 # with its reversed reports took 1.20 + 0.04. Each keeps its assignment.
 #
-# D-166's directed runs of the collector, `collection`, are seventeen rows, each weighed alone
+# D-166's directed runs of the collector, `collection`, are nineteen rows, each weighed alone
 # from the built release binary at ANANKE_SEEDS=1000 and ANANKE_DEEP_SEEDS=100 with
 # ANANKE_RELEASED_SEEDS unset, on an Apple M2 of 8 cores under load average 13.2 from other
-# agents' jobs: 3.04 to 14.07 cpu s a row and 96.0 in all. A row runs each of its shapes over a
-# tenth of the seeds, so it costs ten times as much at ten thousand. Placed heaviest first into
-# the lightest nightly group and the lightest CI group. The parallel driver's test of the node
-# scenarios runs the sixteen shapes too, five runs of each. It weighed 38.70 user + 3.54 sys =
-# 42.3 cpu s with them on the same tree, and keeps its row's 45.2.
-# Check 14's arm of the fold-by-fold comparison in `node` compares at most a hundred seeds, so its
-# row does not grow past them: 23.18 user + 2.07 sys = 25.3 cpu s, weighed and placed the same way
-# under load average 19.4.
+# agents' jobs: 2.80 to 14.07 cpu s a row and 102.5 in all. A row runs each of its shapes over
+# a tenth of the seeds, so it costs ten times as much at ten thousand. Placed heaviest first
+# into the lightest nightly group and the lightest CI group. The parallel driver's test of the
+# node scenarios runs the seventeen shapes too, five runs of each. It weighed 38.70 user + 3.54
+# sys = 42.3 cpu s with them on the same tree, and keeps its row's 45.2.
+# Check 14's arm of the fold-by-fold comparison in `node` compares at most a hundred seeds, so
+# its row does not grow past them: 23.18 user + 2.07 sys = 25.3 cpu s, weighed and placed the
+# same way under load average 19.4.
 #
 # Current assignments. Each header totals the CPU seconds in that nightly shard.
 # D-166 reweighs the four pins whose executed schedules changed with collection.
@@ -960,18 +960,18 @@
 2	raft	0.2	seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation	6
 2	echo	0.1	trace_hash_matches_the_pinned_golden	3
 2	ranges	0.1	a_ranges_replicas_are_created_with_one_descriptor_and_created_once	2
-# shard 3: 965.0 cpu s
+# shard 3: 942.6 cpu s
 3	node	641.5	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 3	raft	122.6	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 3	node	40.5	the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival	5
 3	engine	42.9	a_span_checkpoint_without_syncs_is_caught	6
 3	reseed	28.8	a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first	1
-3	node	25.3	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	3
 3	node	20.8	a_placeholder_that_grants_votes_is_caught_by_check_20	5
 3	collection	14.1	a_replica_that_its_range_dropped_is_collected_whatever_it_applied	5
 3	install	10.6	a_receiver_silent_while_it_installs_has_its_streams_given_up	6
 3	collection	7.8	a_node_collects_a_right_half_that_dropped_it_and_keeps_the_left	5
 3	collection	4.9	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
+3	collection	2.9	a_change_that_outlives_its_move_keeps_the_replica_of_node_4	3
 3	node	2.2	seeds_272_and_516_are_a_live_installs_hold_and_the_fourth_arm_answers_for_them	4
 3	shard	1.1	seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read	5
 3	node	0.6	seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	5
@@ -1018,7 +1018,7 @@
 5	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1
 5	raft	0.2	the_membership_scenario_has_byte_identical_traces_for_one_seed	3
 5	ranges	0.1	every_frame_between_two_nodes_may_carry_several_ranges	2
-# shard 6: 940.4 cpu s
+# shard 6: 943.2 cpu s
 6	shard	397.8	a_node_that_refuses_splits_once_its_refill_lands_leaves_the_retry_without_effect	3
 6	raft	179.9	the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one	5
 6	engine	137.2	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
@@ -1030,6 +1030,7 @@
 6	shard	6.5	a_server_that_ignores_the_span_at_apply_is_caught_by_check_9_on_the_sharded_sweep	2
 6	collection	5.0	a_move_whose_joint_entry_stayed_behind_leaves_a_replica_that_collects	5
 6	collection	3.8	a_move_whose_joint_entry_the_next_leader_holds_refuses_node_4_and_ends	3
+6	collection	2.8	a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed	5
 6	reseed	1.1	seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape	6
 6	node	1.4	seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second	6
 6	raft	0.5	a_replica_that_never_compacts_outgrows_the_follower_log_bound	6
@@ -1038,7 +1039,7 @@
 6	raft	0.2	seed_5909_which_the_nightly_found_stays_green	1
 6	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
 6	ranges	0.1	no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server	2
-# shard 7: 940.6 cpu s
+# shard 7: 965.9 cpu s
 7	node	387.5	a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split	6
 7	raft	182.8	a_server_that_installs_without_current_last_is_caught	1
 7	engine	143.1	the_seek_crash_test_passes_every_seed	3
@@ -1046,6 +1047,7 @@
 7	node	52.3	the_node_folds_agree_with_their_whole_trace_readings	4
 7	reseed	36.9	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
 7	reseed	25.7	a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so	5
+7	node	25.3	the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_answers_named_asker	4
 7	node	14.3	the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span	5
 7	raft	6.3	a_follower_that_truncates_on_every_append_is_caught	1
 7	collection	5.9	a_learner_that_replayed_its_own_removal_keeps_its_replica	3
