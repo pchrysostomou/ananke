@@ -101,6 +101,12 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
+input, its simulation's seed and what it said, in input order. The first five leave
+their traces, and the lowest input's panic reaches the test. Inputs take the locks they
+share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
+`ANANKE_DEEP_SEEDS` stops the run instead of selecting another count.
+
 **2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
 snapshot installs on split halves separately from checkpoint records emitted at
 restart. At the premerge tier, 850 of 1,000 seeds reached a live install.

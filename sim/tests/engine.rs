@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use ananke_env::TraceEvent;
 use ananke_sim::engine::{self, Variant};
 use ananke_sim::wal::syncs;
-use ananke_sim::{released_seeds, seeds, sweep, verdict, write_trace};
+use ananke_sim::{released_seeds, seeds, sweep, tally, verdict, write_trace};
 use ananke_storage::wal;
 
 /// Two runs with the same seed produce byte-identical traces.
@@ -67,7 +67,7 @@ fn the_correct_engine_passes_every_seed() {
     let coverage = Mutex::new(Coverage::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = engine::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
+        tally(&coverage).add(&report);
         report.check().map_err(|violation| {
             write_trace(&format!("engine-{seed}"), &report.jsonl);
             format!("seed {seed}: {violation}")
@@ -330,7 +330,7 @@ fn the_live_install_crash_test_passes_every_seed() {
     let verdicts = sweep(seeds(), |seed| {
         let report = engine::run_with(seed, engine::Schedule::install(), Variant::Correct);
         {
-            let mut t = totals.lock().unwrap();
+            let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
             t.1 += report.installs_started;
             t.2 += report.installs_completed;
@@ -471,7 +471,7 @@ fn the_range_delete_crash_test_passes_every_seed() {
     let verdicts = sweep(seeds(), |seed| {
         let report = engine::run_with(seed, engine::Schedule::range_delete(), Variant::Correct);
         {
-            let mut t = totals.lock().unwrap();
+            let mut t = tally(&totals);
             add_outcomes(&mut t.0, report.install_outcomes);
             t.1 += report.deletes_started;
             t.2 += report.installs_completed;
@@ -544,7 +544,7 @@ fn the_seek_crash_test_passes_every_seed() {
     let verdicts = sweep(seeds(), |seed| {
         let report = engine::run_with(seed, engine::Schedule::seek(), Variant::Correct);
         {
-            let mut t = totals.lock().unwrap();
+            let mut t = tally(&totals);
             t.0 += report.seeks.0;
             t.1 += report.seeks.1;
             t.2 += report.recovery_seeks;
