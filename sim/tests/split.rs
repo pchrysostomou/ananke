@@ -1722,6 +1722,12 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
                 )),
             }
         });
+        if late_caught.is_err() {
+            write_trace(
+                &format!("split-late-copy-unheld-dropped-{seed}"),
+                &late.jsonl(),
+            );
+        }
         let client = split::run_unheld_client(
             seed,
             (RangeVariants::correct(), dropped()),
@@ -1744,12 +1750,6 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
             }
             Ok(())
         });
-        if late_caught.is_err() {
-            write_trace(
-                &format!("split-late-copy-unheld-dropped-{seed}"),
-                &late.jsonl(),
-            );
-        }
         late_caught.and(client_caught)
     });
     println!(
@@ -1914,7 +1914,8 @@ const T6_FLOOR: usize = 90;
 
 /// The same for `ClientRetriesRefuser` in T6, where it takes effect twice on every seed
 /// whose `L` is node 1, and that is where node 1 or [`split::LAGGING`] led P at first: held
-/// well under those two thirds. The rate over a thousand seeds is still to be measured.
+/// well under those two thirds. D-195's tree measured 709 of a thousand seeds, 70.9 % (run
+/// 51310844951; D-195, "Measured").
 // D-195
 const T6_AS_BUILT_FLOOR: usize = 50;
 
@@ -2201,8 +2202,9 @@ fn twice_after_it_returned(
 ///   `L` applies it and it returns. Then [`split::FOLLOWER`] leads P, gets the late copy, has
 ///   no record of `L`'s proposal, and proposes it again: two effects, `L`'s and its own.
 /// - The client and the node before D-195, `ClientRetriesRefuser` with `UnheldLocalDropped`,
-///   sent first to [`split::FOLLOWER`]: the same two effects. So D-195 adds no new kind of
-///   double apply.
+///   sent first to [`split::FOLLOWER`]: the same two effects. So this schedule is main's too.
+///   On others the client before D-195 applies the write once and D-195's twice (D-195,
+///   "Safety against main").
 /// - The same pair sent first to node 4, which is what D-195's client pays: node 4 is silent,
 ///   the write is abandoned there as pending and takes no effect, where D-195's client
 ///   returns it and can apply it twice.
