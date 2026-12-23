@@ -905,9 +905,10 @@ log brought it back from the first entry; it applies `s` from the descriptor con
 names, which is the one its replay implies, as every other replica of P applies it (D-138,
 #199). R's install can land beside that one before it reaches `s`, or the install of a range
 that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
-asks the overlap rule's question of R's span, and holds that span meanwhile against an install
-into a placeholder. Such an install asks the rule once more under the same hold, right before
-its switch. So a node makes R once, and makes it over nothing. Check 8 asserts it, of the
+looks in R's span for a range of a later generation than P's (§1), and holds that span
+meanwhile against an install into a placeholder. Such an install asks the overlap rule once
+more under the same hold, right before its switch. So a node makes R once, and over no range
+that R has split into. Check 8 asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
 initialised is a violation (§8). The node does not fail on it, which would stop every voter
 of a split whose right half's id was taken twice before check 18 read the reused id (D-109,
@@ -1920,8 +1921,9 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 - `sim/collection.rs`, directed, every seed, on four nodes: what a range's leader answers a
   collector while the range changes (D-166), and how a range comes back to a node that left
   it (D-211): from a checkpoint of before the removal, which a leader that adds the node
-  back streams or the wire has kept; after a restart or a lost store; out of a split that
-  the log brings again; and in a term that the group has not reached.
+  back streams or the wire has kept; after a restart or a lost store, and after a second
+  removal; out of a split that the log brings again; and in a term that the group has not
+  reached.
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at

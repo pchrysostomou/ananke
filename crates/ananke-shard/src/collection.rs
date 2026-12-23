@@ -9,10 +9,10 @@
 //! (`Candidate::exclusion`). It answers only once a majority has acknowledged it in a round of
 //! heartbeats that it sent at or after the question. Its lease does not count here.
 //!
-//! Before the replica goes, the node writes down for good what it may not forget ([`Mark`]): the
+//! Before the replica goes, the node writes down for good what it may not forget (`Mark`): the
 //! generation of the answer, and the replica's last term and vote. Whoever makes a replica of the
-//! range on this node again asks that first ([`Marks`]). So the node comes back into the range
-//! only at or above its removal, in no lower term, and with no second vote in one term.
+//! range on this node again asks that first (`Marks`). So the node comes back into the range only
+//! at or above its removal, in no lower term, and with no second vote in one term.
 // D-166
 // D-211: only a majority may tell a node that it is out, and it comes back at or above that.
 
@@ -841,9 +841,11 @@ mod tests {
         }
     }
 
-    /// The marks that a node's directory names after a crash, read as a start reads them, with
-    /// the files that are left once they are settled.
-    async fn read_back(env: &SimEnv, base: &Path) -> (Marks, Vec<PathBuf>) {
+    /// The marks that a start finds, and the files that are left once they are settled.
+    type Found = (Marks, Vec<PathBuf>);
+
+    /// The marks that a node's directory names after a crash, read as a start reads them.
+    async fn read_back(env: &SimEnv, base: &Path) -> Found {
         let directory = inventory_dir(base).to_path_buf();
         let read = env
             .fs()
@@ -866,82 +868,111 @@ mod tests {
     /// both files leaves one. On two hundred seeds the crash lands at each step.
     ///
     /// The second replica stood in an earlier term than the first here, which no correct node
-    /// does, so that the numbers of both marks have to be kept.
+    /// does, so that the numbers of both marks have to be kept. A directory lists its files by
+    /// name, and there `g6` stands after `g4` and `g10` before `g9`. So the later mark is the
+    /// second of the two that a start reads in the one case, and the first in the other.
     // D-211
     #[test]
     fn a_crash_while_a_mark_is_raised_leaves_the_old_one_or_both() {
         let base = Path::new("/n1/store");
         let two = RangeId(2);
-        let (first, second) = (mark(4, 9, Some(1)), mark(6, 7, Some(2)));
-        let both = mark(6, 9, Some(1));
         let correct = RangeVariants::correct();
-        let mut seen: BTreeMap<(bool, usize, bool), u64> = BTreeMap::new();
-        for seed in 0..200 {
-            let mut config = SimConfig::new(seed);
-            config.fs.latency_min = Duration::from_millis(1);
-            config.fs.latency_max = Duration::from_millis(2);
-            let mut sim = Sim::new(config);
-            let node = sim.add_node();
-            let written: Arc<Mutex<Option<bool>>> = Arc::default();
-            sim.env(node).spawn("leaves twice", {
-                let (env, written) = (sim.env(node), written.clone());
-                async move {
-                    env.fs()
-                        .create_dir_all(Path::new("/n1"))
-                        .await
-                        .expect("a directory");
-                    let marks = Marks::default();
-                    marks
-                        .raise(&env, base, two, first, correct)
-                        .await
-                        .expect("a mark");
-                    *lock(&written) = Some(false);
-                    marks
-                        .raise(&env, base, two, second, correct)
-                        .await
-                        .expect("a mark");
-                    assert_eq!(marks.of(two), Some(both));
-                    *lock(&written) = Some(true);
-                }
-            });
-            // Every call takes one or two milliseconds. The first mark is there after four of
-            // them, and the second after four more.
-            sim.run_for(Duration::from_micros(4_000 + seed * 65));
-            sim.crash(node);
-            sim.restart(node);
-            let was_written = *lock(&written);
-            let names = sim.durable_names(node, Path::new("/n1")).len();
-            let read: Arc<Mutex<Option<(Marks, Vec<PathBuf>)>>> = Arc::default();
-            sim.env(node).spawn("starts again", {
-                let (env, read) = (sim.env(node), read.clone());
-                async move {
-                    *lock(&read) = Some(read_back(&env, base).await);
-                }
-            });
-            sim.run_for(Duration::from_secs(1));
-            let (marks, left) = lock(&read).take().expect("the start read them");
-            let Some(second_written) = was_written else {
-                continue;
-            };
-            let holds = marks.of(two).expect("the first mark is there");
-            assert!(
-                holds == both || (holds == first && !second_written),
-                "seed {seed}: {holds:?} where the second was written {second_written}"
+        for (earlier, later) in [(4, 6), (9, 10)] {
+            let (first, second) = (mark(earlier, 9, Some(1)), mark(later, 7, Some(2)));
+            let both = mark(later, 9, Some(1));
+            let mut seen: BTreeMap<(bool, usize, bool), u64> = BTreeMap::new();
+            for seed in 0..200 {
+                let mut config = SimConfig::new(seed);
+                config.fs.latency_min = Duration::from_millis(1);
+                config.fs.latency_max = Duration::from_millis(2);
+                let mut sim = Sim::new(config);
+                let node = sim.add_node();
+                let written: Arc<Mutex<Option<bool>>> = Arc::default();
+                sim.env(node).spawn("leaves twice", {
+                    let (env, written) = (sim.env(node), written.clone());
+                    async move {
+                        env.fs()
+                            .create_dir_all(Path::new("/n1"))
+                            .await
+                            .expect("a directory");
+                        let marks = Marks::default();
+                        marks
+                            .raise(&env, base, two, first, correct)
+                            .await
+                            .expect("a mark");
+                        *lock(&written) = Some(false);
+                        marks
+                            .raise(&env, base, two, second, correct)
+                            .await
+                            .expect("a mark");
+                        assert_eq!(marks.of(two), Some(both));
+                        *lock(&written) = Some(true);
+                    }
+                });
+                // Every call takes one or two milliseconds. The first mark is there after four of
+                // them, and the second after four more.
+                sim.run_for(Duration::from_micros(4_000 + seed * 65));
+                sim.crash(node);
+                sim.restart(node);
+                let was_written = *lock(&written);
+                let names = sim.durable_names(node, Path::new("/n1")).len();
+                let read: Arc<Mutex<Option<Found>>> = Arc::default();
+                sim.env(node).spawn("starts again", {
+                    let (env, read) = (sim.env(node), read.clone());
+                    async move {
+                        *lock(&read) = Some(read_back(&env, base).await);
+                    }
+                });
+                sim.run_for(Duration::from_secs(1));
+                let (marks, left) = lock(&read).take().expect("the start read them");
+                let Some(second_written) = was_written else {
+                    continue;
+                };
+                let holds = marks.of(two).expect("the first mark is there");
+                assert!(
+                    holds == both || (holds == first && !second_written),
+                    "seed {seed}: {holds:?} of {both:?}, the second written {second_written}"
+                );
+                let one = PathBuf::from(mark_name(base, two, holds));
+                assert_eq!(left, [one], "seed {seed}: one file is left");
+                *seen
+                    .entry((second_written, names, holds == both))
+                    .or_default() += 1;
+            }
+            println!(
+                "raised to {later}: (second written, files after the crash, both kept) {seen:?}"
             );
-            let one = PathBuf::from(mark_name(base, two, holds));
-            assert_eq!(left, [one], "seed {seed}: one file is left");
-            *seen
-                .entry((second_written, names, holds == both))
-                .or_default() += 1;
+            // Before the new file's name is durable, with both names, and with the new one alone.
+            for crash in [(false, 1, false), (false, 2, true), (true, 1, true)] {
+                assert!(
+                    seen.contains_key(&crash),
+                    "no crash landed at {crash:?}: {seen:?}"
+                );
+            }
         }
-        println!("raised: (second written, files after the crash, both kept) {seen:?}");
-        // Before the new file's name is durable, with both names, and with the new one alone.
-        for crash in [(false, 1, false), (false, 2, true), (true, 1, true)] {
-            assert!(
-                seen.contains_key(&crash),
-                "no crash landed at {crash:?}: {seen:?}"
-            );
-        }
+    }
+
+    /// Two files of one range of which neither says all. [`Marks::raise`] leaves no such pair,
+    /// since what it writes says both. A start that finds one all the same leaves one file, and
+    /// that says both.
+    // D-211
+    #[test]
+    fn a_start_makes_one_file_of_two_marks_that_each_say_a_part() {
+        let base = Path::new("/n1/store");
+        let two = RangeId(2);
+        let ((marks, left), _) = on_a_node(move |env| async move {
+            env.fs()
+                .create_dir_all(Path::new("/n1"))
+                .await
+                .expect("a directory");
+            for part in [mark(6, 7, Some(1)), mark(4, 9, Some(2))] {
+                write_mark(&env, base, two, part).await.expect("a mark");
+            }
+            read_back(&env, base).await
+        });
+        let both = mark(6, 9, Some(2));
+        assert_eq!(marks.of(two), Some(both));
+        assert_eq!(left, [PathBuf::from(mark_name(base, two, both))]);
     }
 
     /// A node that asks its marks for nothing makes the file calls of before D-211 at a second

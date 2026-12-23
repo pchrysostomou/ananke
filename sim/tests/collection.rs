@@ -1200,9 +1200,22 @@ fn from_before(report: &Report, cause: &str, made: u64, left: u64) -> String {
 fn nobody_led_alone(report: &Report) -> Result<(), String> {
     match report.led_alone() {
         None => Ok(()),
-        Some((server, term)) => Err(format!(
-            "node {server} leads range {} in term {term} with the voters of before the change",
-            report.range
+        Some(led) => Err(format!(
+            "with the voters of before the change: {:?}",
+            report.records[led].event
+        )),
+    }
+}
+
+/// The leader that record `led` names lacks a committed entry as it takes office. The checks are
+/// asked at that record, since they go on to find the same loss in other words, and give those
+/// first: two sides that compacted at one index, say, differ in its term.
+fn leads_without_a_committed_entry(report: &Report, led: usize) -> Result<(), String> {
+    match report.raft_checks_before(led + 1) {
+        Err(why) if why.starts_with("leader completeness:") => Ok(()),
+        other => Err(format!(
+            "at {:?} Raft's checks say {other:?}",
+            report.records[led].event
         )),
     }
 }
@@ -1290,12 +1303,9 @@ fn a_node_that_asks_no_mark_revives_the_voters_of_before_its_removal() {
             shape,
             RangeVariant::ReturnsBelowRemoval,
             |report| from_before(report, "snapshot", 1, 2),
-            |report| match (report.led_alone(), report.raft_checks()) {
-                (None, Ok(())) => Ok(false),
-                (Some(_), Err(why)) if why.starts_with("leader completeness:") => Ok(true),
-                (led, checks) => Err(format!(
-                    "{led:?} led alone, and Raft's checks say {checks:?}"
-                )),
+            |report| match report.led_alone() {
+                None => report.raft_checks().map(|()| false),
+                Some(led) => leads_without_a_committed_entry(report, led).map(|()| true),
             },
         );
         let lost = led.iter().filter(|led| **led).count();
@@ -1347,6 +1357,85 @@ fn a_node_that_restarted_or_lost_its_store_knows_what_it_left() {
             |_| Ok(()),
         );
     }
+}
+
+/// What each start of the asker states: whether it holds the range, and every range that it has
+/// left, with the generation of its mark.
+// D-211
+fn starts_of(report: &Report) -> Vec<(bool, Vec<(u64, u64)>)> {
+    report
+        .records
+        .iter()
+        .filter(|record| record.node.map(|node| u64::from(node.get())) == Some(report.asker))
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangesRestated {
+                ranges, departed, ..
+            } => Some((ranges.contains(&report.range), departed.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How the asker's replica of the range is made and starts, from record `from` on.
+// D-211
+fn made_and_started(report: &Report, from: usize) -> Vec<&'static str> {
+    report.records[from..]
+        .iter()
+        .filter(|record| record.node.map(|node| u64::from(node.get())) == Some(report.asker))
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangeCreated { range, .. } if *range == report.range => Some("made"),
+            TraceEvent::RaftRecovered { range, state, .. } if *range == report.range => {
+                Some(state.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The mark does not go when the range comes back. `n` leaves X at generation 2 and again at 4,
+/// and each of its starts names the last removal before it, whether `n` holds X by then or not.
+///
+/// At the end `n` is a voter that has a mark, and it loses its store. X's leader feeds it a new
+/// replica, which is quarantined at once and after the next start too. The mark stands in for
+/// what a deleted replica had promised, and not for what the lost one had (D-035, D-109).
+// D-211
+#[test]
+fn a_mark_outlives_the_return_of_its_range() {
+    let shape = Shape::Back(Back::Twice);
+    let made = correct(shape, |report| {
+        comes_back_at_its_removal(report)?;
+        let x = report.range;
+        let named = [
+            (true, vec![]),
+            (true, vec![(x, 2)]),
+            (false, vec![(x, 4)]),
+            (false, vec![(x, 4)]),
+            (true, vec![(x, 4)]),
+        ];
+        let starts = starts_of(report);
+        if starts != named {
+            return Err(format!("the asker's starts state {starts:?}"));
+        }
+        let lost = made_and_started(report, report.at(Mark::Lost));
+        if lost != ["made", "quarantined", "quarantined"] {
+            return Err(format!(
+                "after the loss of its store the asker's X is {lost:?}"
+            ));
+        }
+        Ok(made_after(report))
+    });
+    println!(
+        "{}: {} seeds, and the replica made {} ms after the first change",
+        shape.name(),
+        made.len(),
+        spread_of(made.into_iter().flatten())
+    );
+    returned_wrongly(
+        shape,
+        RangeVariant::ReturnsBelowRemoval,
+        |report| from_before(report, "snapshot", 1, 2),
+        |_| Ok(()),
+    );
 }
 
 /// A node leaves a right half and loses its store. X comes back to it from a checkpoint of
@@ -1511,17 +1600,8 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
             )
         },
         |report| {
-            let alone = &report.records[report.at(Mark::Cut)..];
-            let led = alone.iter().any(|record| {
-                matches!(record.event, TraceEvent::RaftLeader { server: JOINER, range, .. }
-                    if range == report.range)
-            });
-            match report.raft_checks() {
-                Err(why) if led && why.starts_with("leader completeness:") => Ok(()),
-                other => Err(format!(
-                    "node 4 led: {led}, and Raft's checks say {other:?}"
-                )),
-            }
+            let led = report.led_apart(|server| server == JOINER);
+            leads_without_a_committed_entry(report, led.ok_or("node 4 never led")?)
         },
     );
 }
