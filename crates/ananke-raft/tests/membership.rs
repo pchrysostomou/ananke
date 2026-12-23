@@ -1285,7 +1285,9 @@ fn an_early_joint_entry_has_no_round_and_no_no_op_before_it() {
 /// A quarantined learner, a re-seeded store that echoes 0 and so makes no lease
 /// promise (RAFT.md §3), still reports its true match: its round ends on its first
 /// success at or past the no-op, and the change completes (D-196). An echo could not
-/// have told a fresh acknowledgement from a stale one here; the match index does.
+/// have told a fresh acknowledgement from a stale one here; the match index does. The
+/// no-op is the one that the leader appends once the learner has been told that its loss
+/// is settled, behind the change's own and the fence (D-212).
 // D-196
 #[test]
 fn a_quarantined_learner_that_echoes_zero_ends_its_round_at_the_no_op() {
@@ -1342,10 +1344,22 @@ fn a_quarantined_learner_that_echoes_zero_ends_its_round_at_the_no_op() {
         echoes[&2].iter().chain(&echoes[&3]).all(|&echo| echo == 1),
         "the voters' successes echoed the send time: {echoes:?}"
     );
+    let after = |entry: &&Entry| entry.index > noop;
+    let entries = group.cores[&s(1)].log().iter().filter(after);
+    let entries: Vec<Payload> = entries.map(|entry| entry.payload.clone()).collect();
+    let change = [
+        Payload::Config(Configuration {
+            voters: ids(&[1, 2, 3]),
+            new_voters: Some(ids(&[1, 2, 3, 4])),
+        }),
+        Payload::Config(Configuration::of(&ids(&[1, 2, 3, 4]))),
+    ];
+    assert_eq!(entries[..2], [Payload::Noop, Payload::Noop]);
+    assert_eq!(entries[2..], change, "no other entry");
     assert_eq!(
         group.rounds(4),
-        vec![(0, noop, true)],
-        "its round ended at the no-op"
+        vec![(0, noop + 2, true)],
+        "its round ended at the no-op behind its fence"
     );
     assert_eq!(
         group.membership(s(1)),
@@ -1681,6 +1695,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(follower.membership(), &joint, "adopted on append");
@@ -1710,6 +1725,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(
