@@ -6313,7 +6313,25 @@ pub(crate) mod tests {
                 gone.is_some_and(|gone| Some(gone) < split),
                 "split at {at} ms: R9 is made where R12 is gone, and only there"
             );
+            // Another node made R12 at R9's own split: what says that it is a part of R9.
             let mut checker = crate::invariants::Checker::new(true);
+            checker.push(&ananke_env::sim::TraceRecord {
+                at: ananke_env::Instant::from_nanos(0),
+                decided: ananke_env::Instant::from_nanos(0),
+                node: Some(ananke_env::NodeId::new(2)),
+                event: TraceEvent::RangeCreated {
+                    range: R12.get(),
+                    cause: RangeCause::Split,
+                    parent: Some(R9.get()),
+                    start: key("k7"),
+                    end: key("k9"),
+                    generation: 4,
+                    voters: vec![1, 2, 3],
+                    floor_index: 20,
+                    floor_term: 1,
+                    incarnation: 1,
+                },
+            });
             checker.extend(&trace);
             for fold in [Fold::RightHalf, Fold::Overlap, Fold::CreatedTwice] {
                 assert_eq!(checker.verdict_of(fold), Ok(()), "split at {at} ms");
