@@ -7,7 +7,8 @@
 //! refusal, from its acceptance until `C_new` commits; a learner's first catch-up
 //! round runs to a no-op the leader appends as it accepts the change, so an answer
 //! sent before the acceptance ends no round, and a round is judged on what the
-//! answer that ends it acknowledged (D-196); a truncation reverts the
+//! answer that ends it acknowledged (D-196); a leader with the early joint entry has
+//! neither the round nor the no-op (D-169); a truncation reverts the
 //! configuration to the latest surviving entry; and the buggy variant that counts
 //! one merged majority is shown breaking its rule at the core level, before the
 //! simulator sees it (CLAUDE.md, the pair rule).
@@ -69,6 +70,10 @@ struct Group {
 
 impl Group {
     fn new(members: &[(u64, &[u64])], variant: Variant) -> Self {
+        Self::with_config(members, &config(variant))
+    }
+
+    fn with_config(members: &[(u64, &[u64])], config: &RaftConfig) -> Self {
         let cores = members
             .iter()
             .map(|&(id, voters)| {
@@ -82,7 +87,7 @@ impl Group {
                     Raft::restore(
                         s(id),
                         membership,
-                        config(variant),
+                        config.clone(),
                         id * 7919,
                         0,
                         None,
@@ -1191,6 +1196,92 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
     invariants::commit_majority(&group.events, 3).unwrap();
 }
 
+/// The early joint entry (`RaftConfig::joint_before_caught_up`), on and off. The leader
+/// of {1, 2, 3} is asked to add 4, whose log is empty. On, the step that accepts the
+/// change appends the joint entry and nothing before it, and the change completes with no
+/// round of 4's. Off, that step appends D-196's no-op alone, the joint entry comes after
+/// it, and 4's round to the no-op is what brings it. Either way the step sends 4 what it
+/// appended, and 4 ends with the leader's log: what is early is the vote alone.
+// D-169
+#[test]
+fn an_early_joint_entry_has_no_round_and_no_no_op_before_it() {
+    let new = ids(&[1, 2, 3, 4]);
+    let joint = Payload::Config(Configuration {
+        new_voters: Some(new.clone()),
+        ..Configuration::of(&ids(&[1, 2, 3]))
+    });
+    let last = Payload::Config(Configuration::of(&new));
+    for early in [true, false] {
+        let mut group = Group::with_config(
+            &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+            &RaftConfig {
+                joint_before_caught_up: early,
+                ..config(Variant::Correct)
+            },
+        );
+        group.elect(s(1));
+        group.settle();
+        group.apply_committed(s(1));
+        let before = group.cores[&s(1)].last_index();
+        let appended = |group: &Group| -> Vec<Payload> {
+            let log = group.cores[&s(1)].log().iter();
+            log.filter(|entry| entry.index > before)
+                .map(|entry| entry.payload.clone())
+                .collect()
+        };
+
+        let outputs = group.step(s(1), Input::Change(new.clone()));
+        assert!(
+            !rejected(&outputs),
+            "early {early}: the change was accepted"
+        );
+        let first = if early { &joint } else { &Payload::Noop };
+        assert_eq!(
+            appended(&group),
+            std::slice::from_ref(first),
+            "early {early}: what the accepting step appended"
+        );
+        assert!(
+            outputs.iter().any(|output| matches!(output,
+                Output::Send { to, message: Message::AppendEntries { prev_index, entries, .. } }
+                    if *to == s(4) && *prev_index == before
+                        && entries.iter().any(|entry| entry.payload == *first))),
+            "early {early}: the accepting step sends it to 4: {outputs:?}"
+        );
+        assert_eq!(
+            group.membership(s(1)).new_voters.is_some(),
+            early,
+            "early {early}: whether the joint entry is in force with 4's log empty"
+        );
+        assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing yet");
+
+        group.settle();
+        let (rounds, entries) = if early {
+            (vec![], vec![joint.clone(), last.clone()])
+        } else {
+            let noop = before + 1;
+            let all = vec![Payload::Noop, joint.clone(), last.clone()];
+            (vec![(0, noop, true)], all)
+        };
+        assert_eq!(group.rounds(4), rounds, "early {early}: 4's rounds");
+        assert_eq!(
+            appended(&group),
+            entries,
+            "early {early}: the change's entries"
+        );
+        assert_eq!(
+            group.membership(s(1)),
+            &Configuration::of(&new),
+            "early {early}: the change completed"
+        );
+        assert_eq!(
+            group.cores[&s(4)].log(),
+            group.cores[&s(1)].log(),
+            "early {early}: 4 holds the leader's log"
+        );
+    }
+}
+
 /// A quarantined learner, a re-seeded store that echoes 0 and so makes no lease
 /// promise (RAFT.md §3), still reports its true match: its round ends on its first
 /// success at or past the no-op, and the change completes (D-196). An echo could not
@@ -1590,6 +1681,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(follower.membership(), &joint, "adopted on append");
@@ -1619,6 +1711,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
             }],
             commit: 1,
             sent: 0,
+            settled: false,
         },
     });
     assert_eq!(

@@ -18,7 +18,7 @@ use ananke_raft::core::Persist;
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
-use ananke_raft::store::{KeyPrefix, RaftStore, marker_path};
+use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost, marker_path};
 use ananke_raft::types::{Entry, Payload};
 use ananke_raft::{NodeConfig, RaftConfig, ServerId, invariants, run};
 use ananke_storage::EngineConfig;
@@ -70,8 +70,9 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
 /// its reader and writer alike), so naming itself would turn each refused read into a
 /// flood of them at the one server that will keep refusing. The two followers are written
 /// here by hand, since the frames are all this test is about: they grant what they are
-/// asked and answer every AppendEntries as a quarantined server does. A write in the same
-/// state commits through them, which is the asymmetry D-035 decides.
+/// asked and answer every AppendEntries as a quarantined server does that was told long ago
+/// that its loss is settled (D-212). A write in the same state commits through them, which
+/// is the asymmetry D-035 decides.
 // D-129: a leader refuses a read it can never confirm.
 #[test]
 fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
@@ -118,6 +119,7 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
                             local: 1,
                             incarnation: 2,
                             refused: false,
+                            reseeded: false,
                         }
                     }
                     _ => continue,
@@ -344,6 +346,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     append: entries,
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -422,6 +425,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     entries: Vec::new(),
                     commit: 0,
                     sent: 123,
+                    settled: false,
                 },
             ] {
                 let frame = Frame {
@@ -456,6 +460,8 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
             prev_index,
             hint,
             echo,
+            refused,
+            reseeded,
             ..
         } => {
             assert_eq!(
@@ -463,6 +469,9 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                 (5, false, 7, 1, 0),
                 "the re-seed ask"
             );
+            // It holds nothing of the log (D-049), and the store it lost may have voted
+            // (D-212).
+            assert!(*refused && *reseeded, "both marks of the loss");
         }
         other => panic!("expected the re-seed rejection, got {other:?}"),
     }
@@ -518,6 +527,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     append: append(1, 200),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -535,6 +545,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     append: append(201, 260),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -628,6 +639,134 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
     );
 }
 
+/// Writes `count` commands through `leader`, one after another, numbered from `first`.
+fn puts(sim: &mut Sim, client: NodeId, leader: u64, first: u64, count: u64) {
+    on_node(sim, client, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            for seq in first..first + count {
+                let request = Request {
+                    client: 1,
+                    seq,
+                    command: Command::Put {
+                        key: Bytes::from(format!("k{}", seq % 8)),
+                        value: Bytes::from_static(b"v"),
+                    },
+                };
+                sock.send(addr(leader), request.encode()).await.unwrap();
+                loop {
+                    let (_, bytes) = sock.recv().await.unwrap();
+                    let response = Response::decode(bytes).unwrap();
+                    if response.seq == seq {
+                        assert_eq!(response.reply, Reply::Outcome(Outcome::Done));
+                        break;
+                    }
+                }
+            }
+        })
+    });
+}
+
+/// The word that a loss is settled belongs to one store (D-212). The one-group server takes
+/// it once for the store that its re-seed built. It keeps the word over a restart, and over
+/// an install into that store. When it loses that store too, the next one starts without the
+/// word and is told anew.
+// D-212: a re-seeded follower counts behind a fence.
+#[test]
+fn a_reseeded_server_is_told_once_for_each_store_it_loses() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
+    let client = sim.add_node();
+    // Short logs, so that the leader feeds a follower that fell behind a snapshot.
+    let config = |id| {
+        let mut config = node_config(id, &[1, 2, 3]);
+        config.raft.snapshot_threshold = 16;
+        config
+    };
+    for (id, &node) in (1..).zip(&servers) {
+        spawn_server(&sim, node, config(id));
+    }
+    sim.run_for(Duration::from_millis(500));
+    let leader = sim
+        .trace()
+        .iter()
+        .rev()
+        .find_map(|r| match r.event {
+            TraceEvent::RaftLeader { server, .. } => Some(server),
+            _ => None,
+        })
+        .expect("a leader after 500 ms");
+    let (victim, node) = (1..)
+        .zip(servers.iter().copied())
+        .find(|&(id, _)| id != leader)
+        .expect("a follower");
+    // How often the victim was told, and how many snapshots it installed.
+    let seen = |sim: &Sim| {
+        let trace = sim.trace();
+        let count = |of: fn(&TraceEvent) -> Option<u64>| {
+            trace
+                .iter()
+                .filter(|r| of(&r.event) == Some(victim))
+                .count()
+        };
+        let told = count(|event| match event {
+            TraceEvent::RaftReseedSettled { server, .. } => Some(*server),
+            _ => None,
+        });
+        let installed = count(|event| match event {
+            TraceEvent::RaftSnapshot {
+                server,
+                taken: false,
+                ..
+            } => Some(*server),
+            _ => None,
+        });
+        (told, installed)
+    };
+    let lose = |sim: &mut Sim| {
+        sim.crash(node);
+        sim.restart(node);
+        on_node(sim, node, |env| {
+            Box::pin(async move {
+                mark_store_lost(&env, Path::new(DIR), "its disk lost writes")
+                    .await
+                    .unwrap();
+            })
+        });
+        spawn_server(sim, node, config(victim));
+        sim.run_for(Duration::from_secs(1));
+    };
+    puts(&mut sim, client, leader, 0, 40);
+    assert_eq!(seen(&sim), (0, 0), "nothing was lost yet");
+    lose(&mut sim);
+    assert_eq!(seen(&sim), (1, 1), "the rebuilt store is told");
+    // A restart on the same store.
+    sim.crash(node);
+    sim.restart(node);
+    spawn_server(&sim, node, config(victim));
+    sim.run_for(Duration::from_secs(1));
+    assert_eq!(seen(&sim), (1, 1), "the word is on the disk");
+    // An install into the same store.
+    let others: Vec<NodeId> = servers
+        .iter()
+        .copied()
+        .filter(|&other| other != node)
+        .chain([client])
+        .collect();
+    sim.partition(&[node], &others);
+    puts(&mut sim, client, leader, 40, 80);
+    sim.heal();
+    sim.run_for(Duration::from_secs(1));
+    assert_eq!(seen(&sim), (1, 2), "the install keeps the word");
+    lose(&mut sim);
+    assert_eq!(seen(&sim), (2, 3), "the next store is told anew");
+    let events: Vec<TraceEvent> = sim.trace().into_iter().map(|r| r.event).collect();
+    invariants::all(&events).unwrap();
+    invariants::commit_majority(&events, 3).unwrap();
+    invariants::no_vote_after_a_loss(&events).unwrap();
+    invariants::settled_once(&events).unwrap();
+}
+
 /// The other shape of a format-2 store whose engine lost writes (PROPOSED
 /// D-060): a rotted record in the middle of the log. The engine refuses the
 /// damage, the server marks the store lost and re-seeds, and the format record
@@ -656,6 +795,7 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
                         .collect(),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
