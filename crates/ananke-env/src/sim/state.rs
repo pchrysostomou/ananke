@@ -93,6 +93,11 @@ pub(super) struct State {
     pub(super) tasks: BTreeMap<TaskId, Task>,
     runnable: Vec<TaskId>,
     queued: BTreeSet<TaskId>,
+    /// The nodes whose process stands still ([`super::Sim::pause`]), each with the tasks that
+    /// were woken and wait for it, in the order they were woken. They are `queued` as the
+    /// runnable ones are.
+    // D-215
+    paused: BTreeMap<NodeId, Vec<TaskId>>,
     timers: BTreeMap<(Instant, u64), Waker>,
     pub(super) nodes: BTreeMap<NodeId, Node>,
     pub(super) fabric: Fabric,
@@ -119,6 +124,7 @@ impl State {
             tasks: BTreeMap::new(),
             runnable: Vec::new(),
             queued: BTreeSet::new(),
+            paused: BTreeMap::new(),
             timers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             fabric: Fabric::default(),
@@ -248,10 +254,44 @@ impl State {
         id
     }
 
+    /// Queues `id` to be polled, once however often it is woken. A task of a node that
+    /// stands still waits until the node runs again.
     pub(super) fn make_runnable(&mut self, id: TaskId) {
-        if self.tasks.contains_key(&id) && self.queued.insert(id) {
-            self.runnable.push(id);
+        let Some(node) = self.tasks.get(&id).map(|task| task.node) else {
+            return;
+        };
+        if !self.queued.insert(id) {
+            return;
         }
+        match self.paused.get_mut(&node) {
+            Some(waiting) => waiting.push(id),
+            None => self.runnable.push(id),
+        }
+    }
+
+    /// Stops `node`'s process: whatever it would run now waits. Whether it ran until now.
+    // D-215
+    pub(super) fn pause(&mut self, node: NodeId) -> bool {
+        if self.paused.contains_key(&node) {
+            return false;
+        }
+        let (waiting, runnable) = std::mem::take(&mut self.runnable)
+            .into_iter()
+            .partition(|id| self.tasks.get(id).is_some_and(|task| task.node == node));
+        self.runnable = runnable;
+        self.paused.insert(node, waiting);
+        true
+    }
+
+    /// Lets `node`'s process run again, with everything that woke meanwhile runnable, in the
+    /// order it woke. Whether it stood still until now.
+    // D-215
+    pub(super) fn resume(&mut self, node: NodeId) -> bool {
+        let Some(waiting) = self.paused.remove(&node) else {
+            return false;
+        };
+        self.runnable.extend(waiting);
+        true
     }
 
     /// Asks the policy which runnable task polls next (D-016).
