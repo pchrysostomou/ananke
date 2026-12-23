@@ -460,7 +460,10 @@ groups (Q2, Q14):
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
   and ticks are stepped in the order they arrived or fell due, every missed tick
   stepped, none collapsed, as today's loop steps each tick it missed while `execute`
-  awaited a persist ([node.rs:1032–1044][single-group-ticker]). Sends leave through a per-peer outbox, one frame
+  awaited a persist ([node.rs:1032–1044][single-group-ticker]). The task itself is late if
+  its process did not run for a while. Then a round with an append in it waits for the
+  ticks that were due when the task took it, all but the last (RAFT.md §1, D-215). Sends
+  leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
@@ -803,7 +806,9 @@ later, and until each applies `s` its R is a placeholder, which grants no pre-vo
 leader of R or its own timer fires; a pre-vote changes no term, so a repeat disturbs
 nothing. The other replicas of R wait for their timers. A pre-vote that reaches an
 initialised replica of R is granted, since no replica of R has heard from a leader of R
-(RAFT.md §1, pre-vote) (Q21).
+(RAFT.md §1, pre-vote) (Q21). A replica whose node has started again since the split cannot
+know that, and it grants none for one minimum election timeout, as any server that starts
+(D-215).
 
 **The uninitialised replica (Q22).** A node can receive R's messages before it holds R:
 its replica of P lags behind `s`, or R is being moved to it (§7). The node creates a
@@ -967,9 +972,10 @@ No read of R is served stale after `f`. A read R's leader serves from applied st
 above `f` is refused (§3, check at serving). A read it serves from applied state below `f`
 is a read of R's history before the freeze, and L writes R's keys only after step 3, which
 follows the commit of `f`. Any other replica of R serving a read would have to be a
-leader: an older leader's lease expired before a newer one could be elected (RAFT.md §1,
-leases), and a newer leader holds `f` (leader completeness) and serves nothing before it
-has applied past its own no-op, which lies above `f`.
+leader: an older leader's lease ended before a newer one could be elected, since it ran
+out, or that leader had handed over or left its office (RAFT.md §1, leases; D-215), and a
+newer leader holds `f` (leader completeness) and serves nothing before it has applied past
+its own no-op, which lies above `f`.
 
 **The wait for every right replica.** The coordinator asks each of R's replicas for its
 applied index and proposes step 3 only when every one has applied at least `f`. Every,
@@ -1302,7 +1308,9 @@ with their state keyed by range first:
 5. **Linearizability**, §9.
 6. **Lease safety under drift**, per range. As built this is not a fold: it is check 5
    on every seed and a test that runs each drift-exceeded seed with the guard and
-   without it (sim/tests/raft.rs:1433-1500). It carries over the same way.
+   without it (sim/tests/raft.rs:1433-1500). It carries over the same way. The promises
+   that a lease rests on have a check of their own, which the sweeps of the correct system
+   ask on every seed (RAFT.md §2, `sim/lease.rs`; D-215).
 
 The new checks. Checks 7 to 12, 16, 18 and 19 are properties; 13, 14, 15, 17 and 20 to
 22 are rule folds, which see a broken rule the first time it is exercised and not only
@@ -1327,12 +1335,8 @@ when its consequence lands.
    `s`, whose replica of P has applied `s` — traced as `RangeSplit`, as a `RaftApply` of
    `s`, or restated at an applied index at or past `s` — when some replica of P applied
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
-   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A statement
-   of P past `s` counts as the apply only where it is the first that the trace says of
-   that replica past `s`. A voter whose replica an install put there owes R from the
-   moment it holds it (D-107, D-141). A node that gets R again after a `RangeRemoved` owes
-   it again (D-218). A node that is not a voter there traces no
-   `RangeCreated { cause: split }` of R. And the spans an
+   `RaftRefused` on that node; a `RangesRestated` without it is a violation. A node that
+   is not a voter there traces no `RangeCreated { cause: split }` of R. And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
    what a replica claims and a switch what it removes (D-128). And a node creates
@@ -1694,10 +1698,10 @@ re-install and a second vote is filed as issue #47 rather than built (Q39).
 Each is a variant on the layer whose rule it breaks, and each breaks one rule with a
 reference. Variants are a set whose empty set is the correct system, and a set turns off
 exactly its members' fixes (D-045). Phase 3's live in a variant set of the range
-layer's own, in `ananke-shard`, carried beside `ananke-raft`'s `Variants(u32)`, which
-stays unchanged with sixteen of thirty-two bits used (core.rs:159-202, 243;
-DECISIONS.md:2700-2705); Phase 2 variants re-asserted on the new node keep their bits
-(Q37). The correct
+layer's own, in `ananke-shard`, carried beside `ananke-raft`'s `Variants`, which the range
+layer's rules do not enter. That set was a `u32` with sixteen bits used when this was
+planned, and is a `u64` since D-215. Phase 2 variants re-asserted on the new node keep
+their bits (Q37). The correct
 system must pass every seed. Each variant must be caught by the named check on some
 seeds. None of the rates below is measured, so no tier is claimed yet: a variant whose
 situation a directed scenario builds on every seed is asserted caught on every seed at
