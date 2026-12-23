@@ -187,6 +187,25 @@ fn caught(shape: Shape, at: Mark, names: &[&str]) -> Caught {
     caught
 }
 
+/// The share of the seeds, in percent, on which the answer has to beat the leader's next append
+/// in a race shape, so that a sweep that passes is known to have had an asker delete its
+/// replica. A quarter of the lower of the two rates measured over seeds 0 to 999, @R1@ % in
+/// [`Shape::Replayed`] and @R2@ % in [`Shape::Restarted`]: far above D-061's 5 %, so asserted at
+/// every tier. Twenty seeds at the lower rate fall under it about once in 10^4 redraws.
+// D-061
+const RACE_FLOOR: usize = 10;
+
+/// The race of `caught` was won on its floor's share of the seeds.
+fn won_the_race(caught: &Caught) {
+    let seeds = usize::try_from(caught.seeds).expect("small");
+    assert!(
+        caught.collected.len() * 100 >= seeds * RACE_FLOOR,
+        "the asker deleted its replica on {} of {seeds} seeds, under the floor of {RACE_FLOOR} %: \
+         the answer hardly ever beats the leader's append",
+        caught.collected.len()
+    );
+}
+
 /// A replica that its range dropped is collected, whatever it had applied of that: X's leader,
 /// which applied the change it drove, or restarted after it applied it, or restarted from the
 /// moment the change committed, and a follower that the leader went on feeding past it. Where
@@ -219,14 +238,21 @@ fn a_replica_that_its_range_dropped_is_collected_whatever_it_applied() {
             }
             Ok((named, latency))
         });
+        let later = collected.iter().filter(|(named, _)| *named).count();
         println!(
-            "{}: {} seeds, one collection each, {} on an equal answer and {} on a later one, {} \
-             ms after the change that dropped the asker committed",
+            "{}: {} seeds, one collection each, {} on an equal answer and {later} on a later one, \
+             {} ms after the change that dropped the asker committed",
             shape.name(),
             collected.len(),
-            collected.iter().filter(|(named, _)| !named).count(),
-            collected.iter().filter(|(named, _)| *named).count(),
+            collected.len() - later,
             span_of(collected.iter().filter_map(|(_, latency)| *latency))
+        );
+        // The crash as the change commits lands before the leader's own apply is durable on @U@ %
+        // of seeds 0 to 999. A sweep that never saw that would not have tried the later answer.
+        assert!(
+            how != Dropped::LeaderUnapplied || later * 2 >= collected.len(),
+            "the crash came before the apply on {later} of {} seeds, under a half",
+            collected.len()
         );
     }
 }
@@ -347,11 +373,7 @@ fn a_learner_that_replayed_its_own_removal_keeps_its_replica() {
 #[test]
 fn a_learner_that_replayed_its_own_removal_collects_when_its_leader_answers() {
     let caught = caught(Shape::Replayed, Mark::Asked, &[CHANGE, CONFIGURATION]);
-    assert!(
-        !caught.collected.is_empty(),
-        "no asker of {} seeds deleted its replica: the answer never beat the leader's append",
-        caught.seeds
-    );
+    won_the_race(&caught);
 }
 
 /// #312's review on the correct node: node 4 was fed a checkpoint below two changes, holds the
@@ -397,11 +419,7 @@ fn a_learner_restarted_behind_its_log_keeps_its_replica() {
 #[test]
 fn a_learner_restarted_behind_its_log_collects_when_its_leader_answers() {
     let caught = caught(Shape::Restarted, Mark::Asked, &[CONFIGURATION]);
-    assert!(
-        !caught.collected.is_empty(),
-        "no asker of {} seeds deleted its replica: the answer never beat the leader's append",
-        caught.seeds
-    );
+    won_the_race(&caught);
 }
 
 /// CE1: a leader that an install took past the change that dropped node 4 answers it, and

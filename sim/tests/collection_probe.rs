@@ -208,7 +208,7 @@ fn dump(report: &collection::Report, from: usize, span_ms: u128, limit: usize) {
 
 /// The end of the runs of `TAILS`, "shape:seed:milliseconds": what the operator asked and was
 /// answered, who led X, the root and the meta range, and their changes.
-const TAILS: &str = "collection-dropped-restarted:996:3100 collection-new-leader:79:3060 collection-new-leader:246:3060 collection-new-leader:839:120 collection-old-leader-again:176:3060 collection-joint-survives:230:150";
+const TAILS: &str = "collection-restarted:31:3100";
 
 #[test]
 fn tails() {
