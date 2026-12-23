@@ -29,6 +29,60 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
     (0..count).into_par_iter().map(run).collect()
 }
 
+/// How a seeded scenario ended when measuring a fault variant. An exhausted
+/// history check supplies no evidence for either a pass or a violation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VariantOutcome {
+    /// Every check passed.
+    Passed,
+    /// A check demonstrated a violation.
+    Violation(String),
+    /// The history check exhausted its budget. The diagnostic names the seed.
+    Undecided(String),
+}
+
+impl VariantOutcome {
+    /// Classifies a seeded check and reports its diagnostic if the search could
+    /// not decide the history.
+    #[must_use]
+    pub fn reported(result: Result<(), String>) -> Self {
+        let Err(message) = result else {
+            return Self::Passed;
+        };
+        // Scenario reports add a seed (and sometimes a quorum half) ahead of
+        // the check name. Keys and other evidence can contain arbitrary text.
+        let check = message
+            .strip_prefix("seed ")
+            .and_then(|seeded| seeded.split_once(": "))
+            .map_or(message.as_str(), |(_, check)| check);
+        if check.starts_with(crate::lin::UNDECIDED) {
+            eprintln!("{message}");
+            Self::Undecided(message)
+        } else {
+            Self::Violation(message)
+        }
+    }
+
+    /// The demonstrated violation, if any, for a sweep that retains each seed.
+    #[must_use]
+    pub fn violation(&self) -> Option<&str> {
+        match self {
+            Self::Violation(why) => Some(why),
+            Self::Passed | Self::Undecided(_) => None,
+        }
+    }
+}
+
+/// The evidence a negative control can count as a catch. Its denominator
+/// remains the total scheduled seeds, including any reported undecided runs.
+#[must_use]
+pub fn variant_violation(result: Result<(), String>) -> Option<String> {
+    match VariantOutcome::reported(result) {
+        VariantOutcome::Violation(why) => Some(why),
+        VariantOutcome::Passed | VariantOutcome::Undecided(_) => None,
+    }
+}
+
 /// The verdict of a positive control over per-seed results in seed order: `Ok`
 /// when every seed passed, else the first violation, which must name its seed,
 /// followed by the other failing seeds so a run that fails on several says so at
@@ -64,6 +118,36 @@ mod tests {
             (0..64).map(|s| s * 3).collect::<Vec<_>>()
         );
         assert!(sweep(0, |seed| seed).is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_history_neither_proves_a_catch_nor_passes_a_positive_control() {
+        let mut history_error = crate::lin::Violation {
+            key: "undecided: key".into(),
+            ops: 7,
+            deepest: 5,
+            stuck: Vec::new(),
+            exhausted: true,
+        };
+        let report = Err(format!("seed 18: {history_error}"));
+        let positive = verdict(std::slice::from_ref(&report)).unwrap_err();
+        assert!(positive.starts_with("seed 18: undecided: "));
+        assert!(positive.contains("5 of 7 operations placed before the search budget ran out"));
+        assert_eq!(
+            VariantOutcome::reported(report),
+            VariantOutcome::Undecided(positive)
+        );
+
+        // A quorum half also precedes the check name. The diagnostic remains
+        // visible, but it cannot satisfy a variant's requirement for a catch.
+        let quorum = Err(format!("seed 18 Blocked: {history_error}"));
+        assert_eq!(variant_violation(quorum), None);
+
+        history_error.exhausted = false;
+        let proven = format!("seed 18: {history_error}");
+        assert!(proven.starts_with("seed 18: linearizability: "));
+        assert_eq!(variant_violation(Err(proven.clone())), Some(proven));
+        assert_eq!(VariantOutcome::reported(Ok(())), VariantOutcome::Passed);
     }
 
     #[test]
