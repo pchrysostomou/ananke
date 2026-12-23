@@ -1127,7 +1127,7 @@ pub fn run_restarted_again(
 }
 
 fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool) -> Report {
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
@@ -2760,7 +2760,7 @@ enum Again {
 
 /// The runs above; `again` says which.
 fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSplit {
-    let mut sim = Sim::new(config(seed));
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let variants = Variants::default();
@@ -3454,7 +3454,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
     let node_variants = NodeVariants::correct();
     let mut config = config(seed);
     config.net.p_drop = 0.0;
-    let mut sim = Sim::new(config);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let committed: Arc<Mutex<u64>> = Arc::default();
