@@ -632,33 +632,52 @@ fn a_late_answer_of_a_learners_lost_store_brings_no_joint_entry() {
     group.verdict().unwrap();
 }
 
-/// Sixth case: a change that takes servers out and brings none in. Nobody has to catch up, so
-/// its joint entry goes in at once, beside the open fence of a voter that stays too. The fence
-/// then needs a majority of the voters that are left as well. Where too few of them count, the
-/// group stops for good with every server up, though the voters before the change could have
-/// settled the loss. No range makes such a change: a move brings a server in for the one that
-/// it takes out (SHARD.md §7). The leader before D-212 goes on.
+/// Sixth case: a change to fewer voters, beside the open fence of a voter that stays. The joint
+/// entry does not wait for that fence, and where nobody has to catch up it goes in at once. The
+/// fence then needs a majority of the new voters as well. Where too few of them count, the group
+/// stops for good with every server up, though the voters before the change could have settled
+/// the loss. The leader before D-212 goes on. No range makes such a change: a move brings a
+/// server in for the one that it takes out (SHARD.md §7). A change to as many voters has enough
+/// that count, where only a minority lost a store.
 #[test]
 fn a_change_to_fewer_voters_beside_an_open_fence_may_stop_the_group() {
-    let run = |variants, from: &[u64], to: &[u64], lost: &[u64]| {
-        let mut group = Group::begin(from, &[], variants);
+    // The voters before the change and after it, and those whose store is lost.
+    type Case = [&'static [u64]; 3];
+    let run = |variants, [from, to, lost]: Case| {
+        let arriving: Vec<u64> = to.iter().copied().filter(|id| !from.contains(id)).collect();
+        let mut group = Group::begin(from, &arriving, variants);
         for &id in lost {
             group.lose(id);
         }
-        // Leader 1 hears of the losses, and of nothing else.
+        // Leader 1 hears of the losses, and then of those alone that arrive.
         group.beat(1, &[&[1][..], lost].concat());
         group.step(1, Input::Change(ids(to)));
-        assert!(group.core(1).membership().new_voters.is_some());
-        let on = group.goes_on(1, from) || group.comes_back(from);
+        group.beat(1, &[&[1][..], &arriving].concat());
+        let joint = group.core(1).membership().new_voters.is_some();
+        assert!(joint, "{from:?} to {to:?}\n{}", group.show());
+        let all = [from, &arriving].concat();
+        let on = group.goes_on(1, &all) || group.comes_back(&all);
         (group, on)
     };
-    let three: [&[u64]; 3] = [&[1, 2, 3], &[1, 3], &[3]];
-    let five: [&[u64]; 3] = [&[1, 2, 3, 4, 5], &[1, 2, 3], &[2, 3]];
-    for [from, to, lost] in [three, five] {
-        let (group, on) = run(Variants::default(), from, to, lost);
-        assert!(!on, "{from:?} to {to:?}\n{}", group.show());
+    let fewer: [Case; 3] = [
+        [&[1, 2, 3], &[1, 3], &[3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3], &[2, 3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3, 6], &[2, 3]],
+    ];
+    for case in fewer {
+        let (group, on) = run(Variants::default(), case);
+        assert!(!on, "{case:?}\n{}", group.show());
         group.verdict().unwrap();
-        assert!(run(before(), from, to, lost).1, "{from:?} to {to:?}");
+        assert!(run(before(), case).1, "{case:?}");
+    }
+    let as_many: [Case; 2] = [
+        [&[1, 2, 3], &[1, 3, 4], &[3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3, 6, 7], &[2, 3]],
+    ];
+    for case in as_many {
+        let (group, on) = run(Variants::default(), case);
+        assert!(on, "{case:?}\n{}", group.show());
+        group.verdict().unwrap();
     }
 }
 

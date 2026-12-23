@@ -15,7 +15,7 @@
 //!   committed ([`Variant::ReseededToldAtOnce`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
 //!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
-//!   that only takes voters out can stop a group, and has a directed schedule.
+//!   to fewer voters can stop a group, and has a directed schedule.
 
 use std::ops::Range;
 

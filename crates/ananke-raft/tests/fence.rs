@@ -764,7 +764,12 @@ fn the_word_is_said_beside_a_snapshot_stream() {
     let term = core.term();
     core.step(Input::SnapshotTaken { index: 1, term });
     let outputs = heartbeat(&mut core);
-    let streams = |output: &Output| matches!(output, Output::Snapshot(SnapshotAction::Install { to, .. }) if *to == s(3));
+    let streams = |output: &Output| {
+        matches!(
+            output,
+            Output::Snapshot(SnapshotAction::Install { to, .. }) if *to == s(3)
+        )
+    };
     assert!(outputs.iter().any(streams), "{outputs:?}");
     assert_eq!(appends(&outputs, 3), [(2, false)], "the fence is open");
     answer(&mut core, 2, holds(2));

@@ -465,7 +465,7 @@ pub struct Ends {
 
 /// Runs the schedules with these numbers and then lets everybody hear everybody. A group in
 /// which a minority of the voters lost a store commits a new write. The changes of voters that
-/// the worlds draw keep their number: one that only takes voters out may stop a group
+/// the worlds draw keep their number: one to fewer voters may stop a group
 /// (`a_change_to_fewer_voters_beside_an_open_fence_may_stop_the_group` in this module's tests).
 #[must_use]
 pub fn ends(world: World, variants: Variants, numbers: Range<u64>) -> Ends {
