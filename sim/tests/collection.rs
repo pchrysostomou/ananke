@@ -1359,6 +1359,85 @@ fn a_node_that_restarted_or_lost_its_store_knows_what_it_left() {
     }
 }
 
+/// What each start of the asker states: whether it holds the range, and every range that it has
+/// left, with the generation of its mark.
+// D-211
+fn starts_of(report: &Report) -> Vec<(bool, Vec<(u64, u64)>)> {
+    report
+        .records
+        .iter()
+        .filter(|record| record.node.map(|node| u64::from(node.get())) == Some(report.asker))
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangesRestated {
+                ranges, departed, ..
+            } => Some((ranges.contains(&report.range), departed.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How the asker's replica of the range is made and starts, from record `from` on.
+// D-211
+fn made_and_started(report: &Report, from: usize) -> Vec<&'static str> {
+    report.records[from..]
+        .iter()
+        .filter(|record| record.node.map(|node| u64::from(node.get())) == Some(report.asker))
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangeCreated { range, .. } if *range == report.range => Some("made"),
+            TraceEvent::RaftRecovered { range, state, .. } if *range == report.range => {
+                Some(state.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The mark does not go when the range comes back. `n` leaves X at generation 2 and again at 4,
+/// and each of its starts names the last removal before it, whether `n` holds X by then or not.
+///
+/// At the end `n` is a voter that has a mark, and it loses its store. X's leader feeds it a new
+/// replica, which is quarantined at once and after the next start too. The mark stands in for
+/// what a deleted replica had promised, and not for what the lost one had (D-035, D-109).
+// D-211
+#[test]
+fn a_mark_outlives_the_return_of_its_range() {
+    let shape = Shape::Back(Back::Twice);
+    let made = correct(shape, |report| {
+        comes_back_at_its_removal(report)?;
+        let x = report.range;
+        let named = [
+            (true, vec![]),
+            (true, vec![(x, 2)]),
+            (false, vec![(x, 4)]),
+            (false, vec![(x, 4)]),
+            (true, vec![(x, 4)]),
+        ];
+        let starts = starts_of(report);
+        if starts != named {
+            return Err(format!("the asker's starts state {starts:?}"));
+        }
+        let lost = made_and_started(report, report.at(Mark::Lost));
+        if lost != ["made", "quarantined", "quarantined"] {
+            return Err(format!(
+                "after the loss of its store the asker's X is {lost:?}"
+            ));
+        }
+        Ok(made_after(report))
+    });
+    println!(
+        "{}: {} seeds, and the replica made {} ms after the first change",
+        shape.name(),
+        made.len(),
+        spread_of(made.into_iter().flatten())
+    );
+    returned_wrongly(
+        shape,
+        RangeVariant::ReturnsBelowRemoval,
+        |report| from_before(report, "snapshot", 1, 2),
+        |_| Ok(()),
+    );
+}
+
 /// A node leaves a right half and loses its store. X comes back to it from a checkpoint of
 /// before the split, and the log brings the split again. A node that asks its mark makes no right
 /// half of it, which would be a voter of what the range was when it began. The right half comes

@@ -119,12 +119,13 @@
 7	install	9.5	the_correct_node_installs_on_every_seed	6
 7	raft	0.3	seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	4
 7	shard	0.2	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
-# shard 8: 5866.3 cpu s
+# shard 8: 6028.4 cpu s
 8	engine	3659.7	the_live_install_crash_test_passes_every_seed	2
 8	engine	1156.6	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
 8	node	561.4	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 8	node	235.5	a_placeholder_that_grants_votes_is_caught_by_check_20	5
 8	ranges	206.4	streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots	2
+8	collection	162.1	a_mark_outlives_the_return_of_its_range	1
 8	collection	44.4	a_leader_elected_again_answers_the_node_its_lost_change_was_adding	3
 8	returning	0.6	a_server_made_again_from_before_its_removal_revives_the_old_configuration	4
 8	node	0.5	seed_248_an_installs_stream_term_above_its_floor_straddles_an_isolation	5
