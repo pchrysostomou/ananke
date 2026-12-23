@@ -533,7 +533,7 @@ impl Account {
 /// account the trace had given of it by then.
 // D-107
 #[derive(Clone, Debug)]
-struct Statement {
+struct Stated {
     at: u64,
     before: Account,
 }
@@ -547,7 +547,7 @@ struct Restatement {
     /// The server the node was.
     server: u64,
     /// What it stated of each replica.
-    stated: BTreeMap<u64, Statement>,
+    stated: BTreeMap<u64, Stated>,
     /// The ranges the node held at its close.
     held: BTreeSet<u64>,
     /// The ranges it owed and did not hold.
@@ -783,7 +783,7 @@ pub struct OneOwnerPerKey {
     accounts: BTreeMap<(u64, u64), Account>,
     /// Per node, what its open restatement has stated so far, per range.
     // D-107
-    stating: BTreeMap<u64, BTreeMap<u64, Statement>>,
+    stating: BTreeMap<u64, BTreeMap<u64, Stated>>,
     /// Every restatement closed so far, in order.
     // D-107
     closed: Vec<Restatement>,
@@ -1175,7 +1175,7 @@ impl OneOwnerPerKey {
                     let before = self.accounts.get(&(node, *range)).cloned();
                     self.stating.entry(node).or_default().insert(
                         *range,
-                        Statement {
+                        Stated {
                             at: *applied,
                             before: before.unwrap_or_default(),
                         },
