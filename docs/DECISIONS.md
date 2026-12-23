@@ -31198,7 +31198,7 @@ at runtime shutdown.
 
 ---
 
-## PROPOSED D-198 — A panic escaping a sweep names the input and preserves the simulation evidence
+## D-198 — A panic escaping a sweep names the input and preserves the simulation evidence (#234, decided under the owner's delegation)
 
 **Question (#234, item 1).** A Rayon worker can panic while polling a simulated task or
 after its scenario has returned and the test checks the report. What trace should a
@@ -31252,6 +31252,89 @@ overwriting one another's files. Compare one worker with several, including at l
 two panicking inputs. Preserve the echo golden trace and the Raft seed-42 body hash.
 Report normal-path time and memory. If the full premerge or nightly time increases
 by more than 2%, report it on the board before merge.
+
+**Built 2026-12-23.** `sweep` (`sim/parallel.rs`) runs each input through
+`catch_sim_panic` (`crates/ananke-env/src/sim/recording.rs`). A simulation reports its
+start and its end to the input that runs it. So when a panic escapes, the input knows
+which simulation was still running (`partial`), or which one ended last (`completed`).
+It holds that simulation's state by reference until the input returns or starts another
+simulation. The records are copied only when a trace is written.
+`Sim::with_panic_decoder` also says how to decode a scenario's messages, so the trace of
+a panic reads like the trace that the scenario exports itself. Every scenario that a
+sweep runs starts this way. The WAL and engine scenarios were the last to use `Sim::new`,
+which shows a message as its length only. Their exporters do the same, so naming the
+decoder changed no trace.
+
+Building and reviewing it raised three more points. Claude, as the ruling's author,
+decided them on 2026-12-23.
+
+*Inputs take every lock they share through `ananke_sim::tally`.* Thirteen sweeps add each
+report to one tally behind a `Mutex`. A panic under that lock poisons it. With
+`lock().unwrap()`, every input that came to the tally later panicked too. The sweep then
+named those healthy seeds, gave them the traces, and resumed the lowest one's
+`PoisonError` in place of the real panic. Which seeds they were depended on the workers.
+One wrong seed was planted in the WAL sweep to show it. With seed 12 of 20 wrong, eight
+workers named all 20 and gave traces to seeds 0 to 4. With seed 150 of 200 wrong, four
+workers named 198. Through `tally`, one, four and eight workers name the wrong seed
+alone, write its trace and resume its own panic. `tally` ignores the poison. This is safe
+because nobody reads the half-written tally: `sweep` resumes the panic before the test
+gets that far. The poison stays on the lock, so `into_inner().unwrap()` after the sweep
+still fails if a closure caught its own panic under the lock.
+
+*Each line ends with what the panic said.* The ruling left that to the panic hook, so
+that it would be printed once. But the hook runs on one of Rayon's workers, and libtest
+gives a worker's output to the test that started the pool. If that test passes, libtest
+drops the text. CI captures the output of its tests, so its log would have named the seed
+and not what went wrong. The line now gives the payload's text, escaped with `{:?}` so
+that it stays on one line. With `--nocapture` the text appears twice, which is accepted. A
+payload that is neither `String` nor `&'static str` is named as such.
+
+*A trace has the same path on every run.* The writer replaces the file that an earlier run
+left, as `write_trace` does. Otherwise a second failing run in one checkout would print
+another path than the first, or than GitHub's fresh checkout, for the same failure. A test
+can also reach one call site several times and so use one name several times. From the
+second use in a process the name takes a suffix (`-1`, `-2`), so no trace of a run
+replaces another trace of that run. The process keeps the names it has used in a static,
+which is the kind of state that D-040 says the workspace does not have. Only a failed
+sweep touches it and no simulation reads it, so a seed's trace still does not depend on
+what ran before it.
+
+**What it does not do.** The line does not say where in the code the panic happened,
+because the payload does not carry that. The hook's own copy does, under `--nocapture`. If
+an input starts another simulation after its scenario, the trace is the later one's. One
+sweep does this today to read random draws (`right_half_draws` in `sim/tests/node.rs`),
+and nothing after the last of them can fail. A destructor that panics during unwinding
+still aborts the process, and then nothing is named. Two runs of one test in one checkout
+at the same time can replace each other's traces.
+
+**The normal path.** The Raft sweep `the_correct_server_passes_every_seed` ran at 1,000
+seeds in release, with eight workers on a laptop: three runs with the change and three on
+its parent `5bf60d3`, in turn.
+
+| Runs 1, 2, 3 | With the change | Parent |
+|---|---|---|
+| Instructions, billions | 1,136.4 / 1,133.0 / 1,144.1 | 1,143.4 / 1,137.5 / 1,143.7 |
+| User time, s | 200.3 / 200.0 / 206.1 | 200.5 / 203.1 / 205.4 |
+| Peak memory, MB | 1,946 / 1,877 / 1,758 | 1,768 / 1,815 / 1,673 |
+
+All six runs printed the same coverage, episodes and catches. The change took 0.3 % fewer
+instructions on average, and two runs of one side differ by more than that. So the normal
+path costs no time that this can measure. Other work kept the laptop busy, so the wall
+times (53 to 89 s) say nothing. The peak memory is 6 % higher on average, but it depends on
+which seeds overlap, and two runs of one side differ by more than that too. With one
+worker the order of the seeds is fixed, so the figure repeats. Over seeds 0 to 19 the peak
+was 653 MB in each of three runs with the change, and 621 to 625 MB in three without it.
+The extra 30 MB per worker is the state of a finished simulation, which now lives until
+its input returns.
+
+**Tests.** `panicking_inputs_are_ordered_and_leave_the_original_traces` holds the order,
+the payload, the text, the bound of five, the traces, the shared tally and the paths.
+`the_panic_text_is_in_the_failing_tests_captured_output` runs a sweep as CI does, with the
+output captured and the pool started by another test. Ten mistakes were planted one at a
+time, and at least one of the two tests failed each time: `tally` unwraps the poison; the
+text is missing, not escaped, or read from a `String` only; a worker prints the line; more
+than five traces are written; the highest input's panic is resumed; every run takes new
+file names; a repeated name takes no suffix; an old file is not cut.
 
 ---
 
