@@ -74,9 +74,11 @@ const MEMBERS: u64 = 6;
 pub const PATIENCE: u64 = 200;
 /// Two windows of check quorum, in ticks.
 const WINDOWS: u64 = 20;
-/// For how long a server may name a leader that it does not hear, in ticks: two maximum election
-/// timeouts. Its timer runs out after one at the most, and a vote it gives in that leader's own
-/// term starts the timer once more.
+/// For how long a server of a world may name a leader that it does not hear, in ticks: two
+/// maximum election timeouts. Its timer runs out after one at the most, and the vote that it
+/// gives in that leader's own term starts the timer once more. A world doubles no message. A
+/// network that does can bring a copy of the request late, and each copy that is granted starts
+/// the timer again.
 pub const NAMED_UNHEARD: u64 = 40;
 /// The most steps a world takes between the change's request and the stop. A change of three
 /// voters takes about thirty deliveries.

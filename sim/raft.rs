@@ -4175,8 +4175,10 @@ impl Report {
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, and so does one
     ///   with a more up-to-date log. A sitting leader without such a majority commits only by
-    ///   what a quarantined replica acknowledges, which does not count, as before (D-035). With
-    ///   no leader no log changes, and so no configuration, and the range stays as it is.
+    ///   what a quarantined replica acknowledges, or by what a voter acknowledged before it went
+    ///   down. Neither counts, as before (D-035). The second can still end a change, and then
+    ///   the servers that are up can be a majority of its voters. With no leader no log
+    ///   changes, and so no configuration, and the range stays as it is.
     ///
     /// **So a change that stopped half way excuses nothing by itself** (#349, D-213). Where a
     /// majority is able on each side of the configuration of the able server whose log is the
