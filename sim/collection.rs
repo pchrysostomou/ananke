@@ -50,11 +50,13 @@
 //! install stated: read off `f`'s log alone, the joint entry would still be in force there.
 //!
 //! **A move given up** ([`Shape::Abandoned`], #309). The move driver moves a replica of X to
-//! node 4, and X's leader loses its office before the change commits. With the joint entry on
-//! the old leader and on node 4 alone, or with none appended and the old leader back in
-//! office, nothing in X names node 4 any more, and it collects what it was given on an answer
-//! equal to its own descriptor. With the joint entry on the next leader the change lives on,
-//! and node 4 is refused.
+//! node 4. In three of the runs X's leader loses its office before the change commits. With the
+//! joint entry on the old leader and on node 4 alone, or with none appended and the old leader
+//! back in office, nothing in X names node 4 any more, and it collects what it was given on an
+//! answer equal to its own descriptor. With the joint entry on the next leader the change lives
+//! on, and node 4 is refused. In the fourth X's leader keeps its office and never hears that
+//! node 4 caught up: the driver gives the move up, the change outlives it, and node 4 is
+//! refused.
 //!
 //! **A change that finds a read waiting** ([`Shape::Voided`]). `n`, dropped from X, asks while
 //! X's leader has more committed than applied, so the read waits for its state. The change
@@ -205,6 +207,8 @@ pub enum Abandoned {
     /// The old leader loses its office during node 4's round, before it appends the joint
     /// entry, and is elected again.
     OldLeaderAgain,
+    /// The leader keeps its office, and node 4's round goes on past the move's end.
+    SameLeader,
 }
 
 /// How `n` comes to hold a right half its range dropped it from in [`Shape::SplitBorn`].
@@ -244,7 +248,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -256,6 +260,7 @@ impl Shape {
         Shape::Abandoned(Abandoned::NewLeader),
         Shape::Abandoned(Abandoned::JointSurvives),
         Shape::Abandoned(Abandoned::OldLeaderAgain),
+        Shape::Abandoned(Abandoned::SameLeader),
         Shape::Voided,
         Shape::SplitBorn(SplitBorn::LedOut),
         Shape::SplitBorn(SplitBorn::CreatedLate),
@@ -278,6 +283,7 @@ impl Shape {
             Shape::Abandoned(Abandoned::NewLeader) => "collection-new-leader",
             Shape::Abandoned(Abandoned::JointSurvives) => "collection-joint-survives",
             Shape::Abandoned(Abandoned::OldLeaderAgain) => "collection-old-leader-again",
+            Shape::Abandoned(Abandoned::SameLeader) => "collection-same-leader",
             Shape::Voided => "collection-voided",
             Shape::SplitBorn(SplitBorn::LedOut) => "collection-led-out",
             Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
@@ -314,6 +320,8 @@ pub enum Mark {
     Asked,
     /// The leader an install took past the change took office.
     Leads,
+    /// The operator's driver gave its move up.
+    GivenUp,
     /// The operator asked for the move again.
     Retried,
     /// The bytes of the lost success were sent again.
@@ -1835,6 +1843,21 @@ impl Bench {
                 return Ok(());
             }
             Abandoned::OldLeaderAgain => self.old_leader_again([l, m, o], created)?,
+            Abandoned::SameLeader => {
+                // What node 4 says of the checkpoint it installed is lost, and from then on it
+                // hears nothing of the leader, so all it sends is its collector's requests.
+                // Those arrive.
+                self.part(n, &[l]);
+                self.run_for(IN_FLIGHT);
+                self.sim.heal();
+                self.block(l, n);
+                self.moved(&first)?;
+                let given_up = self.now();
+                self.mark(Mark::GivenUp, given_up);
+                self.ruled(given_up)?;
+                self.serves(&[l, m, n], 2)?;
+                return Ok(());
+            }
         }
         // Nothing in X names node 4: it collects, the move is given up, and the operator moves
         // the replica again.
