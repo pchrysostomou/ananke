@@ -35343,6 +35343,16 @@ was so for 69 of the 5,144 splits asked for, and is now for 121 of 5,166
 ([51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469) before,
 [51407995658](https://github.com/pchrysostomou/ananke/actions/runs/51407995658) after).
 
+**A server that does not stay up.** One whose process ends again and again, each time within a minimum
+election timeout, grants no ordinary vote. A group that has no leader and needs that vote stands still
+until the server stays up. The cores were run so for five seconds: three servers, the leader gone for
+good, and one of the other two ending again and again and back after 1 ms. With the four variants on
+every schedule commits, about 400 entries at the median. Without them, 396 of 400 schedules commit
+nothing where that server is up for 30, 60 or 90 ms at a time, and 225 where it is up for 105 ms. At
+120 ms all commit, 339 entries at the median, and from 200 ms on the difference is two entries at most
+([51444726022](https://github.com/pchrysostomou/ananke/actions/runs/51444726022)). A promise on the
+disk would spare the group that, at the price given under "Not chosen".
+
 **What serves the reads.** Over the 1,000 seeds of each sweep, from the same run:
 
 | | By the lease, before | after | By a round, before | after |
@@ -35461,6 +35471,16 @@ every seed that its first leader comes within a minimum election timeout of its 
 made its core as any other
 ([51403221121](https://github.com/pchrysostomou/ananke/actions/runs/51403221121)).
 
+**The core that an install makes** waits too. A unit test in `crates/ananke-shard/src/server.rs` takes
+both of the host's ways to such a core, a live install's and a placeholder's
+(`the_core_that_an_install_makes_keeps_the_longest_promise`). For one minimum election timeout the core
+refuses a pre-vote and ignores a vote request, and with `PromiseForgottenAtStart` it grants both at
+once. The test fails if the host says on either way that the core has promised nothing
+([51445206761](https://github.com/pchrysostomou/ananke/actions/runs/51445206761)). No other test notices
+that at 20 seeds ([51428324778](https://github.com/pchrysostomou/ananke/actions/runs/51428324778)). At
+1,000 the node sweep does, on two seeds, and the sharded sweep and the membership scenario do not
+([51430867429](https://github.com/pchrysostomou/ananke/actions/runs/51430867429)).
+
 **Each line taken out**, one at a time, beside a control that passed
 ([51408049543](https://github.com/pchrysostomou/ananke/actions/runs/51408049543)). "The schedules"
 are the random ones above.
@@ -35520,6 +35540,12 @@ At 1,000 seeds every sweep of the correct system passes
 variant fails that passes at 20, `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep`.
 One seed of the base completed its first write too late there, by 61 ms, and none does now
 ([51413582764](https://github.com/pchrysostomou/ananke/actions/runs/51413582764)). It waits for the same audit.
+
+**The nightly's rows.** The six tests of `sim/tests/lease.rs` were weighed as D-206 says: each alone at
+1,000 seeds, beside `every_seed_passes_on_the_correct_node` of `ranges` on the same machine
+([51407501368](https://github.com/pchrysostomou/ananke/actions/runs/51407501368), under the names
+that the tests had then). They weigh 768.8, 635.3, 589.3, 117.5, 105.2 and 97.7, and went into the
+lightest shard one after the other: 20, 22, 23, 24, 2 and 3.
 
 Replay with `cargo test -p ananke-raft --test lease` and
 `cargo test -p ananke-sim --all-features --test lease`.
