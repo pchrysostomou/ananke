@@ -338,6 +338,7 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         }
     }
@@ -355,6 +356,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 1,
                 refused: false,
+                reseeded: false,
             },
         }
     }
@@ -652,6 +654,7 @@ mod tests {
                 entries: Vec::new(),
                 commit: big,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let Json::Object(raft) = ananke_raft::message::studio(&over.encode()) else {
@@ -682,6 +685,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let smallest = TAG_LEN + carrier(b"").encode().len();
