@@ -54,8 +54,12 @@
 //! reduction, and it is what makes the checker's cost track the number of writes in
 //! a window rather than the number of operations.
 //!
-//! Each key's search leaves a timeline of (time, value) for the linearization it
-//! found, so a multi-key read can later be checked against every key it covers.
+//! The checker replays each key's successful order under the register model: every
+//! completed operation occurs once, each pending one at most once, and every
+//! placement fits its operation's interval. An order that fails this is the
+//! checker's own bug. It panics with the key and the operation, and is never a
+//! violation (D-199). The order is not returned: that API comes back with its first
+//! caller, the distributed scan in Phase 5 (SHARD.md Q35).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,11 +241,6 @@ impl History {
     }
 }
 
-/// A key's value over time under the linearization found: each change, as (the
-/// time it took effect, the value from then on). The value before the first change
-/// is absent.
-pub type Timeline = Vec<(Instant, Option<Bytes>)>;
-
 /// How many states one key's search may visit.
 pub const BUDGET: usize = 2_000_000;
 
@@ -261,11 +260,18 @@ pub struct Violation {
     pub exhausted: bool,
 }
 
+pub(crate) const UNDECIDED: &str = "undecided: ";
+
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "linearizability: key {:?}: {} of {} operations placed{}; could not place",
+            "{}key {:?}: {} of {} operations placed{}; could not place",
+            if self.exhausted && std::env::var_os("PLANT_OLD").is_none() {
+                UNDECIDED
+            } else {
+                "linearizability: "
+            },
             String::from_utf8_lossy(&self.key),
             self.deepest,
             self.ops,
@@ -291,22 +297,34 @@ impl std::fmt::Display for Violation {
     }
 }
 
-/// Checks every key's operations and returns each key's timeline.
+/// Checks every key's operations and verifies each successful search witness.
 ///
 /// # Errors
 ///
 /// The first key with no linearization, or whose search ran out of budget.
-pub fn check(history: &History) -> Result<BTreeMap<Bytes, Timeline>, Violation> {
+///
+/// # Panics
+///
+/// If the search returns an invalid witness, naming the key and offending operation.
+pub fn check(history: &History) -> Result<(), Violation> {
+    check_with(history, linearize, |_, _, _| {})
+}
+
+/// [`check`] with its search given, so that a test can hand it a bad witness (D-199).
+fn check_with(
+    history: &History,
+    search: impl Fn(&[&Op]) -> Result<Vec<usize>, Stuck>,
+    mut changed: impl FnMut(&Bytes, Instant, &Option<Bytes>),
+) -> Result<(), Violation> {
     let mut by_key: BTreeMap<Bytes, Vec<&Op>> = BTreeMap::new();
     for op in &history.ops {
         by_key.entry(op.op.key().clone()).or_default().push(op);
     }
-    let mut timelines = BTreeMap::new();
     for (key, mut ops) in by_key {
         ops.sort_by_key(|op| op.call);
-        match linearize(&ops) {
+        match search(&ops) {
             Ok(order) => {
-                timelines.insert(key, timeline(&ops, &order));
+                verify_order(&key, &ops, &order, &mut changed);
             }
             Err(stuck) => {
                 return Err(Violation {
@@ -319,7 +337,7 @@ pub fn check(history: &History) -> Result<BTreeMap<Bytes, Timeline>, Violation> 
             }
         }
     }
-    Ok(timelines)
+    Ok(())
 }
 
 /// The value after `op` runs on `value`, or `None` when its result contradicts
@@ -409,6 +427,17 @@ fn set(mask: &mut [u64], i: usize, on: bool) {
     } else {
         mask[i / 64] &= !(1 << (i % 64));
     }
+}
+
+/// PLANT (review of #92): `PLANT_BUDGET`, or the tree's own budget.
+fn plant_budget() -> usize {
+    static BUDGET_READ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET_READ.get_or_init(|| {
+        std::env::var("PLANT_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(BUDGET)
+    })
 }
 
 /// Where a failed search got to.
@@ -522,7 +551,7 @@ fn linearize(ops: &[&Op]) -> Result<Vec<usize>, Stuck> {
         value: None,
         order: Vec::new(),
         seen: BTreeSet::new(),
-        budget: BUDGET,
+        budget: plant_budget(),
         deepest: 0,
         stuck: Vec::new(),
     };
@@ -541,24 +570,49 @@ fn linearize(ops: &[&Op]) -> Result<Vec<usize>, Stuck> {
     }
 }
 
-/// The timeline of the linearization `order`: each operation takes effect at its
-/// invocation or right after the operation before it, whichever is later, which is
-/// inside its window by construction.
-fn timeline(ops: &[&Op], order: &[usize]) -> Timeline {
-    let mut value: Option<Bytes> = None;
+// D-199: the earliest instant at which each operation can follow its predecessor
+// must fit inside its own interval. Operations at the same instant may be ordered
+// either way. The model itself decides whether this operation's result is legal.
+fn verify_order(
+    key: &Bytes,
+    ops: &[&Op],
+    order: &[usize],
+    changed: &mut impl FnMut(&Bytes, Instant, &Option<Bytes>),
+) {
+    let mut placed = vec![false; ops.len()];
     let mut at = Instant::ZERO;
-    let mut out = Vec::new();
-    for &i in order {
-        let op = ops[i];
+    let mut value = None;
+    for &index in order {
+        let Some(&op) = ops.get(index) else {
+            panic!(
+                "invalid linearization witness for key {key:?}: unknown operation index {index}"
+            );
+        };
+        assert!(
+            !placed[index],
+            "invalid linearization witness for key {key:?}: duplicate operation {op:?}"
+        );
+        placed[index] = true;
         at = at.max(op.call);
-        let after =
-            apply(&op.op, op.result.as_ref(), &value).expect("the order is a linearization");
+        assert!(
+            op.ret.is_none_or(|ret| at <= ret),
+            "invalid linearization witness for key {key:?}: operation {op:?} returned before its position at {at:?}"
+        );
+        let after = apply(&op.op, op.result.as_ref(), &value).unwrap_or_else(|| {
+            panic!("invalid linearization witness for key {key:?}: operation {op:?} cannot apply at value {value:?}")
+        });
         if after != value {
-            out.push((at, after.clone()));
+            changed(key, at, &after);
             value = after;
         }
     }
-    out
+    if let Some((_, op)) = ops
+        .iter()
+        .enumerate()
+        .find(|(i, op)| op.ret.is_some() && !placed[*i])
+    {
+        panic!("invalid linearization witness for key {key:?}: missing completed operation {op:?}");
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +620,20 @@ mod tests {
     use super::*;
     use ananke_env::{ApplyEffect, NodeId};
     use std::time::Duration;
+
+    // Existing witness regressions assert the values and virtual instants of the
+    // transitions observed by the same verification that the public checker runs.
+    fn checked_changes(history: &History) -> BTreeMap<Bytes, Vec<(Instant, Option<Bytes>)>> {
+        let mut changes = BTreeMap::<_, Vec<_>>::new();
+        check_with(history, linearize, |key, at, value| {
+            changes
+                .entry(key.clone())
+                .or_default()
+                .push((at, value.clone()));
+        })
+        .unwrap();
+        changes
+    }
 
     fn at(ms: u64) -> Instant {
         Instant::ZERO + Duration::from_millis(ms)
@@ -648,7 +716,7 @@ mod tests {
             cas(1, 4, 5, Some("a"), "b", true),
             get(2, 6, 7, Some("b")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(
             timelines[&b("k")],
             vec![(at(0), Some(b("a"))), (at(4), Some(b("b")))]
@@ -761,7 +829,7 @@ mod tests {
     #[test]
     fn a_write_is_never_forced_so_its_value_is_never_lost() {
         let h = history(vec![put(1, 0, Some(1), "a"), get(2, 2, 3, Some("a"))]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(timelines[&b("k")], vec![(at(0), Some(b("a")))]);
         // A delete writes too.
         let deleted = history(vec![
@@ -836,7 +904,7 @@ mod tests {
         ops.extend((0..80u64).map(|i| get(10 + i, 2, 400, Some("a"))));
         ops.push(put(1, 3, Some(401), "b"));
         ops.push(get(999, 402, 403, Some("b")));
-        let timelines = check(&history(ops)).unwrap();
+        let timelines = checked_changes(&history(ops));
         assert_eq!(
             timelines[&b("k")],
             vec![(at(0), Some(b("a"))), (at(3), Some(b("b")))]
@@ -897,7 +965,7 @@ mod tests {
             get(4, 2, 11, Some("b")),
             get(5, 20, 21, Some("a")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(
             timelines[&b("k")],
             vec![(at(1), Some(b("b"))), (at(2), Some(b("a")))],
@@ -909,11 +977,8 @@ mod tests {
     /// every operation of the key exactly once, and a replay of it from an absent
     /// register applies at every step.
     ///
-    /// Nothing outside this module reads it — `check`'s timelines are dropped at
-    /// all three call sites — so a commit that marked an operation linearized
-    /// without putting it in the order would be invisible everywhere else. The
-    /// history mixes forced reads with writes so the forced commit's own
-    /// bookkeeping is what is under test.
+    /// The public checker verifies this witness too (D-199). This independent
+    /// replay mixes forced reads with writes to pin the forced commit's bookkeeping.
     #[test]
     fn the_order_a_search_returns_replays_under_the_specification() {
         let ops = vec![
@@ -949,6 +1014,70 @@ mod tests {
             placed.iter().all(|&p| p),
             "an operation is missing from the order: {order:?}"
         );
+    }
+
+    #[test]
+    fn invalid_witnesses_name_the_key_and_first_bad_operation() {
+        let ops = [
+            put(1, 0, Some(1), "a"),
+            get(2, 0, 4, Some("a")),
+            put(3, 5, None, "b"),
+        ];
+        let refs: Vec<_> = ops.iter().collect();
+        let key = b("witness-fixture");
+        verify_order(&key, &refs, &[0, 1], &mut |_, _, _| {});
+        verify_order(&key, &refs, &[0, 1, 2], &mut |_, _, _| {});
+        for (order, message, operation) in [
+            (&[0][..], "missing completed operation", "process: 2"),
+            (&[1, 0], "cannot apply at value", "process: 2"),
+            (&[2, 0, 1], "returned before its position", "process: 1"),
+            (&[0, 1, 2, 2], "duplicate operation", "process: 3"),
+            (&[3], "unknown operation index 3", "index 3"),
+        ] {
+            let panic =
+                std::panic::catch_unwind(|| verify_order(&key, &refs, order, &mut |_, _, _| {}))
+                    .expect_err("the invalid witness passed");
+            let text = panic.downcast_ref::<String>().unwrap();
+            assert!(
+                text.contains("witness-fixture")
+                    && text.contains(message)
+                    && text.contains(operation),
+                "{text}"
+            );
+        }
+    }
+
+    /// A search that returns a bad order is the checker's bug, and the checker must
+    /// not report it as a violation: a variant's counter would take it for a catch.
+    #[test]
+    fn a_bad_witness_panics_and_is_never_a_violation() {
+        let history = history(vec![
+            put(1, 0, Some(1), "a"),
+            get(2, 0, 4, Some("a")),
+            put(3, 5, None, "b"),
+        ]);
+        let verdict = |order: &[usize]| {
+            std::panic::catch_unwind(|| check_with(&history, |_| Ok(order.to_vec()), |_, _, _| {}))
+        };
+        for order in [&[0, 1][..], &[0, 1, 2]] {
+            assert!(matches!(verdict(order), Ok(Ok(()))), "{order:?}");
+        }
+        for (order, message) in [
+            (&[][..], "missing completed operation"),
+            (&[0], "missing completed operation"),
+            (&[1, 0], "cannot apply at value"),
+            (&[2, 0, 1], "returned before its position"),
+            (&[0, 1, 1], "duplicate operation"),
+            (&[3], "unknown operation index 3"),
+        ] {
+            match verdict(order) {
+                Ok(reported) => panic!("{order:?} was reported as {reported:?}"),
+                Err(panic) => {
+                    let text = panic.downcast_ref::<String>().expect("a formatted panic");
+                    assert!(text.contains(message), "{order:?}: {text}");
+                }
+            }
+        }
     }
 
     /// A record of the trace at `ms`, decided then.
@@ -1404,7 +1533,7 @@ mod tests {
             put(1, 2, Some(3), "a"),
             get(2, 4, 5, Some("a")),
         ]);
-        let timelines = check(&h).unwrap();
+        let timelines = checked_changes(&h);
         assert_eq!(timelines.len(), 2);
     }
 }
