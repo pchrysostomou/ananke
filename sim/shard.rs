@@ -1778,7 +1778,7 @@ fn run_watched(
     range_variants: RangeVariants,
     mut watch: Watch,
 ) -> Report {
-    let mut sim = Sim::new(config(seed, &schedule));
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
     let nodes: Vec<NodeId> = (0..NODES as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
