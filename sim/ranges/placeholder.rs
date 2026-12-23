@@ -28,7 +28,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
-use ananke_raft::message::{Message, SnapshotStatus};
+use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::server::ServerConfig;
@@ -455,10 +455,10 @@ impl Cut {
     /// The run's verdict: sound as a whole, and node 5 what its arm says.
     ///
     /// The correct node and the variant reach their leader by no route from the restart until
-    /// range 0's first answer reaches node 5, which is after the heal. What the correct node
+    /// range 0's first answer reaches node 5, which is after the heal. All the correct node
     /// sends its leader until then is a rejection of [`JOINED`] for an append it took from
-    /// it, or D-127's `Waiting`. Its rejections draw a stream, whose snapshot installs only
-    /// after the heal. The replica of [`HELD`] acknowledges nothing until then either. The
+    /// it. Its rejections draw a stream, which it leaves unanswered, and the snapshot installs
+    /// only after the heal. The replica of [`HELD`] acknowledges nothing until then either. The
     /// variant sends nothing at all, and no stream is opened. The control sends all of it,
     /// and is fed inside the cut.
     ///
@@ -534,7 +534,9 @@ impl Cut {
     /// - each rejection answers one append of its range, term and previous index that had
     ///   reached node 5, and no append is answered twice;
     /// - until range 0 answers node 5, every message is a rejection, traced at the time its
-    ///   frame left, or D-127's `Waiting`;
+    ///   frame left. D-127's `Waiting` may leave without a route too, but none does here: a
+    ///   node sends it only while it makes an install, and node 5 takes no chunk before it
+    ///   has a route. So a `Waiting` is held to the rule as any answer to a chunk is;
     /// - once range 0 has answered, and at all times in the control, nothing is sent back
     ///   for want of a route.
     fn traffic(&self) -> Result<Traffic, String> {
@@ -604,14 +606,7 @@ impl Cut {
                             }
                             continue;
                         }
-                        let waiting = matches!(
-                            message,
-                            Message::InstallSnapshotResponse {
-                                status: SnapshotStatus::Waiting,
-                                ..
-                            }
-                        );
-                        if routed.is_none() && !waiting {
+                        if routed.is_none() {
                             return Err(format!(
                                 "node 5 sent node 4 a message of range {range} by no route: \
                                  {message:?}"
@@ -845,6 +840,23 @@ impl LostVoter {
         })
     }
 
+    /// The first message node 5 sent the leader since its restart that is no placeholder's
+    /// rejection, with its range, if it sent one.
+    fn besides_rejections(&self) -> Option<(u64, Message)> {
+        let sent = self.records[self.from..]
+            .iter()
+            .filter_map(|record| match &record.event {
+                TraceEvent::MessageSent {
+                    from, to, payload, ..
+                } if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)) => {
+                    Some(messages_of(payload))
+                }
+                _ => None,
+            });
+        sent.flatten()
+            .find(|(_, message)| rejected(message).is_none())
+    }
+
     /// Where the leader's trace says that an answer of node 5's left it unable to confirm.
     fn told(&self) -> Option<usize> {
         self.first(|event| {
@@ -862,12 +874,16 @@ impl LostVoter {
     }
 
     /// The correct run's verdict: sound as a whole, and the leader told by the placeholder's
-    /// first rejection what no silence could tell it.
+    /// first frame what no silence could tell it.
     ///
-    /// The first frame of node 5's to reach the leader is a rejection it sent back for want
-    /// of a route. The step that takes it forgets the follower's old log (D-042), finds that
-    /// no round can confirm a read, and drops the reads that wait. From there on the leader
-    /// refuses every read, confirms none, holds no more than before, and goes on committing.
+    /// Node 5 never learns its leader's address. So from its restart on it sends the leader
+    /// nothing but rejections, each sent back for want of a route. The leader takes the first
+    /// frame of them at the instant it arrives: its clients only read until then, and no
+    /// write holds the range's core. At that instant it forgets the follower's old log
+    /// (D-042), finds that no round can confirm a read, and drops the reads that wait. A
+    /// leader that passes that frame over and acts on a later one fails here. From there on
+    /// the leader refuses every read, confirms none, holds no more than before, and goes on
+    /// committing.
     ///
     /// # Errors
     ///
@@ -893,6 +909,11 @@ impl LostVoter {
         if heard < returned {
             return no("node 5 was heard before it sent a rejection back");
         }
+        if let Some((range, message)) = self.besides_rejections() {
+            return no(&format!(
+                "node 5 sent node 4 a message of range {range} by no route: {message:?}"
+            ));
+        }
         let reset = self.first(|event| {
             matches!(
                 event,
@@ -908,8 +929,12 @@ impl LostVoter {
             return no("the rejection left node 5's old progress, or its reads, standing");
         };
         let (step, arrived) = (self.records[told].decided, self.records[heard].at);
-        if told < heard || step < arrived || self.records[reset].decided != step {
-            return no("the leader took the rejection in no one step of its own");
+        if told < heard || step != arrived || self.records[reset].decided != step {
+            return no(&format!(
+                "node 5's first frame reached the leader at {arrived:?}, and its reads and \
+                 node 5's progress changed at {step:?} and {:?}",
+                self.records[reset].decided
+            ));
         }
         let TraceEvent::RaftReadsConfirmable { dropped, .. } = self.records[told].event else {
             unreachable!("`told` finds nothing else")

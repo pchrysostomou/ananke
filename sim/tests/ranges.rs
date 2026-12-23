@@ -1141,9 +1141,9 @@ fn cut_off(seeds: u64, arm: Arm) {
 /// A node cut off from every replica of range 0, with no address for the leader that takes
 /// it into a range (`placeholder::cut`): its placeholder's rejections reach that leader,
 /// each answering one append, and draw a snapshot stream inside the cut. Nothing else of the
-/// node's goes there but D-127's `Waiting`, not even an acknowledgement by the replica it
-/// holds of another range the same leader leads, and the snapshot installs only after range
-/// 0 has answered: the node learned the address from nobody else. On every seed.
+/// node's goes there: no answer to a chunk, and no acknowledgement by the replica it holds of
+/// another range the same leader leads. The snapshot installs only after range 0 has
+/// answered: the node learned the address from nobody else. On every seed.
 // D-180
 #[test]
 fn a_placeholder_without_a_route_is_heard_and_its_node_learns_none() {
@@ -1186,10 +1186,11 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
 }
 
 /// A voter that loses its store while range 0 has no leader, its range led by a node that
-/// joined (`placeholder::lost_voter`). The placeholder's first rejection tells the leader
-/// what no silence could: it forgets the store it knew (D-042), traces
-/// `RaftReadsConfirmable { confirmable: false }` in the same step (D-129), drops the reads
-/// that wait and refuses every later one, and goes on committing. On every seed.
+/// joined (`placeholder::lost_voter`). The placeholder's first frame of rejections tells the
+/// leader what no silence could. At the instant it arrives the leader forgets the store it
+/// knew (D-042), traces `RaftReadsConfirmable { confirmable: false }` (D-129) and drops the
+/// reads that wait. It refuses every later one, and goes on committing. The node sends its
+/// leader nothing but such rejections. On every seed.
 // D-180
 #[test]
 fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {

@@ -3936,10 +3936,13 @@ mod tests {
     }
 
     /// A chunk whose sender this node holds no route to takes no slot under the receive
-    /// cap (SHARD.md §5; D-180). At a cap of two, the first chunks of two such streams,
-    /// each to a placeholder, leave both slots free: neither is staged, both are counted,
-    /// and range 0 is asked for their leader's address. The stream that has a route is then
-    /// taken and answered.
+    /// cap (SHARD.md §5; D-180), whatever the node has of the range it names. At a cap of
+    /// two, the first chunks of two such streams leave both slots free: neither is staged,
+    /// both are counted, and range 0 is asked for each leader's address. The stream that has
+    /// a route is then taken and answered.
+    ///
+    /// The two are streams to placeholders, which this node's own rejections draw, and then
+    /// streams to replicas it holds, as after a restart: it kept them and forgot its routes.
     ///
     /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
     /// it has no route to answer by, and tells the stream it could answer to wait for a
@@ -3947,13 +3950,15 @@ mod tests {
     // D-180
     #[test]
     fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
-        const UNROUTED: ServerId = ServerId(4);
+        /// The two streams this node cannot answer: the range of each, and its leader.
+        const UNROUTED: [(RangeId, ServerId); 2] =
+            [(RangeId(8), ServerId(4)), (RangeId(9), ServerId(5))];
         /// The slots the two unanswerable streams hold, the slots once the routable one
         /// has asked, what it was answered, the chunks dropped, and the lookups made.
         type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
-        let run = |variants: NodeVariants| -> Seen {
+        let run = |variants: NodeVariants, replicas: bool| -> Seen {
             let (seen, _) = on_a_node(move |env| async move {
-                let (mut task, _store, _local, follower) = task_on(&env, R2, &[]).await;
+                let (mut task, store, _local, follower) = task_on(&env, R2, &[]).await;
                 let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
                 task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
                 task.plan.host(R2, spans);
@@ -3972,31 +3977,47 @@ mod tests {
                     done: false,
                     data: Bytes::from_static(b"first"),
                 };
-                for range in [RangeId(8), RangeId(9)] {
-                    lock(&task.placeholders).insert(range);
-                    task.chunk(range, UNROUTED, first_chunk.clone()).await;
+                for (range, leader) in UNROUTED {
+                    if replicas {
+                        let prefix = KeyPrefix::group(range.get());
+                        let (replica, _) = store
+                            .open_sibling(prefix.clone())
+                            .await
+                            .expect("the replica's store opens");
+                        lock(&task.stores).insert(range, Arc::new(replica));
+                        task.plan.host(range, vec![prefix.span()]);
+                    } else {
+                        lock(&task.placeholders).insert(range);
+                    }
+                    task.chunk(range, leader, first_chunk.clone()).await;
                 }
                 let held = task.plan.meters().receiving;
                 task.chunk(R2, FOLLOWER, first_chunk).await;
                 let reply = answered(&env, &follower).await;
                 let meters = task.plan.meters();
                 let asked = lookups.count(|job| {
-                    matches!(job, crate::server::MetaJob::LookupNode(node) if *node == UNROUTED)
+                    matches!(job, crate::server::MetaJob::LookupNode(node)
+                        if UNROUTED.iter().any(|(_, leader)| leader == node))
                 });
                 (held, meters.receiving, reply, meters.unrouted, asked)
             });
             seen
         };
-        assert_eq!(
-            run(NodeVariants::correct()),
-            (0, 1, Some(SnapshotStatus::More), 2, 1)
-        );
-        assert_eq!(
-            run(NodeVariants::of(&[
-                NodeVariant::UnanswerableStreamTakesASlot
-            ])),
-            (2, 2, Some(SnapshotStatus::Waiting), 0, 1)
-        );
+        for replicas in [false, true] {
+            assert_eq!(
+                run(NodeVariants::correct(), replicas),
+                (0, 1, Some(SnapshotStatus::More), 2, 2),
+                "streams to replicas the node holds: {replicas}"
+            );
+            assert_eq!(
+                run(
+                    NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]),
+                    replicas
+                ),
+                (2, 2, Some(SnapshotStatus::Waiting), 0, 2),
+                "the pair, streams to replicas the node holds: {replicas}"
+            );
+        }
     }
 
     /// The bound's reading (#120's third finding): a stream whose answer has reached the
