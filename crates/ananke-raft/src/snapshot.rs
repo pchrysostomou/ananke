@@ -756,6 +756,7 @@ impl Sender {
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
+        println!("FILE {:.6} opens {} to {to:?}: {files:?}", ananke_env::Clock::now(env.clock()).as_nanos() as f64 / 1e9, dir.display());
         if files.is_empty() {
             return Err(bad("the checkpoint directory is empty"));
         }
