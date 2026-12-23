@@ -1672,7 +1672,8 @@ impl StartOver {
 pub enum RangeRemovedCause {
     /// The range was merged into its left neighbour.
     Merged,
-    /// The replica was collected once its removal committed (D-033).
+    /// The replica was collected, once its range's leader answered with a committed descriptor
+    /// that leaves the node out (D-033, D-166).
     Collected,
 }
 

@@ -1071,8 +1071,14 @@ impl<E: Environment> Task<E> {
         let Some(_hold) = self.switching.try_enter(range) else {
             return Ok(false);
         };
+        // What the collector asked of the leader's answer, asked again where the deletion
+        // starts: an answer of a generation below the replica's own is behind what it applied,
+        // and one of the same generation proves nothing for a replica whose own descriptor
+        // still names this node.
+        // D-166
         if self.id != candidate.node
-            || proof.excluded_at <= descriptor.generation
+            || proof.excluded_at < descriptor.generation
+            || (proof.excluded_at == descriptor.generation && descriptor.voters.contains(&self.id))
             || !self
                 .quiet
                 .as_ref()
@@ -3823,6 +3829,68 @@ pub(crate) mod tests {
                 Message::InstallSnapshotResponse { status, .. } => Some(status),
                 _ => None,
             })
+    }
+
+    /// The switch asks the collector's question of a proof again before it deletes anything. It
+    /// takes one of a later generation than the replica's descriptor, and one of the same
+    /// generation for a replica whose own descriptor leaves this node out. It refuses one of an
+    /// earlier generation, and one of the same generation for a replica whose own descriptor
+    /// names this node, and then what the replica holds stays as it was.
+    // D-166
+    #[test]
+    fn a_collection_refuses_a_proof_behind_its_replica_or_that_its_replica_contradicts() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+
+        let (named, left_out) = ([1, 2, 3], [2, 3, 4]);
+        for (voters, excluded_at, collects) in [
+            (named, 3, true),
+            (named, 2, false),
+            (named, 1, false),
+            (left_out, 3, true),
+            (left_out, 2, true),
+            (left_out, 1, false),
+        ] {
+            let what = format!("voters {voters:?} at generation 2, a proof at {excluded_at}");
+            let (_, trace) = on_a_node({
+                let what = what.clone();
+                move |env| async move {
+                    let held = RangeDescriptor {
+                        voters: voters.map(ServerId).to_vec(),
+                        ..described(R2, "k0", "k9", 2)
+                    };
+                    let (mut task, store, _, _follower) =
+                        task_on(&env, R2, std::slice::from_ref(&held)).await;
+                    let mut writes = ananke_storage::WriteBatch::new();
+                    writes.put(store.prefix().descriptor_key(), held.encode());
+                    store.apply(1, writes).await.expect("an apply");
+                    let last_contact = env.clock().now();
+                    let quiet = QuietRanges::silent_since(R2, last_contact);
+                    task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                    let proof = RemovalProof {
+                        excluded_at,
+                        candidate: Candidate {
+                            descriptor: held.clone(),
+                            node: ServerId(1),
+                            incarnation: store.incarnation(),
+                            last_contact,
+                        },
+                    };
+                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    assert_eq!(collected, collects, "{what}");
+                    let kept = (!collects).then_some(held);
+                    assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
+                    assert_eq!(lock(&task.stores).contains_key(&R2), !collects, "{what}");
+                    let key = store.prefix().descriptor_key();
+                    let stored = store.engine().get(&key).await.expect("a read");
+                    assert_eq!(stored, kept.map(|held| held.encode()), "{what}");
+                }
+            });
+            let removed = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                .count();
+            assert_eq!(removed, usize::from(collects), "{what}");
+        }
     }
 
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it

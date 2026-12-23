@@ -2090,6 +2090,13 @@ impl<E: Environment> Host for ServerHost<E> {
             let range = candidate.descriptor.range;
             // After recovery the durable applied index can be ahead of the
             // volatile commit index, which restarts at the snapshot floor.
+            //
+            // The configuration in force is not asked about. A replica the range dropped can
+            // hold the entry that dropped it, or the joint one before it, and never learn
+            // that it committed: the leader sends it nothing of its own accord once it is out
+            // of the configuration, and only answers its answers. Holding out for that
+            // entry to apply would keep such a replica for good.
+            // D-166: the proof rests on what the leader held, and not on this log.
             if core.role() != Role::Leader
                 && core.commit() <= core.applied()
                 && self

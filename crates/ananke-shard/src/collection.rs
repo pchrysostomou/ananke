@@ -4,7 +4,9 @@
 //! descriptor read while its configuration in force names that node, on either side, or its
 //! change in flight does (`refusal`), and a change asked of it takes back the reads still
 //! waiting there. A descriptor it does answer with is committed state, and where that leaves
-//! the node out, nothing after it in the leader's log names the node when it answers.
+//! the node out, nothing after it in the leader's log names the node when it answers. So a
+//! descriptor equal to the replica's own is proof as well as one of a later generation
+//! (`Candidate::exclusion`).
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,9 +91,19 @@ impl QuietRanges {
     pub(crate) fn forget(&mut self, range: RangeId) {
         self.ranges.remove(&range);
     }
+
+    /// The one clock of `range`, which last heard a leader at `last_contact`.
+    #[cfg(test)]
+    pub(crate) fn silent_since(range: RangeId, last_contact: Instant) -> Self {
+        let mut quiet = Self::new(Duration::from_secs(2));
+        quiet.ranges.insert(range, (last_contact, last_contact));
+        quiet
+    }
 }
 
-/// A descriptor obtained from the leader at a peer location named by meta.
+/// What the range's leader answered, where it proves that the range dropped the replica
+/// (`Candidate::exclusion`): the silent incarnation, and the generation of the descriptor
+/// that leaves its node out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovalProof {
     pub(crate) candidate: Candidate,
@@ -204,14 +216,31 @@ pub(crate) fn dynamic_range(base: &Path, name: &OsStr) -> Option<RangeId> {
 }
 
 impl Candidate {
-    fn exclusion(&self, descriptor: RangeDescriptor) -> Option<RemovalProof> {
-        (descriptor.range == self.descriptor.range
-            && descriptor.generation > self.descriptor.generation
-            && !descriptor.voters.contains(&self.node))
-        .then(|| RemovalProof {
-            candidate: self.clone(),
-            excluded_at: descriptor.generation,
-        })
+    /// The proof that the range dropped this replica, where `answer`, the descriptor its
+    /// leader confirmed, is one: it is of the replica's range, its voters leave the node out,
+    /// and it is of a later generation than the descriptor the replica applied, or that very
+    /// descriptor, span, state and voters.
+    ///
+    /// A later generation meets a replica that missed its removal. An equal descriptor meets
+    /// one that has nothing left to hear, and no later generation need ever come: a replica
+    /// that applied its own removal, as the leader that drove it does, or a learner whose
+    /// change was abandoned after its install. An answer of an earlier generation is behind
+    /// what the replica applied and proves nothing, and neither does one of the same
+    /// generation that differs in anything.
+    ///
+    /// Without the leader's refusal ([`refusal`]) neither would do. A learner being added
+    /// holds a descriptor that leaves it out from its install until `C_new` applies, and the
+    /// leader's own applied descriptor leaves it out for as long.
+    // D-166
+    fn exclusion(&self, answer: &RangeDescriptor) -> Option<RemovalProof> {
+        let own = &self.descriptor;
+        (answer.range == own.range
+            && !answer.voters.contains(&self.node)
+            && (answer.generation > own.generation || answer == own))
+            .then(|| RemovalProof {
+                candidate: self.clone(),
+                excluded_at: answer.generation,
+            })
     }
 }
 
@@ -339,7 +368,7 @@ impl Queries {
         let query = self.requests.remove(&seq)?;
         self.active.remove(&query.candidate.descriptor.range);
         if query.range != META_RANGE {
-            return query.candidate.exclusion(descriptor).map(Observed::Proof);
+            return query.candidate.exclusion(&descriptor).map(Observed::Proof);
         }
         if !descriptor.contains(&query.candidate.descriptor.start) {
             return None;
@@ -504,21 +533,88 @@ mod tests {
         );
     }
 
+    /// What proves a replica removed (D-166). For a replica whose own descriptor names its
+    /// node, which missed its removal: the leader's, of a later generation, without the node.
+    /// For one whose own leaves its node out, which has nothing more to hear: that, or its own
+    /// descriptor and no other of its generation. An earlier generation, another range's
+    /// descriptor and one that names the node prove nothing to either.
     #[test]
-    fn an_equal_generation_or_a_placement_still_including_the_replica_cannot_retire_it() {
-        let local = candidate();
-        let mut other = local.descriptor.clone();
-        other.generation += 1;
-        assert!(local.exclusion(other.clone()).is_none());
-        other.voters.retain(|v| *v != local.node);
-        other.range = RangeId(7);
-        assert!(local.exclusion(other.clone()).is_none());
-        other.range = local.descriptor.range;
-        other.generation = local.descriptor.generation;
-        assert!(local.exclusion(other.clone()).is_none());
-        other.generation -= 1;
-        assert!(local.exclusion(other).is_none());
-        let mut system = local;
+    fn a_later_exclusion_or_the_replicas_own_descriptor_in_full_proves_its_removal() {
+        let missed = candidate();
+        let at = |generation: u64, voters: [u64; 3]| RangeDescriptor {
+            generation,
+            voters: voters.map(ServerId).to_vec(),
+            ..missed.descriptor.clone()
+        };
+        let applied = Candidate {
+            descriptor: at(4, [1, 2, 4]),
+            ..missed.clone()
+        };
+        let proof = |of: &Candidate, excluded_at: u64| {
+            Some(RemovalProof {
+                candidate: of.clone(),
+                excluded_at,
+            })
+        };
+
+        for replica in [&missed, &applied] {
+            assert_eq!(
+                replica.exclusion(&at(5, [1, 2, 4])),
+                proof(replica, 5),
+                "a later generation without the node"
+            );
+            for (what, answer) in [
+                ("a later generation with the node", at(5, [1, 2, 3])),
+                ("an earlier generation without it", at(3, [1, 2, 4])),
+                (
+                    "another range's descriptor",
+                    RangeDescriptor {
+                        range: RangeId(7),
+                        ..at(5, [1, 2, 4])
+                    },
+                ),
+                ("one generation, with the node", at(4, [1, 2, 3])),
+                ("one generation, other voters", at(4, [1, 2, 5])),
+                (
+                    "one generation, another start",
+                    RangeDescriptor {
+                        start: user_key(b"b"),
+                        ..at(4, [1, 2, 4])
+                    },
+                ),
+                (
+                    "one generation, another end",
+                    RangeDescriptor {
+                        end: user_key(b"y"),
+                        ..at(4, [1, 2, 4])
+                    },
+                ),
+                (
+                    "one generation, another state",
+                    RangeDescriptor {
+                        state: RangeState::Subsumed,
+                        ..at(4, [1, 2, 4])
+                    },
+                ),
+            ] {
+                assert_eq!(replica.exclusion(&answer), None, "{what}");
+            }
+        }
+        assert_eq!(
+            applied.exclusion(&applied.descriptor),
+            proof(&applied, 4),
+            "its own descriptor in full"
+        );
+        assert_eq!(
+            missed.exclusion(&applied.descriptor),
+            None,
+            "the generation it holds, without the node it still names"
+        );
+    }
+
+    #[test]
+    fn a_collector_never_asks_about_a_system_range() {
+        let mut system = candidate();
         system.descriptor.range = META_RANGE;
         assert!(
             Queries::new(13, 17)

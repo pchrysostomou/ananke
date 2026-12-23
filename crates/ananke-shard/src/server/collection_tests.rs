@@ -612,6 +612,92 @@ fn a_change_refuses_no_operators_read_and_no_location_read() {
     }
 }
 
+/// [`ASKER`]'s collector asks X's leader about the replica it holds at `own`, over the network:
+/// its location read, answered here as the meta range would, and its descriptor read, which
+/// the leader serves. The proof the collector makes of the leader's answer, if it is one.
+async fn collected(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    core: &mut Raft,
+    own: &RangeDescriptor,
+    sock: &Sock,
+) -> Option<RemovalProof> {
+    let mut queries = Queries::new(collection_client(ServerId(ASKER)), 17);
+    let received = async || {
+        let (from, bytes) = host.sock.recv().await.expect("a message");
+        assert_eq!(from, at(ASKER));
+        CollectionRead::decode(bytes).expect("a collector's read")
+    };
+    let silent = RemovalCandidate {
+        descriptor: own.clone(),
+        node: ServerId(ASKER),
+        incarnation: 1,
+        last_contact: env.clock().now(),
+    };
+    let location = queries
+        .begin(silent, BTreeSet::from([at(1)]))
+        .expect("X is a user range");
+    location.send(sock).await;
+    let asked = received().await;
+    assert_eq!((asked.range, asked.proving()), (META_RANGE, None));
+    let located = RangedResponse {
+        range: META_RANGE,
+        ..answer(asked.request.client, asked.request.seq, holding(own))
+    };
+    let leader_only = |id| (id == ServerId(1)).then(|| at(1));
+    let Some(Observed::Read(confirm)) = queries.observe(at(1), located, leader_only) else {
+        panic!("a location is followed by a descriptor read")
+    };
+    confirm.send(sock).await;
+    let asked = received().await;
+    assert_eq!((asked.range, asked.proving()), (X, Some(ServerId(ASKER))));
+
+    let through = core.commit();
+    let mut heard = served(env, host, core, through, arrived(&asked), sock).await;
+    let answered = heard.pop().expect("the leader answers");
+    assert!(heard.is_empty(), "once");
+    match queries.observe(at(1), answered, leader_only)? {
+        Observed::Proof(proof) => Some(proof),
+        Observed::Read(_) => panic!("the leader's answer is the last read"),
+    }
+}
+
+/// The leader answers a node it is dropping once `C_new` is in its log, and until `C_new`
+/// applies the answer still names the node, which proves nothing. From then on it proves the
+/// removal to the replica that missed it, and to the one that applied it and holds that very
+/// descriptor.
+#[test]
+fn a_dropped_node_gets_its_proof_only_once_the_leader_has_applied_the_removal() {
+    on_a_node(|env| async move {
+        let before = described(1, &[1, 2, ASKER]);
+        let after = described(2, &[1, 2]);
+        let (host, applier) = server_one(&env, &before, &Queue::new()).await;
+        let sock = listening(&env, ASKER).await;
+        let mut core = dropped();
+        apply_committed(&applier, &mut core).await;
+        assert_eq!((core.membership_index(), core.applied()), (3, 2));
+        assert_eq!(
+            collected(&env, &host, &mut core, &before, &sock).await,
+            None,
+            "C_new is appended and not applied"
+        );
+
+        acknowledged(&mut core, 2, 3, now_nanos(&env));
+        apply_committed(&applier, &mut core).await;
+        assert_eq!((core.commit(), core.applied()), (3, 3));
+        assert_eq!(lock(&host.descriptors)[&X], after);
+        for (what, own) in [("missed it", before), ("applied it", after)] {
+            let proof = collected(&env, &host, &mut core, &own, &sock).await;
+            let proof = proof.unwrap_or_else(|| panic!("a replica that {what} gets a proof"));
+            assert_eq!(
+                (proof.excluded_at, proof.candidate.descriptor),
+                (2, own),
+                "{what}"
+            );
+        }
+    });
+}
+
 /// A change of the range, an operator's or a move's, takes back every collector's descriptor
 /// read the core still holds and refuses each, whether the change names its asker or not. What
 /// the core says of one afterwards answers nobody. Every other read keeps its place: an
@@ -829,6 +915,83 @@ fn a_change_held_behind_a_persist_is_stepped_after_the_reads_confirmed_there() {
         answered < accepted,
         "answered before the change it is not judged against"
     );
+}
+
+/// The proof that server 1's own replica of X was dropped, at the generation after the one it
+/// holds. The replica last hears its leader now.
+fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
+    let last_contact = env.clock().now();
+    let quiet = QuietRanges::silent_since(X, last_contact);
+    host.quiet = Some(Arc::new(Mutex::new(quiet)));
+    let descriptor = lock(&host.descriptors)[&X].clone();
+    RemovalProof {
+        excluded_at: descriptor.generation + 1,
+        candidate: RemovalCandidate {
+            descriptor,
+            node: host.id,
+            incarnation: lock(&host.stores)[&X].incarnation(),
+            last_contact,
+        },
+    }
+}
+
+/// A dropped replica is taken for its collection though its log holds the joint entry that
+/// begins its removal, or the `C_new` that ends it, above what it has applied. In a range that
+/// nobody writes to it stays so: out of the configuration, it is sent nothing but answers to
+/// its own, and need never hear that the entry committed.
+#[test]
+fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+        let log: Vec<Entry> = (1..)
+            .zip([
+                Payload::Noop,
+                Payload::Config(joint(&[1, 2, 3], &[2, 3])),
+                Payload::Config(plain(&[2, 3])),
+            ])
+            .map(|(index, payload)| Entry {
+                term: 1,
+                index,
+                payload,
+            })
+            .collect();
+        for commit in [1, 2] {
+            let entries: Vec<Entry> = log
+                .iter()
+                .filter(|entry| entry.index <= commit + 1)
+                .cloned()
+                .collect();
+            let mut core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntries {
+                    term: 1,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries,
+                    commit,
+                    sent: 1,
+                },
+                now: 1,
+            });
+            core.step(Input::Applied(commit));
+            assert_eq!(
+                (core.membership_index(), core.commit(), core.applied()),
+                (commit + 1, commit, commit)
+            );
+            let proof = Local::RemovalVerified(silent(&env, &mut host));
+            assert!(
+                matches!(host.local_core(&proof, &core), CoreWork::Hold),
+                "the configuration entry at {} is unapplied",
+                commit + 1
+            );
+            let collected = host
+                .jobs
+                .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
+            assert!(collected.is_some());
+        }
+    });
 }
 
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:
