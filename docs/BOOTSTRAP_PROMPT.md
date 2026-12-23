@@ -101,28 +101,6 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
-snapshot installs on split halves separately from checkpoint records emitted at
-restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
-
-**2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
-configuration of the core restored by a snapshot install before reporting recovery.
-The membership workload distinguishes that statement from a completed change.
-On seeds 0–15, 48, 292, 374 and 519 the trace changed by eight installed
-configuration records per seed. All eight on each seed are joiner installs.
-The four historical #235 seeds no longer reach a retained voter's stale membership
-on main. All other timed records and driver draws matched main.
-
-**2026-12-20, system range IDs (#212).** The server and simulator use
-`RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
-fixture names the root and meta ranges explicitly because it expects those two to
-recover from the log.
-
-**2026-12-20, real environment task panics (D-200, #112).** Both constructors
-abort the process if a spawned task panics. The child-process tests check SIGABRT,
-the original panic and the task identity for an initial poll, a later poll and
-a panic during cancellation. The simulator still propagates the panic to its caller.
-
 **2026-12-19, Stage D, re-add window (D-165).** The sharded checker
 tracks retired incarnations and each leader's readmissions. Its test
 distinguishes all three creation policies across restart at twenty seeds.
@@ -146,7 +124,7 @@ after restart. Both are included in the incremental and whole-trace verdicts.
 **2026-12-19, Stage D, Q31 (D-161).** The operator can read a moved range's
 applied descriptor from its leader after the bootstrap nodes go down. The
 five-node registration scenario checks the final voters, generation and
-follower’s leader hint. This read supplies evidence for the move and collection.
+serving index. This read supplies evidence for the move and collection.
 
 **2026-12-19, Stage D, Q6 (D-160).** A user range's final configuration
 advances its stored descriptor and sends its new voters and generation to

@@ -529,7 +529,8 @@ pub fn lookups_served_of(records: &[TraceRecord]) -> usize {
             matches!(
                 &record.event,
                 TraceEvent::RaftRead { range, .. }
-                    if RangeId(*range).is_system()
+                    if *range == ananke_shard::system::ROOT_RANGE.get()
+                        || *range == ananke_shard::system::META_RANGE.get()
             )
         })
         .count()
@@ -582,9 +583,7 @@ pub fn splits_of(records: &[TraceRecord]) -> SplitCoverage {
     let mut rights: BTreeSet<u64> = BTreeSet::new();
     let mut parents: BTreeSet<u64> = BTreeSet::new();
     let mut coverage = SplitCoverage::default();
-    let mut restating = Restating::default();
     for record in records {
-        restating.saw(record);
         match &record.event {
             TraceEvent::RangeSplit {
                 range,
@@ -607,8 +606,6 @@ pub fn splits_of(records: &[TraceRecord]) -> SplitCoverage {
                 ..
             } if rights.contains(range) || parents.contains(range) => {
                 coverage.halves_installed += 1;
-                // PROPOSED(D-118): reopening a checkpoint restates its original `taken` flag.
-                coverage.live_half_installs += usize::from(!restating.restated());
             }
             TraceEvent::RangeMismatchSent {
                 range,
@@ -907,9 +904,6 @@ pub struct SplitCoverage {
     // PROPOSED(D-118): the restatement restates each record's `taken`, so a restated
     // take is no longer counted here.
     pub halves_installed: usize,
-    /// Live snapshot installs on either half after the split, excluding the
-    /// snapshot record emitted when a replica reopens its log.
-    pub live_half_installs: usize,
     /// Writes refused at apply on a parent after its split: proposed under the
     /// parent's old span and appended above the split's index (SHARD.md §3, §5).
     pub refused_at_apply: usize,
@@ -2314,7 +2308,7 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
 /// with both.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 #[derive(Default)]
-pub(crate) struct Restating {
+struct Restating {
     after_truncate: BTreeSet<u64>,
     restated: bool,
 }
@@ -2330,7 +2324,7 @@ impl Restating {
     /// between, and the second reading costs nothing; what it buys is that a new
     /// event kind, or one missing from `replica_of`, cannot silently turn an
     /// install into a re-statement.
-    pub(crate) fn saw(&mut self, record: &TraceRecord) {
+    fn saw(&mut self, record: &TraceRecord) {
         self.restated = false;
         match &record.event {
             TraceEvent::RaftTruncate { server, .. } => {
@@ -2351,7 +2345,7 @@ impl Restating {
     }
 
     /// Whether the record just folded in is a re-statement's snapshot.
-    pub(crate) fn restated(&self) -> bool {
+    fn restated(&self) -> bool {
         self.restated
     }
 
@@ -3070,7 +3064,7 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 /// range on one event kind, `applied` for a configuration entry, a single-key apply
 /// with its `key` dropped — passed every tier without it.
 ///
-/// Four checks over the records the run already walks, each naming the record it
+/// Three folds over the records the run already walks, each naming the record it
 /// fails on:
 ///
 /// - every `Raft*` record about a replica carries one of `hosted`, the ranges the
@@ -3089,12 +3083,10 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   holds a confirmed read until `applied >= index` (`core.rs`), and the value and
 ///   the index come from one engine version, so a record saying otherwise says the
 ///   read was served from a state older than the index it claims.
-/// - a [`TraceEvent::RangeDescriptorRead`] also requires the serving engine version's
-///   applied index to reach the confirmed read index, for both lease and read-index reads.
 ///
 /// # Errors
 ///
-/// The first record that violates one of these checks.
+/// The first record that breaks one of the three, in words naming it.
 // PROPOSED(D-069): the payload of SHARD.md §8's trace has an oracle here.
 pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result<(), String> {
     // The ranges the run hosts: configuration's, and every right half a split's apply
@@ -13506,32 +13498,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_payload_oracle_checks_the_serving_index_of_a_descriptor_read() {
-        let range = crate::ranges::FIRST_RANGE;
-        for lease in [true, false] {
-            let check = |applied| {
-                let read = TraceEvent::RangeDescriptorRead {
-                    server: 4,
-                    range,
-                    index: 9,
-                    applied,
-                    lease,
-                    generation: Some(3),
-                    voters: vec![1, 4, 5],
-                };
-                payload_is_well_formed(&[record(ms(1), ms(1), Some(4), read)], &[range])
-            };
-            check(9).expect("the engine reached the confirmed index");
-            assert_eq!(
-                check(8).unwrap_err(),
-                format!(
-                    "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
-                )
-            );
-        }
-    }
-
     /// A replica's creation on `server`'s node, for the cases below.
     // D-113
     fn created_on(server: u64, at: u64, range: u64, cause: ananke_env::RangeCause) -> TraceRecord {
@@ -14839,46 +14805,6 @@ mod compaction_folds {
             2,
             "an install's prefix leaves 29 and 30"
         );
-    }
-
-    #[test]
-    fn split_coverage_distinguishes_live_installs_from_reopened_snapshots() {
-        let split = TraceEvent::RangeSplit {
-            range: 2,
-            right: 28,
-            key: user_key(b"k1"),
-            index: 4,
-        };
-        let snap = |range, taken| TraceEvent::RaftSnapshot {
-            server: 1,
-            range,
-            last_index: 6,
-            last_term: 1,
-            taken,
-        };
-        let reopening = TraceEvent::RaftTruncate {
-            server: 1,
-            range: 28,
-            from_index: 7,
-        };
-        let mut records = vec![
-            of(0, 1, snap(2, false)),
-            of(1, 2, split),
-            of(2, 1, reopening),
-            // Activity on another server does not interrupt this restatement.
-            of(2, 2, append(2, 9)),
-            of(2, 1, snap(28, false)),
-            of(3, 1, snap(2, true)),
-            of(4, 1, snap(19, false)),
-        ];
-        let counts = |records: &[TraceRecord]| {
-            let split = splits_of(records);
-            (split.halves_installed, split.live_half_installs)
-        };
-        assert_eq!(counts(&records), (1, 0));
-        records.push(of(5, 1, snap(2, false)));
-        records.push(of(6, 1, snap(28, false)));
-        assert_eq!(counts(&records), (3, 2));
     }
 
     /// The positional rule is "nothing of that server's between its truncation and

@@ -541,9 +541,10 @@ pub enum TraceEvent {
         // PROPOSED(D-069): `key` and `effect` on `RaftApply`.
         effect: ApplyEffect,
     },
-    /// The membership in force on a server (RAFT.md §1). A configuration entry
-    /// was appended, a truncation reverted to an earlier configuration, or
-    /// startup or snapshot install restored the core's effective membership.
+    /// A Raft configuration entry took effect on a server (RAFT.md §1): appended
+    /// to its log, restored at a restart, or re-stated after a truncation
+    /// reverted to an earlier entry. The membership in force is the latest
+    /// configuration entry in the log, committed or not.
     RaftConfig {
         /// The server.
         server: u64,
@@ -551,8 +552,7 @@ pub enum TraceEvent {
         /// group and every replica event carries its id.
         // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
         range: u64,
-        /// The latest retained configuration entry's index, the snapshot floor
-        /// when its configuration is in force, or zero for the initial configuration.
+        /// The configuration entry's index; 0 for the initial configuration.
         index: u64,
         /// The voters, or the old voters while joint.
         old: Vec<u64>,
