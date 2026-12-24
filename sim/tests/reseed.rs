@@ -86,7 +86,7 @@ fn with(seed: u64, variant: NodeVariant) -> Report {
 /// that hold or fail on every seed at twenty. Like this shape's, that cap is the owner's
 /// to rule on (D-115).
 // D-115: the second shape's cap, on its own figures.
-const TIER_CAP: u64 = 200;
+const TIER_CAP: u64 = 1000;
 
 /// The seeds this binary's sweeps run: the tier's, capped.
 fn shape_seeds() -> u64 {

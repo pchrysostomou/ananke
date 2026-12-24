@@ -238,7 +238,7 @@ fn a_receiver_silent_while_it_installs_has_its_streams_given_up() {
 }
 
 /// The most seeds the joiner's re-seed runs at any tier (D-109 §7).
-const JOINER_TIER_CAP: u64 = 200;
+const JOINER_TIER_CAP: u64 = 1000;
 
 /// A node that joined and then lost its store (#174's review, B1; D-109 §2;
 /// #178): every user range it was a voter of comes back to it through its placeholder's
