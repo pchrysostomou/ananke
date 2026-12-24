@@ -28,6 +28,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -52,6 +53,9 @@ pub const HOLDER: u64 = 5;
 const SNAPSHOT_THRESHOLD: u64 = 4;
 /// The writes that take a range past [`SNAPSHOT_THRESHOLD`].
 const WRITES: u8 = 8;
+/// The voters that [`Run::place`] takes on: nodes 4 and 5.
+// D-216
+const PLACED: usize = 2;
 /// The longest a run waits for one step of its setup.
 const BUDGET: Duration = Duration::from_secs(8);
 /// The slice a run advances by while it waits.
@@ -370,8 +374,13 @@ impl Run {
 /// 1 to 4 over the memberships the run goes through, the range layer's folds, every payload
 /// well formed, and no vote after a loss. The runs place replicas, so check 15 is asked among
 /// the folds.
+///
+/// Check 13 has to have compared the log of each voter that the run took on. Each run waits
+/// for its changes to end, so it owes the same number on every seed: one for each voter that
+/// a change adds, which `taken_on` counts. A check that compares nobody fails the run.
 // D-168
-pub(super) fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+// D-216: the voters that check 13 compared.
+pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
         TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
         _ => None,
@@ -379,14 +388,16 @@ pub(super) fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some((server, reason)) = failed {
         return Err(format!("seed {seed}: server {server} stopped: {reason}"));
     }
-    let mut checker = ananke_raft::invariants::Checker::for_membership(
-        usize::try_from(NODES).expect("small"),
-        fixture::config(LEADER).raft.election_ticks.0,
-    );
-    checker.extend(crate::traced(records));
-    checker
-        .verdict()
+    let raft = raft_checks(records);
+    raft.verdict()
         .map_err(|violation| format!("seed {seed}: {violation}"))?;
+    let voters = raft.incoming_judged().voters;
+    if voters < taken_on {
+        return Err(format!(
+            "seed {seed}: check 13 compared the logs of {voters} incoming voters, and the run \
+             took on {taken_on}"
+        ));
+    }
     ananke_shard::invariants::all_for_moves(records)
         .map_err(|why| format!("seed {seed}: {why}"))?;
     raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
@@ -395,6 +406,24 @@ pub(super) fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     ananke_raft::invariants::settled_once(crate::traced(records))
         .and_then(|()| ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records)))
         .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
+/// `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_membership(
+        usize::try_from(NODES).expect("small"),
+        fixture::config(LEADER).raft.election_ticks.0,
+    );
+    checker.extend(crate::traced(records));
+    checker
+}
+
+/// How often check 13 had an incoming voter to judge in a run of this module.
+// D-216
+#[must_use]
+pub fn incoming(records: &[TraceRecord]) -> IncomingJudged {
+    raft_checks(records).incoming_judged()
 }
 
 /// The term and the previous index of the append a placeholder rejects, if `message` is a
@@ -555,7 +584,8 @@ impl Cut {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Traffic, String> {
         let Self { seed, arm, .. } = *self;
-        sound(seed, &self.records)?;
+        // Two in [`HELD`], and two more in [`JOINED`], by a change each.
+        sound(seed, &self.records, PLACED + 2)?;
         let mut wrong: Vec<String> = Vec::new();
         let created = installed(&self.records, JOINED);
         let fed_inside = created.is_some_and(|at| self.inside.contains(&at));
@@ -992,7 +1022,7 @@ impl LostVoter {
     /// The first clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Reads, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, PLACED)?;
         let no = |what: &str| Err(format!("seed {seed}: {what}"));
         let returned = self.first(|event| {
             matches!(
@@ -1102,7 +1132,7 @@ impl LostVoter {
         }
         let refused = self.refused(self.from);
         let bound = format!("range {READ} holds 39 registered reads, over the 38");
-        match sound(seed, &self.records) {
+        match sound(seed, &self.records, PLACED) {
             Err(why) if why.contains(&bound) && refused == 0 => Ok(Reads {
                 outstanding: self.outstanding(),
                 ..Reads::default()
@@ -1227,7 +1257,7 @@ impl ThreeStreams {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots()?;
         if slots.waits > 0 || slots.fed_after.is_none() {
             return Err(format!(
@@ -1245,7 +1275,7 @@ impl ThreeStreams {
     /// What else the run did, with the seed.
     pub fn starved(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots()?;
         if slots.waits == 0 || slots.fed_after.is_some() {
             return Err(format!(
@@ -1303,5 +1333,20 @@ mod tests {
         run.records = two_voters_in_force(&run.records);
         let why = run.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+    }
+
+    /// [`sound`] asks that check 13 compared the log of every voter the run took on. Without its
+    /// joint entries seed 0's cut takes nobody on, and no other check fails it for that.
+    // D-216
+    #[test]
+    fn a_runs_verdict_asks_for_every_voter_that_check_13_owes() {
+        let mut run = cut(0, Arm::Correct).expect("the cut is built");
+        assert_eq!(incoming(&run.records).voters, PLACED + 2);
+        run.records
+            .retain(|record| !matches!(record.event, TraceEvent::RaftConfig { joint: true, .. }));
+        assert_eq!(
+            run.check().expect_err("nobody was compared"),
+            "seed 0: check 13 compared the logs of 0 incoming voters, and the run took on 4"
+        );
     }
 }

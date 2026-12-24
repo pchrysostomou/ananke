@@ -94,6 +94,17 @@ impl Case {
         self == Self::Twice || !self.votes()
     }
 
+    /// The voters that the run takes on, one with each of its changes: node 4 in P, node 4 in R,
+    /// the node in the range that it is to hold, and the node in P.
+    // D-216
+    fn taken_on(self) -> usize {
+        match self {
+            Self::Voter | Self::Restarted | Self::Twice => 0,
+            Self::Part => 2,
+            Self::NonVoter | Self::NonVoterPart => 3,
+        }
+    }
+
     /// The keys, written after the split, of the range that the node holds.
     #[must_use]
     pub fn keys(self) -> &'static [&'static str] {
@@ -297,7 +308,8 @@ impl Beside {
         let folds = invariants::folded_for_moves(&self.records);
         let early = self.case.described_early();
         let mut wrong = Vec::new();
-        match (sound(self.seed, &self.records), self.overlap_before()) {
+        let sound = sound(self.seed, &self.records, self.case.taken_on());
+        match (sound, self.overlap_before()) {
             (Ok(()), None) if !early => {}
             (Err(why), Some(overlap)) if early && why.ends_with(&overlap) => {}
             other => wrong.push(format!(

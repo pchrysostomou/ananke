@@ -403,7 +403,7 @@ impl Queued {
     pub fn check(&self) -> Result<Found, String> {
         let found = self.found()?;
         let mut wrong = Vec::new();
-        if let Err(why) = sound(self.seed, &self.records) {
+        if let Err(why) = sound(self.seed, &self.records, 0) {
             wrong.push(why);
         }
         let Found {
@@ -436,7 +436,7 @@ impl Queued {
     pub fn caught(&self) -> Result<Found, String> {
         let found = self.found()?;
         let mut wrong = Vec::new();
-        let told = sound(self.seed, &self.records);
+        let told = sound(self.seed, &self.records, 0);
         let expected = match &told {
             Ok(()) => !found.refused && found.lost == 0,
             Err(words) => found.refused || (found.lost > 0 && words.contains("installed state")),

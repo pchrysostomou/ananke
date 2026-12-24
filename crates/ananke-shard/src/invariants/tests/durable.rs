@@ -8,8 +8,35 @@ use crate::invariants::durable::RemovalDurability;
 
 use super::*;
 
+/// Check 21's verdict on `records`. It is the same with each record of another replica put in
+/// at each place, and so is the number of recoveries that it judged.
 fn check_21(records: &[TraceRecord]) -> Result<(), String> {
-    folded(records).verdict_of(Fold::RemovalDurability)
+    let told = |records: &[TraceRecord]| {
+        let verdict = folded(records).verdict_of(Fold::RemovalDurability);
+        (verdict, judged(records).returns)
+    };
+    let alone = told(records);
+    for other in of_other_replicas() {
+        for beside in with_another(records, &other) {
+            assert_eq!(told(&beside), alone, "with {other:?} in {beside:?}");
+        }
+    }
+    alone.0
+}
+
+/// What other replicas than node 4's of range 6 trace: node 8's of range 6, with what happens
+/// to the whole of node 8, and node 4's of range 8. No case below is about either.
+fn of_other_replicas() -> Vec<TraceRecord> {
+    let mut records = vec![crashed(8), refused(8), restated(8, &[6])];
+    for (node, range) in [(8, 6), (4, 8)] {
+        for incarnation in [9, 10, 11] {
+            records.push(removes(node, range, incarnation));
+            records.push(creates(node, range, incarnation));
+            records.push(recovers(node, range, incarnation));
+        }
+        records.push(states(node, range, 12));
+    }
+    records
 }
 
 /// `node` removes its replica of `range`, the one at `incarnation`.
@@ -156,9 +183,8 @@ fn a_repeated_incarnation_is_the_readd_windows_to_name() {
         states(4, 6, 12),
         restated(4, &[6]),
     ];
-    let whole = folded(&records);
-    assert_eq!(whole.verdict_of(Fold::RemovalDurability), Ok(()));
-    let named = whole.readd_window().verdict().unwrap_err();
+    assert_eq!(check_21(&records), Ok(()));
+    let named = folded(&records).readd_window().verdict().unwrap_err();
     assert!(named.contains("collected incarnation 9"), "{named}");
 }
 

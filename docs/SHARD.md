@@ -1483,13 +1483,20 @@ when its consequence lands.
     whose apply lands before any abort of its attempt took effect; the proposal itself is
     not traced, so an unfreeze proposed early whose apply happens to follow the abort is
     seen only if the merge wins. Cheap.
-13. **Incoming voters are caught up** (a rule fold, D-029). Fold `RaftLearnerRound`, the
-    leader's `RaftConfig`, each learner's terms and check 2's replayed logs. At a leader's
-    `RaftConfig` that is joint and adds voter `d`, the same leader in the same term traced a
-    `RaftLearnerRound` for `d` with `caught_up` and `ticks` below the minimum election
-    timeout, and `d`'s replayed log, entries or floor, reaches that round's `to_index`.
-    The log is the one `d` had under that leader: as it stands while `d` is at the leader's
-    term or an earlier one, and otherwise as it was when `d` left the leader's term (D-216).
+13. **Incoming voters are caught up** (a rule fold, D-029). Fold `RaftChangeAccepted`,
+    `RaftLearnerRound`, the leader's `RaftProgressReset` and `RaftConfig`, and what each
+    learner takes into its log, by its terms. At a leader's `RaftConfig` that is joint and adds
+    voter `d`, the same leader in the same term traced a `RaftLearnerRound` for `d` with
+    `caught_up` and `ticks` below the minimum election timeout, since it accepted the change;
+    and since then a store of `d` took the leader's log through that round's `to_index`, while
+    `d` was at no later term. An entry is the leader's if it is of the leader's term. A
+    snapshot takes `d` as far as its last entry, if that one is. What happens to `d` later
+    takes nothing back while the leader has not heard of it: `d` can go on to a later term, and
+    its node can refuse its store or remove its replica. A `RaftProgressReset` of the leader
+    names a store of `d` that it has heard, and what the stores before that one took counts no
+    more. With the incarnation 0 it says that `d` has no store, and while that is the last the
+    leader has heard, no store that has ended counts. A cut at the leader's own term takes it
+    back too (D-216).
     A violation otherwise. Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` and `RangeCollectionAnswered` with check 7's map and each leader's

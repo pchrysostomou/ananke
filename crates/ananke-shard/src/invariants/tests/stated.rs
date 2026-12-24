@@ -29,8 +29,31 @@ fn merged(node: u64, range: u64) -> TraceRecord {
     removal
 }
 
+/// The clause's verdict on `records`. It is the same with each record of node 8 put in at each
+/// place, and with node 4's removal of range 8, and so are its counts. No case below is about
+/// that node or that range.
 fn starts_state(records: &[TraceRecord]) -> Result<(), String> {
-    folded(records).verdict_of(Fold::ReturnAfterRemoval)
+    let told = |records: &[TraceRecord]| {
+        let verdict = folded(records).verdict_of(Fold::ReturnAfterRemoval);
+        let judged = judged(records);
+        (verdict, judged.starts, judged.replicas)
+    };
+    let alone = told(records);
+    let others = [
+        creates(8, 6),
+        states(8, 6),
+        merged(8, 6),
+        crashed(8),
+        refused(8),
+        restated(8, &[]),
+        merged(4, 8),
+    ];
+    for other in others {
+        for beside in with_another(records, &other) {
+            assert_eq!(told(&beside), alone, "with {other:?} in {beside:?}");
+        }
+    }
+    alone.0
 }
 
 /// A start must state each replica its node's records have shown, and that no removal and no

@@ -174,7 +174,8 @@ impl Left {
     ///
     /// The first of these that does not hold, with the seed.
     pub fn check(&self) -> Result<Duration, String> {
-        sound(self.seed, &self.records)?;
+        // Node 4 comes into the right half, and later the node again.
+        sound(self.seed, &self.records, 2)?;
         let made = &self.records[self.made].event;
         let TraceEvent::RangeCreated {
             cause: RangeCause::Snapshot,

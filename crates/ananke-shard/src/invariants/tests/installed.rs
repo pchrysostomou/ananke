@@ -75,7 +75,7 @@ fn in_turn(groups: &[Vec<TraceRecord>]) -> Vec<TraceRecord> {
 
 /// Check 24's verdict on `records` and what it had to compare, which are the checker's and
 /// [`judged`]'s too.
-fn check_24(records: &[TraceRecord]) -> (Result<(), String>, InstallCounts) {
+fn told(records: &[TraceRecord]) -> (Result<(), String>, InstallCounts) {
     let mut fold = InstalledStates::default();
     for record in records {
         fold.push(record);
@@ -85,6 +85,47 @@ fn check_24(records: &[TraceRecord]) -> (Result<(), String>, InstallCounts) {
     assert_eq!(fold.counts(), judged(records).installs);
     assert_eq!(fold.counts().compared, installs_compared(records).len());
     (fold.verdict(), fold.counts())
+}
+
+/// What [`told`] says of `records`. With a record of another replica put in, at each place, the
+/// verdict is the same, and the counts are those of the two by themselves. Whether that record
+/// is a take is for its node's crashes and starts to say, so they stay beside it.
+fn check_24(records: &[TraceRecord]) -> (Result<(), String>, InstallCounts) {
+    let alone = told(records);
+    for other in of_other_replicas() {
+        for beside in with_another(records, &other) {
+            let mut by_itself = beside.clone();
+            by_itself.retain(|record| {
+                let of_a_node = matches!(
+                    record.event,
+                    TraceEvent::NodeCrashed { .. } | TraceEvent::RangesRestated { .. }
+                );
+                of_a_node || (record.node == other.node && record.event == other.event)
+            });
+            let (verdict, mut counts) = told(&by_itself);
+            assert_eq!(verdict, Ok(()), "{by_itself:?}");
+            counts += alone.1;
+            let both = (alone.0.clone(), counts);
+            assert_eq!(told(&beside), both, "with {other:?} in {beside:?}");
+        }
+    }
+    alone
+}
+
+/// What other replicas than the cases' trace: node 8's of range 6, with what happens to the
+/// whole of node 8, and those of range 8 on nodes 1 to 4. No case is about either, and none
+/// has a take of range 6 at index 3.
+fn of_other_replicas() -> Vec<TraceRecord> {
+    let mut records = vec![crashed(8), refused(8), restated(8, &[6])];
+    for (node, range, at) in [(8, 6, 3), (1, 8, 5), (2, 8, 5), (3, 8, 5), (4, 8, 5)] {
+        records.push(switches(node, range));
+        records.push(takes(node, range, at));
+        records.push(reads(node, range, at, at, (9, 99)));
+        records.push(snapshot_installed(node, range, at));
+        records.push(applies(node, range, 99));
+        records.push(removed(node, range));
+    }
+    records
 }
 
 /// An install holds what its take held: as many user keys, with the same digest. So does
