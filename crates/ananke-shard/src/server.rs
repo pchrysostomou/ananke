@@ -57,8 +57,8 @@ use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
 use ananke_raft::store::{
     FIRST_INCARNATION, KeyPrefix, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_META, RAFT_TENANT,
-    RaftStore, Recovered, SnapshotRecord, initial_state_into, is_marked_lost, key, mark_store_lost,
-    split_state_into,
+    RaftStore, Recovered, SnapshotRecord, initial_state_into, key, mark_store, mark_store_lost,
+    marker, split_state_into,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
@@ -80,7 +80,7 @@ use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
-use crate::reseed::{Candidate, generation_of, newest_not_lost, reseed_dir};
+use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
@@ -791,7 +791,8 @@ pub struct ServerHost<E: Environment> {
     // D-109: the placeholder is the host's, and is this set.
     placeholders: Arc<Mutex<BTreeSet<RangeId>>>,
     /// Whether the node runs on an engine a re-seed built, this start's or an earlier
-    /// one's (D-066 opens it as the newest directory not marked lost). Such a node lost
+    /// one's (D-066 opens it as the newest directory, D-212 only once the re-seed
+    /// finished). Such a node lost
     /// an engine that may have held a replica configuration never names — a right half
     /// its own split made — and its fresh engine holds no key to tell it so, so it cannot
     /// tell a range it held before its loss from one it never held: every replica a
@@ -1100,6 +1101,10 @@ impl<E: Environment> ServerHost<E> {
             // A quarantined replica stays quarantined across any install on that
             // history: the vote its lost state may have held is still unknown (D-035).
             quarantined: core.quarantined(),
+            // So does the word that a leader has settled that loss. It is read from the held
+            // core beside the term above, so the switch makes both durable or neither, and
+            // the word never stands without the term it came in (D-212).
+            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -1165,7 +1170,7 @@ impl<E: Environment> ServerHost<E> {
         // Q13, D-057: the replica draws its election timeout from its own range's
         // stream, as the one this start built did.
         let seed = self.env.range_rng(range.get()).next_u64();
-        let restored = Raft::restore_compacted(
+        let mut restored = Raft::restore_compacted(
             self.id,
             Configuration::of(&self.initial),
             RaftConfig {
@@ -1181,6 +1186,11 @@ impl<E: Environment> ServerHost<E> {
             tail,
             core.quarantined(),
         );
+        // D-212: an install keeps the word that the store's loss is settled, as `repair`
+        // wrote it from this same core.
+        if core.settled() {
+            restored.settle();
+        }
         // The `apply` task's applied state moves with the replica, as the core's
         // watermark does (`Cores::installed`). The switch replaced this range's state
         // machine wholesale and no entry passed through that task, so a task still
@@ -1341,7 +1351,9 @@ impl<E: Environment> ServerHost<E> {
     /// the timer check, pre-vote's property — follow this one from here, where its
     /// core began. On a node a re-seed rebuilt the install wrote the quarantine, and the
     /// replica is restored and stated quarantined, as a re-seeded replica's install
-    /// states it (`installed`).
+    /// states it (`installed`). It starts without the word that its loss is settled: a
+    /// placeholder is no store and could be told nothing, so the leader tells the replica
+    /// once it answers (D-212).
     ///
     /// `None` when the switch left nothing to restore, which the task never hands on:
     /// it opens the store and reads its descriptor back before it says it switched.
@@ -1519,9 +1531,18 @@ impl<E: Environment> Host for ServerHost<E> {
     /// for placeholders (Q22). `UninitialisedReplicaVotes` is the hole: it grants every
     /// vote and pre-vote request, keeping nothing, and traces each grant.
     /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
+    ///
+    /// On a node that runs on an engine a re-seed built, the answer carries the re-seeded
+    /// mark too: the engine that the node lost may have held a replica of this range that
+    /// voted, so the leader puts a fence behind that loss before it counts the replica that
+    /// takes this placeholder's place (D-212). On any other node nothing was lost, and the
+    /// answer says no such thing. Two placeholders of healthy nodes that both said so would
+    /// each keep the leader waiting for the other.
     // D-109: the placeholder answers as a refused server does.
+    // D-212: a re-seeded follower counts behind a fence.
     fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
         let mut outputs = Vec::new();
+        let reseeded = self.on_a_reseed && !ananke_raft::forced::raft(self.variants).contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
         // and its core is on its way to the `raft` task: a split's apply made it — its
         // descriptor is in place from the creation's trace, its store a disk read later
@@ -1563,6 +1584,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded,
                 },
             });
             return outputs;
@@ -1585,6 +1607,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    reseeded,
                 },
             }),
             Message::PreVote { term, .. } if grants => {
@@ -3872,6 +3895,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
     } = config;
+    let node_variants = crate::variant::forced_node(node_variants);
+    let range_variants = crate::range_variant::forced_range(range_variants);
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
@@ -4078,16 +4103,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 
     // The start: one engine, and a store per range under its own prefix (§2, §4).
     //
-    // D-066: the node opens the newest directory not marked lost. Before its first
-    // refusal that is the directory configuration named; after one it is the directory
-    // the re-seed built, and the refused one is stepped over for the rest of the run.
+    // D-066: the node looks at the newest directory. Before its first refusal that is the
+    // directory configuration named; after one it is the directory the re-seed built, and
+    // the refused one is stepped over for the rest of the run.
     let base_dir = engine.dir.clone();
     let present = generations(&env, &base_dir).await?;
-    let mut engine = EngineConfig {
-        dir: newest_not_lost(&present, node_variants)
-            .map_or_else(|| base_dir.clone(), |candidate| candidate.path.clone()),
-        ..engine
-    };
+    let StartDir {
+        path: dir,
+        unfinished,
+    } = start_dir(&base_dir, &present, node_variants);
+    let mut engine = EngineConfig { dir, ..engine };
     // The store the engine is opened through: the first hosted range's, or the node's
     // anchor on a node that hosts none (`ANCHOR_GROUP`).
     // D-109
@@ -4095,15 +4120,22 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         || KeyPrefix::group(ANCHOR_GROUP),
         |range| KeyPrefix::group(range.id.get()),
     );
-    let started = start_store(
-        &env,
-        server,
-        &engine,
-        variants,
-        &first_prefix,
-        StartOrder::Correct,
-    )
-    .await;
+    // D-212: a directory whose re-seed never finished is not opened at all, so nothing
+    // reads or writes a store whose replicas may carry no refused mark (#99). The node is
+    // refused again, and the re-seed below marks this directory lost and builds the next.
+    let started = if unfinished {
+        Start::Refused(io::Error::other(UNFINISHED_RESEED))
+    } else {
+        start_store(
+            &env,
+            server,
+            &engine,
+            variants,
+            &first_prefix,
+            StartOrder::Correct,
+        )
+        .await
+    };
     // Whether this start re-seeded (below), which a bootstrap must never follow: a
     // re-seed's directory holds no digest and is not a fresh store (D-096).
     // The meta range's index-0 state a re-seed wrote, traced after the creations as
@@ -4143,9 +4175,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             // the node now runs on the one the re-seed built. The rest of this start
             // hands its tasks `engine.dir` — the `apply` task's takes, the `snapshot`
             // task's staging and both of its sweeps — so it is rebound here, and not
-            // left to the next start's choice of the newest directory not marked lost
-            // (D-066). Left as it was, every stream of this start staged, synced and was
-            // cleared in the refused directory (#176).
+            // left to the next start's choice of the newest directory (D-066). Left as it
+            // was, every stream of this start staged, synced and was cleared in the
+            // refused directory (#176).
             // D-117: the start's tasks run on the directory the re-seed built.
             if !node_variants.contains(NodeVariant::TasksOnTheRefusedDir) {
                 engine = reseeded.engine;
@@ -4198,7 +4230,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // bootstrap node whose disk was replaced looks fresh and writes it again, which is
     // issue #43 (Q7) and is not told apart here. A directory a re-seed built is not a
     // fresh store, whether this start built it or an earlier one did (D-066 opens the
-    // newest not marked lost): its replicas are refused and marked, waiting for their
+    // newest, D-212 only a whole one): its replicas are refused and marked, waiting for their
     // streams, which carry every range's state back, range 0's digest included, and a
     // bootstrap written over them would give each replica the first incarnation
     // again and a leader nothing to forget by (D-042).
@@ -4302,6 +4334,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             recovered.log,
             recovered.quarantined,
         );
+        // D-212: the word that the store's loss is settled belongs to the store, so a
+        // restart keeps it.
+        if recovered.settled {
+            core.settle();
+        }
         let applied = store.applied();
         core.step(Input::Applied(applied));
         lock(&applied_at).insert(
@@ -4620,7 +4657,7 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
         };
         let path = parent.join(&name);
         candidates.push(Candidate {
-            lost: is_marked_lost(env, &path).await?,
+            marker: marker(env, &path).await?,
             generation,
             path,
         });
@@ -4656,6 +4693,12 @@ async fn generations<E: Environment>(env: &E, base: &Path) -> io::Result<Vec<Can
 ///    its leader keep a `matched` the rebuilt log cannot honour (D-042). The mark is
 ///    the two keys in one synced batch (`RaftStore::mark_reseeded`), and `RaftReseeded`
 ///    is traced when it is durable, per replica and carrying its range (§8).
+/// 5. **The new directory is marked whole, synced, once the last replica's mark is
+///    durable** (D-212). A crash before this leaves a directory that is not whole, and
+///    the next start refuses the node again and builds the next generation (`start_dir`).
+///    Without it such a start opened the half-built directory as a store. The replicas
+///    whose mark the crash forestalled then opened as first starts, and voted and led on
+///    state the node had lost (#99).
 ///
 /// The incarnation is drawn per replica from the **node's** generator, as SHARD.md §8
 /// draws a fresh incarnation (Q26), and is never the first incarnation. It is never
@@ -4818,6 +4861,11 @@ async fn reseed<E: Environment>(
             }
         }
         opened.push((range.clone(), Arc::new(store), recovered));
+    }
+    // 5. The re-seed is whole: from here on a start may open this directory.
+    // D-212
+    if !crate::variant::forced_node(node_variants).contains(NodeVariant::UnfinishedReseedOpened) {
+        mark_store(env, &fresh.dir).await?;
     }
     let anchor = match anchor {
         Some(anchor) => anchor,
@@ -6090,6 +6138,132 @@ mod tests {
         }
     }
 
+    /// What a placeholder says of the loss. On a node whose engine a re-seed built its answer
+    /// carries the re-seeded mark, for the engine that the node lost may have held a replica
+    /// of the range, and that replica may have voted. On any other node nothing was lost and
+    /// the answer carries no mark: of two new servers that both had one, each would keep the
+    /// leader waiting for the other. The node before D-212 marks neither.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn a_placeholder_marks_its_answer_only_on_an_engine_that_a_reseed_built() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, seen) = (env.clone(), seen.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                for (on_a_reseed, variants) in [
+                    (true, Variants::default()),
+                    (false, Variants::default()),
+                    (true, Variants::of(&[Variant::ReseededCountsAtOnce])),
+                ] {
+                    host.on_a_reseed = on_a_reseed;
+                    host.variants = variants;
+                    let append = Message::AppendEntries {
+                        term: 3,
+                        prev_index: 11,
+                        prev_term: 2,
+                        entries: Vec::new(),
+                        commit: 11,
+                        sent: 0,
+                        settled: false,
+                    };
+                    let outputs = host.unheld(RangeId(9), ServerId(2), append);
+                    let marks = outputs.iter().filter_map(|output| match output {
+                        Output::Send {
+                            to: ServerId(2),
+                            message:
+                                Message::AppendEntriesResponse {
+                                    success: false,
+                                    refused: true,
+                                    reseeded,
+                                    ..
+                                },
+                        } => Some(*reseeded),
+                        _ => None,
+                    });
+                    lock(&seen).extend(marks);
+                }
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert_eq!(*lock(&seen), [true, false, false]);
+    }
+
+    /// An install that finds a replica on its store keeps the word that the store's loss is
+    /// settled, in the repair that the switch writes and in the core that it restores. The
+    /// replica that a placeholder's install creates has none, though the same node's engine
+    /// was built by the same re-seed: nobody could tell a placeholder anything.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn an_install_keeps_the_word_and_a_filled_placeholder_has_none() {
+        use ananke_env::sim::{Sim, SimConfig};
+        const R2: RangeId = RangeId(2);
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let seen: Arc<Mutex<Vec<(bool, bool, bool)>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, seen) = (env.clone(), seen.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                host.on_a_reseed = true;
+                let descriptor = lock(&host.descriptors)[&R2].clone();
+                let config = Configuration::of(&host.initial);
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                for told in [false, true] {
+                    let mut core = Raft::restore_compacted(
+                        ServerId(1),
+                        config.clone(),
+                        RaftConfig {
+                            range: R2.get(),
+                            ..RaftConfig::default()
+                        },
+                        7,
+                        2,
+                        None,
+                        0,
+                        0,
+                        None,
+                        Vec::new(),
+                        true,
+                    );
+                    if told {
+                        core.settle();
+                    }
+                    let repair = host.repair(R2, &core, at.last_index, at.last_term);
+                    let held = Some(&descriptor);
+                    let restored = host
+                        .installed(R2, &core, &at, &config, held, held)
+                        .expect("the switch left a replica");
+                    lock(&seen).push((repair.settled, restored.settled(), restored.quarantined()));
+                }
+                let created = host
+                    .created_by_install(R2, &at, &config, Some(&descriptor))
+                    .expect("the switch left a replica");
+                lock(&seen).push((false, created.settled(), created.quarantined()));
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert_eq!(
+            *lock(&seen),
+            [
+                (false, false, true),
+                (true, true, true),
+                (false, false, true)
+            ]
+        );
+    }
+
     /// Where a placeholder's rejection goes, through the node and its socket (SHARD.md §5;
     /// D-180). A node that has the leader's address, configured or registered, sends it
     /// there, configuration first, and nothing goes back to the append's sender. A node
@@ -6166,6 +6340,7 @@ mod tests {
                                     local: _,
                                     incarnation: 0,
                                     refused: true,
+                                    reseeded: false,
                                 } = tagged.frame.message
                                 else {
                                     panic!("a placeholder's rejection: {tagged:?}")
@@ -6213,6 +6388,7 @@ mod tests {
                             entries: Vec::new(),
                             commit: prev_index,
                             sent: 0,
+                            settled: false,
                         },
                         bytes: 64,
                         received: env.decision(),
@@ -6346,6 +6522,7 @@ mod tests {
                                     entries: Vec::new(),
                                     commit: first,
                                     sent: 0,
+                                    settled: false,
                                 },
                                 bytes: 64,
                                 received: env.decision(),
@@ -6955,6 +7132,7 @@ mod tests {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: false,
                 },
                 now: 0,
             });
