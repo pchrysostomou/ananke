@@ -7042,6 +7042,7 @@ mod tests {
                     let mut host = install_host(&env, 28, NodeVariants::correct()).await;
                     host.raft.variants = variant.into();
                     let config = Configuration::of(&host.initial);
+                    let descriptor = lock(&host.descriptors).get(&R2).cloned().map(Box::new);
                     let switched = Local::Snapshot(SnapAnswer::Switched {
                         range: R2,
                         at: Identity {
@@ -7050,8 +7051,8 @@ mod tests {
                             last_term: 2,
                         },
                         config: Box::new(config.clone()),
-                        descriptor: lock(&host.descriptors).get(&R2).cloned().map(Box::new),
-                        before: lock(&host.descriptors).get(&R2).cloned().map(Box::new),
+                        descriptor: descriptor.clone(),
+                        before: descriptor,
                         decided: env.decision(),
                     });
                     let core = match install {
