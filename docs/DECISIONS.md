@@ -35521,10 +35521,13 @@ alone. On both it cost the leader the same offices by the lot and by the rule.
 **A loop that is late again and again** pays more than for one stop. The review measured that. It ran the
 cores in continuous time with a tick that takes any time up to 14 ms to step. In 25,000 schedules of each
 loop they committed 154,804 times by the rule and 196,418 times by the lot in the one-group loop, and
-185,462 and 202,818 times in the node's. The leaders gave up 10 and 12 % more offices. No group stood
-still. In 500 runs of the node sweep whose servers stood still again and again, for up to 400 ms, the
-leaders gave up 28,062 offices by the rule and 25,075 by the lot. With stops of up to 130 ms it was 29,409
-and 29,382 on 1,000 runs ([51619078903](https://github.com/pchrysostomou/ananke/actions/runs/51619078903)).
+185,462 and 202,818 times in the node's. The leaders gave up 10 and 12 % more offices. Nothing was
+committed in 534 and 533 of the schedules, by the lot in 70 and 164. Once the ticks were on time again,
+every group had a leader and committed
+([51625675216](https://github.com/pchrysostomou/ananke/actions/runs/51625675216)). In 500 runs of the node
+sweep whose servers stood still again and again, for up to 400 ms, the leaders gave up 28,062 offices by the
+rule and 25,075 by the lot. With stops of up to 130 ms it was 29,409 and 29,382 on 1,000 runs
+([51619078903](https://github.com/pchrysostomou/ananke/actions/runs/51619078903)).
 
 **An answer that a leader takes nothing from.** The next one comes with the next heartbeat, 20 ms later.
 

@@ -19,9 +19,10 @@
 //!   awaiting a [`Output::Persist`] before the sends that follow it. That order is
 //!   the persistence discipline of Figure 2; [`Variant::SendBeforePersist`] is the
 //!   server that breaks it. If the loop is late, after a persist that took long or a time
-//!   in which the process did not run, an append waits until the ticks that were due when
-//!   the loop took it are stepped, all but one ([`crate::ticker`], D-215);
-//!   [`Variant::LateTicksAfterMessages`] is the server that lets no append wait.
+//!   in which the process did not run, an append of the core's own term or of a later one
+//!   waits until the ticks that were due when the loop took it are stepped, all but one
+//!   ([`crate::ticker`], D-215); [`Variant::LateTicksAfterMessages`] is the server that lets
+//!   no append wait.
 //! - `net` receives frames, decodes, and puts messages on the inbox, which is bounded:
 //!   a full inbox drops the oldest heartbeat first, then the oldest message of the
 //!   same kind from the same sender as the one arriving, which a newer one
