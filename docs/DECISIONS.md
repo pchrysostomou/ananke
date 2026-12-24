@@ -39152,7 +39152,8 @@ Replay with `cargo test -p ananke-raft --test membership`,
 - **No bound is proved.** The worlds measure the wait, 63 ticks at the most, and 98 in the review's.
 - **The sweeps.** None that draws moves with crashes exists yet. When one does, the majority rule
   catches `LeftOutNeverStands` there.
-- **One bit.** The set of variants is a `u32`, and after this batch one bit of it is free.
+- **One bit.** The set of variants was a `u32` here, and one bit of it was left free. With D-215's
+  rules 5 and 6 it is a `u64`.
 
 ---
 
