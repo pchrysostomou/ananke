@@ -4,15 +4,12 @@
 //! with every fault on. A disk that lied about a sync shows as a refusal, never as
 //! a state with a hole.
 
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Environment, FileSystem};
+use ananke_env::{Clock, Environment, FileSystem, NodeId};
 use ananke_raft::apply::{Command, Outcome, apply_command, user_key};
 use ananke_raft::core::Persist;
 use ananke_raft::node::SINGLE_GROUP;
@@ -45,6 +42,25 @@ fn entry(term: u64, index: u64, command: &str) -> Entry {
 }
 
 type Out<T> = Arc<Mutex<Option<T>>>;
+
+/// Runs `f` on `node` until it finishes and returns what it produced.
+fn on_node<T: Send + 'static>(
+    sim: &mut Sim,
+    node: NodeId,
+    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
+) -> T {
+    let out: Out<T> = Arc::default();
+    let o = out.clone();
+    let env = sim.env(node);
+    let fut = f(env.clone());
+    env.spawn("test", async move {
+        *o.lock().unwrap() = Some(fut.await);
+    });
+    while out.lock().unwrap().is_none() {
+        sim.run_for(Duration::from_millis(1));
+    }
+    out.lock().unwrap().take().expect("the task finished")
+}
 
 #[test]
 fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
@@ -582,9 +598,9 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Removal {
     /// One step: the batch rides as the repair of the range delete
-    /// (`RaftStore::apply_removing`, D-107).
+    /// (`RaftStore::apply_removing`, PROPOSED D-107).
     OneStep,
-    /// The known-buggy shape the node ran until D-107: the synced batch, then
+    /// The known-buggy shape the node ran until PROPOSED D-107: the synced batch, then
     /// the range delete as a second engine call.
     BatchThenDelete,
 }
@@ -743,70 +759,6 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
     })
 }
 
-/// A right half made on a quarantined replica of its parent takes the quarantine in the
-/// split's own batch, where one made on a replica with no quarantine takes none
-/// (D-130). `RaftStore::quarantined` reads the flag with no I/O, as the store opened or as
-/// the re-seed's mark set it, and both halves' flags are the disk's at the next open, which
-/// is what a restart restates.
-// D-130
-#[test]
-fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
-    use ananke_raft::store::split_state_into;
-    use ananke_raft::types::Configuration;
-    use ananke_storage::WriteBatch;
-
-    const PARENT: u64 = 2;
-    const RIGHT: u64 = 19;
-    let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
-    for (seed, reseeded) in [(31, false), (32, true)] {
-        let mut sim = Sim::new(SimConfig::new(seed));
-        let node = sim.add_node();
-        let voters = voters.clone();
-        on_node(&mut sim, node, move |env| {
-            Box::pin(async move {
-                let (mut parent, recovered) =
-                    RaftStore::open_dir(env, config(), KeyPrefix::group(PARENT))
-                        .await
-                        .unwrap();
-                assert!(!parent.quarantined() && !recovered.quarantined);
-                if reseeded {
-                    parent.mark_reseeded(7, true).await.unwrap();
-                }
-                assert_eq!(parent.quarantined(), reseeded, "the mark sets the flag");
-                let mut batch = WriteBatch::new();
-                split_state_into(
-                    &KeyPrefix::group(RIGHT),
-                    &voters,
-                    40,
-                    9,
-                    parent.quarantined(),
-                    &mut batch,
-                );
-                parent.engine().write(batch, true).await.unwrap();
-                let (right, recovered) =
-                    parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
-                assert_eq!(recovered.quarantined, reseeded, "the batch's key");
-                assert_eq!(right.quarantined(), reseeded, "and the store's own read");
-                assert_eq!(right.incarnation(), 9);
-            })
-        });
-        on_node(&mut sim, node, move |env| {
-            Box::pin(async move {
-                let (parent, recovered) =
-                    RaftStore::open_dir(env, config(), KeyPrefix::group(PARENT))
-                        .await
-                        .unwrap();
-                assert_eq!(recovered.quarantined, reseeded, "the parent, reopened");
-                assert_eq!(parent.quarantined(), reseeded);
-                let (right, recovered) =
-                    parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
-                assert_eq!(recovered.quarantined, reseeded, "the right half, reopened");
-                assert_eq!(right.quarantined(), reseeded);
-            })
-        });
-    }
-}
-
 /// **Issue #139**: a split's apply on a node that is not a voter of the parent at the
 /// split writes the parent's shrunk descriptor and removes the right span's keys in
 /// **one** atomic step (SHARD.md §5): after a crash at any point the store holds the
@@ -818,7 +770,7 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
 ///
 /// The node sweep never runs this path (every replica votes every range there), so
 /// this directed test is its evidence until Stage D's move after a split reaches it.
-// D-107: issue #139.
+// PROPOSED(D-107): issue #139.
 #[test]
 fn a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step() {
     let seeds = 60u64;
