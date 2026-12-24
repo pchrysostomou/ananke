@@ -3802,6 +3802,12 @@ fn b2_a_crash_cut_the_removal_on_real_cores() {
 /// is empty, before any other word of 3 since the change. Then the held answer comes.
 #[test]
 fn b2_the_first_answer_is_the_new_stores_on_real_cores() {
+    for again in [false, true] {
+        first_answer(again);
+    }
+}
+
+fn first_answer(again: bool) {
     let config = config(Variant::ReseededCountsAtOnce);
     let voters: &[u64] = &[1, 2, 3];
     let mut group = Group::with_config(&[(1, voters), (2, voters), (3, voters)], &config);
@@ -3827,9 +3833,16 @@ fn b2_the_first_answer_is_the_new_stores_on_real_cores() {
     assert_eq!(group.resets(3), resets, "the first answer leaves no record");
     let quiet = group.rounds(3);
     group.inbox.extend(held);
-    group.settle_where(|_, to, message| !fills(to, message));
+    // With `again` the new store answers once more before the joint entry, and that leaves a record.
+    group.settle_where(|_, to, message| {
+        if again {
+            !fills(to, message)
+        } else {
+            to != s(3)
+        }
+    });
     println!(
-        "B2 cores, kind 1: target {target}, 3 holds {}, rounds {quiet:?} then {:?}, resets {resets} then {}, named {} | older {:?} | now {:?}",
+        "B2 cores, kind 1, the new store answers again {again}: target {target}, 3 holds {}, rounds {quiet:?} then {:?}, resets {resets} then {}, named {} | older {:?} | now {:?}",
         group.cores[&s(3)].last_index(),
         group.rounds(3),
         group.resets(3),
