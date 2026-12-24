@@ -4877,10 +4877,6 @@ mod tests {
                 assert!(why.contains(&format!("at index {at}")), "{why}");
             }
         }
-        // The last install of range 2 counts, and not one before it that brought the keys of 6.
-        let twice = vec![vec![wide()], read_back(8), vec![wide()], read_back(12)];
-        let why = verdict([twice, vec![split(3, 2)]].concat()).expect_err("the second took them");
-        assert!(why.contains("at index 12"), "{why}");
         let none = [
             vec![vec![wide()], split(3, 2), read_back(8)],
             vec![vec![wide()], read_back(8), split(3, 2)],
@@ -4891,6 +4887,15 @@ mod tests {
             ],
             vec![vec![wide()], split(1, 2), read_back(12)],
             vec![vec![wide()], split(3, 4), read_back(12)],
+            // The first install brought the keys of 6. The last one counts, and it came once the
+            // split had narrowed range 2, whose trace is late.
+            vec![
+                vec![wide()],
+                read_back(8),
+                vec![switched(3, vec![raft_span(2), keys(b"a", b"m")])],
+                read_back(12),
+                split(3, 2),
+            ],
         ];
         for (at, after) in none.into_iter().enumerate() {
             assert_eq!(verdict(after), Ok(()), "case {at}");

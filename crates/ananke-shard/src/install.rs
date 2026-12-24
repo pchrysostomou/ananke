@@ -775,7 +775,7 @@ fn switched_spans(
 /// `Switched`, every entry of the job waits until the range's applied index is the installed
 /// one.
 ///
-/// **The span that the range had before the switch is held as long** ([`Inside::until_switched`]).
+/// **The span that the range had before the switch is held as long** (`Inside::until_switched`).
 /// The table has the installed descriptor from the switch on, and the trace gets it at the host's
 /// step. Where the install narrowed the range, a replica that an install into a placeholder made
 /// in between over the part given up would overlap the range in the trace, and check 8 would
