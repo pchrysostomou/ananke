@@ -2415,7 +2415,7 @@ impl Raft {
                 // collected and now re-added, acknowledges at most the index before
                 // the no-op.
                 let noop = self.last_index() + 1;
-                let target = noop - Index::from(self.config.round_before_the_noop);
+                let runs_to = noop - Index::from(self.config.round_before_the_noop);
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
                     tracked.insert(
@@ -2423,7 +2423,7 @@ impl Raft {
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target,
+                            target: runs_to,
                             caught_up: false,
                         },
                     );
