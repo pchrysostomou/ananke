@@ -6426,7 +6426,8 @@ impl Report {
     /// once per stretch, at the first record past the bound, in record order. The
     /// replay's state goes on past a reported gap exactly as if nothing had been
     /// reported, so a gap closes only when the server is reset, campaigns, leads,
-    /// is re-seeded or crashes. `gap` returning `Break` stops the replay.
+    /// is re-seeded or crashes. The gap of a hold closes at the replica's next hold or at a
+    /// crash, and at nothing else. `gap` returning `Break` stops the replay.
     ///
     /// [`Report::timers_fire`] is this replay under [`TimerResets::ALL`], stopped at
     /// the first gap; the pinned seeds' predicates are the same replay with an arm
@@ -13722,7 +13723,7 @@ mod tests {
     /// end it. An append of the leader does not put the gap off, since a held core takes none,
     /// and that the replica is a learner does not excuse it. A crash cuts the hold and does not
     /// end it: one that was within the bound then is no gap, and one that was past it is,
-    /// whatever becomes of the next hold.
+    /// whatever becomes of the next hold. A crash of another node does neither.
     // D-166
     #[test]
     fn a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound() {
@@ -13827,8 +13828,8 @@ mod tests {
         assert_eq!(times(vec![learner.clone(), quiet(710)]), []);
         assert_eq!(times(vec![learner, hold(300), quiet(710)]), endless);
 
-        let crash = |millis: u64| {
-            let node = ananke_env::NodeId::new(1);
+        let crash = |millis: u64, node: u32| {
+            let node = ananke_env::NodeId::new(node);
             record(
                 ms(millis),
                 ms(millis),
@@ -13844,16 +13845,21 @@ mod tests {
                 quiet(2000),
             ]
         };
-        let within = [vec![hold(300), quiet(700), crash(700)], next()].concat();
+        let within = [vec![hold(300), quiet(700), crash(700, 1)], next()].concat();
         assert_eq!(times(within), []);
-        let past = [vec![hold(300), quiet(710), crash(710)], next()].concat();
+        let past = [vec![hold(300), quiet(710), crash(710, 1)], next()].concat();
         assert_eq!(times(past), endless);
+        let mut beside = vec![hold(300), crash(350, 2), quiet(710)];
+        assert_eq!(times(beside.clone()), endless);
+        beside.push(on(800, 1, range_removed(SINGLE_GROUP)));
+        assert_eq!(times(beside), []);
     }
 
     /// A hold that nothing ends is a gap whatever its replica was before. One that leads, one that
-    /// was re-seeded and one whose term the trace has not told owe no election, and their nodes
-    /// hold them all the same. The bound goes by the node's own clock: it is 320 ms where that
-    /// runs a quarter fast, and 500 ms where it runs a fifth slow.
+    /// was re-seeded and one whose term the trace has not told owe no election. A hold of theirs is
+    /// asked for its length all the same. The bound goes by the clock of the node that holds, and
+    /// the other nodes run true here: it is 320 ms where that clock runs a quarter fast, and 500 ms
+    /// where it runs a fifth slow.
     ///
     /// The next hold of the replica cuts such a hold, as a crash does. The first hold is a gap if
     /// it was past the bound by then, although the next one ends. If it was not, only the next
@@ -13875,7 +13881,8 @@ mod tests {
         let starts = |role| on(0, 1, term(1, 1, role, None));
         let by_clock = |ppm: i64, records: Vec<TraceRecord>| -> Vec<(Instant, Instant, bool)> {
             let mut report = report(records, Vec::new());
-            report.schedule.drifts.fill(ppm);
+            report.schedule.drifts.fill(0);
+            report.schedule.drifts[0] = ppm;
             let found = report.timer_gaps(TimerResets::ALL);
             found
                 .iter()
