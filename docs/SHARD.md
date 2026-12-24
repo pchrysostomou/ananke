@@ -1013,10 +1013,10 @@ No read of R is served stale after `f`. A read R's leader serves from applied st
 above `f` is refused (§3, check at serving). A read it serves from applied state below `f`
 is a read of R's history before the freeze, and L writes R's keys only after step 3, which
 follows the commit of `f`. Any other replica of R serving a read would have to be a
-leader: an older leader's lease ended before a newer one could be elected, since it ran out
-or that leader had handed over (RAFT.md §1, leases; D-215), and a newer leader holds `f`
-(leader completeness) and serves nothing before it has applied past its own no-op, which
-lies above `f`.
+leader: an older leader's lease ended before a newer one could be elected, since it ran
+out, or that leader had handed over or left its office (RAFT.md §1, leases; D-215), and a
+newer leader holds `f` (leader completeness) and serves nothing before it has applied past
+its own no-op, which lies above `f`.
 
 **The wait for every right replica.** The coordinator asks each of R's replicas for its
 applied index and proposes step 3 only when every one has applied at least `f`. Every,

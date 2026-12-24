@@ -1187,8 +1187,8 @@ fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
 }
 
 /// The same for any read, once the leader has handed over in its term. Server 2 never hears that
-/// it was asked, and a change leaves the leader alone. It has no lease for the rest of the term,
-/// so the read goes by a round, and there is nobody to acknowledge one.
+/// it was asked, and a change leaves the leader alone. As the only voter it has its lease again
+/// (D-215), so the read needs no round, for which there would be nobody to answer.
 // D-211, D-215
 #[test]
 fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
@@ -1203,7 +1203,7 @@ fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
     cluster.settle();
     let core = &cluster.cores[&s(1)];
     assert_eq!(core.membership(), &Configuration::of(&[s(1)]));
-    assert_eq!((core.role(), core.lease_end()), (Role::Leader, 0));
+    assert_eq!((core.role(), core.lease_end()), (Role::Leader, u64::MAX));
     let commit = cluster.commit(s(1));
     cluster.step(s(1), Input::Applied(commit));
     let now = cluster.now;
@@ -1215,7 +1215,7 @@ fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
             by_lease: true,
         },
     );
-    assert_eq!(cluster.reads, vec![(s(1), 5, commit, false)]);
+    assert_eq!(cluster.reads, vec![(s(1), 5, commit, true)]);
 }
 
 /// A leader of `{1, 2, 3}` with a lease goes to sleep, as a suspended machine does, and the
