@@ -36873,7 +36873,8 @@ crashes between the mark and the deletion. Ten walks for each seed of the tier. 
 broke nothing over 59,535 returns and 6,790 refused checkpoints. With any checkpoint let in, 15 walks broke
 one of Raft's checks, and check 23 named 3,946. **They are weak evidence.** They find nothing against the
 generation alone or against the rules without R2, in 600,000 walks each, and both are known to break. So the
-walks guard the generation. The term and R2 rest on the directed runs.
+walks guard the generation. The term and R2 rest on the directed runs. The walks ask check 13 too, and
+in as many again leaders stand still (D-216).
 
 **The model.** Complete searches found no violation and no group that is stuck because of the rule. With three
 terms the largest has 24,465,213 states. Without the rule it breaks in 15 steps for a re-add, 14 for a late
@@ -37907,6 +37908,30 @@ creations on another node and of another range, which end no removal, are among 
   leaders that stand still and 40,000 without: none fails. Of the 490,134 voters that they take on,
   75 were at a later term by then, and 130 had lost their replica after it held the target
   ([51623541648](https://github.com/pchrysostomou/ananke/actions/runs/51623541648)).
+- The walks of D-211 ask check 13 at every tier since the two entries met (`sim/tests/returning.rs`),
+  and so does every other schedule of that file. A walk that it fails is a failed walk.
+  `leaders_that_stand_still_break_nothing_on_random_schedules` makes as many walks again. A leader
+  stands still there with a learner's answer on its way, and hears it when it goes on. Of 100,000
+  walks of each kind none fails. The check compared 525,195 voters in the first and 507,175 in the
+  second, and in 110 walks of the second one of them had gone on to a later term
+  ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)).
+- The harness of the walks states what a node states: a crash, the whole of a start, and what an
+  install leaves. No walk goes another way for it. The steps of 100,000 walks, and of 100,000 with any
+  checkpoint let in, have the digests that they had before ([51639124993](https://github.com/pchrysostomou/ananke/actions/runs/51639124993)).
+  Half of it is worse than nothing. Of 200,000 right walks the check fails 211 if the crashes are
+  left out, for it takes a restarted leader for one that still leads. It fails 1,284 if the starts
+  are, and 39 if all of it is ([51643169746](https://github.com/pchrysostomou/ananke/actions/runs/51643169746)).
+  What an install states changes no verdict there. It is stated because a node does so.
+- `a_leader_from_before_the_noop_is_caught_by_check_13_on_random_schedules` has the leader from
+  before D-196 in these walks. The check fails 35 of 100,000, and 13 of 100,000 where leaders stand
+  still. Half of the test's walks are of each kind, so one seed of about 400 shows it, and the
+  nightly alone asserts it. The leader from before D-212 is caught on none of 100,000 walks, and on
+  one of 100,000 where leaders stand still
+  ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822) has all four). No tier can
+  assert that, so `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` stays its test.
+  In that one walk (45,032) a leader takes on two servers. The first one's round has ended when the
+  next leader has its replica removed. The old leader hears that the server has no store, goes on, and
+  names it once the second one's round has ended. The correct core passes that walk.
 - The 20,000 runs of the review that found #354, with a deposed leader on real cores: none fails.
   43,277 logs were compared, and 452 of them were read as they were before a later term
   ([51623564354](https://github.com/pchrysostomou/ananke/actions/runs/51623564354)). With the old
@@ -38046,6 +38071,8 @@ The older runs had the tests without the records put in, and the tests have only
 | it is always on | `check_13_names_…`, the five of `a_new_voter_…` and 9 tests of the core |
 | a line or a step of the enumeration (55 plants) | `check_13_agrees_…` |
 | **in the simulator:** the runs of D-180 ask check 13 nothing, or owe one voter more | the eight tests that count the voters |
+| **in the walks:** a store's end leaves nothing | 232 of 100,000 right walks fail where leaders stand still, and 3 where they do not |
+| an acceptance forgets nothing | the leader from before D-196 is caught on none of 200,000 |
 | those runs do not ask for the count | `a_runs_verdict_asks_for_every_voter_…` |
 | the logs compared are not counted | the eight, `a_voter_that_went_on_…` and 2 more |
 | those of a learner at a later term are not | `a_voter_that_went_on_…` |
@@ -38191,7 +38218,7 @@ count, and a check that compares nobody would have passed them all the same. Eac
 asserts that every voter it took on was compared: four, two, or six on each seed. In the two move
 scenarios every run asserts that it compared one. No voter of the sweeps had gone on to a later term.
 The directed run above has one on every seed and asserts it, and the walks and the 20,000 runs have
-more.
+more. The walks of D-211 print the count too, and assert that there was one.
 
 **No run changed.** The other half of this change, D-217, moves schedules, and a variant keeps the
 node as it was before it. With that variant on in every node, the traces of 4,100 runs of the node's
@@ -38220,7 +38247,9 @@ new tests and changes some of `SharedSnapshotDir`'s (D-217), and none of the cor
 **The two new rows** of `scripts/nightly-shards.txt` are weighed by the table's recipe, on two machines
 ([51412848229](https://github.com/pchrysostomou/ananke/actions/runs/51412848229)). The move took
 415.47 CPU seconds where the reference took 220.01, so it weighs 1,939.8. The pin took 2.60 and runs
-one seed at every tier, so it weighs 1.3.
+one seed at every tier, so it weighs 1.3. The random walks of D-211 take longer since they ask check
+13, and weigh 385.5 and 374.8 where they had 300.4 and 297.4. The two tests that are new beside them
+weigh 374.2 and 372.4 ([51641452234](https://github.com/pchrysostomou/ananke/actions/runs/51641452234)).
 
 **What moves.** Nothing by this entry. The runs of a variant that only one of these checks catches
 are now counted as caught, and where a variant's test prints the first violation, it can be one of
@@ -38237,12 +38266,6 @@ these. The pins that moved are D-217's.
   change of the server and an entry of its own (D-133, section 7).
 - The tables of an install and the contents of its descriptor are not compared, and the one-group
   server traces no state, so its installs are not asked.
-- The walks of D-211 do not ask check 13, and they are its best test once servers leave and come
-  back. If the batch asks it there, a walk's crash must trace `NodeCrashed`, and its restart what a
-  start states. Without them the check takes a restarted leader for one that still leads: 48 of
-  40,000 correct walks failed for that alone
-  ([51450176163](https://github.com/pchrysostomou/ananke/actions/runs/51450176163)), and none with
-  them ([51450991406](https://github.com/pchrysostomou/ananke/actions/runs/51450991406)).
 - Check 2's replayed log keeps the floor of a lost store. A start states the entries that its store
   holds, and a snapshot only if the store has one. So after a refusal the index of the lost snapshot
   stands until a creation or another snapshot sets a new one. Check 13 does not read that log any
@@ -39837,20 +39860,18 @@ mark or a later one, and it has been told.
 
 **A round that is still open.** The leader takes a catch-up back where it had ended, or where the
 answer has the mark. Where the round is open and the next store gives no mark, it goes on. An answer
-of the lost store that comes late then ends it, and the joint entry names a server whose log is empty.
-Check 13 fails that run (`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`),
-and no sweep comes to it. A wider rule closes it: an answer from another store than the one heard
-before takes the open round back as well, but for the first store of a server that had said it has
-none. It passes its tests, and each of its plants fails one
-([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in,
-because it moves runs of the correct system
-([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it and
-[51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In
-D-211's `collection-held-success` all 100 seeds change. The first answer that the leader hears there
-is a late one of the replica that was removed before the change, and the next one says that there is no
-store. So the leader takes back a round in which nothing was lost, and appends one more no-op. Three of
-180,000 schedules of the cores and 38 of 1,000 walks of D-211 change too. What stands above holds for
-every loss but this one.
+of the lost store that comes late then ends it, and the joint entry names a server whose log is
+empty. Check 13 fails that run
+(`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`), and neither a sweep nor
+one of 200,000 walks of D-211 comes to it ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)). A wider rule closes it: an answer from
+another store than the one heard before takes the open round back as well, but for the first store
+of a server that had said it has none. It passes its tests, and each of its plants fails one
+([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in, because it moves runs of the correct system ([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it
+and [51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In D-211's `collection-held-success` all 100 seeds change. The first
+answer that the leader hears there is a late one of the replica that was removed before the change,
+and the next one says that there is no store. So the leader takes back a round in which nothing was
+lost, and appends one more no-op. Three of 180,000 schedules of the cores and 38 of 1,000 walks of
+D-211 change too. What stands above holds for every loss but this one.
 
 **Two ways to get the word wrong.** With five voters each has a short schedule.
 

@@ -32,6 +32,12 @@
 //! Its machine is suspended. Server 2 leads and takes 3 back in place of 4, and 3's own word
 //! commits the end of that change. Server 1 wakes. By its clock no time has passed, so its lease
 //! is good, and server 3 asks it.
+//!
+//! **What the trace has to say.** Every schedule asks Raft's checks, and check 13 of SHARD.md §8
+//! with them (D-216). That one judges a new voter by what its stores took into their logs, and by
+//! which of them its leader has heard. So the harness records what a node's trace says of it: a
+//! crash, all that a start states, and what an install states of the replica that it fills. These
+//! are records and no steps. No schedule goes another way for them.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +48,7 @@ use ananke_env::{
     TraceEvent,
 };
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction};
-use ananke_raft::invariants;
+use ananke_raft::invariants::{self, Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_shard::invariants::Fold;
@@ -55,7 +61,8 @@ pub const STEPS: u64 = 2_000;
 /// The rounds a healing may take: far past the 1,082 of the slowest one seen.
 const HEALING: u64 = 4_000;
 
-/// What a node keeps of a replica that it deletes, and who may tell it that it is out.
+/// What a node keeps of a replica that it deletes, who may tell it that it is out, and what its
+/// leader asks of it when it comes back.
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
     /// The node takes no checkpoint from below the generation of the answer it left on.
@@ -67,15 +74,20 @@ pub struct Rules {
     /// The leader's lease may confirm that a node is out. Otherwise a heartbeat round sent at or
     /// after the question has to.
     pub by_lease: bool,
+    /// The first round of a server that a change adds runs to a no-op of that change (D-196), so
+    /// no answer from before the change ends it.
+    // D-216
+    pub noop: bool,
 }
 
 impl Rules {
-    /// D-211's.
+    /// D-211's, and D-196's no-op.
     pub const CORRECT: Self = Self {
         generation: true,
         term: true,
         vote: true,
         by_lease: false,
+        noop: true,
     };
 }
 
@@ -122,8 +134,8 @@ struct Server {
     /// The collectors' reads that the core holds, and who asked what.
     asked: BTreeMap<u64, (ServerId, u64)>,
     streams: BTreeMap<ServerId, (Term, Index)>,
-    /// The snapshot record: a restart's log begins after it.
-    record: Option<(Index, Term, Configuration)>,
+    /// The snapshot record: a restart's log begins after it. Whether the server took it itself.
+    record: Option<(Index, Term, Configuration, bool)>,
 }
 
 /// What the walks did.
@@ -146,19 +158,39 @@ pub struct Counted {
     pub between: u64,
     /// Groups that were healed and came back.
     pub healed: u64,
+    /// Leaders that stood still on a learner's answer, and still led when they heard it.
+    // D-216
+    pub stood_still: u64,
+    /// The new voters whose logs check 13 compared.
+    // D-216
+    pub judged: IncomingJudged,
 }
 
 impl Counted {
     /// Adds another walk's.
     pub fn add(&mut self, other: Self) {
-        self.collected += other.collected;
-        self.returned += other.returned;
-        self.older += other.older;
-        self.refused += other.refused;
-        self.above += other.above;
-        self.crashed += other.crashed;
-        self.between += other.between;
-        self.healed += other.healed;
+        let Self {
+            collected,
+            returned,
+            older,
+            refused,
+            above,
+            crashed,
+            between,
+            healed,
+            stood_still,
+            judged,
+        } = other;
+        self.collected += collected;
+        self.returned += returned;
+        self.older += older;
+        self.refused += refused;
+        self.above += above;
+        self.crashed += crashed;
+        self.between += between;
+        self.healed += healed;
+        self.stood_still += stood_still;
+        self.judged += judged;
     }
 }
 
@@ -167,7 +199,7 @@ impl Counted {
 pub struct Ended {
     /// What it did.
     pub counted: Counted,
-    /// The first of Raft's checks that it broke.
+    /// The first of Raft's checks that it broke. Check 13 is the last of them (D-216).
     pub broken: Option<String>,
     /// Check 23's violation (SHARD.md §8), which names the cause where there is one.
     pub returned_wrongly: Option<String>,
@@ -205,6 +237,17 @@ impl Draw {
     }
 }
 
+/// A leader that stands still, with the answer that it hears first when it goes on.
+// D-216
+#[derive(Clone, Debug)]
+struct Still {
+    leader: ServerId,
+    /// How many draws are left of it.
+    left: u64,
+    learner: ServerId,
+    answer: Carried,
+}
+
 /// The servers, what is on the wire between them, and the draws.
 struct Group {
     draw: Draw,
@@ -224,6 +267,8 @@ struct Group {
     numbers: u64,
     /// A server whose replica was just made again.
     back: Option<ServerId>,
+    /// The leader that stands still, where one does.
+    still: Option<Still>,
     trace: Vec<TraceRecord>,
     counted: Counted,
 }
@@ -240,6 +285,7 @@ impl Group {
             config: RaftConfig {
                 max_batch: 4,
                 snapshot_threshold: threshold,
+                round_before_the_noop: !rules.noop,
                 ..RaftConfig::default()
             },
             servers: BTreeMap::new(),
@@ -250,6 +296,7 @@ impl Group {
             slept: BTreeMap::new(),
             numbers: 1,
             back: None,
+            still: None,
             trace: Vec::new(),
             counted: Counted::default(),
         };
@@ -315,6 +362,55 @@ impl Group {
             incarnation,
         };
         self.record(id, created);
+    }
+
+    /// What a node states of a replica that an install or a start has given it: the configuration
+    /// in force there, and then which incarnation it is, in which term, and how far it applied.
+    /// Check 13 has the term of the store from it, and whether the store is the one from before.
+    // D-216
+    fn recovered(&mut self, id: ServerId, applied: Index) {
+        let (range, server) = (self.config.range, id.0);
+        let held = &self.servers[&id];
+        let core = held.core.as_ref().expect("a replica");
+        let ids = |of: &[ServerId]| of.iter().map(|one| one.0).collect::<Vec<u64>>();
+        let membership = core.membership();
+        let config = TraceEvent::RaftConfig {
+            server,
+            range,
+            index: core.membership_index(),
+            old: ids(&membership.voters),
+            new: ids(membership.new_voters.as_deref().unwrap_or_default()),
+            joint: membership.new_voters.is_some(),
+            learners: ids(&membership.learners),
+        };
+        let recovered = TraceEvent::RaftRecovered {
+            server,
+            range,
+            term: core.term(),
+            applied,
+            last_index: core.last_index(),
+            incarnation: held.incarnation,
+            state: RecoveredAs::Neither,
+        };
+        self.record(id, config);
+        self.record(id, recovered);
+    }
+
+    /// What a node states next of a replica that is new or that a start has brought back: it
+    /// follows. The checks go on taking a server for the leader that it was until something says
+    /// otherwise. It would then append a joint entry that another leader sent it, and check 13
+    /// would judge that as its own.
+    // D-216
+    fn follows(&mut self, id: ServerId) {
+        let term = self.core(id).expect("a replica").term();
+        let follows = TraceEvent::RaftTerm {
+            server: id.0,
+            range: self.config.range,
+            term,
+            role: "follower",
+            received: None,
+        };
+        self.record(id, follows);
     }
 
     fn core(&self, id: ServerId) -> Option<&Raft> {
@@ -394,7 +490,7 @@ impl Group {
                     });
                 };
                 let config = core.applied_membership();
-                server.record = Some((index, term, config.clone()));
+                server.record = Some((index, term, config.clone(), true));
                 server.checkpoint = (*action == SnapshotAction::Take).then(|| Checkpoint {
                     index,
                     term,
@@ -585,7 +681,7 @@ impl Group {
         }
         let cut = tail.is_empty() && core.last_index() > index;
         let config = checkpoint.config;
-        server.record = Some((index, last_term, config.clone()));
+        server.record = Some((index, last_term, config.clone(), false));
         server.core = Some(Raft::restore_compacted(
             to,
             Configuration::default(),
@@ -620,6 +716,10 @@ impl Group {
             taken: false,
         };
         self.record(to, installed);
+        // The stream can be of a later term than the replica was in, and no step of the core says
+        // so. What follows comes under that term, and not from the leader that check 13 may ask
+        // about.
+        self.recovered(to, index);
     }
 
     /// A checkpoint reaches a node with no replica. It asks its mark first. Then it makes the
@@ -628,7 +728,7 @@ impl Group {
     fn make(&mut self, to: ServerId, term: Term, checkpoint: Checkpoint) -> Option<u64> {
         let (index, last_term, generation) =
             (checkpoint.index, checkpoint.term, checkpoint.generation);
-        let (rules, raft, range) = (self.rules, self.config.clone(), self.config.range);
+        let (rules, raft) = (self.rules, self.config.clone());
         let (left, kept_term, kept_vote) = self.servers[&to].mark.unwrap_or_default();
         if rules.generation && generation < left {
             self.counted.refused += 1;
@@ -642,7 +742,7 @@ impl Group {
         self.numbers += 1;
         let (incarnation, seed) = (self.numbers, self.draw.any());
         let server = self.server(to);
-        server.record = Some((index, last_term, checkpoint.config.clone()));
+        server.record = Some((index, last_term, checkpoint.config.clone(), false));
         server.core = Some(Raft::restore_compacted(
             to,
             Configuration::default(),
@@ -667,16 +767,8 @@ impl Group {
         let floor = (index, last_term);
         let (cause, voters) = (RangeCause::Snapshot, checkpoint.voters);
         self.created(to, cause, generation, &voters, floor, incarnation);
-        let recovered = TraceEvent::RaftRecovered {
-            server: to.0,
-            range,
-            term: own_term,
-            applied: index,
-            last_index: index,
-            incarnation,
-            state: RecoveredAs::Neither,
-        };
-        self.record(to, recovered);
+        self.recovered(to, index);
+        self.follows(to);
         Some(incarnation)
     }
 
@@ -771,7 +863,7 @@ impl Group {
         let mut applied = None;
         if let Some(core) = &server.core {
             let (index, term, config) = match &server.record {
-                Some((index, term, config)) => (*index, *term, Some(config.clone())),
+                Some((index, term, config, _)) => (*index, *term, Some(config.clone())),
                 None => (0, 0, None),
             };
             let log = core.log().iter();
@@ -796,10 +888,57 @@ impl Group {
             run: 0,
             departed: server.mark.iter().map(|mark| (range, mark.0)).collect(),
         };
+        // The simulator traces a crash, and the start after it states what the disk holds. The two
+        // belong together. A start states the replica's configuration, and a joint one is no new
+        // entry of a leader: the crash says that the server leads no more. A crash alone leaves
+        // the store's log open, since what is on the disk may not be in the trace.
+        let crashed = TraceEvent::NodeCrashed {
+            node: NodeId::new(u32::try_from(id.0).expect("few servers")),
+        };
+        self.record(id, crashed);
+        if let Some(applied) = applied {
+            self.state(id, applied);
+        }
         self.record(id, started);
         if let Some(applied) = applied {
             self.step(id, Input::Applied(applied));
         }
+    }
+
+    /// What a node's start states of the replica that `id` has, record for record and in the
+    /// node's order (`restate` in `crates/ananke-shard/src/server.rs`): where its log ends and
+    /// begins, and the entries between with their terms. From there on check 13 goes by that.
+    // D-216
+    fn state(&mut self, id: ServerId, applied: Index) {
+        let (range, server) = (self.config.range, id.0);
+        let held = &self.servers[&id];
+        let core = held.core.as_ref().expect("a replica");
+        let mut stated = vec![TraceEvent::RaftTruncate {
+            server,
+            range,
+            from_index: core.last_index() + 1,
+        }];
+        if let Some((last_index, last_term, _, taken)) = held.record {
+            stated.push(TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index,
+                last_term,
+                taken,
+            });
+        }
+        stated.extend(core.log().iter().map(|entry| TraceEvent::RaftAppend {
+            server,
+            range,
+            index: entry.index,
+            entry_term: entry.term,
+            hash: entry.payload.hash(),
+        }));
+        for event in stated {
+            self.record(id, event);
+        }
+        self.recovered(id, applied);
+        self.follows(id);
     }
 
     /// Every stream that is under way is given up.
@@ -897,12 +1036,22 @@ impl Group {
         invariants::all(crate::traced(&self.trace)).err()
     }
 
+    /// Check 13 over the trace: its violation, and how often it had a log to compare.
+    // D-216
+    fn thirteen(&self) -> (Option<String>, IncomingJudged) {
+        let mut checker = Checker::for_membership(self.first.len(), self.config.election_ticks.0);
+        checker.extend(crate::traced(&self.trace));
+        (checker.incoming_voters().err(), checker.incoming_judged())
+    }
+
     /// What the schedule came to.
-    fn ended(self, stuck: Option<String>) -> Ended {
+    fn ended(mut self, stuck: Option<String>) -> Ended {
         let folded = ananke_shard::invariants::folded(&self.trace);
+        let (thirteen, judged) = self.thirteen();
+        self.counted.judged += judged;
         Ended {
             counted: self.counted,
-            broken: self.broken(),
+            broken: self.broken().or(thirteen),
             returned_wrongly: folded.verdict_of(Fold::ReturnAfterRemoval).err(),
             stuck,
         }
@@ -1021,6 +1170,82 @@ impl Group {
         let votes: Vec<_> = votes.map(|(from, _, vote)| (*from, vote.clone())).collect();
         for (from, vote) in votes {
             self.deliver(from, to, vote);
+        }
+    }
+
+    /// A leader stands still, or goes on. Whether that was this draw.
+    ///
+    /// It stands still with an answer on its way that says a learner of its change holds its
+    /// log, or all but the last entry. So it hears what is true when it goes on, and that can be long
+    /// after the others have elected the next leader, and after the learner's node has deleted
+    /// the replica and made another one. Its joint entry is right all the same.
+    // D-216
+    fn stands_still(&mut self) -> bool {
+        if let Some(mut still) = self.still.take() {
+            if still.left > 0 {
+                still.left -= 1;
+                self.still = Some(still);
+                return false;
+            }
+            self.awake.insert(still.leader);
+            self.now += 1;
+            self.deliver(still.learner, still.leader, still.answer);
+            self.counted.stood_still += 1;
+            return true;
+        }
+        if self.draw.below(3) != 0 {
+            return false;
+        }
+        let answers = |(from, to, carried): &(ServerId, ServerId, Carried)| {
+            let Carried::Core(Message::AppendEntriesResponse {
+                term,
+                success: true,
+                match_index,
+                incarnation,
+                ..
+            }) = carried
+            else {
+                return false;
+            };
+            let there = self.core(*from).is_some();
+            let waits = |core: &Raft| {
+                let change = core.change_in_flight();
+                core.role() == Role::Leader
+                    && core.term() == *term
+                    && *match_index + 2 >= core.last_index()
+                    && change.is_some_and(|change| change.learners.contains(from))
+            };
+            there
+                && self.servers[from].incarnation == *incarnation
+                && self.awake.contains(to)
+                && self.core(*to).is_some_and(waits)
+        };
+        let Some(at) = self.wire.iter().rposition(answers) else {
+            return false;
+        };
+        let (learner, leader, answer) = self.wire.remove(at);
+        let left = [40, 150, 400][self.draw.below(3) as usize];
+        self.awake.remove(&leader);
+        self.still = Some(Still {
+            leader,
+            left,
+            learner,
+            answer,
+        });
+        true
+    }
+
+    /// The leader that stands still does so through a draw that wakes everybody. One that a crash
+    /// has deposed is a server like the others.
+    // D-216
+    fn keeps_still(&mut self) {
+        let Some(leader) = self.still.as_ref().map(|still| still.leader) else {
+            return;
+        };
+        if self.leads(leader) {
+            self.awake.remove(&leader);
+        } else {
+            self.still = None;
         }
     }
 
@@ -1244,6 +1469,18 @@ fn is_joint(entry: &Entry) -> bool {
 /// One random schedule under `rules`. One in five is healed at its end.
 #[must_use]
 pub fn walk(seed: u64, rules: Rules) -> Ended {
+    walked(seed, rules, false)
+}
+
+/// The same, where a leader stands still now and then as a learner's answer is on its way to it.
+/// It hears the answer first when it goes on, and may have been deposed for long by then.
+// D-216
+#[must_use]
+pub fn walk_with_leaders_that_stand_still(seed: u64, rules: Rules) -> Ended {
+    walked(seed, rules, true)
+}
+
+fn walked(seed: u64, rules: Rules, stand_still: bool) -> Ended {
     let mut draw = Draw::new(seed);
     let first = 3 + draw.below(3);
     // Some leaders take a checkpoint at every turn, and some keep an old one for long.
@@ -1251,7 +1488,11 @@ pub fn walk(seed: u64, rules: Rules) -> Ended {
     let threshold = 2 + draw.below(upto);
     let mut group = Group::new(draw, rules, SERVERS, first, threshold);
     for _ in 0..STEPS {
+        if stand_still && group.stands_still() {
+            continue;
+        }
         group.walk();
+        group.keeps_still();
     }
     let mut stuck = None;
     if seed.is_multiple_of(5) && group.broken().is_none() {
