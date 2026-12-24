@@ -25,8 +25,11 @@ use std::sync::Mutex;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, File, FileSystem, OpenOptions, RealEnv};
 use ananke_raft::invariants::Traced;
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
+pub mod collection;
 pub mod echo;
 pub mod engine;
 pub mod folds;
@@ -41,8 +44,10 @@ pub mod quorum;
 pub mod raft;
 pub mod ranges;
 pub mod reseed;
+pub mod returning;
 pub mod shard;
 pub mod split;
+pub mod switch;
 pub mod wal;
 
 pub use parallel::{
@@ -60,6 +65,51 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
     records
         .iter()
         .map(|record| Traced::new(record.node.map(|node| u64::from(node.get())), &record.event))
+}
+
+/// The range layer's variants that keep a node as it was before the decisions that moved the
+/// sweeps' schedules, for the tests whose seeds or rates were found before them
+/// ([`ranges_as_found`]). With all of them on, a run is the one its seed was found on, record
+/// for record. A decision that moves schedules, and whose old behaviour is a variant of the
+/// range layer, adds that variant here. This is the one place.
+// D-211, D-214
+pub const RANGES_AS_FOUND: &[RangeVariant] = &[
+    // D-211
+    RangeVariant::LeaseAnswersACollector,
+    RangeVariant::ReturnsBelowRemoval,
+    RangeVariant::ReturnsInTheStreamsTerm,
+    // D-214
+    RangeVariant::SplitIgnoresHeldRightHalf,
+];
+
+/// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
+/// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
+/// (D-195).
+// D-211, D-214
+#[must_use]
+pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
+    RANGES_AS_FOUND
+        .iter()
+        .fold(range, |range, variant| range.with(*variant))
+}
+
+/// The same for the node: its variants that keep it as it was before the decisions that moved
+/// the sweeps' schedules. A client's request for a range that the node holds no replica of has
+/// its own place, the test files' `as_found` (D-195).
+// D-220
+pub const NODE_AS_FOUND: &[NodeVariant] = &[
+    // D-220
+    NodeVariant::JobsRunInsideTheSwitch,
+];
+
+/// The node set of a run as its seed or its rate was found: `node` with [`NODE_AS_FOUND`] on as
+/// well.
+// D-220
+#[must_use]
+pub fn node_as_found(node: NodeVariants) -> NodeVariants {
+    NODE_AS_FOUND
+        .iter()
+        .fold(node, |set, variant| set.with(*variant))
 }
 
 /// The default number of seeds a sweep runs.
