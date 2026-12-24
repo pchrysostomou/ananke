@@ -292,6 +292,7 @@ tally!(
     lost_servers_brought_in,
     told_settled,
     campaigns,
+    edges,
     worlds_checked,
     worlds_no_longer_checked,
     incoming_judged,
@@ -1517,6 +1518,20 @@ impl Group {
         }
     }
 
+    /// The loops go on in the very moment: each takes its late ticks and its mail, and what they
+    /// answer arrives, before any more time passes.
+    fn wake_all(&mut self, among: &[u64]) {
+        self.wake(&[]);
+        for id in ALL {
+            self.serve_ticks(id, false);
+        }
+        self.mail(among, &[]);
+        self.look_at_leases(&[]);
+        for id in ALL {
+            self.serve_ticks(id, true);
+        }
+    }
+
     /// A client asks `leader` for a read, by the lease or by a round of the followers.
     fn ask(&mut self, leader: u64) {
         let read = self.asked.len() as u64;
@@ -1861,10 +1876,107 @@ fn cuts(group: &mut Group, dice: &mut Dice, losses: &mut u64) {
     }
 }
 
+/// The edge of a lease: a voter that has not heard the leader for so long that it may stand, the
+/// other voters with a young promise, and something that happens to them or to the leader right
+/// then. After that the leader hears nobody, and its process runs on.
+fn edge(group: &mut Group, dice: &mut Dice) {
+    let all = ALL.to_vec();
+    let delay = std::mem::replace(&mut group.delay, 0);
+    for _ in 0..1 + dice.below(4) {
+        group.cut.clear();
+        for id in ALL {
+            if !group.places[&id].up {
+                group.set_up(id, true);
+            }
+        }
+        let ticks = 8 + dice.below(40);
+        group.pass(ticks, &all, &[]);
+        let Some(mut leader) = group.newest_leader() else {
+            continue;
+        };
+        let what = dice.below(6);
+        if what == 5 {
+            // It starts again, and what it sent before is so late that it arrives in a term of
+            // its next process.
+            for &to in &all {
+                group.cut.insert((leader, to));
+            }
+            let ticks = 2 + dice.below(4);
+            group.pass(ticks, &all, &[]);
+            group.cut.clear();
+            group.restart(leader);
+            let now = group.now;
+            for mail in &mut group.wire {
+                if mail.from == leader {
+                    mail.due = now + 12 + dice.below(50);
+                }
+            }
+            let ticks = 30 + dice.below(40);
+            group.pass(ticks, &all, &[]);
+            let Some(next) = group.newest_leader() else {
+                continue;
+            };
+            leader = next;
+        }
+        let others: Vec<u64> = group.core(leader).map_or_else(Vec::new, |core| {
+            core.membership().voters.iter().map(|id| id.0).filter(|&id| id != leader).collect()
+        });
+        let Some(rival) = dice.one_of(&others) else {
+            continue;
+        };
+        let friends: Vec<u64> = others.iter().copied().filter(|&id| id != rival).collect();
+        group.cut.insert((leader, rival));
+        group.cut.insert((rival, leader));
+        let ticks = 6 + dice.below(16);
+        group.pass(ticks, &all, &[]);
+        match what {
+            0 | 1 => {
+                for &id in &friends {
+                    if !dice.one_in(4) {
+                        group.tally.restarts += 1;
+                        group.restart(id);
+                    }
+                }
+            }
+            2..=4 => {
+                let ticks = 1 + dice.below(22);
+                group.pass(ticks, &all, &friends);
+                if dice.one_in(3) {
+                    let ticks = dice.below(2);
+                    group.pass(ticks, &all, &[]);
+                }
+                group.wake_all(&all);
+            }
+            _ => {}
+        }
+        if dice.one_in(2) {
+            group.tally.campaigns += 1;
+            group.step(rival, Input::Campaign);
+        }
+        for &id in &all {
+            if id != leader {
+                group.cut.insert((id, leader));
+                if dice.one_in(2) {
+                    group.cut.insert((leader, id));
+                }
+            }
+        }
+        group.tally.edges += 1;
+        let ticks = 3 + dice.below(12);
+        group.pass(ticks, &all, &[]);
+        group.say_state("the edge of a lease");
+        if group.wrong.is_some() {
+            break;
+        }
+    }
+    group.cut.clear();
+    group.delay = delay;
+}
+
 fn world(number: u64, variants: Variants, say: bool) -> End {
     let mut dice = Dice(number ^ 0x00a7_7ac4);
     let shard = dice.one_in(2);
-    let kind = dice.below(3);
+    let kind = dice.below(4);
     // A third of the worlds stay close to the shapes that need three things at once: few
     // servers, one entry a message.
     let narrow = dice.one_in(3) || kind == 2;
@@ -1914,6 +2026,12 @@ fn world(number: u64, variants: Variants, say: bool) -> End {
     group.say_state("the start");
     if kind == 2 {
         outsider(&mut group, &mut dice);
+    }
+    if kind == 3 {
+        if dice.one_in(2) {
+            cuts(&mut group, &mut dice, &mut losses);
+        }
+        edge(&mut group, &mut dice);
     }
     if kind > 0 {
         group.eager = 0;
