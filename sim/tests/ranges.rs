@@ -1330,7 +1330,8 @@ fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
 }
 
 /// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
-/// under `range`, asks `verdict` of each run, and prints what the splits found and left.
+/// under `range`, asks `verdict` of each run, and prints what the splits found and left, and what
+/// the checks had to judge.
 // D-214
 fn beside(
     seeds: u64,
@@ -1338,7 +1339,13 @@ fn beside(
     range: RangeVariants,
     verdict: fn(&Beside) -> Result<Found, String>,
 ) {
-    let found = each(seeds, |seed| verdict(&held::beside(seed, case, range)?));
+    let asked = Asked::default();
+    let found = each(seeds, |seed| {
+        let run = held::beside(seed, case, range)?;
+        asked.add(&run.records);
+        verdict(&run)
+    });
+    asked.print(&format!("a split beside its right half, {case:?}, {range}"));
     println!(
         "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
          most a seed, the node's range {:?} entries past the split, {:?} of its {} keys on the \
@@ -1443,9 +1450,13 @@ fn a_split_that_ignores_a_right_half_removes_its_keys() {
 // D-211
 #[test]
 fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
+    let asked = Asked::default();
     let after = each(share(), |seed| {
-        left::split_after(seed, RangeVariants::correct())?.check()
+        let run = left::split_after(seed, RangeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("a split after its right half was left, the correct node");
     println!(
         "ranges: a split after its right half was left, on {} seeds, least and most a seed: \
          {:?} ms after the removal",
@@ -1492,9 +1503,13 @@ fn beside_deletes(what: &str, found: &[queued::Found]) -> SwitchWaits {
 // D-220
 #[test]
 fn an_install_keeps_the_keys_whose_deletes_wait_on_its_node() {
+    let asked = Asked::default();
     let found = each(seeds(), |seed| {
-        queued::queued(seed, NodeVariants::correct())?.check()
+        let run = queued::queued(seed, NodeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("an install beside deletes that wait, the correct node");
     let waits = beside_deletes("the correct node", &found);
     assert!(
         waits.jobs.times > 0 && waits.for_jobs.times > 0,
