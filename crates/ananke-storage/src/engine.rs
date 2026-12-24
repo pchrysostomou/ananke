@@ -1790,10 +1790,11 @@ impl<E: Environment> Engine<E> {
 
     /// [`delete_ranges`](Self::delete_ranges), with an event of the caller's that says the
     /// spans are gone. The engine traces `event` once, right after the `CurrentSwitched` that
-    /// puts the delete in force. No other record of the node comes between the two. The tables
-    /// and the log segments that the switch let go are deleted after it, which takes time, and a
-    /// crash can fall in that time. So a caller that traced the event itself, once the delete
-    /// resolves, would leave a delete in force that its trace does not say.
+    /// puts the delete in force. In a simulated run no other record of the node comes between
+    /// the two. The tables and the log segments that the switch let go are deleted after it,
+    /// which takes time, and a crash can fall in that time. So a caller that traced the event
+    /// itself, once the delete resolves, would leave a delete in force that its trace does not
+    /// say.
     ///
     /// A delete that is refused, or whose manifest or switch fails, traces no `event`. After a
     /// switch that failed it is not known whether the delete is in force, as

@@ -4664,6 +4664,17 @@ mod tests {
         )
     }
 
+    /// An engine's install that puts in a repair and no table, as a split's step does on a node
+    /// without a vote.
+    // D-167
+    fn repaired(node: u64, spans: Vec<(Bytes, Bytes)>) -> TraceRecord {
+        let mut switch = deleted(node, spans);
+        if let TraceEvent::SpanInstalled { repair, .. } = &mut switch.event {
+            *repair = Some((10, 8, Bytes::new(), Bytes::new()));
+        }
+        switch
+    }
+
     /// `range`'s Raft interval, as a span of an install.
     // D-128
     fn raft_span(range: u64) -> (Bytes, Bytes) {
@@ -6220,7 +6231,8 @@ mod tests {
     /// states range 2 past the split and no right half. An install of range 2 past the split
     /// explains that. Its deletion explains nothing: a crash undid it, and range 2 is as it was,
     /// so the right half is lost. Where the crash left the deletion in force, the start states no
-    /// range 2 and says that the node left it, and nothing is owed.
+    /// range 2 and says that the node left it, and nothing is owed. A switch that puts in a repair
+    /// and no table is an install all the same.
     // D-167
     #[test]
     fn a_deletion_that_a_crash_undoes_is_no_install() {
@@ -6229,6 +6241,7 @@ mod tests {
         let kept = || vec![crashed(3), restated_leaving(3, &[], &[(2, 3)])];
         for (case, switch, start, lost, installs) in [
             ("an install, cut", switched(3, spans()), undone(), false, 1),
+            ("a repair, cut", repaired(3, spans()), undone(), false, 1),
             ("a deletion, undone", deleted(3, spans()), undone(), true, 0),
             ("a deletion, kept", deleted(3, spans()), kept(), false, 0),
         ] {
