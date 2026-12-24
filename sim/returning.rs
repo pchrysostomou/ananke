@@ -35,9 +35,9 @@
 //!
 //! **What the trace has to say.** Every schedule asks Raft's checks, and check 13 of SHARD.md §8
 //! with them (D-216). That one judges a new voter by what its stores took into their logs, and by
-//! which of them its leader has heard. So the harness records what a node's trace says of it: the
-//! term of a replica that is made or put under another one, a crash, and all that a start states.
-//! These are records and no steps. No schedule goes another way for them.
+//! which of them its leader has heard. So the harness records what a node's trace says of it: a
+//! crash, all that a start states, and what an install states of the replica that it fills. These
+//! are records and no steps. No schedule goes another way for them.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,12 +382,48 @@ impl Group {
         self.record(id, created);
     }
 
-    /// The term of a replica that no core's step has traced: `id` follows in `term`.
-    fn follows_in(&mut self, id: ServerId, term: Term) {
-        let range = self.config.range;
+    /// What a node states of a replica that an install or a start has given it: the configuration
+    /// in force there, and then which incarnation it is, in which term, and how far it applied.
+    /// Check 13 has the term of the store from it, and whether the store is the one from before.
+    // D-216
+    fn recovered(&mut self, id: ServerId, applied: Index) {
+        let (range, server) = (self.config.range, id.0);
+        let held = &self.servers[&id];
+        let core = held.core.as_ref().expect("a replica");
+        let ids = |of: &[ServerId]| of.iter().map(|one| one.0).collect::<Vec<u64>>();
+        let membership = core.membership();
+        let config = TraceEvent::RaftConfig {
+            server,
+            range,
+            index: core.membership_index(),
+            old: ids(&membership.voters),
+            new: ids(membership.new_voters.as_deref().unwrap_or_default()),
+            joint: membership.new_voters.is_some(),
+            learners: ids(&membership.learners),
+        };
+        let recovered = TraceEvent::RaftRecovered {
+            server,
+            range,
+            term: core.term(),
+            applied,
+            last_index: core.last_index(),
+            incarnation: held.incarnation,
+            state: RecoveredAs::Neither,
+        };
+        self.record(id, config);
+        self.record(id, recovered);
+    }
+
+    /// What a node states next of a replica that is new or that a start has brought back: it
+    /// follows. The checks go on taking a server for the leader that it was until something says
+    /// otherwise. It would then append a joint entry that another leader sent it, and check 13
+    /// would judge that as its own.
+    // D-216
+    fn follows(&mut self, id: ServerId) {
+        let term = self.core(id).expect("a replica").term();
         let follows = TraceEvent::RaftTerm {
             server: id.0,
-            range,
+            range: self.config.range,
             term,
             role: "follower",
             received: None,
@@ -665,7 +701,6 @@ impl Group {
             tail.extend(log.filter(|entry| entry.index > index).cloned());
         }
         let cut = tail.is_empty() && core.last_index() > index;
-        let raised = term > core.term();
         let config = checkpoint.config;
         server.record = Some((index, last_term, config.clone(), false));
         server.core = Some(Raft::restore_compacted(
@@ -684,12 +719,6 @@ impl Group {
         server.generation = checkpoint.generation;
         server.voters = checkpoint.voters;
         server.checkpoint = None;
-        if raised {
-            // On a node the core takes the stream's messages, and traces the later term of one.
-            // Without this, check 13 would take what the replica holds from here on for what it
-            // took from the leader of the earlier term.
-            self.follows_in(to, term);
-        }
         let server = to.0;
         if cut {
             let from_index = index + 1;
@@ -708,6 +737,10 @@ impl Group {
             taken: false,
         };
         self.record(to, installed);
+        // The stream can be of a later term than the replica was in, and no step of the core says
+        // so. What follows comes under that term, and not from the leader that check 13 may ask
+        // about.
+        self.recovered(to, index);
     }
 
     /// A checkpoint reaches a node with no replica. It asks its mark first. Then it makes the
@@ -716,7 +749,7 @@ impl Group {
     fn make(&mut self, to: ServerId, term: Term, checkpoint: Checkpoint) -> Option<u64> {
         let (index, last_term, generation) =
             (checkpoint.index, checkpoint.term, checkpoint.generation);
-        let (rules, raft, range) = (self.rules, self.config.clone(), self.config.range);
+        let (rules, raft) = (self.rules, self.config.clone());
         let (left, kept_term, kept_vote) = self.servers[&to].mark.unwrap_or_default();
         if rules.generation && generation < left {
             self.counted.refused += 1;
@@ -755,20 +788,8 @@ impl Group {
         let floor = (index, last_term);
         let (cause, voters) = (RangeCause::Snapshot, checkpoint.voters);
         self.created(to, cause, generation, &voters, floor, incarnation);
-        let recovered = TraceEvent::RaftRecovered {
-            server: to.0,
-            range,
-            term: own_term,
-            applied: index,
-            last_index: index,
-            incarnation,
-            state: RecoveredAs::Neither,
-        };
-        self.record(to, recovered);
-        // A node states who a new replica is, and it follows. The one before it may have led, and
-        // without this the checks would go on taking the server for that leader. It then appends
-        // a joint entry that another leader sent it, and check 13 judges that as its own.
-        self.follows_in(to, own_term);
+        self.recovered(to, index);
+        self.follows(to);
         Some(incarnation)
     }
 
@@ -888,8 +909,10 @@ impl Group {
             run: 0,
             departed: server.mark.iter().map(|mark| (range, mark.0)).collect(),
         };
-        // The simulator traces the crash. A leader that ends here leads no more, and without this
-        // record the checks would take what it appends after its start for a leader's own entries.
+        // The simulator traces a crash, and the start after it states what the disk holds. The two
+        // belong together. A start states the replica's configuration, and a joint one is no new
+        // entry of a leader: the crash says that the server leads no more. A crash alone leaves
+        // the store's log open, since what is on the disk may not be in the trace.
         let crashed = TraceEvent::NodeCrashed {
             node: NodeId::new(u32::try_from(id.0).expect("few servers")),
         };
@@ -904,10 +927,8 @@ impl Group {
     }
 
     /// What a node's start states of the replica that `id` has, record for record and in the
-    /// node's order (`restate` in `crates/ananke-shard/src/server.rs`). A crash can cut from the
-    /// trace what the disk holds. So check 13 goes by what a start says of the store that is
-    /// there: where its log ends and begins, the entries between with their terms, which
-    /// incarnation it is, and the term it is at.
+    /// node's order (`restate` in `crates/ananke-shard/src/server.rs`): where its log ends and
+    /// begins, and the entries between with their terms. From there on check 13 goes by that.
     // D-216
     fn state(&mut self, id: ServerId, applied: Index) {
         let (range, server) = (self.config.range, id.0);
@@ -934,31 +955,11 @@ impl Group {
             entry_term: entry.term,
             hash: entry.payload.hash(),
         }));
-        let ids = |of: &[ServerId]| of.iter().map(|one| one.0).collect::<Vec<u64>>();
-        let membership = core.membership();
-        stated.push(TraceEvent::RaftConfig {
-            server,
-            range,
-            index: core.membership_index(),
-            old: ids(&membership.voters),
-            new: ids(membership.new_voters.as_deref().unwrap_or_default()),
-            joint: membership.new_voters.is_some(),
-            learners: ids(&membership.learners),
-        });
-        let term = core.term();
-        stated.push(TraceEvent::RaftRecovered {
-            server,
-            range,
-            term,
-            applied,
-            last_index: core.last_index(),
-            incarnation: held.incarnation,
-            state: RecoveredAs::Neither,
-        });
         for event in stated {
             self.record(id, event);
         }
-        self.follows_in(id, term);
+        self.recovered(id, applied);
+        self.follows(id);
     }
 
     /// Every stream that is under way is given up.

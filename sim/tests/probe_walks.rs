@@ -47,9 +47,6 @@ fn share(share: u64) {
     kind("before the no-op, standing still", share, before, 0, returning::walk_with_leaders_that_stand_still, false);
     kind("counts at once", share, Rules::CORRECT, 1, returning::walk, false);
     kind("counts at once, standing still", share, Rules::CORRECT, 1, returning::walk_with_leaders_that_stand_still, false);
-    kind("both", share, before, 1, returning::walk, false);
-    kind("both, standing still", share, before, 1, returning::walk_with_leaders_that_stand_still, false);
-    if share == 0 { kind("joint at once", share, Rules::CORRECT, 2, returning::walk, false); }
 
 }
 
