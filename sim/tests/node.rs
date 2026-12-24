@@ -10921,9 +10921,10 @@ fn an_unsynced_removal_is_undone_or_not(
     let variants = RangeVariants::of(&[RangeVariant::RemovalNotDurable]);
     let run = collecting::crash_collecting(seed, leaves, variants);
     let window = run.window()?;
+    // Check 21 goes by the incarnation (D-216), and node 3's replica of X is the bootstrap's.
     let words = format!(
-        "removal durability: node 3 recovered or restated range {FIRST_RANGE} after removal \
-         without a new creation"
+        "removal durability: node 3 recovered range {FIRST_RANGE} at incarnation 1, which it had \
+         removed"
     );
     let caught = window.back.then_some((Fold::RemovalDurability, &words[..]));
     let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
