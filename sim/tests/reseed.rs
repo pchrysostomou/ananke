@@ -138,7 +138,8 @@ fn the_reseed_shape_holds_on_every_seed() {
     let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = correct(seed);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let held: usize = report.read().waited_for_a_slot.values().sum();
         (report.check(), held)
     });
@@ -405,7 +406,8 @@ fn a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined() 
     let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         report.check()?;
         report.reached()?;
         // D-117
@@ -533,7 +535,8 @@ fn a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing() {
     let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = reseed::run_unconfirmable_reads(seed, Variants::default());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let verdict = report
             .check()
             .and_then(|()| report.reached())
@@ -636,7 +639,8 @@ fn a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm() {
     let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = reseed::run_unconfirmable_reads_stalled(seed);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let verdict = report
             .check()
             .and_then(|()| report.reached())
@@ -680,7 +684,8 @@ fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         report.check()?;
         report.reached()?;
         report.right_keys_survive()?;
@@ -887,7 +892,8 @@ fn a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_no
     let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_after_reseed(seed, NodeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         report.check()?;
         report.reached()?;
         report.refused_untouched()?;
@@ -1022,7 +1028,8 @@ fn a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back() {
     let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         report.replayed_reached()?;
         report.check()?;
         report.replayed_split_taken()

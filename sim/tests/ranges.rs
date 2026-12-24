@@ -116,7 +116,8 @@ fn every_seed_passes_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
-        *tally(&judged) += invariants::judged(report.records());
+        let had = invariants::judged(report.records());
+        *tally(&judged) += had;
         // D-215: no replica votes while a lease can count on its promise. No clock drifts here.
         let outcome = report
             .check()

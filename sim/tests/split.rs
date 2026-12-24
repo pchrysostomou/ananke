@@ -129,7 +129,8 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run(seed, RangeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
             match grants_by_x_before_its_creation(&report) {
                 0 => Ok(()),
@@ -336,7 +337,8 @@ fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap(seed, RangeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let mut measured = OverlapMeasured::default();
         let outcome = report
             .check()
@@ -648,7 +650,8 @@ fn a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_e
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap_resplit(seed, NodeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let mut measured = ResplitMeasured::default();
         let outcome = report
             .check()
@@ -777,7 +780,8 @@ fn a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice() {
         if let Some(why) = &report.unbuilt {
             return Err(format!("seed {seed}: not built: {why}"));
         }
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         report.check()?;
         let x = report.x;
         let on_x = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == x);
@@ -996,7 +1000,8 @@ fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effec
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_late_copy(seed, RangeVariants::correct());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let outcome = report
             .built()
             .and_then(|()| report.refused_at_apply())
@@ -1914,7 +1919,8 @@ fn a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect
     let outcomes = sweep(seeds, |seed| -> Result<CopySeed, String> {
         let correct =
             split::run_unheld_copy(seed, (RangeVariants::correct(), NodeVariants::correct()));
-        *tally(&judged) += invariants::judged(&correct.records);
+        let had = invariants::judged(&correct.records);
+        *tally(&judged) += had;
         let returned = once_past_the_copy(&correct);
         if returned.is_err() {
             write_trace(&format!("split-unheld-copy-{seed}"), &correct.jsonl());
@@ -2114,7 +2120,8 @@ fn a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_w
     // Whether the write took effect twice under each of the two client variants.
     let outcomes = sweep(seeds, |seed| -> Result<[bool; 2], String> {
         let correct = run(seed, &[], NodeVariants::correct());
-        *tally(&judged) += invariants::judged(&correct.records);
+        let had = invariants::judged(&correct.records);
+        *tally(&judged) += had;
         let once = once_by_the_late_copy(&correct, true).and_then(|()| {
             let writer = &correct.stats[0];
             if (writer.waited_out, writer.returned_waiting) != (1, 0) {
@@ -2317,7 +2324,8 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
             (RangeVariants::correct(), NodeVariants::correct()),
             split::NODES,
         );
-        *tally(&judged) += invariants::judged(&ours.records);
+        let had = invariants::judged(&ours.records);
+        *tally(&judged) += had;
         let ours_twice =
             twice_after_it_returned(&ours, "D-195's client", &[split::NODES, split::FOLLOWER])
                 .and_then(|()| ours.writes_keep_their_seq());
@@ -2413,7 +2421,8 @@ fn a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_ne
             split::ClientCase::LookupPastNoReplica,
             split::ClientNet::Lossless,
         );
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let outcome = report.built().and_then(|()| {
             for n in [split::UNHELD_WRITER, split::UNHELD_READER] {
                 let operation = report.operation(n);
@@ -2530,7 +2539,8 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
             split::ClientCase::EveryServerRefuses,
             split::ClientNet::Lossless,
         );
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let outcome = report.built().and_then(|()| {
             let write = report.operation(split::UNHELD_WRITER);
             let mut sent: Vec<u64> = write.sends.iter().map(|send| send.0).collect();

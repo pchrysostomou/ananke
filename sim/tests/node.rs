@@ -1721,7 +1721,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.
         // D-195: and K3 and K4 read off the trace. From the first refusal from a node with no
@@ -3571,7 +3572,8 @@ fn the_range_layers_folds_agree_one_by_one_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let found = range_folds_under("the correct node", compared, |seed| {
         let records = node_records(seed, &[]);
-        *tally(&judged) += invariants::judged(&records);
+        let had = invariants::judged(&records);
+        *tally(&judged) += had;
         records
     });
     println!(
@@ -4625,7 +4627,8 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
             NodeVariants::correct(),
             RangeVariants::correct(),
         );
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         if let Ok(voters) = report.checked() {
             *tally(&incoming) += voters;
         }
@@ -5942,7 +5945,8 @@ fn quorum_node_sweep(
     let outcomes = sweep(seeds(), |seed| {
         let report = quorum::node_run(seed, variants, node);
         tally(&figures).add(&report);
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         VariantOutcome::reported(report.check())
     });
     let (figures, judged) = (figures.into_inner().unwrap(), judged.into_inner().unwrap());
@@ -10458,7 +10462,8 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
-        *tally(&judged) += invariants::judged(&report.records);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
