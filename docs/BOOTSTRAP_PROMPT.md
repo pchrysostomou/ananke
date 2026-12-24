@@ -101,7 +101,22 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
+has no lease for the rest of its term, unless it is the only voter, and the mark on a
+vote request is for the one election that the leader asked for (#361). A server that
+starts keeps the longest promise it can have made for one minimum election timeout
+(#362), and no answer in a later term lifts a promise. An append of its core's own term or
+of a later one waits for the ticks of a late loop, so they do not count against its
+promise (#367). A leader takes nothing from an answer to an append of an earlier term
+(#374). `sim/lease.rs` builds the six
+shapes that show what a system without these rules does, and the sweeps of the correct
+system ask on every seed whether promises are kept. The decision moves the sweeps'
+schedules, from a read at a leader that has handed over or from a start, and on a few
+seeds from a loop that was late. A pin that runs its seed as it was found has its
+servers as they were, with `raft_as_found`. The pins that run the system as it stands
+are repaired by the batch's one audit.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +129,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
