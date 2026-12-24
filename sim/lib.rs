@@ -64,7 +64,7 @@ pub fn traced(records: &[TraceRecord]) -> impl Iterator<Item = Traced<'_>> {
 }
 
 /// The range layer's variants that keep a node as it was before the decisions that moved the
-/// sweeps' schedules, for the pins that run as their seeds were found ([`ranges_as_found`]).
+/// sweeps' schedules, for the pins whose seeds were found before them ([`ranges_as_found`]).
 /// With all of them on, a run is the one its seed was found on, record for record. A decision
 /// that moves schedules, and whose old behaviour is a variant of the range layer, adds that
 /// variant here. This is the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it.
