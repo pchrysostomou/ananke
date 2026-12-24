@@ -36494,12 +36494,12 @@ where a job and an install of one range meet, where a placeholder's install meet
 gave up, or where something reads the table between the switch and `Switched`.
 
 **How often.** Seeds 0 to 9,999 of the node sweep make 154,555 installs, and those of the sharded sweep
-105,818 ([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699),
-[51461415588](https://github.com/pchrysostomou/ananke/actions/runs/51461415588)). Every seed passes. A job waited
+105,818 ([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291),
+[51595756082](https://github.com/pchrysostomou/ananke/actions/runs/51595756082)). Every seed passes. A job waited
 for its range's install on five seeds of the sharded sweep (1321, 3453, 3875, 8691 and 9207), 117 ms on average
 and 152 ms at most. An install waited for a job on one seed of each (2080 and 1037), 1 and 2 ms. The membership
 sweep has no wait in 1,000 seeds. With the variant on, an entry ran inside the install on four of the five
-seeds, and none did harm there ([51464240108](https://github.com/pchrysostomou/ananke/actions/runs/51464240108)).
+seeds, and none did harm there ([51595776393](https://github.com/pchrysostomou/ananke/actions/runs/51595776393)).
 In the run below that is built so that the two meet, a job waits 59 ms on average and 84 ms at most.
 
 **How long.** A job waits until the host has stepped `Switched`. Before that the install reads back every key
@@ -36582,7 +36582,7 @@ They stay as they were written. Read them with this:
 tasks, on a disk whose every operation takes a millisecond or two. Its replica has applied entry 7 when an
 install at 11 holds the core. A job that the core had left reaches the `apply` task at every point of the
 install in turn, half a millisecond apart. The node then crashes and starts again, and is compared with its
-leader before and after ([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699)).
+leader before and after ([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291)).
 
 | the job | runs | correct: as the leader | a job waited in | the install waited in | variant: as the leader | something else | the range failed | the store does not open |
 |---|---|---|---|---|---|---|---|---|
@@ -36599,13 +36599,20 @@ it was, and its record is decided where the wait began.
 
 The same for a collection, of 48 ms, with an entry, a take and a record: 101 points each. On the correct node
 the job came first once and the range stayed. It waited in 93, and nothing of the range was left in any.
-Under the variant 84 of the 101 left keys on a node that had left the range.
+Under the variant 84 of the 101 left keys on a node that had left the range. In 101 points more each, another
+store of the range is in the node's table as soon as the collected one has gone. The job waited in 100 there
+too, and wrote nothing.
+
+**A record behind an entry past the snapshot**, on the same node. Entries 8 to 11, and 8 to 12, come with a
+record right behind them: 246 points each. A job waited in 167 of each, the install in 42 and in 50, and every
+run ends as the leader. Without D-126's rule for the watermark the node's `raft` task ends at the entries to
+12, since its next apply names an index that its core no longer holds.
 
 **On whole nodes** (`sim/ranges/queued.rs`). A node falls behind on two ranges. It is then fed the log of
 one, and of the other one message with 48 deletes, which wait behind the first range's entries. The second
 range's leader gives it up, and its snapshot has every deleted key again. The install meets the deletes in
 the queue, before them on some seeds and among them on others. Of 1,000 seeds
-([51459529729](https://github.com/pchrysostomou/ananke/actions/runs/51459529729)):
+([51602532118](https://github.com/pchrysostomou/ananke/actions/runs/51602532118)):
 
 | | correct | variant |
 |---|---|---|
@@ -36636,39 +36643,64 @@ the variant the first one makes it, and the other range's next install takes its
 split is traced before the switch in 89 of them, which check 8 named before, and after it in 36, which it
 did not. It names all 125 now and no other run.
 
-**Each line taken out.** Twenty-eight plants
-([51458715235](https://github.com/pchrysostomou/ananke/actions/runs/51458715235),
-[51460478287](https://github.com/pchrysostomou/ananke/actions/runs/51460478287)), each beside a green control.
+**What an install gave up** (`install.rs`). An install narrows range 2 from `[k0, k9)` to `[k0, k5)`, and an
+install into a placeholder of range 9 over `[k5, k9)` comes right behind the switch. The host steps `Switched`
+200 ms later. On the correct node the second install waits for the step and goes in, and check 8 names
+nothing. Without the hold of that span check 8 names the two as owners of one span. Under the variant the
+overlap rule refuses range 9. No sweep comes near it. On the tree before this hold, over 10,000 seeds of the
+sharded sweep and 4,500 of three split scenarios, 12,669 replicas were made over a span that an install had
+given up, the nearest 41.6 ms after the host's step
+([51589620289](https://github.com/pchrysostomou/ananke/actions/runs/51589620289), the review's run).
+
+**What an install read back** (`install.rs`). A write between the numbering and the switch, in the part that
+the range gives up, leaves a key there, and the read-back counts it. D-216 checks an install against its take
+by that count. A switch that replaces the installed span alone leaves such keys, and D-216's check names it on
+770 of 1,500 runs. It names none of them if the read-back covers the installed span alone
+([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's
+run on D-216's branch).
+
+**Each line taken out.** Thirty-six plants on one tree, beside green controls
+([51602507938](https://github.com/pchrysostomou/ananke/actions/runs/51602507938)).
 
 | taken out | tests that fail |
 |---|---|
-| the hold of an entry | an entry, a refill, a meta update, a collection |
-| the question after the wait: it is asked before the hold | an entry, a refill, a meta update |
-| the hold until the apply has ended: it is let go before the apply | the same three |
+| the hold of an entry | an entry, a refill, a meta update, a record behind an entry, a collection |
+| the question after the wait: it is asked before the hold | an entry, a refill, a meta update, a record behind an entry |
+| the hold until the apply has ended: it is let go before the apply | the same four |
 | the hold of a take; of a record | a take or a record, a collection |
-| the look for the range's store after the wait | a collection |
-| the install's hold | seven, D-133's, D-214's and route 4's among them |
-| the install's hold from the switch to `Switched` | five, D-133's among them |
+| the look for the range's store after the wait; the look for that very store, and not for any of the range | a collection, each |
+| the install's hold | ten, D-133's, D-214's and route 4's among them |
+| the install's hold from the switch to `Switched` | eight, D-133's among them |
+| the hold of the span that an install gave up; its end at `Switched` | its test; that and route 2's |
 | the collection's hold | three, D-195's and D-211's among them |
-| the record of a wait; its decision at the wait's start; whose wait it was | five, four, five |
-| the free hold's silence: a wait is traced where none was | four |
-| the table at the switch: at `Switched` as before | five, route 2's among them |
-| the same written when the engine numbers the switch | three, a refused switch's among them |
+| the record of a wait; its decision at the wait's start | six, five |
+| whose wait it was: the side; the range; the server | six, five, five |
+| the free hold's silence: a wait is traced where none was | five |
+| the table at the switch: at `Switched` as before | eight, route 2's among them |
+| the same written when the engine numbers the switch | five, a refused switch's among them |
 | what the table held before, in the message to the host; the host's use of it | D-132's test of the whole span; the host's test |
+| the read-back over what the switch replaced: it covers the installed span | its test |
+| D-126's rule that a compaction carries the watermark | a record behind an entry, and the rule's unit test |
 | check 8's clause, at the right half's creation; at the install's read-back; both | its unit test; that and route 4's; the same two |
-| the snapshot's last entry in the clause; a split past it; the spans; the clause's end at a crash, a refusal and a removal | its unit test, each |
+| the snapshot's last entry in the clause; a split past it; the spans; a range's last install; the clause's end at a crash, a refusal and a removal | its unit test, each |
 | on whole nodes, the hold of the jobs; of the install | the run on whole nodes, each |
 
+One line has no test. A take holds its range until its checkpoint is written. If it lets the range go once its
+record is in the store, no test fails (the same run), and we see no harm in it. An install that switches before
+the checkpoint builds a replica that begins at the install's snapshot, past that take's index. It asks for no
+checkpoint of that index.
+
 **The control of the audit.** With the variant on in every node the whole suite at 1,000 seeds prints what
-954182b's prints ([51459754764](https://github.com/pchrysostomou/ananke/actions/runs/51459754764) against
-[51438436315](https://github.com/pchrysostomou/ananke/actions/runs/51438436315)). What differs is the count
-of the waits, in two lines and in one field of two others, and the tests that this entry adds or renames.
+the base's prints ([51595714453](https://github.com/pchrysostomou/ananke/actions/runs/51595714453) against
+[51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)). What differs is the count
+of the waits, in two lines and in one field of two others, and the tests that this entry adds or renames. The
+one test that asks for the correct node is left out of it.
 And 8,000 runs have the base's trace to the last of their 1,028,311,767 records: 1,000 of the node, the
 membership and the sharded sweep each, 1,000 of the split, the re-seed and the install scenario each, and
-2,000 of eleven others ([51453492873](https://github.com/pchrysostomou/ananke/actions/runs/51453492873),
-[51454461784](https://github.com/pchrysostomou/ananke/actions/runs/51454461784),
-[51455331732](https://github.com/pchrysostomou/ananke/actions/runs/51455331732),
-[51455352206](https://github.com/pchrysostomou/ananke/actions/runs/51455352206)). A run whose seed was found
+2,000 of eleven others (the base [51595568708](https://github.com/pchrysostomou/ananke/actions/runs/51595568708)
+and [51602268820](https://github.com/pchrysostomou/ananke/actions/runs/51602268820),
+this entry [51595590800](https://github.com/pchrysostomou/ananke/actions/runs/51595590800)
+and [51602293073](https://github.com/pchrysostomou/ananke/actions/runs/51602293073)). A run whose seed was found
 before this entry turns the variant on through `node_as_found` (`sim/lib.rs`), the one place for the variants
 of the node.
 
@@ -36679,10 +36711,10 @@ the range's later generation now on 27 runs, no range any more on 83, and one wh
 waits in any of the 8,000.
 
 **The correct node.** Every test passes at 1,000 seeds
-([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699)): one group, the node, the
+([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291)): one group, the node, the
 membership, the sharded sweep and the scenarios. The scenarios of a re-seed and of a joiner's re-seed stop at
 200 seeds there. They pass at 1,000 too
-([51462059608](https://github.com/pchrysostomou/ananke/actions/runs/51462059608)), but for the split after a
+([51595735075](https://github.com/pchrysostomou/ananke/actions/runs/51595735075)), but for the split after a
 re-seed, which takes 20 seeds at every tier. Beside the new tests and the count of the waits, eight printed
 lines differ from the base's
 ([51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)). Six are the sharded sweep's.
@@ -36692,17 +36724,16 @@ were 163,296, or 110,942 reads under a lease, where there were 110,884. One is t
 an install too.
 
 **Pins.** Every simulated run of the tests at 20 seeds was compared with the base's by a hash of its trace
-([51460145894](https://github.com/pchrysostomou/ananke/actions/runs/51460145894) and
-[51460167988](https://github.com/pchrysostomou/ananke/actions/runs/51460167988)). The second run had
+([51595611564](https://github.com/pchrysostomou/ananke/actions/runs/51595611564) and
+[51595631657](https://github.com/pchrysostomou/ananke/actions/runs/51595631657)). The second run had
 `NODE_AS_FOUND` empty, so that a seed which is run as it was found met this entry's node too. No test fails
-there, and no pin is repaired. Of 5,396 runs 107 move, in 26 tests. None of them is made with
-`node_as_found`. Why, read from the traces
-([51462348763](https://github.com/pchrysostomou/ananke/actions/runs/51462348763)):
+there, and no pin is repaired. Of 5,543 runs 67 move, in 24 tests. None of them is made with
+`node_as_found`. Why, read from the traces of the tree before the review's repair, where each of the 67 has
+the same trace ([51462348763](https://github.com/pchrysostomou/ananke/actions/runs/51462348763)):
 
 | runs | why |
 |---|---|
 | 60 | the answer for a range that the node does not hold, as above |
-| 40, under `SnapshotOverlapsReplica` | the read-back of an install covers the span that the table has. That is the installed one now. It was the wider one from before the install, with a key of the right half that the variant let in there |
 | 2, of `seed_522_…` | that seed makes a range by a split and once more by an install. The host states the installed descriptor at its step now. It did not, since it found the table with that descriptor already |
 | 2, under `ClientIgnoresMismatch` | the answer to a request outside the range's span names the installed neighbour's generation |
 | 2, under `ApplyWaitsForEveryRange` | a job waits for the install of its range |
@@ -36719,9 +36750,9 @@ Four of the tests are pins, and each passes:
 
 **The nightly's rows.** The two tests on whole nodes ran alone beside the reference test on two machines
 ([51460437162](https://github.com/pchrysostomou/ananke/actions/runs/51460437162)). They weigh 1,398.5 and 114.2
-CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group 1. With them it took 142 s in
-this branch's gate at 20 seeds, the least of the six groups
-([51467003031](https://github.com/pchrysostomou/ananke/actions/runs/51467003031)). The other new tests are unit
+CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group 1. With them it took 115 s in
+the gate at 20 seeds on this entry's code, the least of the six groups
+([51596037570](https://github.com/pchrysostomou/ananke/actions/runs/51596037570)). The other new tests are unit
 tests of the shard crate and one of the simulator, which have no rows.
 
 ### What is left
