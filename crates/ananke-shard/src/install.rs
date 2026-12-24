@@ -1044,8 +1044,8 @@ pub struct Task<E: Environment> {
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
     overlapped: BTreeMap<(RangeId, ServerId), Overlapped>,
-    /// The index of this task's last install into each range whose replica was there. A sweep
-    /// behind an older take reads it.
+    /// The index of this task's last install into each range, onto a replica or making one. A
+    /// sweep behind an older take reads it.
     // D-217
     installed: BTreeMap<RangeId, Index>,
     /// The host's placeholders (SHARD.md §5, Q22): the ranges this node holds no
@@ -2742,6 +2742,8 @@ impl<E: Environment> Task<E> {
                 },
             );
         }
+        // D-217: a clean-up of a replica that this node removed can wait in the queue still.
+        self.installed.insert(range, at.last_index);
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -5819,6 +5821,91 @@ pub(crate) mod tests {
     #[test]
     fn a_version_with_a_higher_number_than_the_records_goes() {
         assert_eq!(left_beside_a_take("snap-r2-40-9"), [false, true]);
+    }
+
+    /// An install that makes a replica again counts like one onto a replica (D-217, D-211). The
+    /// node's replica of R2 takes at 40, and the group has left the node out. The node removes
+    /// the replica before the clean-up behind that take has run. The removal empties the
+    /// version. Here its deletions failed, so the version is there after it. The replica
+    /// comes back by an install at 45, takes at 50 and has written the record of a take at 60.
+    ///
+    /// The clean-up behind the take at 40 runs now. It empties that version, which no replica of
+    /// this node can use, and leaves the one at 50.
+    // D-217
+    #[test]
+    fn a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version()
+    {
+        const OF_THE_TAKES: [&str; 2] = ["snap-r2-40-1", "snap-r2-50-1"];
+        let (left, _) = on_a_node_with_a_disk(|env| async move {
+            let (mut task, _follower, proof, held) = out_at_four(&env, (1, None)).await;
+            let (sock, table, snaps) = (
+                task.sock.clone(),
+                task.descriptors.clone(),
+                task.snaps.clone(),
+            );
+            let take = |store: &Arc<RaftStore<_>>, index| {
+                crate::server::take_made(
+                    env.clone(),
+                    store.clone(),
+                    sock.clone(),
+                    table.clone(),
+                    snaps.clone(),
+                    (R2, index),
+                )
+            };
+            let removed = lock(&task.stores)[&R2].clone();
+            take(&removed, 40).await;
+            assert!(task.collect(proof).await.expect("the engine stays up"));
+            let back = RangeDescriptor {
+                generation: 4,
+                ..held
+            };
+            let version = Path::new("/n1").join(OF_THE_TAKES[0]);
+            checkpoint_of(&env, R2, 40, Some(&back), &version).await;
+            ananke_raft::format::write_checkpoint_record(&env, &version)
+                .await
+                .expect("the version's format record");
+
+            lock(&task.placeholders).insert(R2);
+            task.host_as(R2, true);
+            let source = PathBuf::from("/n1/staging-r2-s3");
+            checkpoint_of(&env, R2, 45, Some(&back), &source).await;
+            let install = Install {
+                range: R2,
+                from: FOLLOWER,
+                at: Identity {
+                    term: 2,
+                    last_index: 45,
+                    last_term: 2,
+                },
+                source,
+                spans: vec![KeyPrefix::group(R2.get()).span()],
+                repair_in_switch: true,
+                reopens_engine: false,
+                adopted: false,
+            };
+            task.install_placeholder(R2, FOLLOWER, install).await;
+            let store = lock(&task.stores)[&R2].clone();
+            take(&store, 50).await;
+            let begun = ananke_raft::store::SnapshotRecord {
+                last_index: 60,
+                last_term: 2,
+                config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+                dir: String::from("/n1/snap-r2-60-2"),
+                taken: true,
+                take: 2,
+            };
+            store.record_snapshot(&begun).await.expect("a record");
+            let before = whole(&store, &OF_THE_TAKES).await;
+            let waiting = task
+                .snaps
+                .pop()
+                .await
+                .expect("the one behind the first take");
+            task.job(waiting).await;
+            [before, whole(&store, &OF_THE_TAKES).await]
+        });
+        assert_eq!(left, [[true, true], [false, true]]);
     }
 
     /// An install between a take and its clean-up counts in the take's place (D-217). Two takes

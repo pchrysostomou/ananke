@@ -38544,21 +38544,23 @@ The node was searched for a list or a record that is older than what it decides 
 
 The last two are not repaired here. Each needs an issue of its own.
 
-### For the join with D-211
+### With D-211
 
-On this tree the name of a version never comes back. A live install is above every take before it,
-and a node that lost its store opens a new engine directory. With D-211 a name can come back. A
-removed range's versions are emptied and their directories stay, so they stay in the listing. And a
-replica that returns counts its takes from its install on, where the number starts at 0 again.
+A node can remove a replica while a clean-up of it waits in the queue, and the range can come back to
+that node (D-211). Three things hold then.
 
-So a take of the new replica can write into a directory that was there before its record. A clean-up
-that lists that directory, and reads the record before the take writes its own, empties it under the
-take. The new replica must take at an index and with a number that the old one had. This was read
-from the code and not run. The batch settles it at the join.
-
-On this tree a range's first install into a node makes the replica, and no take of the range is
-before it there. With D-211 one can be, since the node can have removed a replica with a clean-up
-still in the queue. So an install that makes a replica has to be remembered there too.
+- *The removal empties every version of the range* (`Task::collect`). The directories stay, so they stay
+  in the listing.
+- *No name of a version comes back.* The new replica counts its takes from its install on, where the
+  number starts at 0 again, and that install is above every take of the removed one. So no take writes
+  into a directory of the old replica, and no clean-up empties one under a take. The runs agree
+  ([51462281777](https://github.com/pchrysostomou/ananke/actions/runs/51462281777)).
+- *The install that makes a replica is remembered as well* (`Task::installed`), like one onto a replica.
+  So a clean-up behind a take of the removed replica counts from that install on and keeps nothing older.
+  By reading, that matters only for a version that the removal could not empty: every other one is empty
+  by then. `a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version`
+  has such a version. Without the line it stays until the next take's clean-up
+  ([51635212843](https://github.com/pchrysostomou/ananke/actions/runs/51635212843)).
 
 ---
 
