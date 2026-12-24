@@ -19,7 +19,7 @@ use super::collection_tests::{
     X, at, described, plain, running, server_one, server_over, servers, silent, snapshot_task,
 };
 use super::*;
-use crate::install::tests::{FOLLOWER, completed};
+use crate::install::tests::{FOLLOWER, completed, finished_with};
 
 /// How far apart the points lie that a job is given at.
 const STEP: Duration = Duration::from_micros(500);
@@ -861,6 +861,128 @@ fn a_job_that_meets_a_collection_of_its_range_leaves_nothing_there() {
                 (inside, !inside),
                 "{name}, {variants}: {left} runs left keys, and the job waited in {waited}"
             );
+        }
+    }
+}
+
+/// Server 1's install of a snapshot over `[k0, k5)` onto its replica of range X, which had
+/// `[k0, k9)`. Range 9 is another replica on that node, as its log brings one back after a lost
+/// store: with no descriptor. It writes `k8` before the engine numbers the switch. Right behind the
+/// numbering an entry of the range `by` writes `k7`. The verdict of check 24 on the run, and
+/// what it had to judge.
+fn gives_up(
+    by: RangeId,
+    variants: NodeVariants,
+) -> (Result<(), String>, crate::invariants::InstallCounts) {
+    const OLDER: RangeId = RangeId(9);
+    let mut sim = Sim::new(slow_disk());
+    let node = sim.add_node();
+    ran(&mut sim, node, move |env| async move {
+        let put = |index, key: &'static [u8]| Entry {
+            term: TERM,
+            index,
+            payload: Payload::Command(
+                Command::Put {
+                    key: Bytes::from_static(key),
+                    value: Bytes::from_static(b"late"),
+                }
+                .encode(),
+            ),
+        };
+        let log = |through: Index| -> Vec<Entry> {
+            let entry = |index| Entry {
+                term: TERM,
+                index,
+                payload: Payload::Command(user_log(index).encode()),
+            };
+            (1..=through).map(entry).collect()
+        };
+        let job = |range, work| ApplyJob { range, work };
+
+        let (whole, local) = (user_range(), Queue::new());
+        let (mut host, mut applier) = replica(&env, 1, &whole, log(HELD), &local).await;
+        host.node = variants;
+        applier.node_variants = variants;
+        let store = lock(&host.stores)[&X].clone();
+        let older = KeyPrefix::group(OLDER.get());
+        let (older, _) = store.open_sibling(older).await.expect("the store opens");
+        lock(&applier.stores).insert(OLDER, Arc::new(older));
+        applier.run(job(X, ApplyWork::Entries(log(HELD)))).await;
+        applier
+            .run(job(OLDER, ApplyWork::Entries(vec![put(1, b"k8")])))
+            .await;
+
+        // Server 2 leads X, whose span has narrowed there, and takes the snapshot.
+        let half = Range {
+            end: Bytes::from_static(b"k5"),
+            ..whole
+        };
+        let (_, leader) = replica(&env, 2, &half, log(SNAPSHOT), &Queue::new()).await;
+        leader.run(job(X, ApplyWork::Entries(log(SNAPSHOT)))).await;
+        leader.run(job(X, ApplyWork::Take)).await;
+        let identity = Identity {
+            term: TERM,
+            last_index: SNAPSHOT,
+            last_term: TERM,
+        };
+        let mut snapshot = snapshot_task(&env, &host, &local);
+        let staged = completed(&mut snapshot, X, identity);
+        let spans = leader.checkpoint_spans(X).expect("the range has a span");
+        let spans: Vec<KeyRange<&[u8]>> = spans
+            .iter()
+            .map(|span| &span.start[..]..&span.end[..])
+            .collect();
+        let leads = lock(&leader.stores)[&X].clone();
+        let taken = leads.engine().checkpoint_spans(&spans, &staged).await;
+        taken.expect("a checkpoint");
+
+        let late = put(if by == X { HELD + 1 } else { 2 }, b"k7");
+        let late = job(by, ApplyWork::Entries(vec![late]));
+        let beside = async move { applier.run(late).await };
+        finished_with(&mut snapshot, X, TERM, beside).await;
+    });
+    let trace = sim.trace();
+    let mut checker = crate::invariants::Checker::new(true);
+    checker.extend(&trace);
+    (
+        checker.verdict_of(crate::invariants::Fold::InstalledState),
+        crate::invariants::judged(&trace).installs,
+    )
+}
+
+/// A key that a node reads in the span that an install gave up. On the correct node a parent that
+/// its log brought back after a lost store can have written it there while the switch was made:
+/// the parent is held to no span, and it is another range, whose entries wait for no install of
+/// this one (#248, window 2). Check 24 says so and names nothing. An entry of the range itself
+/// waits there, and leaves no key.
+///
+/// Under the variant that entry runs inside the switch, and check 24 names the key that it left.
+// D-216
+#[test]
+fn a_key_that_an_install_left_is_told_from_one_that_an_older_range_wrote() {
+    let older = RangeId(9);
+    for (by, variants, of_others, names) in [
+        (older, NodeVariants::correct(), 1, None),
+        (X, NodeVariants::correct(), 0, None),
+        (older, INSIDE, 1, None),
+        (
+            X,
+            INSIDE,
+            0,
+            Some("left 1 keys in the span that it gave up, the first \"k7\""),
+        ),
+    ] {
+        let (verdict, installs) = gives_up(by, variants);
+        println!("range {by:?}'s entry under {variants}: {verdict:?}; {installs}");
+        assert_eq!(
+            (installs.takes, installs.compared, installs.of_others),
+            (1, 1, of_others),
+            "{by:?} under {variants}"
+        );
+        match (verdict, names) {
+            (Ok(()), None) => {}
+            (Err(why), Some(names)) => assert!(why.ends_with(names), "{why}"),
+            (verdict, _) => panic!("{by:?} under {variants}: {verdict:?}"),
         }
     }
 }

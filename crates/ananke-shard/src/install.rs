@@ -1044,8 +1044,8 @@ pub struct Task<E: Environment> {
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
     overlapped: BTreeMap<(RangeId, ServerId), Overlapped>,
-    /// The index of this task's last install into each range whose replica was there. A sweep
-    /// behind an older take reads it.
+    /// The index of this task's last install into each range, onto a replica or making one. A
+    /// sweep behind an older take reads it.
     // D-217
     installed: BTreeMap<RangeId, Index>,
     /// The host's placeholders (SHARD.md §5, Q22): the ranges this node holds no
@@ -2213,6 +2213,7 @@ impl<E: Environment> Task<E> {
                 .config
                 .variants
                 .contains(ananke_raft::core::Variant::SnapshotWithoutCurrentLast);
+        let numbering = self.env.decision();
         let numbered = if with_repair {
             store.engine().install_spans(spans.clone(), source, batch)
         } else {
@@ -2382,20 +2383,22 @@ impl<E: Environment> Task<E> {
             .flatten()
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
             .map(Box::new);
-        // The state, over the span that the switch replaced: the one that the range had in the
-        // table until then, and the snapshot's where it had none (D-083). So a key that the
-        // switch left in a part that the range gave up shows here. On the correct node no job of
-        // the range and no new replica has put one there: both wait until `Switched`. A parent
-        // that its log brought back after a lost store can (#248, window 2). Under
+        // The state, over the installed span, as the take read it (D-083). And beside it every
+        // key in the rest of what the switch replaced: the span that the range had in the table
+        // until then. On the correct node no job of the range and no new replica has put one
+        // there, since both wait until `Switched`. The entry of a replica that its log brought
+        // back after a lost store can: it has no descriptor, and is held to no span (#248,
+        // window 2). So the keys are named, and check 24 asks who wrote them. Under
         // `JobsRunInsideTheSwitch` the table still has the descriptor from before the switch.
         // D-128: the creation's read-back reads the streamed span.
+        // D-216
         // D-220
-        let read = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+        let replaced = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
             self.user_span(range)
         } else {
             had
         };
-        self.state_of(range, install.at, &store, read.unwrap_or(span))
+        self.state_of(range, install.at, &store, (span, replaced), numbering)
             .await;
         self.env.trace_decided(
             installing,
@@ -2691,6 +2694,7 @@ impl<E: Environment> Task<E> {
         let read = self
             .read_back(
                 descriptor.start.clone()..descriptor.end.clone(),
+                None,
                 beside.engine(),
                 &prefix,
             )
@@ -2738,6 +2742,8 @@ impl<E: Environment> Task<E> {
                 },
             );
         }
+        // D-217: a clean-up of a replica that this node removed can wait in the queue still.
+        self.installed.insert(range, at.last_index);
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -3022,18 +3028,38 @@ impl<E: Environment> Task<E> {
     /// the take that writes one, and the live install that lands one. Pairing the two
     /// by `(range, last_index, last_term)` is what lets a check say the bytes that
     /// landed are the bytes that were taken — which no count of events can say.
+    ///
+    /// The state is what stands in `installed`, the snapshot's span. A key in the rest of
+    /// `replaced`, the span that the range had until the switch, is named beside it, as decided
+    /// at `numbering`: when the engine numbered the switch.
     // PROPOSED(D-083): what an install installed is read back and traced.
+    // D-216: and what stands in the part of the span that it gave up.
     async fn state_of(
         &self,
         range: RangeId,
         at: Identity,
         store: &RaftStore<E>,
-        span: KeyRange<Bytes>,
+        (installed, replaced): (KeyRange<Bytes>, Option<KeyRange<Bytes>>),
+        numbering: Decision,
     ) {
         let applied = store.applied();
-        if let Some(read) = self.read_back(span, store.engine(), store.prefix()).await {
-            self.trace_state(range, at, applied, read);
+        let (engine, prefix) = (store.engine(), store.prefix());
+        let Some(read) = self.read_back(installed, replaced, engine, prefix).await else {
+            return;
+        };
+        if !read.left.is_empty() {
+            self.env.trace_decided(
+                numbering,
+                TraceEvent::RaftSnapshotLeft {
+                    server: self.id.0,
+                    range: range.get(),
+                    last_index: at.last_index,
+                    last_term: at.last_term,
+                    keys: read.left.clone(),
+                },
+            );
         }
+        self.trace_state(range, at, applied, read);
     }
 
     /// What [`state_of`](Self::state_of) reads, over an engine and a range's prefix
@@ -3043,21 +3069,26 @@ impl<E: Environment> Task<E> {
     /// back already tidied (`TakeStreamsTheLogToo`; D-109). What it reads there
     /// is therefore the state the switch left, which no opened store serves: the log
     /// keys at or below the snapshot's index it counts are gone once the open runs, and
-    /// everything else it reads the open leaves as it is. `span` is the range's: the
+    /// everything else it reads the open leaves as it is. `installed` is the range's span: the
     /// caller's to say, since a creation's descriptor is not yet the host's when this
-    /// reads it (D-128). `None` where the scan of its user keys fails, and
-    /// nothing is traced.
+    /// reads it (D-128). It lies in `replaced`, the span that the range had before, if it had
+    /// one. `None` where the scan of its user keys fails, and nothing is traced.
     async fn read_back(
         &self,
-        spans: KeyRange<Bytes>,
+        installed: KeyRange<Bytes>,
+        replaced: Option<KeyRange<Bytes>>,
         engine: &ananke_storage::Engine<E>,
         prefix: &KeyPrefix,
     ) -> Option<ReadBack> {
         let version = engine.snapshot();
-        let user = engine
-            .scan(&spans.start[..]..&spans.end[..], &version)
+        let whole = replaced.as_ref().unwrap_or(&installed);
+        let whole = engine
+            .scan(&whole.start[..]..&whole.end[..], &version)
             .await
             .ok()?;
+        let (user, left): (Vec<_>, Vec<_>) = whole
+            .into_iter()
+            .partition(|(key, _)| installed.contains(key));
         let log_span = prefix.purpose_span(PURPOSE_LOG);
         let log = engine
             .scan(&log_span.start[..]..&log_span.end[..], &version)
@@ -3073,6 +3104,7 @@ impl<E: Environment> Task<E> {
             user_keys: user.len() as u64,
             user_digest,
             log_keys: log.len() as u64,
+            left: left.into_iter().map(|(key, _)| key).collect(),
         })
     }
 
@@ -3435,7 +3467,7 @@ pub fn job_of(range: RangeId, action: SnapshotAction) -> Option<SnapJob> {
 }
 
 /// What a replica's read-back found (`read_back`): what `RaftSnapshotState` carries
-/// beside the snapshot's identity and the applied index.
+/// beside the snapshot's identity and the applied index, and the keys of `RaftSnapshotLeft`.
 struct ReadBack {
     /// The range's user keys.
     user_keys: u64,
@@ -3443,6 +3475,9 @@ struct ReadBack {
     user_digest: u64,
     /// The range's Raft log keys.
     log_keys: u64,
+    /// The keys in the rest of the span that the range had before.
+    // D-216
+    left: Vec<Bytes>,
 }
 
 /// A small order-free hash for the state digest: FNV-1a over the bytes.
@@ -4304,6 +4339,24 @@ pub(crate) mod tests {
         let staged = install.source.clone();
         task.receiving.entry((range, FOLLOWER)).or_default().pending = Some(install);
         staged
+    }
+
+    /// `task` makes the install of `range` that [`completed`] left waiting, with the repair of a
+    /// core at `term`. `beside` starts right behind the numbering of its switch.
+    // D-216
+    pub(crate) async fn finished_with<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        term: Term,
+        beside: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        *lock(&task.at_the_numbering) = Some(Box::pin(beside));
+        let repair = Repair {
+            term,
+            ..r2_repair()
+        };
+        let decided = task.env.decision();
+        task.finish(range, FOLLOWER, repair, decided).await;
     }
 
     /// The socket a task built by [`task_on`] answers [`FOLLOWER`] on.
@@ -5768,6 +5821,91 @@ pub(crate) mod tests {
     #[test]
     fn a_version_with_a_higher_number_than_the_records_goes() {
         assert_eq!(left_beside_a_take("snap-r2-40-9"), [false, true]);
+    }
+
+    /// An install that makes a replica again counts like one onto a replica (D-217, D-211). The
+    /// node's replica of R2 takes at 40, and the group has left the node out. The node removes
+    /// the replica before the clean-up behind that take has run. The removal empties the
+    /// version. Here its deletions failed, so the version is there after it. The replica
+    /// comes back by an install at 45, takes at 50 and has written the record of a take at 60.
+    ///
+    /// The clean-up behind the take at 40 runs now. It empties that version, which no replica of
+    /// this node can use, and leaves the one at 50.
+    // D-217
+    #[test]
+    fn a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version()
+    {
+        const OF_THE_TAKES: [&str; 2] = ["snap-r2-40-1", "snap-r2-50-1"];
+        let (left, _) = on_a_node_with_a_disk(|env| async move {
+            let (mut task, _follower, proof, held) = out_at_four(&env, (1, None)).await;
+            let (sock, table, snaps) = (
+                task.sock.clone(),
+                task.descriptors.clone(),
+                task.snaps.clone(),
+            );
+            let take = |store: &Arc<RaftStore<_>>, index| {
+                crate::server::take_made(
+                    env.clone(),
+                    store.clone(),
+                    sock.clone(),
+                    table.clone(),
+                    snaps.clone(),
+                    (R2, index),
+                )
+            };
+            let removed = lock(&task.stores)[&R2].clone();
+            take(&removed, 40).await;
+            assert!(task.collect(proof).await.expect("the engine stays up"));
+            let back = RangeDescriptor {
+                generation: 4,
+                ..held
+            };
+            let version = Path::new("/n1").join(OF_THE_TAKES[0]);
+            checkpoint_of(&env, R2, 40, Some(&back), &version).await;
+            ananke_raft::format::write_checkpoint_record(&env, &version)
+                .await
+                .expect("the version's format record");
+
+            lock(&task.placeholders).insert(R2);
+            task.host_as(R2, true);
+            let source = PathBuf::from("/n1/staging-r2-s3");
+            checkpoint_of(&env, R2, 45, Some(&back), &source).await;
+            let install = Install {
+                range: R2,
+                from: FOLLOWER,
+                at: Identity {
+                    term: 2,
+                    last_index: 45,
+                    last_term: 2,
+                },
+                source,
+                spans: vec![KeyPrefix::group(R2.get()).span()],
+                repair_in_switch: true,
+                reopens_engine: false,
+                adopted: false,
+            };
+            task.install_placeholder(R2, FOLLOWER, install).await;
+            let store = lock(&task.stores)[&R2].clone();
+            take(&store, 50).await;
+            let begun = ananke_raft::store::SnapshotRecord {
+                last_index: 60,
+                last_term: 2,
+                config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+                dir: String::from("/n1/snap-r2-60-2"),
+                taken: true,
+                take: 2,
+            };
+            store.record_snapshot(&begun).await.expect("a record");
+            let before = whole(&store, &OF_THE_TAKES).await;
+            let waiting = task
+                .snaps
+                .pop()
+                .await
+                .expect("the one behind the first take");
+            task.job(waiting).await;
+            [before, whole(&store, &OF_THE_TAKES).await]
+        });
+        assert_eq!(left, [[true, true], [false, true]]);
     }
 
     /// An install between a take and its clean-up counts in the take's place (D-217). Two takes
@@ -8012,9 +8150,11 @@ pub(crate) mod tests {
 
     /// What an install read back is what stands in the span that its switch replaced, and not in
     /// the installed span alone. A write that lands between the numbering and the switch, in the
-    /// part that the range gave up, leaves a key there, and the read-back has it: that is how a
-    /// check that compares the install with its take sees it.
+    /// part that the range gave up, leaves a key there. The read-back names it, beside the state
+    /// of the installed span and as decided when the switch was numbered: that is how check 24
+    /// sees it.
     // D-220
+    // D-216: by name.
     #[test]
     fn an_installs_read_back_covers_the_span_that_its_switch_replaced() {
         for variants in [
@@ -8046,7 +8186,21 @@ pub(crate) mod tests {
                 TraceEvent::RaftSnapshotState { user_keys, .. } => Some(user_keys),
                 _ => None,
             });
-            assert_eq!(read.collect::<Vec<u64>>(), [2], "{variants}");
+            assert_eq!(read.collect::<Vec<u64>>(), [1], "{variants}");
+            let named = trace.iter().filter_map(|record| match &record.event {
+                TraceEvent::RaftSnapshotLeft { keys, .. } => Some((keys, record.decided)),
+                _ => None,
+            });
+            let named: Vec<_> = named.collect();
+            let [(keys, numbered)] = named[..] else {
+                panic!("{variants}: one read-back, and one record of what it left: {named:?}");
+            };
+            assert_eq!(*keys, [key("k7x")], "{variants}");
+            let switched = |record: &&ananke_env::sim::TraceRecord| {
+                matches!(record.event, TraceEvent::SpanInstalled { .. })
+            };
+            let switched = trace.iter().find(switched).expect("a switch").at;
+            assert!(numbered < switched, "{variants}: decided at the numbering");
         }
     }
 

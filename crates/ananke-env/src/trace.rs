@@ -1009,6 +1009,26 @@ pub enum TraceEvent {
         /// the kept tail's length and nothing else (D-083).
         log_keys: u64,
     },
+    /// The keys that a node reads, behind an install onto a replica, in the part of the range's
+    /// span that the install gave up: the switch replaced the span that the range had, and the
+    /// snapshot's is less. `RaftSnapshotState` beside it is of the snapshot's span alone. Traced
+    /// only where there is such a key.
+    ///
+    /// **Decided where the engine numbered the switch** (D-047). What another range's entry
+    /// wrote there since is not the install's, and SHARD.md §8's check 24 tells the two apart.
+    // D-216
+    RaftSnapshotLeft {
+        /// The server.
+        server: u64,
+        /// The range.
+        range: u64,
+        /// The snapshot's last index.
+        last_index: u64,
+        /// That entry's term.
+        last_term: u64,
+        /// The keys as the engine holds them, in order.
+        keys: Vec<Bytes>,
+    },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
     /// overlapping, the store caught up, the stream gone) or its switch rebuilt no

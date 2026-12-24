@@ -37570,6 +37570,15 @@ The first answer that L gets of a server leaves no `RaftProgressReset`. If that 
 store's, and an answer of the lost one comes behind it, the record names the lost one. What that
 store had taken counts then, although L has heard the new one.
 
+**So does a store whose removal a crash cut from the trace.** The engine makes a removal durable by the
+rename of `CURRENT` and the directory's sync, and traces `RangeRemoved` when that sync has ended
+(`switch_current_in` and `finish_install` in `engine.rs`; D-167). A crash during the sync can keep the
+rename. The node starts without the replica then, and no record says so of this range. L hears that there
+is no store, which is true, and for the check the store is still there on a node that is down. What it
+had taken counts, and the check passes a leader that knows better
+([51628107917](https://github.com/pchrysostomou/ananke/actions/runs/51628107917)). The next start's
+`RangesRestated` does not name the range, so a later change could close it.
+
 A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
 removal and the creation after it. So how far the log reached at the crash is kept until the next
 start has said which store the node has, and at which term. A start states the store's whole log
@@ -37726,6 +37735,31 @@ have changed. Three lines keep a correct server from failing:
 
 An install whose replica stands below the snapshot's index is a violation too.
 
+**The part of a span that an install gives up.** A switch replaces the whole span that the range had
+on the node, and the snapshot's can be less (D-220). The first form of this check compared all that
+the node read there with the take. Joined with D-220 it named a correct node, on the schedule that
+D-220 had reasoned out and not run:
+
+1. A node loses its store. Its log brings back range G, which has no descriptor at first, so no span
+   holds G's entries (window 2 of #248). Range P, which G's split made, is there by an install.
+2. P splits, and its next install takes it to the left half.
+3. An entry of G writes a key of P's right half, after the engine has numbered that switch and before
+   the node reads back. D-220's hold keeps P's own jobs out of there. G is another range, and waits for
+   nothing.
+
+The node read five keys where the take held four. The key is a leftover of G's that no replica serves
+(window 3), and P's install was right.
+
+So the state is of the installed span, and the node names each key that it reads in the rest, in a
+record of its own: `RaftSnapshotLeft`, decided where the switch was numbered. A run without such a key
+has no such record. A key there is a violation: the switch left it, or a job of P wrote it inside the
+switch. It is none only if the last entry of that node that names the key is another range's, and was
+applied no earlier than the numbering. Such keys are counted. This asks more than the first form in one
+place: a key left there is named without a take in the trace as well.
+
+The installed span has no exception. An entry of G there puts an older value over P's, and that
+replica is wrong. That is window 2 itself, which stays open (D-214).
+
 **A checkpoint that lost something shows only in an install of it.** No take reads its checkpoint's
 directory back, so what a take traces is what the replica held, whatever the checkpoint has. Under
 `TakeSkipsTheUserKeys` a checkpoint has no user key. The take reads back as a correct one does, and
@@ -37868,7 +37902,8 @@ creations on another node and of another range, which end no removal, are among 
 - `a_round_counts_for_the_change_that_its_leader_accepted_last` has the lines on the round and its
   change, in 10 traces.
 - `check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one` has the lines on what the
-  leader has heard, in 21 traces of up to three stores. In eight of them it hears that there is none.
+  leader has heard, in 24 traces of up to three stores. A number is a random draw, and in three of them
+  the later store has the lower one. In eight of them it hears that there is none.
   In two more it heard that before the change. In four the word is another leader's, or about
   another range.
 - `check_13_agrees_with_the_learners_own_history_on_every_short_one` takes a learner through every
@@ -37951,6 +37986,14 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
 - `check_24_fails_exactly_where_an_install_or_a_take_holds_other_than_the_first_take` goes through
   every history of up to three takes and installs of one range at two indexes, with every read and
   every state of the replica. Of 81,650 histories 9,564 fail, and the counts agree on the others.
+- `a_key_in_the_span_that_an_install_gave_up_is_caught_but_for_another_ranges_entry` has the lines of
+  the part given up. `the_last_entry_that_names_a_key_says_whose_it_is` goes through every history of
+  up to three entries that name one key, of the range and of another, before the numbering and up to
+  after the read. Of 351 histories 200 fail.
+- `a_key_that_an_install_left_is_told_from_one_that_an_older_range_wrote`
+  (`server/switch_tests.rs`) is the schedule above through the node's own `apply` and `snapshot`
+  tasks. The correct node passes and the older range's key is counted. A job of the range itself waits
+  there. Under `JobsRunInsideTheSwitch` it runs, and the check names its key.
 - `seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it`
   (`sim/tests/node.rs`) is the pin. It asserts the older table and that every other fold passes.
 
@@ -37980,7 +38023,8 @@ The older runs had the tests without the records put in, and the tests have only
 
 | Check 13 | Tests that failed |
 |---|---|
-| an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| the later of two stores is the one with the higher number ([51635576795](https://github.com/pchrysostomou/ananke/actions/runs/51635576795)) | `check_13_counts_…` |
 | it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
 | it does not forget the first of them | `check_13_agrees_…` |
 | it does not forget the log at a crash | `check_13_reads_…`, `check_13_agrees_…` |
@@ -38128,6 +38172,13 @@ The older runs had the tests without the records put in, and the tests have only
 | the installs compared are not named | `an_install_that_holds_…` |
 | the run's end does not ask it, or asks it before the start's clause, or it stops a run | `check_24_is_asked_…` |
 | the fold sees no record | four of them, and the pin |
+| the state is of the whole span again, as at first | `a_key_that_an_install_left_…`, on the correct node, and `an_installs_read_back_…` (`install.rs`) |
+| the switch replaces the installed span alone | `a_key_that_an_install_left_…` |
+| the range's own entry excuses a key, or no entry does, or a key needs none; or the keys are not counted | `a_key_in_the_span_…`, `the_last_entry_…`, `a_key_that_an_install_left_…` |
+| an entry of before the numbering excuses one, or the keys are judged at the read | `a_key_in_the_span_…`, `the_last_entry_…` |
+| a refused entry excuses one, or a crash at the read does not end it | `a_key_in_the_span_…` |
+| another node's entry excuses one | `a_key_in_the_span_…`, `a_key_that_an_install_left_…` |
+| the node does not name the keys, or dates them at the read | `an_installs_read_back_…`, `a_key_that_an_install_left_…` |
 | a take reads nothing back | `the_correct_node_installs_on_every_seed` (`sim/tests/install.rs`), and `a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first` (`sim/tests/reseed.rs`) |
 
 **The correct server** passes all four at 1,000 seeds of every sweep and scenario that asks them, on
@@ -38257,6 +38308,10 @@ these. The pins that moved are D-217's.
 fifth clause of check 8 with a fold of its own, asked at a run's end. The entry said so in sections 3
 and 4, under *Not chosen* and in the list of SHARD.md's places. The plants of the clause in the table
 above were made in that fold.
+
+**Corrected on 2026-12-24 for D-220**, before this entry reached main. Check 24 named a correct node for a
+key that another range's entry had put into the part of a span that an install gave up. Section 4 says
+what it asks of such a key now.
 
 Replay with `cargo test -p ananke-raft --test invariants`,
 `cargo test -p ananke-shard --lib -- invariants::` and `cargo test -p ananke-sim --test node --
@@ -38504,23 +38559,25 @@ The node was searched for a list or a record that is older than what it decides 
   file that was longer keeps its old end, and one that the new stream lacks stays. Seed 3478 of
   D-216 needs it.
 
-The last two are not repaired here. Each needs an issue of its own.
+The last two are not repaired here. They are points 1 and 2 of [#373](https://github.com/pchrysostomou/ananke/issues/373).
 
-### For the join with D-211
+### With D-211
 
-On this tree the name of a version never comes back. A live install is above every take before it,
-and a node that lost its store opens a new engine directory. With D-211 a name can come back. A
-removed range's versions are emptied and their directories stay, so they stay in the listing. And a
-replica that returns counts its takes from its install on, where the number starts at 0 again.
+A node can remove a replica while a clean-up of it waits in the queue, and the range can come back to
+that node (D-211). Three things hold then.
 
-So a take of the new replica can write into a directory that was there before its record. A clean-up
-that lists that directory, and reads the record before the take writes its own, empties it under the
-take. The new replica must take at an index and with a number that the old one had. This was read
-from the code and not run. The batch settles it at the join.
-
-On this tree a range's first install into a node makes the replica, and no take of the range is
-before it there. With D-211 one can be, since the node can have removed a replica with a clean-up
-still in the queue. So an install that makes a replica has to be remembered there too.
+- *The removal empties every version of the range* (`Task::collect`). The directories stay, so they stay
+  in the listing.
+- *No name of a version comes back.* The new replica counts its takes from its install on, where the
+  number starts at 0 again, and that install is above every take of the removed one. So no take writes
+  into a directory of the old replica, and no clean-up empties one under a take. The runs agree
+  ([51462281777](https://github.com/pchrysostomou/ananke/actions/runs/51462281777)).
+- *The install that makes a replica is remembered as well* (`Task::installed`), like one onto a replica.
+  So a clean-up behind a take of the removed replica counts from that install on and keeps nothing older.
+  By reading, that matters only for a version that the removal could not empty: every other one is empty
+  by then. `a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version`
+  has such a version. Without the line it stays until the next take's clean-up
+  ([51635212843](https://github.com/pchrysostomou/ananke/actions/runs/51635212843)).
 
 ---
 
@@ -41290,8 +41347,9 @@ given up, the nearest 41.6 ms after the host's step
 ([51589620289](https://github.com/pchrysostomou/ananke/actions/runs/51589620289), the review's run).
 
 **What an install read back** (`install.rs`). A write between the numbering and the switch, in the part that the
-range gives up, leaves a key there, and the read-back counts it. D-216 checks an install against its take by
-that count and by a digest of the keys. A switch that replaces the installed span alone leaves such keys, and
+range gives up, leaves a key there, and the read-back has it. Since the join it names such a key in a record of
+its own (`RaftSnapshotLeft`; D-216, section 4). Before, it counted the key with the installed state. D-216 checks
+an install against its take by that count and by a digest of the keys. A switch that replaces the installed span alone leaves such keys, and
 D-216's check names it on 770 of 1,500 runs. It names none of them if the read-back covers the installed span
 alone ([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's run on
 D-216's branch).
@@ -41407,9 +41465,9 @@ tests of the shard crate and one of the simulator, which have no rows.
   over what the range gave up. The node has failed or its socket has ended by then, so nothing is lost but a
   task. Before this entry a split, a change of voters and a registration could wait so.
 - **A key that window 2 of #248 puts into a span that is given up.** A replica that its log brought back after a
-  lost store has no descriptor, and its entries are held to no span. One that writes there between the numbering
-  and the read-back is counted, so check 24 (D-216) would name the install of a correct node. No run has shown
-  it.
+  lost store has no descriptor, and its entries are held to no span. One can write there between the numbering
+  and the read-back. Check 24 named the install of a correct node for it. It asks now whose entry wrote the key
+  (D-216, section 4). The key itself stays, as window 3 has it.
 - **#225** has no open route after this entry. It can be closed by hand once this is on `main`.
 
 Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_tests -- --nocapture`,
