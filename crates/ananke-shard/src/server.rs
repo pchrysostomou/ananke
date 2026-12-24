@@ -2828,7 +2828,12 @@ impl<E: Environment> ServerApplier<E> {
             Some(config),
             recovered.log,
             recovered.quarantined,
-        );
+        )
+        // It has never run before, so it has promised no leader anything, although it starts
+        // in term 1. Without this no replica of the right half would vote for one minimum
+        // election timeout, and its first leader would wait for that (Q21).
+        // D-215
+        .promised_nothing();
         core.step(Input::Applied(index));
         self.local.push(Local::RangeAdded {
             range: right_id,
@@ -4574,6 +4579,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             id,
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
+            cores: variants,
         },
         cores,
         Outbox::new(),
@@ -5877,6 +5883,147 @@ mod tests {
         }
     }
 
+    /// The core that an install makes keeps the longest promise that it can have made, as the
+    /// core of a server that starts does (RAFT.md §1). The replica can have answered its leader
+    /// just before the install, and the new core knows nothing of that. So for one minimum
+    /// election timeout it refuses a pre-vote and ignores a vote request. The host has two ways
+    /// to such a core, and both are held here: a live install's takes the place of the core
+    /// that was there, and a placeholder's creates the replica.
+    ///
+    /// The pair is `PromiseForgottenAtStart`, under which the new core votes at once. A host
+    /// that called it a core that has promised nothing (`Raft::promised_nothing`) would make
+    /// the same mistake. The sweeps hardly see that one: of a thousand seeds of the node sweep
+    /// two do.
+    // D-215
+    #[test]
+    fn the_core_that_an_install_makes_keeps_the_longest_promise() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R2: RangeId = RangeId(2);
+        #[derive(Clone, Copy, Debug)]
+        enum Install {
+            Live,
+            Placeholder,
+        }
+
+        let made_by = |install: Install, variant: Variant| -> Raft {
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node = sim.add_node();
+            let env = sim.env(node);
+            let made: Arc<Mutex<Option<Box<Raft>>>> = Arc::default();
+            env.clone().spawn("test", {
+                let (env, made) = (env.clone(), made.clone());
+                async move {
+                    let mut host = install_host(&env, 28, NodeVariants::correct()).await;
+                    host.raft.variants = variant.into();
+                    let config = Configuration::of(&host.initial);
+                    let switched = Local::Snapshot(SnapAnswer::Switched {
+                        range: R2,
+                        at: Identity {
+                            term: 2,
+                            last_index: 30,
+                            last_term: 2,
+                        },
+                        config: Box::new(config.clone()),
+                        descriptor: lock(&host.descriptors).get(&R2).cloned().map(Box::new),
+                        decided: env.decision(),
+                    });
+                    let core = match install {
+                        Install::Live => {
+                            let held = Raft::restore_compacted(
+                                host.id,
+                                config.clone(),
+                                RaftConfig {
+                                    range: R2.get(),
+                                    ..host.raft.clone()
+                                },
+                                7,
+                                2,
+                                None,
+                                28,
+                                2,
+                                Some(config),
+                                Vec::new(),
+                                false,
+                            );
+                            match host.local_core(&switched, &held) {
+                                CoreWork::Restore(core) => Some(core),
+                                _ => None,
+                            }
+                        }
+                        Install::Placeholder => {
+                            // The store as the task opened it, on what the switch wrote.
+                            lock(&host.stores)[&R2].restate_after_install(2, None, 31, 30, 30);
+                            lock(&host.placeholders).insert(R2);
+                            host.local_insert(&switched).map(|(core, _)| core)
+                        }
+                    };
+                    *lock(&made) = core;
+                }
+            });
+            sim.run_for(Duration::from_secs(1));
+            let core = lock(&made).take();
+            *core.expect("the switch makes a core")
+        };
+        // What the core answers server 2, which asks in the next term and has the whole log.
+        let answers = |core: &Raft, message: Message| -> Option<bool> {
+            let outputs = core.clone().step(Input::Message {
+                from: ServerId(2),
+                message,
+                now: 0,
+            });
+            outputs.iter().find_map(|output| match output {
+                Output::Send {
+                    message:
+                        Message::PreVoteResponse { granted, .. }
+                        | Message::RequestVoteResponse { granted, .. },
+                    ..
+                } => Some(*granted),
+                _ => None,
+            })
+        };
+        let pre_vote = Message::PreVote {
+            term: 3,
+            last_index: 30,
+            last_term: 2,
+        };
+        let vote = Message::RequestVote {
+            term: 3,
+            last_index: 30,
+            last_term: 2,
+            transfer: false,
+        };
+
+        let (timeout, _) = RaftConfig::default().election_ticks;
+        for install in [Install::Live, Install::Placeholder] {
+            for (variant, promised) in [
+                (Variant::Correct, timeout),
+                (Variant::PromiseForgottenAtStart, 0),
+            ] {
+                let mut core = made_by(install, variant);
+                assert_eq!((core.term(), core.leader()), (2, None));
+                assert_eq!(core.snapshot(), (30, 2));
+                for tick in 0..=timeout {
+                    let expected = if tick < promised {
+                        (Some(false), None)
+                    } else {
+                        (Some(true), Some(true))
+                    };
+                    assert_eq!(
+                        (
+                            answers(&core, pre_vote.clone()),
+                            answers(&core, vote.clone())
+                        ),
+                        expected,
+                        "{install:?}, {variant:?}, {tick} ticks after the install: the answers \
+                         to a pre-vote and to a vote request"
+                    );
+                    core.step(Input::Tick);
+                }
+            }
+        }
+    }
+
     /// D-133 hands a durable switch's hold to the host until restatement. D-134
     /// releases the old core on abandonment or when the switch builds no replica.
     // PROPOSED(D-133), PROPOSED(D-134), PROPOSED(D-151)
@@ -5940,6 +6087,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants: host.node,
+                        cores: Variants::correct(),
                     };
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
                     local.push(Local::Snapshot(SnapAnswer::Ready {
@@ -6192,6 +6340,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants,
+                        cores: Variants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -6310,6 +6459,7 @@ mod tests {
                     id: host.id,
                     tick: Duration::from_secs(2),
                     variants: host.node,
+                    cores: Variants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -6912,8 +7062,10 @@ mod tests {
         assert!(core.changing());
 
         // `core` elected in the term after its own, by its `Campaign` and server 2's pre-vote
-        // and vote, delivered by hand.
-        let elect = |mut core: Raft| -> Raft {
+        // and vote, delivered by hand. The wait of a server that starts in a term above 0 is
+        // over by then (D-215).
+        let elect = |core: Raft| -> Raft {
+            let mut core = core.promised_nothing();
             let term = core.term() + 1;
             core.step(Input::Campaign);
             for message in [

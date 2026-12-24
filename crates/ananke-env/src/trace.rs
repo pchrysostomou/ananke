@@ -3,6 +3,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -1469,6 +1470,59 @@ pub enum TraceEvent {
     NodeRestarted {
         /// The node.
         node: NodeId,
+    },
+    /// A node's process stands still from now until `NodeResumed` or `NodeCrashed`: none of
+    /// its tasks runs, while its clock goes on, its timers fall due and what its peers send
+    /// waits at its sockets.
+    // D-215
+    NodePaused {
+        /// The node.
+        node: NodeId,
+    },
+    /// A node's process runs again after `NodePaused`.
+    // D-215
+    NodeResumed {
+        /// The node.
+        node: NodeId,
+    },
+    /// Every filesystem operation that a node issues from now on takes between `min` and
+    /// `max`, whatever the run's configuration says.
+    // D-215
+    DiskDelaySet {
+        /// The node.
+        node: NodeId,
+        /// The least time an operation takes.
+        min: Duration,
+        /// The most time an operation takes.
+        max: Duration,
+    },
+    /// A node's clock starts again from zero, as the clock of a process that starts does
+    /// (D-013). Its wall clock runs on.
+    // D-215
+    ClockStarted {
+        /// The node.
+        node: NodeId,
+    },
+    /// The network keeps what is under way from one node to another there until
+    /// `FramesReleased`. What is sent later passes it.
+    // D-215
+    FramesHeld {
+        /// Frames from this node...
+        from: NodeId,
+        /// ...to this node stay under way.
+        to: NodeId,
+        /// How many there are.
+        frames: usize,
+    },
+    /// What the network held from one node to another arrives now.
+    // D-215
+    FramesReleased {
+        /// The sender.
+        from: NodeId,
+        /// The receiver.
+        to: NodeId,
+        /// How many frames arrive.
+        frames: usize,
     },
     /// A symmetric partition began: the groups cannot reach each other, and together
     /// they cover every node.
