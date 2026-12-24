@@ -35373,8 +35373,8 @@ does not ask that passes. What such a collector does, the re-add window can see.
 
 **The hold.** A node that collects a replica holds its core first, and a held core takes no tick. The timer
 check (RAFT.md §2) knew the hold of an install (D-091, D-134) and not this one. A voter that owes an election
-and is held for longer than the check's bound, 314 ms, would have read as one that never campaigned, on a
-correct node.
+and is held for longer than the check's bound, 400 ms by a true clock, would have read as one that never
+campaigned, on a correct node.
 
 No record opened such a hold. The leader's answer comes before it, while the core still ticks, and a hold need
 not follow. The `SpanInstalled` of the deletion comes inside it. `RangeRemoved` ends it, and so does a crash,
@@ -35573,7 +35573,7 @@ the right half of a split of P at `s`.
 - **The node owes R, and not the check**, as the heading of D-218 has it. And "every trace of up to five steps"
   leaves out two things that can befall a node: a refused store, and an install of R that a crash cuts. On this
   branch the test asks 35,459 traces, and in 3,543 of them a start had lost R. D-218's numbers are from before
-  D-211 and D-214 added steps.
+  D-211 added a step and taught the model that a node makes no right half it has left.
 
 SHARD.md's part is among the edits below, and the list at the top of `invariants.rs` names all the entries.
 
@@ -35606,7 +35606,9 @@ passages first. Each edit of this entry since:
   `RangeDescriptorRead`, "a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it
   refuses for no change"; `RangeCollectionHeld`, "a node holds the core of its own replica, which it is about to
   delete on such an answer (§7, step 5; D-166)"; and `RangeCollectionReleased`, "the node let that hold go with
-  nothing deleted (D-166); a deletion's `RangeRemoved` ends it otherwise, or the node's crash".
+  nothing deleted, because something had changed since the answer or because the mark or the deletion failed
+  (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: a crash, or a deletion that
+  quiesces the engine".
 - **§8, check 8.** After "unless it says that the node has left R since." now follows: "A statement of P at or past
   `s` counts as the apply only where it is the first that the trace says of that replica at or past `s`. A voter
   of the split that holds R owes it from the moment it holds it, whatever the trace says of its replica of P
