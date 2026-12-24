@@ -113,6 +113,33 @@ fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
     });
 }
 
+/// An append of the leader of `term` behind the entry at `prev`, which is of term 1 if there is
+/// one, with one entry more or with none.
+fn append(term: u64, prev: u64, entry: bool) -> Message {
+    let next = entry.then(|| Entry {
+        term,
+        index: prev + 1,
+        payload: Payload::Command(Bytes::from_static(b"x")),
+    });
+    Message::AppendEntries {
+        term,
+        prev_index: prev,
+        prev_term: prev.min(1),
+        entries: next.into_iter().collect(),
+        commit: 0,
+        sent: 1,
+    }
+}
+
+/// What server `id` sends, if that is what the event tells.
+fn sent_by(id: u64, event: &TraceEvent) -> Option<Message> {
+    let TraceEvent::MessageSent { from, payload, .. } = event else {
+        return None;
+    };
+    let frame = Frame::decode(payload.clone()).ok()?;
+    (*from == addr(id)).then_some(frame.message)
+}
+
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers
 /// echo 0 answers a read `NotLeader` **naming nobody**, as a server that knows no leader
 /// does. A client that follows hints retries a named server with no sleep (`sim/raft.rs`,
@@ -307,30 +334,51 @@ fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server()
 
 /// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
 /// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
-/// went first the leader would give up its office with the answers of a majority at hand. But only
-/// an append waits for the ticks of a late loop. An answer has its turn by lot, as in a loop that
-/// is on time, and on none of these seeds do ten ticks win the lot one after another.
-// D-215: an append waits for the ticks of a late loop, and nothing else does.
+/// went first the leader would give up its office with the answers of a majority at hand. But an
+/// answer does not wait for the ticks of a late loop. It has its turn by lot, as in a loop that is
+/// on time, and on none of these seeds do ten ticks win the lot one after another.
+///
+/// An append of the former leader can lie in front of the answers. The server refuses it whatever
+/// comes first. So it does not wait either, and the answers do not wait behind it. They have their
+/// turn after it, each by lot. Ten ticks come before the first answer on 12 of 2,048 such draws, so
+/// one such leader in a hundred and seventy gives up its office. If the append waited all would.
+// D-215: an append of the core's own term or of a later one waits for the ticks of a late loop,
+// and nothing else does.
 #[test]
 fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
     let ms = Duration::from_millis;
     // From the last tick of one window of check quorum until past the last tick of the next.
     let late = ms(115);
     let heartbeat = |event: &TraceEvent| {
-        let TraceEvent::MessageSent { from, payload, .. } = event else {
-            return false;
-        };
-        *from == addr(1)
-            && matches!(
-                Frame::decode(payload.clone()).map(|frame| frame.message),
-                Ok(Message::AppendEntries { entries, .. }) if entries.is_empty()
-            )
+        matches!(sent_by(1, event), Some(Message::AppendEntries { entries, .. })
+            if entries.is_empty())
     };
-    for seed in 0..20 {
+    let refuses = |event: &TraceEvent| {
+        sent_by(1, event).is_some_and(|message| message.answers_an_earlier_term())
+    };
+    // Whether the leader gives up its office, with such an append in front of the answers or without.
+    let gives_up = |seed, former: bool| {
         let mut sim = Sim::new(SimConfig::new(seed));
         let server = sim.add_node();
         let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
         let client = sim.add_node();
+        // Server 2 led in term 5, and server 1 will lead in term 6.
+        on_node(&mut sim, server, |env| {
+            Box::pin(async move {
+                let (store, _) = RaftStore::open_dir(env.clone(), engine_config(), prefix())
+                    .await
+                    .unwrap();
+                let persist = Persist {
+                    term: 5,
+                    vote: Some(ServerId(2)),
+                    truncate_from: None,
+                    append: Vec::new(),
+                    config: None,
+                    compact_to: None,
+                };
+                store.persist(&persist).await.unwrap();
+            })
+        });
         spawn_server(&sim, server, node_config(1, &[1, 2, 3]));
         for (id, &node) in (2..).zip(&followers) {
             spawn_follower(&sim, node, id, false);
@@ -342,7 +390,8 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
         let first = records.iter().find(|record| heartbeat(&record.event));
         let first = first.expect("server 1 leads by now").at;
         let ends = first + ms(80 + 200);
-        // A write comes just after that, and before the answers to that tick's heartbeats.
+        // A write comes just after that, and before the answers to that tick's heartbeats. So
+        // does the old append.
         sim.run_for(ends.duration_since(sim.now()) - Duration::from_micros(500));
         let env = sim.env(client);
         env.clone().spawn("client", async move {
@@ -356,6 +405,14 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
                 },
             };
             sock.send(addr(1), request.encode()).await.unwrap();
+            if former {
+                env.clock().sleep(Duration::from_micros(500)).await;
+                let frame = Frame {
+                    from: ServerId(2),
+                    message: append(5, 0, false),
+                };
+                sock.send(addr(1), frame.encode()).await.unwrap();
+            }
         });
         sim.run_for(ms(1));
         sim.set_disk_delay(server, late, late);
@@ -368,13 +425,17 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
             .find(|record| record.at > ends + ms(1) && heartbeat(&record.event));
         let next = next.expect("it goes on").at;
         assert!(next >= ends + late, "seed {seed}: the loop is late");
-        let lost =
-            |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { server: 1, .. });
-        assert!(
-            !records.iter().any(|record| lost(&record.event)),
-            "seed {seed}: the leader gives up its office"
-        );
-    }
+        let events = || records.iter().map(|record| &record.event);
+        assert_eq!(events().any(refuses), former, "seed {seed}");
+        events().any(|event| matches!(event, TraceEvent::RaftQuorumLost { server: 1, .. }))
+    };
+    let of_20 = |former| (0..20).filter(|&seed| gives_up(seed, former)).count();
+    assert_eq!(of_20(false), 0);
+    let lost = of_20(true);
+    assert!(
+        lost <= 2,
+        "behind an old append {lost} of 20 leaders give up"
+    );
 }
 
 /// A store with a table flushed, then that table removed from the disk: the next

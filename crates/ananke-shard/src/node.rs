@@ -323,7 +323,7 @@ pub struct NodeConfig {
     /// one of them here, [`ananke_raft::Variant::LateTicksAfterMessages`]: what it does when it
     /// is late is the same rule as the one-group server's, and a node can be late with no core
     /// on it.
-    // D-215: an append waits for the ticks of a late loop.
+    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop.
     pub cores: Variants,
 }
 
@@ -461,12 +461,13 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// case).
     ///
     /// If the task is late, after a time in which its process did not run, a round's messages
-    /// with an append among them wait until the ticks that were due when the task took them are
-    /// stepped, all but one ([`ananke_raft::ticker`], D-215). They are at most what the inbox may
-    /// hold, and they are not counted against its bound while they wait, as a round's messages
-    /// are not while they are stepped. The answers among them wait with the append, so of the
-    /// ranges that the node leads one or another can lose its leader to check quorum where the
-    /// lot might have kept it. D-215 says how many.
+    /// wait if an append of its core's own term or of a later one is among them. They wait until
+    /// the ticks that were due when the task took them are stepped, all but one
+    /// ([`ananke_raft::ticker`], D-215). They are at most what the inbox may hold, and they are not
+    /// counted against its bound while they wait, as a round's messages are not while they are
+    /// stepped. The answers among them wait with the append, so of the ranges that the node leads
+    /// one or another can lose its leader to check quorum where the lot might have kept it. D-215
+    /// says how many.
     ///
     /// # Errors
     ///
@@ -507,11 +508,17 @@ impl<E: Environment, H: Host> Node<E, H> {
                     // arrive again, and the loop goes on serving its peers.
                     Either::Right(None) => return Ok(()),
                 };
-                // D-215: an append waits for the ticks of a late loop. The clock is read once a
-                // round's messages are all out of the inbox.
-                let append = |one: &Received| matches!(one.message, Message::AppendEntries { .. });
+                // D-215: an append of its core's own term or of a later one waits for the ticks of
+                // a late loop, and the round with it. One for a range with no core here waits too.
+                // The clock is read once a round's messages are all out of the inbox. A core that
+                // is held steps its append later, and an install may have made it anew by then. Its
+                // term is no lower for that: the new core begins in the term of the old one.
+                let waits = |one: &Received| {
+                    let term = self.cores.core(one.range).map_or(0, Raft::term);
+                    Ticker::waits(&one.message, term)
+                };
                 if let Event::Messages(drained) = &event
-                    && drained.iter().any(append)
+                    && drained.iter().any(waits)
                 {
                     ticker.took_append(self.env.clock().now());
                 }
@@ -1787,6 +1794,16 @@ mod tests {
         Raft::new(ME, Configuration::of(&[ME, LEADER, ServerId(3)]), config, 7)
     }
 
+    /// The same core as a start makes it from a store that is in `term` already.
+    fn core_in_term(range: RangeId, term: Term, config: RaftConfig) -> Raft {
+        let config = RaftConfig {
+            range: range.get(),
+            ..config
+        };
+        let voters = Configuration::of(&[ME, LEADER, ServerId(3)]);
+        Raft::restore(ME, voters, config, 7, term, None, Vec::new())
+    }
+
     /// One range on the node: what a mutation about *which* ranges are touched has to
     /// be run against before it may claim a single-range world could not catch it.
     fn one_range() -> Vec<(RangeId, Raft)> {
@@ -1817,6 +1834,18 @@ mod tests {
             ..RaftConfig::default()
         };
         vec![(R1, core_with(R1, config)), (R2, core(R2))]
+    }
+
+    /// An append of `term` with nothing in it, from the start of the log.
+    fn heartbeat(term: Term) -> Message {
+        Message::AppendEntries {
+            term,
+            prev_index: 0,
+            prev_term: 0,
+            entries: Vec::new(),
+            commit: 0,
+            sent: 1,
+        }
     }
 
     /// An AppendEntries carrying one entry: a follower that takes it appends, so its
@@ -2231,11 +2260,16 @@ mod tests {
     }
 
     /// A node can stand still while it leads. The answers that keep it in office wait then beside
-    /// the ticks that fell due. A round waits for late ticks only if an append is in it, so a
+    /// the ticks that fell due. A round waits for late ticks only if an append in it does, so a
     /// round of answers has its turn by lot. If it waited too, check quorum's window would end
     /// before it, and the node would give up an office that its followers confirm. On none of
     /// these seeds do ten ticks win the lot one after another.
-    // D-215: an append waits for the ticks of a late loop, and nothing else does.
+    ///
+    /// An append of an earlier term than its core is in does not wait, and the round does not wait
+    /// for it. Here one is in front of the answers, of the former leader of the range that the
+    /// node leads, or of another range, where the node follows.
+    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop,
+    // and nothing else does.
     #[test]
     fn a_node_that_stood_still_takes_the_answers_that_waited() {
         let ms = Duration::from_millis;
@@ -2244,15 +2278,16 @@ mod tests {
                 election_ticks: (10, 11),
                 ..RaftConfig::default()
             };
-            vec![(R1, core_with(R1, config))]
+            let other = core_in_term(R2, 9, RaftConfig::default());
+            vec![(R1, core_in_term(R1, 4, config)), (R2, other)]
         };
         let granted = true;
         let (pre_vote, vote) = (
-            Message::PreVoteResponse { term: 1, granted },
-            Message::RequestVoteResponse { term: 1, granted },
+            Message::PreVoteResponse { term: 5, granted },
+            Message::RequestVoteResponse { term: 5, granted },
         );
         let taken = Message::AppendEntriesResponse {
-            term: 1,
+            term: 5,
             success: true,
             prev_index: 0,
             match_index: 1,
@@ -2263,26 +2298,40 @@ mod tests {
             refused: false,
         };
         // It leads from 102 ms on, and its windows end at 200 ms and at 300 ms.
-        let feed = [
+        let office = [
             (ms(101), arrival(R1, pre_vote)),
             (ms(102), arrival(R1, vote)),
             (ms(150), arrival(R1, taken.clone())),
-            (ms(205), arrival(R1, taken)),
         ];
-        for seed in 0..20 {
-            let run = run_with(Setup {
-                cores: campaigns_at_100_ms,
-                feed: &feed,
-                duration: ms(330),
-                still: Some((ms(201), ms(316))),
-                seed,
-                ..Setup::new(NodeVariants::correct(), &[])
-            });
-            let events = || run.trace.iter().map(|record| &record.event);
-            let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
-            assert!(events().any(leads), "seed {seed}: it is never elected");
-            let lost = |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { .. });
-            assert!(!events().any(lost), "seed {seed}: it gives up its office");
+        let answer = (ms(205), arrival(R1, taken));
+        for old in [None, Some((R1, 4)), Some((R2, 8))] {
+            let mut feed = office.to_vec();
+            feed.extend(old.map(|(range, term)| (ms(205), arrival(range, heartbeat(term)))));
+            feed.push(answer.clone());
+            for seed in 0..20 {
+                let run = run_with(Setup {
+                    cores: campaigns_at_100_ms,
+                    feed: &feed,
+                    duration: ms(330),
+                    still: Some((ms(201), ms(316))),
+                    seed,
+                    ..Setup::new(NodeVariants::correct(), &[])
+                });
+                let events = || run.trace.iter().map(|record| &record.event);
+                let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+                assert!(events().any(leads), "seed {seed}: it is never elected");
+                let refused = run.sent.iter().find(|(_, kind)| *kind == "append-response");
+                assert_eq!(
+                    refused.map(|(range, _)| *range),
+                    old.map(|(range, _)| range),
+                    "seed {seed}: it refuses the old append"
+                );
+                let lost = |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { .. });
+                assert!(
+                    !events().any(lost),
+                    "seed {seed}, with an old append of {old:?}: it gives up its office"
+                );
+            }
         }
     }
 

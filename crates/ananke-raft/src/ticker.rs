@@ -11,8 +11,8 @@
 //! meanwhile ticks fall due and messages wait. If such a loop steps a waiting append before
 //! those ticks, they are counted against a promise that is younger than they are, and the
 //! promise ends too early by as much. The leader's lease runs from the sending of the append and
-//! knows nothing of that. So **an append waits until the ticks that were due when the loop took
-//! it are stepped, all but one of them**.
+//! knows nothing of that. So **an append of its core's own term or of a later one waits until the
+//! ticks that were due when the loop took it are stepped, all but one of them**.
 //!
 //! The loop reads its clock once for that, after the append has left the inbox
 //! ([`Ticker::took_append`]). The append was sent before that reading, and at most one tick that
@@ -29,18 +29,26 @@
 //! default values the promise lasts 80 ms by the follower's clock. That is 79.92 ms by a
 //! leader's clock which is as slow against it as the bound allows, and the lease is 79.91 ms.
 //!
-//! Nothing else has to wait, since nothing else makes a promise that a lease counts on. The
-//! one-group server's loop takes one message at a time, so there nothing else does. That is worth
-//! something to a leader. Check quorum counts its window in ticks, so a leader whose disk was slow
-//! would lose its office for ticks that went first, with the answers of a majority in its inbox.
-//! The node's loop takes a round, which is every message in its inbox. If an append is among
-//! them the round waits as a whole, and with it the answers for the ranges that the node leads.
+//! Nothing else has to wait, since nothing else makes a promise that a lease counts on. An append
+//! of an earlier term than its core is in makes none either. The core refuses it whatever is
+//! stepped before it, since a core's term only rises. So an append waits if it is of its core's
+//! own term or of a later one ([`Ticker::waits`]).
+//!
+//! That is worth something to a leader. Check quorum counts its window in ticks, so a leader whose
+//! disk was slow would lose its office for ticks that went first, with the answers of a majority
+//! in its inbox. The one-group server's loop takes one message at a time, so there only what came
+//! behind an append waits with it. The append that a leader waits for is of a later term, and
+//! that ends its office in any case. The node's loop takes a round, which is every message in its
+//! inbox. If one append among them waits the round waits as a whole, and with it the answers for
+//! the ranges that the node leads.
 
 use std::time::Duration;
 
 use ananke_env::Instant;
 
 use crate::core::{Variant, Variants};
+use crate::message::Message;
+use crate::types::Term;
 
 /// The ticks of one loop: when the next one falls due, and which of them go before an append.
 #[derive(Clone, Copy, Debug)]
@@ -77,9 +85,18 @@ impl Ticker {
         self.due += self.tick;
     }
 
-    /// The loop has taken an append from its inbox, alone or with other messages, and read `now`
-    /// from its clock after that. The append waits as long as [`goes_first`](Self::goes_first)
-    /// says so.
+    /// Whether `message` waits for the ticks of a late loop at a core that is in `term`: whether
+    /// it is an append of that term or of a later one. The core refuses an append of an earlier
+    /// term, and promises nothing with that. By the time it comes to the message its term can have
+    /// risen, and it never falls, so what does not wait is refused then too.
+    #[must_use]
+    pub fn waits(message: &Message, term: Term) -> bool {
+        matches!(message, Message::AppendEntries { term: of, .. } if *of >= term)
+    }
+
+    /// The loop has taken an append that [waits](Self::waits) from its inbox, alone or with other
+    /// messages, and read `now` from its clock after that. The append waits as long as
+    /// [`goes_first`](Self::goes_first) says so.
     pub fn took_append(&mut self, now: Instant) {
         self.append = now;
     }
@@ -98,6 +115,7 @@ impl Ticker {
 mod tests {
     use super::*;
     use crate::core::RaftConfig;
+    use crate::types::{Entry, Payload};
 
     const TICK: Duration = Duration::from_millis(10);
 
@@ -156,6 +174,59 @@ mod tests {
             at(30_000),
             "one that was due then is still owed"
         );
+    }
+
+    /// What waits is an append of the core's own term or of a later one, with an entry or without.
+    /// No other message that a core takes does.
+    #[test]
+    fn an_append_waits_unless_the_core_is_in_a_later_term() {
+        let append = |term, entries| Message::AppendEntries {
+            term,
+            prev_index: 3,
+            prev_term: 2,
+            entries,
+            commit: 3,
+            sent: 1,
+        };
+        let entry = Entry {
+            term: 2,
+            index: 4,
+            payload: Payload::Noop,
+        };
+        for entries in [Vec::new(), vec![entry]] {
+            let waits = [4, 5, 6].map(|term| Ticker::waits(&append(term, entries.clone()), 5));
+            assert_eq!(waits, [false, true, true], "{entries:?}");
+        }
+        let (last_index, last_term, granted) = (3, 2, true);
+        for other in [
+            Message::PreVote {
+                term: 6,
+                last_index,
+                last_term,
+            },
+            Message::PreVoteResponse { term: 6, granted },
+            Message::RequestVote {
+                term: 6,
+                last_index,
+                last_term,
+                transfer: false,
+            },
+            Message::RequestVoteResponse { term: 6, granted },
+            Message::TimeoutNow { term: 6 },
+            Message::AppendEntriesResponse {
+                term: 6,
+                success: true,
+                prev_index: 3,
+                match_index: 3,
+                hint: 1,
+                echo: 1,
+                local: 1,
+                incarnation: 1,
+                refused: false,
+            },
+        ] {
+            assert!(!Ticker::waits(&other, 5), "{other:?}");
+        }
     }
 
     /// The loop as it was built: an append goes before every tick that is due.

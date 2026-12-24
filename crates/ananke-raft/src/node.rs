@@ -1085,11 +1085,10 @@ async fn incarnation<E: Environment>(
             let timer = pin!(env.clock().sleep_until(ticker.due()));
             match race(env, pop, timer).await {
                 Either::Left(Some(event)) => {
-                    // D-215: an append waits for the ticks of a late loop.
-                    if let Event::Message {
-                        message: Message::AppendEntries { .. },
-                        ..
-                    } = &event
+                    // D-215: an append of the core's own term or of a later one waits for the
+                    // ticks of a late loop.
+                    if let Event::Message { message, .. } = &event
+                        && Ticker::waits(message, core.term())
                     {
                         ticker.took_append(env.clock().now());
                     }

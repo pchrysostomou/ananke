@@ -219,7 +219,7 @@ pub enum Variant {
     /// lease still counts on it (#367). The loops are the servers' business ([`crate::ticker`],
     /// for `node.rs` here and for `ananke-shard`'s node, which reads its cores' variants for
     /// it), and the core ignores this variant.
-    // D-215: an append waits for the ticks of a late loop.
+    // D-215: an append of the core's own term or of a later one waits for the ticks of a late loop.
     LateTicksAfterMessages,
     /// A leader takes an answer to an append that it sent in an earlier term for an answer to
     /// its present office: the core as built before D-215. So it counts the moment at which
