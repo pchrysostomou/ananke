@@ -7322,6 +7322,51 @@ pub(crate) mod tests {
         assert_eq!(waits, [false, false, true, true, true, true]);
     }
 
+    /// What ends each hold of a span. R9 is made over `[k5, k7)`, and an install of R2 has given
+    /// up `[k3, k5)`. The host's step of R2 frees that span and no other. A step of a range that
+    /// was not handed to the host frees nothing, whoever holds it. A range that had no descriptor
+    /// before its switch gives up no span, and is held until its step all the same. A collection
+    /// takes its hold as `try_enter_over` does here, so it gets a span only once it is free.
+    // D-214, D-167, D-220
+    #[test]
+    fn the_hosts_step_lets_go_of_its_own_ranges_span_and_of_no_other() {
+        let _ = on_a_node(|env| async move {
+            let switching: Arc<SwitchOrSplit> = Arc::default();
+            let free = |range: RangeId, from: &str, to: &str| {
+                switching
+                    .try_enter_over(range, &(key(from)..key(to)))
+                    .is_some()
+            };
+            let made = switching.enter_to_make(&env, R9, key("k5")..key("k7"));
+            let made = made.await;
+            let gave_up = key("k3")..key("k5");
+            let inside = switching.enter(&env, R2).await;
+            inside.until_switched(Some(gave_up.clone()));
+            assert!(switching.holds(R2) && !free(R2, "k0", "k1"), "R2 itself");
+            assert!(!free(R5, "k4", "k5"), "what R2 gave up, before the step");
+            assert!(!free(R5, "k6", "k8"), "R9's span, beside R2's switch");
+            // R9 is held, and not by the host.
+            switching.switched(R9);
+            assert!(switching.holds(R9) && !free(R5, "k6", "k8"));
+            switching.switched(R2);
+            assert!(!switching.holds(R2) && free(R5, "k4", "k5"), "the step");
+            assert!(switching.holds(R9) && !free(R5, "k6", "k8"), "R9 still");
+            // Another holds R2 now, over the same span.
+            let again = switching.enter_to_make(&env, R2, gave_up).await;
+            switching.switched(R2);
+            assert!(switching.holds(R2) && !free(R5, "k4", "k5"));
+            // One that had no descriptor.
+            switching.enter(&env, R5).await.until_switched(None);
+            assert!(switching.holds(R5) && !free(R5, "k8", "k9"));
+            switching.switched(R5);
+            assert!(free(R5, "k8", "k9"));
+            drop((made, again));
+            let state = lock(&switching.state);
+            assert!(state.held.is_empty() && state.spans.is_empty());
+            assert!(state.until_switched.is_empty());
+        });
+    }
+
     /// A split's two holds make no circle with a switch of its range (D-214). R9 is here, its
     /// switch is made, and the host has not stepped it, so R9 is held until then. The split of
     /// R2 holds R2 and waits for R9. An install of R2's snapshot, from after the split, waits
