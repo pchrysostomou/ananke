@@ -1372,11 +1372,11 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
 
 /// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
-/// refuses the next entry the right half commits, and applies nothing of it from there. Check
-/// 8's created-twice clause names it. No other fold does, but for the overlap clause where the
-/// parent has split twice, which names what it names on the correct node. Where a part of the right
-/// half is there, the split makes the right half over it, and the overlap clause alone names the
-/// two. On every seed.
+/// refuses every entry that the right half commits from there on, or it cannot open the store
+/// that the split made (`Beside::caught`). Check 8's created-twice clause names it. No other fold
+/// does, but for the overlap clause where the parent has split twice, which names what it names on
+/// the correct node. Where a part of the right half is there, the split makes the right half over
+/// it, and the overlap clause alone names the two. On every seed.
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_makes_one_over_it() {

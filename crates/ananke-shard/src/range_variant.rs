@@ -344,8 +344,9 @@ pub enum RangeVariant {
     /// that the right half has split into since. This is the apply as it was built. On a voter
     /// it makes the right half whatever is there. Over the same range it writes a new one's
     /// term, vote, floor and applied index. The core of the replica that was there stays, ahead
-    /// of its store, so the node refuses the next entry the right half commits. Over a part of
-    /// it, the node then holds two ranges in one span. On a node that was no voter at the split
+    /// of its store, so the node refuses the next entry the right half commits. If that replica
+    /// had an entry in its log, the new store does not open beside it. Over a part of the right
+    /// half, the node then holds two ranges in one span. On a node that was no voter at the split
     /// it deletes the keys of whatever is there. An install into a placeholder then does not
     /// keep the split's apply out of its switch either. D-214 has the apply leave what is there
     /// as it is. A test instrument outside §10's count: check 8's created-twice clause sees the

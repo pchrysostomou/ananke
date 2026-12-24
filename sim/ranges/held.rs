@@ -50,6 +50,8 @@ const AFTER: &str = "k13";
 const JOINER: u64 = NODES + 1;
 /// How long a run goes on after [`AFTER`] is answered, for the node to be fed it.
 const SETTLE: Duration = Duration::from_millis(500);
+/// What the node says of a store whose log begins with a gap: it does not open.
+const DOES_NOT_OPEN: &str = "log indices not consecutive";
 
 /// What the node is to P at the split, what it holds of the right half R when the split reaches
 /// it, and whether it starts again before that.
@@ -63,7 +65,7 @@ pub enum Case {
     /// A voter of P, and P has split before, past R's keys. That split's right half reaches the
     /// node before P's log too, so the log brings two splits, each beside its own right half. The
     /// first gives P a descriptor, which covers R's span. The apply as it was makes both right
-    /// halves a second time.
+    /// halves a second time, or the first alone ([`Beside::caught`]).
     Twice,
     /// No voter of P: P leaves the node before the split and comes back after it. The apply as
     /// it was removes the keys of R's span.
@@ -120,7 +122,7 @@ pub struct Beside {
     /// Where the node installed that range, and in [`Case::Twice`] the first split's right half:
     /// one range for each split of P's.
     pub installed: BTreeMap<u64, usize>,
-    /// Where it applied the split.
+    /// Where it applied the split, or gave it up.
     pub applied: usize,
     /// The user keys from the split's to P's old end on the node's disk at the end.
     pub keys: BTreeSet<Bytes>,
@@ -228,10 +230,18 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
     } else {
         run.change(PARENT, back)?;
     }
+    // Where P splits twice, the variant's node can give the second split up with the first.
     let applied = run.until(from, "the parent's log did not bring the split", |record| {
-        on(record, node)
-            && matches!(record.event, TraceEvent::RangeSplit { range: PARENT, index, .. }
-                if index == split)
+        let brought = match &record.event {
+            TraceEvent::RangeSplit {
+                range: PARENT,
+                index,
+                ..
+            } => *index == split,
+            TraceEvent::RaftServerFailed { reason, .. } => reason == DOES_NOT_OPEN,
+            _ => false,
+        };
+        brought && on(record, node)
     })?;
     put(&mut run, held, AFTER)?;
     run.sim().run_for(SETTLE);
@@ -342,10 +352,12 @@ impl Beside {
     /// case says.
     ///
     /// On a voter of P the split makes R. Where R is there, that is a second time, and the
-    /// created-twice clause names it. R's store is the split's from then on, at the split's
-    /// index, and its core is still the install's. So the node refuses the next entry that R
-    /// commits, and that replica applies nothing more. Where P splits twice, the first split does
-    /// the same with its own right half, and leaves the overlap that [`Beside::check`] asserts.
+    /// created-twice clause names it. What comes next goes by the log that R had there
+    /// ([`Self::given_up`]). If it had none, the node refuses every entry that R commits from
+    /// there on. If it had one, the store that the split made does not open, and R goes on in the
+    /// one that the install made. Where P splits twice, the first split does the same with its own
+    /// right half, and leaves the overlap that [`Beside::check`] asserts. If the node takes both
+    /// splits together and that right half does not open, the second split does not come.
     /// Where a part of R is there, R lies over it, and the overlap clause names the two. On a node
     /// that was no voter the split removes every key that was there, and the install clause names
     /// it.
@@ -371,21 +383,28 @@ impl Beside {
             wrong.push(format!("the folds that fail are {failed:?}, not {named:?}"));
         }
         let found = self.found();
-        let (right, split) = (self.right, self.split);
-        let next = split + found.ahead + 1;
         let votes = self.case.votes();
         let refused = if votes && !self.case.in_part() {
-            vec![format!("range {right}: apply of {next} after {split}")]
+            self.given_up()
         } else {
             Vec::new()
         };
+        // The range that the node holds goes on where nothing of it was refused.
+        let of_the_held = format!("range {}: ", self.held);
         let left = Found {
             ahead: found.ahead,
             kept: if votes { self.case.keys().len() } else { 0 },
-            follows: refused.is_empty(),
+            follows: !refused.iter().any(|why| why.starts_with(&of_the_held)),
         };
-        let did = (self.made(), found, self.refused());
-        let made = vec![1 + usize::from(votes); self.installed.len()];
+        let mut said = self.refused();
+        said.sort();
+        let did = (self.made(), found, said);
+        let again = |of: &u64| votes && (self.case.in_part() || self.split_of(*of).is_some());
+        let made: Vec<usize> = self
+            .installed
+            .keys()
+            .map(|of| 1 + usize::from(again(of)))
+            .collect();
         if did != (made, left, refused) {
             wrong.push(format!(
                 "the replicas made, what is left, what is refused: {did:?}"
@@ -425,19 +444,117 @@ impl Beside {
         self.installed.iter().map(made).collect()
     }
 
-    fn found(&self) -> Found {
-        let at = self.records[self.installed[&self.held]..self.applied]
+    /// What the node's `apply` task gives up where the planted split makes a right half a second
+    /// time, under the core that an install gave it. The second store begins at the split's index.
+    /// If the right half's log had an entry by then, it lies past that index with a gap between:
+    /// the store does not open, and the first core goes on with the first one. The leader's no-op
+    /// for a voter that comes back from a loss is such an entry (D-212). If the log had none, the
+    /// second store opens, and the task refuses what the right half commits from there on.
+    // D-214
+    fn given_up(&self) -> Vec<String> {
+        let mut given_up = Vec::new();
+        let mut closed = Vec::new();
+        for &range in self.installed.keys() {
+            let Some((at, split)) = self.split_of(range) else {
+                continue;
+            };
+            let had_a_log = self.since(range).take_while(|(here, _)| *here < at).any(|(_, record)| {
+                matches!(record.event, TraceEvent::RaftAppend { range: of, .. } if of == range)
+            });
+            if had_a_log {
+                closed.push(split);
+                given_up.push(DOES_NOT_OPEN.into());
+            } else {
+                given_up.extend(self.refused_of(range, self.reached(range, at), split, &[]));
+            }
+        }
+        given_up.extend(self.refused_of(PARENT, 0, 0, &closed));
+        given_up.sort();
+        given_up
+    }
+
+    /// What the `apply` task refuses of `range`, of which it has seen the entries up to `seen`
+    /// while the range stands at `stands`. It takes the entries of one commit together. It gives
+    /// them up at the first if that is not the next one for the range, and at a split in `closed`,
+    /// whose right half does not open.
+    // D-214
+    fn refused_of(
+        &self,
+        range: u64,
+        mut seen: u64,
+        mut stands: u64,
+        closed: &[u64],
+    ) -> Vec<String> {
+        let mut refused = Vec::new();
+        for to in self.committed(range) {
+            if to <= seen {
+                continue;
+            }
+            if seen == stands {
+                let ends = closed.iter().filter(|&&split| seen < split && split <= to);
+                stands = *ends.min().unwrap_or(&to);
+            } else {
+                refused.push(format!(
+                    "range {range}: apply of {} after {stands}",
+                    seen + 1
+                ));
+            }
+            seen = to;
+        }
+        refused
+    }
+
+    /// How far the node's replica of `range` had committed, each time that it went on, from the
+    /// node's first install on.
+    fn committed(&self, range: u64) -> impl Iterator<Item = u64> {
+        let from = *self.installed.values().min().expect("an install");
+        let records = self.records[from..].iter();
+        records.filter_map(move |record| match record.event {
+            TraceEvent::RaftCommit {
+                range: of, index, ..
+            } if of == range && on(record, self.node) => Some(index),
+            _ => None,
+        })
+    }
+
+    /// The node's records from its install of `range` on, each with its place in the trace.
+    fn since(&self, range: u64) -> impl Iterator<Item = (usize, &TraceRecord)> {
+        let records = self.records.iter().enumerate().skip(self.installed[&range]);
+        records.filter(|(_, record)| on(record, self.node))
+    }
+
+    /// Where the node applied the split that `range` comes from since it installed the range, and
+    /// that split's index. It may have applied it before too, in the store that it lost.
+    fn split_of(&self, range: u64) -> Option<(usize, u64)> {
+        self.since(range)
+            .find_map(|(at, record)| match record.event {
+                TraceEvent::RangeSplit { right, index, .. } if right == range => Some((at, index)),
+                _ => None,
+            })
+    }
+
+    /// How far the node's replica of `range` had applied its log at the record `until`.
+    fn reached(&self, range: u64, until: usize) -> u64 {
+        self.records[self.installed[&range]..until]
             .iter()
             .filter(|record| on(record, self.node))
             .filter_map(|record| match record.event {
                 TraceEvent::RangeCreated {
-                    range, floor_index, ..
-                } if range == self.held => Some(floor_index),
-                TraceEvent::RaftApply { range, index, .. } if range == self.held => Some(index),
+                    range: of,
+                    floor_index,
+                    ..
+                } if of == range => Some(floor_index),
+                TraceEvent::RaftApply {
+                    range: of, index, ..
+                } if of == range => Some(index),
                 _ => None,
             })
             .max()
-            .expect("the run found the range's creation there");
+            .expect("the run found the range's creation there")
+    }
+
+    fn found(&self) -> Found {
+        let at = self.reached(self.held, self.applied);
         let has = |key: &str| self.keys.contains(key.as_bytes());
         Found {
             ahead: at.saturating_sub(self.split),

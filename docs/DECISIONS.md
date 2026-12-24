@@ -36315,19 +36315,29 @@ They stay as they were written. Read them with this:
 **The schedule as a run.** `sim/ranges/held.rs` builds it on every seed, in six shapes. Each runs on the
 correct nodes and again with `SplitIgnoresHeldRightHalf` (range bit 28), which keeps both the apply and the
 install as they were. Every cell is 1,000 of 1,000 seeds
-([51584944146](https://github.com/pchrysostomou/ananke/actions/runs/51584944146)).
+([51584944146](https://github.com/pchrysostomou/ananke/actions/runs/51584944146), and with D-212 the last
+column again in [51629424549](https://github.com/pchrysostomou/ananke/actions/runs/51629424549)).
 
 | L at the split | what it holds | correct | with the variant |
 |---|---|---|---|
-| a voter of P | R | R stays | R is made twice, and L refuses the next entry of R |
+| a voter of P | R | R stays | R is made twice |
 | the same, started again before the split | R | R stays | the same |
 | no voter of P | R | R stays | every key of R goes |
 | a voter of P | D, and no R | D stays | R is made over D |
 | no voter of P | D, and no R | D stays | every key of D goes |
-| a voter of P, which split once before `s` | R, and the right half of the first split | both stay | both are made twice, and L refuses the next entry of R |
+| a voter of P, which split once before `s` | R, and the right half of the first split | both stay | the first split's is made twice, and so is R if the second split comes |
 
 That run asked 1,000 seeds of every arm. In the tests three arms run all the seeds: the correct nodes with
 row 1, 3 or 4. The others run a tenth of them and 20 at the least, so 100 at 1,000.
+
+**What follows where R is made twice** goes by the log that R had on L at the split. If the log had no entry,
+the store that the split makes opens, and L refuses the next entry that R commits. If it had one, that entry
+lies past the split's index with a gap between. The store does not open, L gives up what it took of P's log
+together with the split, and R goes on in the store of the install. Since D-212 there is often such an entry:
+the leader appends one more for a voter that comes back from a loss. R goes on on 454 of 1,000 seeds in row 1
+and on 463 in row 2. In row 6 it is 556, with the runs in which L gives up the second split together with the
+first. Without D-212 L refuses the next entry of R on every seed. The created-twice clause names the run in
+either case. The test works out from the trace which of the two a run has to show, and all that L refuses.
 
 "Stays" means: the split makes nothing and removes nothing, L keeps every key that was written to the range
 it holds, that range follows its leader past the split, the fold counts each such split, and no check fails.
