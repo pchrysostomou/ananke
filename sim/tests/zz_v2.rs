@@ -509,3 +509,75 @@ fn zz_switched_lost() {
         with.iter().filter(|r| r.3 > 0).count(),
     );
 }
+
+/// The whole runs of the correct node that the check fails on a slower disk: what cut the hold.
+#[test]
+fn zz_slow_whole() {
+    for latency in [3, 4, 5, 10, 20] {
+        membership::ZZ_LATENCY_MS.store(latency, Ordering::Relaxed);
+        let rows = sweep(seeds(), |seed| {
+            let report = membership::run_on(Cluster::Node, seed, Variants::default());
+            let holds = collections(&report.records);
+            let longest = holds.iter().map(|h| h.until.duration_since(h.since)).max();
+            let past = holds
+                .iter()
+                .filter(|h| h.until.duration_since(h.since) > Duration::from_millis(400))
+                .count();
+            let open = holds.iter().filter(|h| !h.ended).count();
+            let mut said = Vec::new();
+            if let Err(violation) = report.judged() {
+                let end = report.records.last().expect("a trace").at;
+                for hold in holds.iter().filter(|h| !h.ended) {
+                    let mine = |r: &&TraceRecord| {
+                        r.at >= hold.since
+                            && r.node.is_some_and(|n| u64::from(n.get()) == hold.server)
+                    };
+                    let stops: Vec<String> = report
+                        .records
+                        .iter()
+                        .filter(|r| r.at >= hold.since)
+                        .filter(|r| match &r.event {
+                            TraceEvent::RaftServerFailed { server, .. } => *server == hold.server,
+                            TraceEvent::NodeCrashed { node } => {
+                                u64::from(node.get()) == hold.server
+                            }
+                            _ => false,
+                        })
+                        .map(|r| {
+                            format!("{:?} {:?}", r.at, r.event)
+                                .chars()
+                                .take(160)
+                                .collect()
+                        })
+                        .collect();
+                    let last = report.records.iter().filter(mine).last().map(|r| r.at);
+                    let spans = report
+                        .records
+                        .iter()
+                        .filter(mine)
+                        .filter(|r| matches!(r.event, TraceEvent::SpanInstalled { .. }))
+                        .count();
+                    said.push(format!(
+                        "seed {seed}: server {} range {} held at {:?}, the run ends at {end:?}, the node's last record {last:?}, switches inside {spans}, stops {stops:?}; the scenario's own check {:?}",
+                        hold.server, hold.range, hold.since,
+                        report.check().err().map(|e| e.chars().take(110).collect::<String>())
+                    ));
+                }
+                said.push(violation.chars().take(140).collect());
+            }
+            (holds.len(), longest, past, open, said)
+        });
+        println!(
+            "WHOLE up to {latency} ms: {} runs, {} holds, the longest {:?}, past 400 ms {}, open at the end {}, runs that the check fails {}",
+            rows.len(),
+            rows.iter().map(|r| r.0).sum::<usize>(),
+            rows.iter().filter_map(|r| r.1).max(),
+            rows.iter().map(|r| r.2).sum::<usize>(),
+            rows.iter().map(|r| r.3).sum::<usize>(),
+            rows.iter().filter(|r| !r.4.is_empty()).count()
+        );
+        for line in rows.iter().flat_map(|r| &r.4).take(12) {
+            println!("WHOLE   {line}");
+        }
+    }
+}
