@@ -42,10 +42,10 @@ use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_shard::client::RangedRequest;
-use ananke_shard::invariants::{self, Fold};
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{raft, seeds, split, sweep, variant_violation, verdict, write_trace};
+use ananke_sim::{raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -83,17 +83,53 @@ fn created_after_heal(report: &split::Report) -> Option<u64> {
     )
 }
 
+/// The right half has its first leader before a minimum election timeout has passed since its
+/// second replica was made. One replica asks for pre-votes from the start (Q21), and the
+/// others grant them: they begin in a term above 0, but they have never run, so they have no
+/// promise to keep as a server that starts has (D-215).
+///
+/// # Errors
+///
+/// How long it took, or that a replica or the leader is missing.
+// D-215
+fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
+    let (_, right) = report.split.ok_or("no split")?;
+    let mut made = report.records.iter().filter(
+        |record| matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right),
+    );
+    let elected = report.records.iter().find(
+        |record| matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right),
+    );
+    let took = made
+        .nth(1)
+        .zip(elected)
+        .map(|(second, elected)| elected.at.duration_since(second.at));
+    if took.is_some_and(|took| took < raft::ELECTION_MIN) {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: the right half has its first leader {took:?} after its second replica was made, \
+         where a replica that keeps no promise votes at once (SHARD.md §5, Q21)",
+        report.seed
+    ))
+}
+
 /// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
 /// the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for.
+/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
+/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
+/// the median and 35 ms at most, from when the second of them was made (D-215).
 #[test]
 fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let seeds = seeds();
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run(seed, RangeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
             match grants_by_x_before_its_creation(&report) {
                 0 => Ok(()),
@@ -105,12 +141,14 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
                 )),
             }
         });
+        let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
         }
         (outcome, created_after_heal(&report))
     });
     let created: Vec<u64> = outcomes.iter().filter_map(|(_, at)| *at).collect();
+    println!("split (ii): {}", judged.into_inner().unwrap());
     println!(
         "split (ii): {seeds} seeds, x created the right half on {} of them, {} to {} ms after \
          the heal",
@@ -294,8 +332,11 @@ struct OverlapMeasured {
 #[test]
 fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
     let seeds = seeds();
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap(seed, RangeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         let mut measured = OverlapMeasured::default();
         let outcome = report
             .check()
@@ -312,6 +353,7 @@ fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
             .map(|(_, measured)| what(measured))
             .collect()
     };
+    println!("split (i): {}", judged.into_inner().unwrap());
     println!(
         "split (i): {seeds} seeds under a limit of {} bytes toward x: R's largest chunk frame \
          {} bytes, P's {} bytes; across the limit R's chunks delivered {} and P's dropped as \
