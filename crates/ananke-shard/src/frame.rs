@@ -266,13 +266,17 @@ pub fn decode(frame: &Bytes) -> io::Result<Decoded> {
     Ok(decoded)
 }
 
-fn int(v: u64) -> Json {
+pub(crate) fn int(v: u64) -> Json {
     i64::try_from(v).map_or_else(|_| Json::Str(v.to_string()), Json::Int)
 }
 
 /// The studio's view of a frame: an object whose `type` is `shard.batch`, with the
 /// messages it carries in `msgs`, each the object `ananke-raft`'s own decoder makes of
 /// it with its `range` after its `type`. Pass it to `ananke_env::moirae::Export`.
+///
+/// It is the decoder of every packet that a node sends or gets. The ranged packets of the
+/// clients and of the collectors come over the same socket as the frames, and
+/// [`crate::client::studio`] shows those.
 ///
 /// | field | |
 /// |---|---|
@@ -290,6 +294,10 @@ fn int(v: u64) -> Json {
 /// act on it — refuses the frame whole.
 #[must_use]
 pub fn studio(payload: &[u8]) -> Json {
+    // D-166
+    if let Some(packet) = crate::client::studio(payload) {
+        return packet;
+    }
     let Ok(messages) = slices(&Bytes::copy_from_slice(payload)) else {
         return Json::obj(vec![
             ("type", Json::str("shard.malformed")),
