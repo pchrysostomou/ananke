@@ -28,7 +28,7 @@ use ananke_env::{
 };
 use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
-use ananke_raft::invariants::Checker;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::descriptor::FIRST_GENERATION;
@@ -134,7 +134,17 @@ impl CollectionCrash {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records).map(|_| ())
+        self.checked().map(|_| ())
+    }
+
+    /// [`Self::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-216
+    pub fn checked(&self) -> Result<IncomingJudged, String> {
+        checked(self.seed, &self.records)
     }
 
     /// The Raft checks, folded over the whole run: [`Self::check`] says nothing of them where a

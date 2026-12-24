@@ -1114,12 +1114,16 @@ const EVERY_MILLISECOND: u64 = 61;
 // D-212
 #[test]
 fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let runs = sweep(EVERY_MILLISECOND, |after| {
         let crash = Crash {
             after: Duration::from_millis(after),
             cleared: false,
         };
         let run = reseed_cut_short::run(3, crash, NodeVariants::correct());
+        let of_the_run = invariants::judged(&run.records);
+        *tally(&judged) += of_the_run;
         (run.check(), run.whole)
     });
     let verdicts: Vec<Result<(), String>> = runs.iter().map(|(v, _)| v.clone()).collect();
@@ -1129,6 +1133,10 @@ fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
         "reseed cut short: {unfinished} of {EVERY_MILLISECOND} crashes of seed 3 came before the \
          directory was marked whole, the first after it at {:?} ms",
         runs.iter().position(|(_, whole)| *whole)
+    );
+    println!(
+        "reseed cut short, at each millisecond: {}",
+        judged.into_inner().unwrap()
     );
     assert!(
         unfinished > 0 && unfinished < runs.len(),
@@ -1147,8 +1155,12 @@ fn a_crash_inside_a_reseed_leaves_no_replica_without_its_mark() {
         "reseed cut short: ANANKE_SEEDS={} ran {run} (CUT_SHORT_CAP={CUT_SHORT_CAP}, D-212)",
         seeds()
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let runs = sweep(run, |seed| {
         let run = reseed_cut_short::run(seed, Crash::of(seed), NodeVariants::correct());
+        let of_the_run = invariants::judged(&run.records);
+        *tally(&judged) += of_the_run;
         let unfinished = run.refused_again.as_deref() == Some(ananke_shard::UNFINISHED_RESEED);
         (run.check(), unfinished, run.cleared)
     });
@@ -1159,6 +1171,7 @@ fn a_crash_inside_a_reseed_leaves_no_replica_without_its_mark() {
         "reseed cut short: {inside} of {run} starts found the directory of a re-seed that had \
          not finished, {cleared} of them with the refused directory cleared away"
     );
+    println!("reseed cut short: {}", judged.into_inner().unwrap());
     verdict(&verdicts).expect("no crash inside a re-seed leaves a replica without its mark");
     // Most runs reach each, at every tier.
     assert!(
@@ -1232,8 +1245,12 @@ const AT_ONCE: Duration = Duration::from_millis(100);
 /// shortest first.
 // D-212
 fn waits_after_a_restart(run: u64, order: Order) -> Vec<Duration> {
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let runs = sweep(run, |seed| {
         let run = far_behind::run(seed, order);
+        let of_the_run = invariants::judged(&run.records);
+        *tally(&judged) += of_the_run;
         let waits: Vec<Duration> = run.waits.values().copied().flatten().collect();
         (run.check(), waits, run.behind.len())
     });
@@ -1251,6 +1268,7 @@ fn waits_after_a_restart(run: u64, order: Order) -> Vec<Duration> {
         at(9),
         at(10)
     );
+    println!("far behind, {order:?}: {}", judged.into_inner().unwrap());
     verdict(&verdicts).expect("every range commits after the restart, on every seed");
     assert!(
         2 * behind > waits.len(),
