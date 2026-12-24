@@ -2648,18 +2648,23 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// reasons; seed 463 carried it until PROPOSED D-127, and seed 1068 carries it now.
 ///
 /// PROPOSED D-127 moved all three again: with the node answering the chunks it holds, none of
-/// them has a store refused at all, where each had one, so there is no quarantine for a leader
-/// to be left behind by.
+/// them had a store refused at all, where each had one.
+///
+/// **Re-audited under D-221**: D-209 brings seed 643 back to one store refused, node 1's, whose
+/// log a crash damaged. So the reason is #200's again, and it is asserted for all three: a store's
+/// refusal alone makes a follower that cannot vote, and a leader needs two of them to be left
+/// unable to confirm a read.
 // PROPOSED(D-127): no store refused on any of the three.
+// D-221: one on seed 643, and one leaves no leader so.
 #[test]
 fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
     for seed in [128, 643, 986] {
         let report = pinned(seed);
         report.check().unwrap();
-        assert_eq!(
-            report.refusals().len(),
-            0,
-            "seed {seed}: {:?}",
+        assert!(
+            report.refusals().len() < 2,
+            "seed {seed} has two stores refused, which can leave a leader with no follower that \
+             can vote: {:?}",
             report.refusals()
         );
         assert!(
@@ -4014,13 +4019,18 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
 /// the bound without the exception, and 7736 with no store refused, so it is not this shape.
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: no store is refused on it now. So the
-/// pin runs the seed as it was found ([`as_found`]: such a request dropped, as before D-195), and
-/// asserts a right half excused from the meta bound, whichever it is, absent from the correct
-/// node's run on the same schedule, so that the day that run reaches it again this says so and the
-/// pin is upgraded back to it (CLAUDE.md).
+/// replica of, the clients' traffic and the schedule changed. So the pin runs the seed as it was
+/// found ([`as_found`]: such a request dropped, as before D-195).
+///
+/// **Re-audited under D-221**: D-209 and D-219 together bring the correct node's run back to an
+/// excused right half, so the three conditions are asserted of that run too, of whichever range it
+/// is. It is range 19, split from range 2 at 146. Node 1 alone holds it, and nodes 2 and 3 hold
+/// placeholders, since an install took their range 2 past the split, to 155. Meta had named the
+/// range before it was owed it, as 7949's range 36. So the bound holds on that run without the
+/// exception too, and what the exception stands in front of is asserted on the seed as found.
 // PROPOSED(D-127): seed 7949's schedule moved off the shape; seed 2272 keeps it.
-// D-195: run as found; the situation asserted absent from the correct node's run.
+// D-195: run as found.
+// D-221: and on the correct node's run, which reaches an excused right half again.
 #[test]
 fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound() {
     use shard::Stuck::{NoParent, ParentPastTheSplit as Past};
@@ -4033,15 +4043,6 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
         ],
     )] {
         let report = pinned_as_found(seed);
-        // D-195: the situation, absent from the correct node's run.
-        let now = pinned(seed);
-        now.check().unwrap();
-        moved_by_d195(
-            &report,
-            &now,
-            "a right half excused from the meta bound",
-            |report| !report.meta_lags_excused().is_empty(),
-        );
         report.check().unwrap();
         report.meta_converges().unwrap();
         assert!(
@@ -4104,6 +4105,42 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
             "seed {seed}: the failure the exception stands in front of: {without}"
         );
     }
+    // D-221: the correct node's run, whichever right half it excuses.
+    let now = pinned(2272);
+    now.check().unwrap();
+    now.meta_converges().unwrap();
+    let excused = now.meta_lags_excused();
+    assert!(
+        !excused.is_empty(),
+        "seed 2272's run on the correct node excuses no right half from the meta bound any more: \
+         assert its absence there, with the reason (CLAUDE.md)"
+    );
+    let halves = now.right_halves();
+    for lag in &excused {
+        let (range, half) = (lag.range, &halves[&lag.range]);
+        assert_eq!(half.able.len(), 1, "range {range}, condition one: {half:?}");
+        assert_eq!(
+            (half.led_since_heal, half.leader_at_end),
+            (0, None),
+            "range {range}, condition two: {half:?}"
+        );
+        assert!(
+            half.others.is_empty()
+                && half.stuck.len() == 2
+                && half
+                    .stuck
+                    .values()
+                    .all(|stuck| matches!(stuck, Past(at) if *at > half.split)),
+            "range {range}, condition three: {half:?}"
+        );
+        assert!(
+            lag.named.is_some_and(|named| named <= lag.due),
+            "meta did not name range {range} before it was owed it, so the exception decides this \
+             run's verdict: assert what it stands in front of here: {lag:?}"
+        );
+        println!("seed 2272 on the correct node: {lag:?}, {half:?}");
+    }
+    assert_eq!(now.meta_converges_without_the_exception(), Ok(()));
     // Seed 7949 carried the shape until PROPOSED D-127 moved its schedule: the bound holds on it
     // without the exception now.
     // PROPOSED(D-127)
@@ -4123,8 +4160,11 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
 /// parent reached the split with no install, which is a bug where the wedge is none.
 ///
 /// D-195 moved seed 2272 off the shape (see the pin above): the trace is the seed's as it was found
-/// ([`as_found`]).
+/// ([`as_found`]). The correct node's run excuses a right half again (D-221), but one that meta had
+/// named in time. The bound would not trip there with a condition broken, so a right half that the
+/// bound fails without the exception is what is asserted absent from it.
 // D-195: run as found; the situation asserted absent from the correct node's run.
+// D-221: the situation is a right half whose excuse decides the verdict.
 #[test]
 fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken() {
     let (range, parent, split) = (36, 2, 119);
@@ -4135,8 +4175,8 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
     moved_by_d195(
         &report,
         &now,
-        "a right half excused from the meta bound",
-        |report| !report.meta_lags_excused().is_empty(),
+        "a right half that fails the meta bound without the exception",
+        |report| report.meta_converges_without_the_exception().is_err(),
     );
     report.meta_converges().unwrap();
     let whole = report.checked.records.clone();
