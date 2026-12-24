@@ -1,0 +1,498 @@
+//! Never committed: the sweeps with servers that stand still and disks that are slow at random.
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
+use ananke_env::sim::chaos;
+use ananke_raft::core::{Variant, Variants};
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::variant::NodeVariants;
+use ananke_sim::raft::Cluster;
+use ananke_sim::{lease, membership, raft, seeds, shard, sweep};
+
+/// What one run told.
+struct Told {
+    seed: u64,
+    checked: Result<(), String>,
+    promises: Result<(), String>,
+    made: usize,
+    pauses: usize,
+    offices: usize,
+    leaders: usize,
+    commits: u64,
+    /// Installs that waited for a job of their range, jobs that waited for an install (D-220).
+    installs_waited: usize,
+    jobs_waited: usize,
+    /// Incoming voters that check 13 judged, stores lost, fences, files that a snapshot left.
+    incoming: usize,
+    reseeded: usize,
+    fenced: usize,
+    left: usize,
+}
+
+fn told(seed: u64, records: &[TraceRecord], drifts: &[i64], checked: Result<(), String>) -> Told {
+    let count = |is: fn(&TraceEvent) -> bool| records.iter().filter(|one| is(&one.event)).count();
+    let (promises, made) = match lease::promises(records, drifts) {
+        Ok(told) => (Ok(()), told.made),
+        Err(why) => (Err(why), 0),
+    };
+    // Every check of the range layer by name, those that a run's own verdict leaves to others too,
+    // check 13, and D-212's word.
+    let folds = ananke_shard::invariants::folded_for_moves(records);
+    let every = folds.verdicts().into_iter().find_map(|(fold, verdict)| {
+        verdict.err().map(|why| format!("every fold, check {}: {why}", fold.check()))
+    });
+    let mut thirteen = ananke_raft::invariants::Checker::for_membership(3, 10);
+    thirteen.extend(ananke_sim::traced(records));
+    let checked = checked
+        .and(every.map_or(Ok(()), Err))
+        .and(folds.ended())
+        .and(thirteen.incoming_voters())
+        .and(ananke_raft::invariants::settled_once(ananke_sim::traced(records)))
+        .and(ananke_raft::invariants::no_vote_after_a_loss(ananke_sim::traced(records)));
+    let mut commits: BTreeMap<u64, u64> = BTreeMap::new();
+    for record in records {
+        if let TraceEvent::RaftCommit { range, index, .. } = record.event {
+            let most = commits.entry(range).or_default();
+            *most = (*most).max(index);
+        }
+    }
+    Told {
+        seed,
+        checked,
+        promises,
+        made,
+        pauses: count(|event| matches!(event, TraceEvent::NodePaused { .. })),
+        offices: count(|event| matches!(event, TraceEvent::RaftQuorumLost { .. })),
+        leaders: count(|event| matches!(event, TraceEvent::RaftLeader { .. })),
+        commits: commits.values().sum(),
+        installs_waited: count(|e| matches!(e, TraceEvent::RaftSwitchWaited { install: true, .. })),
+        jobs_waited: count(|e| matches!(e, TraceEvent::RaftSwitchWaited { install: false, .. })),
+        incoming: thirteen.incoming_judged().voters,
+        reseeded: count(|e| matches!(e, TraceEvent::RaftReseeded { .. })),
+        fenced: count(|e| matches!(e, TraceEvent::RaftFenced { .. })),
+        left: count(|e| matches!(e, TraceEvent::RaftSnapshotLeft { .. })),
+    }
+}
+
+/// A failure without its figures.
+fn kind(why: &str) -> String {
+    let mut text = String::new();
+    for one in why.chars() {
+        if one.is_ascii_digit() {
+            if !text.ends_with('#') {
+                text.push('#');
+            }
+        } else {
+            text.push(one);
+        }
+    }
+    text.chars().take(110).collect()
+}
+
+fn say(name: &str, runs: &[Told]) {
+    let sum = |of: fn(&Told) -> usize| runs.iter().map(of).sum::<usize>();
+    let commits: u64 = runs.iter().map(|run| run.commits).sum();
+    println!(
+        "CHAOS {name}: {} runs, {} pauses, {} promises, {} quorums lost, {} leaders, {commits} commits, \
+         {} fail a check, {} break a promise",
+        runs.len(),
+        sum(|run| run.pauses),
+        sum(|run| run.made),
+        sum(|run| run.offices),
+        sum(|run| run.leaders),
+        runs.iter().filter(|run| run.checked.is_err()).count(),
+        runs.iter().filter(|run| run.promises.is_err()).count(),
+    );
+    let met: Vec<u64> =
+        runs.iter().filter(|run| run.installs_waited > 0).map(|run| run.seed).collect();
+    println!(
+        "CHAOS {name} | {} installs waited for a job in {} runs {:?}, {} jobs waited for an install, \
+         {} incoming voters judged, {} stores lost, {} fences, {} files left",
+        sum(|run| run.installs_waited),
+        met.len(),
+        met.iter().take(8).collect::<Vec<_>>(),
+        sum(|run| run.jobs_waited),
+        sum(|run| run.incoming),
+        sum(|run| run.reseeded),
+        sum(|run| run.fenced),
+        sum(|run| run.left),
+    );
+    let mut kinds: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    for run in runs {
+        for (what, result) in [("check", &run.checked), ("promise", &run.promises)] {
+            if let Err(why) = result {
+                let of = format!("{what}: {}", kind(why));
+                kinds.entry(of).or_default().push((run.seed, why.clone()));
+            }
+        }
+    }
+    for (kind, seeds) in kinds {
+        let (first, why) = &seeds[0];
+        let some: Vec<u64> = seeds.iter().take(6).map(|(seed, _)| *seed).collect();
+        println!(
+            "CHAOS {name} | {} | {kind} | seeds {some:?} | seed {first}: {}",
+            seeds.len(),
+            why.chars().take(700).collect::<String>().replace('\n', " ")
+        );
+    }
+}
+
+/// Whether the runs of the loop that draws by lot are made too.
+static BOTH: AtomicU64 = AtomicU64::new(0);
+
+fn variants() -> Vec<(&'static str, Variants)> {
+    if BOTH.load(Ordering::Relaxed) == 0 {
+        return vec![("correct", Variants::correct())];
+    }
+    let all = [
+        ("correct", Variants::correct()),
+        ("late", Variants::from(Variant::LateTicksAfterMessages)),
+        (
+            "answer",
+            Variants::from(Variant::AnswerToAnEarlierTermCounts),
+        ),
+    ];
+    match std::env::var("ANANKE_ONLY") {
+        Ok(only) => all.into_iter().filter(|(name, _)| *name == only).collect(),
+        Err(_) => all.into_iter().collect(),
+    }
+}
+
+fn late(servers: u64, longest: u64, gap: u64) {
+    chaos::SERVERS.store(servers, Ordering::Relaxed);
+    chaos::LONGEST.store(longest, Ordering::Relaxed);
+    chaos::GAP.store(gap, Ordering::Relaxed);
+}
+
+fn one_group(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let run = raft::run(seed, variants);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} one group {variant}"), &runs);
+    }
+}
+
+fn node(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+            let run = raft::run_on_the_node(seed, variants, node, range);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} node {variant}"), &runs);
+    }
+}
+
+fn sharded(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+            let run = shard::run_of(seed, variants, node, range);
+            let drifts = run.checked.schedule.drifts.clone();
+            told(seed, run.records(), &drifts, run.check())
+        });
+        say(&format!("{name} sharded {variant}"), &runs);
+    }
+}
+
+fn members(name: &str, cluster: Cluster, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let run = membership::run_on(cluster, seed, variants);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} members {cluster:?} {variant}"), &runs);
+    }
+}
+
+#[test]
+fn chaos_one_group() {
+    late(0, 130, 700);
+    one_group("still", seeds() / 5);
+    late(3, 130, 700);
+    one_group("late", seeds());
+    late(3, 60, 200);
+    one_group("often", seeds() / 2);
+    late(3, 400, 1500);
+    one_group("long", seeds() / 2);
+}
+
+#[test]
+fn chaos_node() {
+    late(0, 130, 700);
+    node("still", seeds() / 5);
+    late(3, 130, 700);
+    node("late", seeds());
+    late(3, 60, 200);
+    node("often", seeds() / 2);
+    late(3, 400, 1500);
+    node("long", seeds() / 2);
+}
+
+#[test]
+fn chaos_sharded() {
+    late(0, 130, 700);
+    sharded("still", seeds() / 5);
+    late(3, 130, 700);
+    sharded("late", seeds());
+    late(3, 60, 200);
+    sharded("often", seeds() / 2);
+}
+
+#[test]
+fn chaos_members() {
+    late(0, 130, 700);
+    members("still", Cluster::OneGroup, seeds() / 5);
+    members("still", Cluster::Node, seeds() / 5);
+    late(5, 130, 500);
+    members("late", Cluster::OneGroup, seeds());
+    members("late", Cluster::Node, seeds());
+}
+
+/// Many seeds of one kind, to count the runs in which something does not come to its end.
+fn far(name: &str, count: u64, run: impl Fn(u64, Variants) -> Told + Sync + Send) {
+    for (variant, variants) in variants() {
+        if variant == "answer" {
+            continue;
+        }
+        let runs = sweep(count, |seed| run(seed, variants));
+        say(&format!("far {name} {variant}"), &runs);
+    }
+}
+
+#[test]
+fn far_members() {
+    late(5, 130, 500);
+    far("members one group", seeds() * 12, |seed, variants| {
+        let run = membership::run_on(Cluster::OneGroup, seed, variants);
+        told(seed, &run.records, &run.schedule.drifts, run.check())
+    });
+}
+
+#[test]
+fn far_sharded() {
+    late(3, 130, 700);
+    far("sharded", seeds() * 5, |seed, variants| {
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = shard::run_of(seed, variants, node, range);
+        let drifts = run.checked.schedule.drifts.clone();
+        told(seed, run.records(), &drifts, run.check())
+    });
+}
+
+#[test]
+fn far_one_group() {
+    late(3, 130, 700);
+    far("one group", seeds() * 12, |seed, variants| {
+        let run = raft::run(seed, variants);
+        told(seed, &run.records, &run.schedule.drifts, run.check())
+    });
+}
+
+/// The last of what matters in a run, and where every range ends.
+fn story(name: &str, records: &[TraceRecord], lines: usize) {
+    let mut ends: BTreeMap<u64, (String, String, usize)> = BTreeMap::new();
+    let mut kept = Vec::new();
+    for record in records {
+        match &record.event {
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } => {
+                let of = ends.entry(*range).or_default();
+                of.0 = format!("{server} leads {term} from {:?}", record.at);
+                of.2 += 1;
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                index,
+                ..
+            } => {
+                ends.entry(*range).or_default().1 =
+                    format!("server {server} commits {index} at {:?}", record.at);
+            }
+            _ => {}
+        }
+        if matches!(
+            record.event,
+            TraceEvent::RaftLeader { .. }
+                | TraceEvent::RaftQuorumLost { .. }
+                | TraceEvent::RaftTransfer { .. }
+                | TraceEvent::RaftConfig { .. }
+                | TraceEvent::RaftChangeAccepted { .. }
+                | TraceEvent::RaftRefused { .. }
+                | TraceEvent::RaftReplicaRefused { .. }
+                | TraceEvent::RaftServerFailed { .. }
+                | TraceEvent::RaftReseeded { .. }
+                | TraceEvent::RaftProgressReset { .. }
+                | TraceEvent::PartitionStarted { .. }
+                | TraceEvent::PartitionHealed { .. }
+                | TraceEvent::NodeCrashed { .. }
+                | TraceEvent::NodeRestarted { .. }
+        ) {
+            kept.push(format!("{:?} {:?}", record.at, record.event));
+        }
+    }
+    println!(
+        "STORY {name}: ends at {:?}",
+        records.last().map(|last| last.at)
+    );
+    for (range, (leader, commit, terms)) in ends {
+        println!("STORY {name} range {range}: {terms} leaders, {leader}, {commit}");
+    }
+    for line in kept.iter().skip(kept.len().saturating_sub(lines)) {
+        println!(
+            "STORY {name} | {}",
+            line.chars().take(210).collect::<String>()
+        );
+    }
+}
+
+#[test]
+fn stories() {
+    late(5, 130, 500);
+    for seed in [481, 957] {
+        for (variant, variants) in variants().into_iter().take(2) {
+            let run = membership::run_on(Cluster::OneGroup, seed, variants);
+            println!("STORY members {seed} {variant}: {:?}", run.check());
+            story(&format!("members {seed} {variant}"), &run.records, 45);
+        }
+    }
+    late(3, 130, 700);
+    for (variant, variants) in variants().into_iter().take(2) {
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = shard::run_of(621, variants, node, range);
+        println!("STORY sharded 621 {variant}: {:?}", run.check());
+        story(&format!("sharded 621 {variant}"), run.records(), 60);
+    }
+}
+
+/// As `far`, from a later seed on, so that several runners share the count.
+fn from_seed(name: &str, from: u64, count: u64, run: impl Fn(u64, Variants) -> Told + Sync + Send) {
+    for (variant, variants) in variants() {
+        if variant == "answer" {
+            continue;
+        }
+        let runs = sweep(count, |seed| run(from + seed, variants));
+        say(&format!("from {from} {name} {variant}"), &runs);
+    }
+}
+
+fn sharded_from(part: u64) {
+    late(3, 130, 700);
+    let count = seeds() * 5;
+    from_seed("sharded", 5_000 + part * count, count, |seed, variants| {
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = shard::run_of(seed, variants, node, range);
+        let drifts = run.checked.schedule.drifts.clone();
+        told(seed, run.records(), &drifts, run.check())
+    });
+}
+
+#[test]
+fn part_sharded_0() {
+    sharded_from(0);
+}
+
+#[test]
+fn part_sharded_1() {
+    sharded_from(1);
+}
+
+#[test]
+fn part_sharded_2() {
+    sharded_from(2);
+}
+
+#[test]
+fn part_sharded_3() {
+    sharded_from(3);
+}
+
+fn node_from(part: u64) {
+    late(3, 60, 200);
+    let count = seeds() * 3 / 2;
+    from_seed("often node", 500 + part * count, count, |seed, variants| {
+        let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = raft::run_on_the_node(seed, variants, node, range);
+        told(seed, &run.records, &run.schedule.drifts, run.check())
+    });
+}
+
+#[test]
+fn part_node_0() {
+    node_from(0);
+}
+
+#[test]
+fn part_node_1() {
+    node_from(1);
+}
+
+#[test]
+fn part_node_2() {
+    node_from(2);
+}
+
+#[test]
+fn part_node_3() {
+    node_from(3);
+}
+
+/// The run in which a server refuses an entry that an install has put behind it (#225, route 3).
+/// Fails where a run of the correct system broke a check: called by the tests that are asked to.
+/// Seed 4146 of the node sweep, by the rule and by the lot: its verdict, and every meeting of an
+/// install with a job of its range, with what the server applied around it.
+#[test]
+fn joined_4146() {
+    late(3, 60, 200);
+    BOTH.store(1, Ordering::Relaxed);
+    for (variant, variants) in variants().into_iter().take(2) {
+        for seed in [4146, 4147, 4148] {
+            let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+            let run = raft::run_on_the_node(seed, variants, node, range);
+            let one = told(seed, &run.records, &run.schedule.drifts, run.check());
+            println!(
+                "STORY node {seed} {variant}: {:?}, {} installs waited, {} jobs waited",
+                one.checked, one.installs_waited, one.jobs_waited
+            );
+            for (at, record) in run.records.iter().enumerate() {
+                let TraceEvent::RaftSwitchWaited { server, range, install } = record.event else {
+                    continue;
+                };
+                println!(
+                    "STORY   {:?} server {server} range {range}, the install waited: {install}, since {:?}",
+                    record.at, record.decided
+                );
+                let own = |r: &&TraceRecord| {
+                    let text = format!("{:?}", r.event);
+                    text.contains(&format!("server: {server}, range: {range},"))
+                        && (text.starts_with("RaftApply ") || text.starts_with("RaftSnapshot"))
+                };
+                for r in run.records[..at].iter().rev().filter(own).take(3) {
+                    println!("STORY     before {:?} {:.150}", r.at, format!("{:?}", r.event));
+                }
+                for r in run.records[at..].iter().filter(own).take(3) {
+                    println!("STORY     after  {:?} {:.150}", r.at, format!("{:?}", r.event));
+                }
+            }
+        }
+    }
+}
+
+/// The loop that draws by lot under the same draws: what the harness sees of it.
+#[test]
+fn control_by_lot() {
+    BOTH.store(1, Ordering::Relaxed);
+    late(3, 130, 700);
+    sharded("control", seeds());
+    late(3, 60, 200);
+    node("control", seeds() * 5);
+}
