@@ -12,8 +12,9 @@
 //! configuration to the latest surviving entry; a change that stopped half way
 //! leaves a server that can lead, also where the last configuration leaves that
 //! server out, and it is silent once it knows that it is out (D-213); until then a
-//! removed server can win one term, also with what was written after its removal; a
-//! leader that an answer deposes waits the election timeout that it had drawn
+//! removed server can win one term, also with what was written after its removal; each
+//! late copy of a vote request keeps the name of a leader that is gone for one timeout
+//! more; a leader that an answer deposes waits the election timeout that it had drawn
 //! (D-219); and the buggy variant that counts one merged majority is shown breaking
 //! its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
 //! rule).
@@ -2591,6 +2592,78 @@ fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
     assert_eq!(reseeded.leader(), Some(s(1)));
 }
 
+/// For how long a server names a leader that it no longer hears: until its timer runs out, and
+/// for one timeout more each time that it grants a vote request of that leader's own term. The
+/// network can bring a copy of such a request late. The candidate has the vote already, gets it
+/// again, and that starts the timer. So two maximum timeouts are the bound only where no message
+/// is doubled. Each copy comes at the worst moment here, just before the timer runs out. Server
+/// 3 is a voter, and server 4 may not stand.
+// D-213
+#[test]
+fn a_late_copy_of_a_vote_request_keeps_the_name_of_a_leader_no_longer_heard() {
+    let request = Input::Message {
+        from: s(2),
+        message: Message::RequestVote {
+            term: 2,
+            last_index: 0,
+            last_term: 0,
+            transfer: false,
+        },
+        now: 0,
+    };
+    for id in [3, 4] {
+        let named = |arrivals: u64, seed: u64| {
+            let mut core = Raft::restore(
+                s(id),
+                Configuration::of(&ids(&[1, 2, 3])),
+                config(Variant::Correct),
+                seed,
+                1,
+                None,
+                vec![],
+            );
+            core.step(Input::Message {
+                from: s(1),
+                message: Message::AppendEntries {
+                    term: 2,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries: vec![],
+                    commit: 0,
+                    sent: 0,
+                },
+                now: 0,
+            });
+            let (mut left, mut ticks) = (arrivals, 0);
+            while core.leader() == Some(s(1)) {
+                assert!(
+                    ticks < (arrivals + 1) * TIMEOUT,
+                    "server {id}, seed {seed}: it names a leader that is gone for {ticks} ticks"
+                );
+                let mut next = core.clone();
+                next.step(Input::Tick);
+                if left > 0 && next.leader().is_none() {
+                    core.step(request.clone());
+                    left -= 1;
+                }
+                core.step(Input::Tick);
+                ticks += 1;
+            }
+            ticks
+        };
+        let longest: Vec<u64> = (0..=4)
+            .map(|arrivals| (0..2_000).map(|seed| named(arrivals, seed)).max())
+            .map(|most| most.expect("two thousand seeds"))
+            .collect();
+        println!("server {id} names it for {longest:?} ticks at the most, by the arrivals");
+        for (timeouts, ticks) in (1..).zip(&longest) {
+            assert!(*ticks <= timeouts * TIMEOUT, "{timeouts}: {longest:?}");
+        }
+        assert!(longest.is_sorted_by(|a, b| a < b), "{longest:?}");
+        assert!(longest[2] > 2 * TIMEOUT, "one copy: {longest:?}");
+    }
+}
+
 /// {1, 2, 3} became {1, 2, 4}, and a client wrote before the last configuration was committed.
 /// Server 3's answer to the joint entry came late, after that write, and the leader answered it
 /// with all that was new in its log: the last configuration and the write. Both have committed
@@ -2624,10 +2697,11 @@ fn removed_with_a_write() -> (Group, Index) {
 
 /// What a removed server costs. Each answer to a late acknowledgement brings it all that is new
 /// in the leader's log, so it can hold what was written after its removal, and win one term with
-/// that after it has committed. The first committed entry that it does not hold ends this for
-/// good: it goes on asking and can win no more. And it is told that it is out where one more of
-/// its answers finds something new in the leader's log, since that brings it the commit index.
-/// Where nothing is new, it is told nothing.
+/// that after it has committed. The first entry that commits while it is neither in its log nor
+/// on its way there ends this for as long as it stays up: it goes on asking and can win no more.
+/// And it is told that it is out where one more of its answers finds something new in the
+/// leader's log, since that brings it the commit index. Where nothing is new, it is told nothing.
+/// A start before it has applied its removal forgets what it was told, and then it can win again.
 // D-213
 #[test]
 fn a_removed_server_can_win_until_it_lacks_a_committed_entry_or_knows_that_it_is_out() {
@@ -2684,6 +2758,49 @@ fn a_removed_server_can_win_until_it_lacks_a_committed_entry_or_knows_that_it_is
         assert_eq!(group.led_since(from), Vec::<u64>::new(), "1 stays");
         sound(&group);
     }
+
+    // The first entry that 3 lacks has committed, while 3's answers are on their way. They bring
+    // it that entry and the commit with it, so it is silent. But it starts again before it has
+    // applied its removal. It has forgotten the commit then, its log is as good as the voters'
+    // own, and it wins one term more.
+    let mut group = before_the_change(Variant::Correct);
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    let late = |from: ServerId, to: ServerId| (from, to) == (s(3), s(1));
+    group.settle_where(|from, to, _| !late(from, to));
+    let last = group.cores[&s(1)].membership_index();
+    assert_eq!(group.commit(s(1)), last, "the removal has committed");
+    group.propose(s(1), "c");
+    group.settle_where(|from, to, _| !late(from, to));
+    assert_eq!(group.commit(s(1)), last + 1, "and so has c");
+    assert_eq!(group.cores[&s(3)].last_index(), joint, "3 lacks both");
+    assert!(
+        group.inbox.iter().all(|(_, to, _)| *to != s(3)),
+        "and neither is on its way"
+    );
+    group.settle();
+    assert_eq!(group.cores[&s(3)].last_index(), last + 1, "3 has c now");
+    assert!(group.commit(s(3)) >= last, "and is told");
+    let mut told = group.cores[&s(3)].clone();
+    let asked: usize = (0..5 * TIMEOUT)
+        .map(|_| asks(&told.step(Input::Tick)))
+        .sum();
+    assert_eq!(asked, 0, "so it is silent");
+    group.restart(s(3), joint);
+    group.tick(s(2), TIMEOUT / 2);
+    group.tick(s(4), TIMEOUT / 2);
+    group.inbox.clear();
+    let from = group.events.len();
+    group.tick_until(
+        s(3),
+        |group| !group.led_since(from).is_empty(),
+        |from, to, _| from != s(1) && to != s(1),
+    );
+    assert_eq!(group.led_since(from), [3], "it wins once more");
+    group.live(&[2, 3, 4], 10 * TIMEOUT);
+    assert!(matches!(group.settled_leader(&[2, 3, 4]), Some(2 | 4)));
+    sound(&group);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2751,7 +2868,7 @@ fn a_leader_that_an_answer_deposes_waits_an_election_timeout() {
 /// What it waits is the timeout that it had drawn when it last stood. A new draw would move
 /// every later choice of a run. And every message in a newer term but a vote request starts the
 /// timer: an answer to an append, one to a vote request of long ago, and the new leader's
-/// append.
+/// append. Only the append tells it whom to name.
 // D-219
 #[test]
 fn a_deposed_leader_waits_the_timeout_that_it_had_drawn() {
@@ -2788,30 +2905,39 @@ fn a_deposed_leader_waits_the_timeout_that_it_had_drawn() {
         group.live(&[1, 2, 3], 3 * TIMEOUT);
         assert_eq!(group.cores[&s(1)].role(), Role::Leader);
         let term = group.cores[&s(1)].term() + 1;
-        for message in [
-            Message::AppendEntriesResponse {
-                term,
-                success: false,
-                prev_index: 1,
-                match_index: 0,
-                hint: 0,
-                echo: 0,
-                local: 0,
-                incarnation: 0,
-                refused: false,
-            },
-            Message::RequestVoteResponse {
-                term,
-                granted: false,
-            },
-            Message::AppendEntries {
-                term,
-                prev_index: 1,
-                prev_term: 1,
-                entries: vec![],
-                commit: 0,
-                sent: 0,
-            },
+        for (named, message) in [
+            (
+                None,
+                Message::AppendEntriesResponse {
+                    term,
+                    success: false,
+                    prev_index: 1,
+                    match_index: 0,
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                },
+            ),
+            (
+                None,
+                Message::RequestVoteResponse {
+                    term,
+                    granted: false,
+                },
+            ),
+            (
+                Some(s(3)),
+                Message::AppendEntries {
+                    term,
+                    prev_index: 1,
+                    prev_term: 1,
+                    entries: vec![],
+                    commit: 0,
+                    sent: 0,
+                },
+            ),
         ] {
             let mut deposed = group.cores[&s(1)].clone();
             let what = format!("seed {seed}, {message:?}");
@@ -2821,6 +2947,7 @@ fn a_deposed_leader_waits_the_timeout_that_it_had_drawn() {
                 now: 0,
             });
             assert_eq!(deposed.role(), Role::Follower, "{what}");
+            assert_eq!(deposed.leader(), named, "{what}");
             assert_eq!(stands(&mut deposed), Some(timeout), "{what}");
         }
     }

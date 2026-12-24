@@ -1013,7 +1013,7 @@ pub fn handed_over(cluster: Cluster, seed: u64, variants: impl Into<Variants>) -
 ///
 /// The leader takes itself out: the change is to the two other voters. So it commits the last
 /// configuration itself, and leaves office with that. It crashes when it has got as far with the
-/// entry as `removal` says. The run goes on until one of the voters leads, and for [`AFTER`]
+/// entry as `removal` says. The run goes on until one of the voters leads, and for a second
 /// more.
 #[must_use]
 pub fn started_again(
