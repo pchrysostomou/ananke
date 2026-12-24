@@ -35388,6 +35388,22 @@ are measured all through, and a silence that was past the bound before the hold 
 core for that long, so only traces written by hand hold the exemption. Each of its lines has one, and one has
 a real gap that it must not hide.
 
+**Only a hold that ends is exempt**, at the deletion or at the release. The one record of an install's hold is
+traced where the hold ends. So an install's hold that nothing ends has no record, and the check reads its core as
+one that runs. A collection's hold has a record where it begins, and at first it exempted its replica to the end
+of the run where nothing ended it. A node that never let a core go passed. Now such a hold is a gap itself, once
+it has lasted longer than the bound. The check asks for the length of the hold alone. An append that reaches the
+node does not put the gap off, since a held core takes none, and that the replica is a learner does not excuse it.
+A crash cuts a hold and does not end it. The gap has words of its own, and no trace event is new for it. Every
+scenario that asks the timer check asks this. A correct node has room: the longest hold of 10,000 membership seeds
+is 206 ms, half the bound, and none was open when its run ended
+([51467311718](https://github.com/pchrysostomou/ananke/actions/runs/51467311718),
+[51467517186](https://github.com/pchrysostomou/ananke/actions/runs/51467517186) and
+[51468216259](https://github.com/pchrysostomou/ananke/actions/runs/51468216259)).
+
+Two limits stay. A hold that does end is exempt however long it lasted, as an install's is. The tests of runs that
+collect print the longest. And the timer check is asked of uniform runs alone, and of ranges with a majority up.
+
 **Every server of the run.** `server_of` in `sim/raft.rs` turned an address into a server for servers 1 to 3
 alone. It is `server_addr` read backwards now. These read it:
 
@@ -35621,8 +35637,9 @@ passages first. Each edit of this entry since:
   round ends only on an answer that is itself at or past that no-op (D-196)."
 - **§8, the timer check.** Among the replicas it leaves out now stands: "one whose node holds its core to delete
   it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to its
-  `RangeCollectionReleased`, where its clock starts again (D-166)". And after them: "The membership scenario on the
-  node, whose servers delete the replicas of the ranges they left, is asked the check too (D-166)."
+  `RangeCollectionReleased`, where its clock starts again (D-166)". And after them: "A hold to delete a replica that
+  neither record ends is a gap itself, once it has lasted longer than the bound (D-166)", and "The membership
+  scenario on the node, whose servers delete the replicas of the ranges they left, is asked the check too (D-166)."
 - **§10, the row of `GcBeforeRemovalCommitted`.** It was: "a removed replica is collected only once a descriptor
   that excludes it at a higher generation is applied". It is: "a removed replica is collected only once a
   descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166)".
@@ -35654,7 +35671,8 @@ passages first. Each edit of this entry since:
 - **RAFT.md §2, the timer check.** After its sentence on an install's hold now follows: "A node also holds a
   replica of its own that it is about to delete (SHARD.md §7, step 5), and the bound is not asked of that one from
   its `RangeCollectionHeld` on. Where nothing was deleted, its `RangeCollectionReleased` ends the hold and its
-  clock starts there (D-166)."
+  clock starts there. A hold of this kind that neither the deletion nor the release ends fails the check itself,
+  once it has lasted longer than the bound (D-166)."
 
 Read and left as they are: the rule by which meta takes a descriptor of a higher generation for a part of a span
 (§1); what §5 says of a node that is given R only after its stale P is collected, and §6 of a replica of R on a
@@ -35772,14 +35790,33 @@ cap, install, and all of `collection` with 1,000 runs of each shape
 ([51449355573](https://github.com/pchrysostomou/ananke/actions/runs/51449355573) and
 [51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), and then
 [51454947539](https://github.com/pchrysostomou/ananke/actions/runs/51454947539)).
+With the rule on a hold that nothing ends, the node, membership on the node and the sharded sweep passed at 1,000
+seeds again, and every shape of `collection` at 1,000 runs. What the two checks had to judge there is what the table
+above says ([51583096650](https://github.com/pchrysostomou/ananke/actions/runs/51583096650) and
+[51585605751](https://github.com/pchrysostomou/ananke/actions/runs/51585605751)).
 
 **Plants.** Each line of the rule was taken out alone, beside a control that passed, and a test failed each time.
 The commits that brought the lines say which. The first half has the refusal and its two causes, the void, the
 proof, the switch's two refusals, the hold and the order of a removal, thirty-seven faults of check 14, and
-fifteen of the directed runs. The last part has these
+fifteen of the directed runs.
+
+Seven lines of rule 5 had no such test at first, and two tests ask for them now. The snapshot task's answer where it
+deletes nothing could be left out. So could six of the things that are asked of a proof again: that the replica does
+not lead, its descriptor and its incarnation before the hold, and the silence, the span and the incarnation before
+the mark. With each of these out, the library tests of the two crates passed at 20 seeds, and so did all of
+`collection` ([51465565586](https://github.com/pchrysostomou/ananke/actions/runs/51465565586) and
+[51583151582](https://github.com/pchrysostomou/ananke/actions/runs/51583151582), where one trace of the timer check
+failed in every case, the control's too, and is mended). Then rules 1, 2, 4 and 5 were taken out again line by line,
+and with them the refusal of a question that does not carry its asker's client. A test caught each of these 22
+plants ([51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678) and
+[51584352767](https://github.com/pchrysostomou/ananke/actions/runs/51584352767)).
+
+The last part has these
 ([51444641219](https://github.com/pchrysostomou/ananke/actions/runs/51444641219),
-[51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), and for the first
-[51439829581](https://github.com/pchrysostomou/ananke/actions/runs/51439829581)):
+[51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), for the first
+[51439829581](https://github.com/pchrysostomou/ananke/actions/runs/51439829581), and for the hold that
+nothing ends and what is asked again [51584244263](https://github.com/pchrysostomou/ananke/actions/runs/51584244263)
+and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678)):
 
 | taken out or changed | what failed |
 |---|---|
@@ -35789,6 +35826,11 @@ fifteen of the directed runs. The last part has these
 | the timer check knows no hold; it does not end one; the end starts no clock | `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each, with 3, 2 and 1 more |
 | the hold exempts the node's other ranges, or any release ends any hold | `the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it`, each |
 | the end of a hold is no decision that can move a verdict | `a_timer_catch_removed_by_the_hold_of_a_collection_at_the_flags_decision` |
+| a hold that nothing ends is exempt; every hold is asked for its length, also one that ends; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound` and `a_removed_voter_is_no_violation_and_is_counted`, each |
+| a crash ends a hold, or the end of the next hold counts for it; the end of another replica's hold does, four plants; a replica with no vote is excused; an append puts the gap off; the gap outlives a crash | the first of these two, each |
+| the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
+| the snapshot task does not ask for the silence, the span, the incarnation or the range's hold before the mark | the same, each |
+| a proof is taken by a replica that leads, that has heard a leader, or that has another descriptor or incarnation | `a_proof_that_its_replica_has_moved_on_from_holds_no_core`, each |
 | the timer check does not know that a replica was removed | five unit tests, one of `collection` and the membership sweep |
 | the majority rule does not | `a_replica_its_node_removed_helps_elect_nobody`, `a_removed_voter_is_no_violation_and_is_counted` |
 | `server_of` knows servers 1 to 3 | `an_address_names_its_server_however_many_there_are`, `a_follower_on_node_5_is_measured_from_what_node_4_sends_it`, two of `collection` and the membership sweep |
@@ -35810,6 +35852,11 @@ fifteen of the directed runs. The last part has these
   the run cuts the hold.
 - **To open the hold at the leader's answer.** The core still ticks then, and a hold need not follow. A replica
   that stopped campaigning after an answer would be excused.
+- **To read a core that is never let go as one that runs**, as an install's is read. A core can be let go because
+  its leader was heard after all, and that leader goes on sending. Each of its appends would put the gap off. With a
+  node that lets no such core go, two of 1,000 membership seeds hold one to the end of the run, and the timer check
+  without any exemption finds nothing more on either
+  ([51465409226](https://github.com/pchrysostomou/ananke/actions/runs/51465409226)).
 - **A wider bound for the timer check.** It would hide a gap of that length in every other replica.
 
 ### What is left
@@ -35833,8 +35880,10 @@ Replay with `cargo test --profile sweep -p ananke-sim --test collection`,
 **Corrected before it reached main**, on 2026-12-23 for D-211 and on 2026-12-24. The entry said that any read of
 the leader's is an answer, that an equal generation never is, and then that it is one only where the replica has
 applied it itself; that the old leader waits for a higher one; that the name beside the engine says one thing; that
-a move back gave the node the last written value, which the test reads from the range; that two gaps stay open; and
-that the timer check reads servers 1 to 3 alone.
+a move back gave the node the last written value, which the test reads from the range; that two gaps stay open;
+that the timer check reads servers 1 to 3 alone, and that its bound is 314 ms; that each line of the rule had a
+test, which seven had not; and that D-214 had added steps to the test of check 8. And a hold that nothing ended was
+exempt to the end of the run.
 
 ---
 

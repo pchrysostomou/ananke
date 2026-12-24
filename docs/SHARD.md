@@ -1656,7 +1656,8 @@ one that is not a voter of its configuration in force (D-033); a placeholder, fr
 `RangeMergeStalled`; one whose node holds its core to delete it, from its
 `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to its
 `RangeCollectionReleased`, where its clock starts again (D-166); and one after its
-`RangeRemoved`. A removed replica that waits ten
+`RangeRemoved`. A hold to delete a replica that neither record ends is a gap itself, once it
+has lasted longer than the bound (D-166). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. The membership scenario on the node, whose servers delete the replicas of the ranges
 they left, is asked the check too (D-166). Pre-vote's property takes, for a range created on

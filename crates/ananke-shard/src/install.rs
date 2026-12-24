@@ -4402,35 +4402,69 @@ pub(crate) mod tests {
         }
     }
 
-    /// The node holds the replica's core from the proof on, and only the answer of this task
-    /// lets the core go on. So the task answers a proof on which it deletes nothing too, here
-    /// because the replica's leader was heard after all. Without that answer the core would stay
-    /// held for good.
+    /// What the node asked of a proof as it took the hold, this task asks again before it does
+    /// anything, since the job waited for others. Its leader may have been heard after all, the
+    /// replica of another range may stand in the span, the store may be another or gone, and
+    /// another task may have the range. Then nothing is deleted and no mark is written. And the
+    /// task says so. The node holds the replica's core from the proof on, and only this answer lets
+    /// the core go on: without it the core would stay held for good.
     // D-166
     #[test]
     fn a_collection_that_deletes_nothing_says_so() {
-        for heard in [false, true] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Since {
+            Nothing,
+            ALeaderWasHeard,
+            AnotherRangeStandsThere,
+            TheStoreIsAnother,
+            TheStoreIsGone,
+            AnotherTaskHasTheRange,
+        }
+        for since in [
+            Since::Nothing,
+            Since::ALeaderWasHeard,
+            Since::AnotherRangeStandsThere,
+            Since::TheStoreIsAnother,
+            Since::TheStoreIsGone,
+            Since::AnotherTaskHasTheRange,
+        ] {
+            let collects = since == Since::Nothing;
             let ((), trace) = on_a_node(move |env| async move {
-                let (mut task, _follower, proof, _) = out_at_four(&env, (5, None)).await;
-                if heard {
-                    let later = env.clock().now().checked_add(Duration::from_millis(1));
-                    let quiet = task.quiet.as_ref().expect("a clock for each range");
-                    lock(quiet).heard(R2, later.expect("a time"));
+                let (mut task, _follower, mut proof, _) = out_at_four(&env, (5, None)).await;
+                let mut other = None;
+                match since {
+                    Since::Nothing => {}
+                    Since::ALeaderWasHeard => {
+                        let later = env.clock().now().checked_add(Duration::from_millis(1));
+                        let quiet = task.quiet.as_ref().expect("a clock for each range");
+                        lock(quiet).heard(R2, later.expect("a time"));
+                    }
+                    Since::AnotherRangeStandsThere => {
+                        lock(&task.descriptors).insert(R9, described(R9, "k5", "k7", 3));
+                    }
+                    Since::TheStoreIsAnother => proof.candidate.incarnation += 1,
+                    Since::TheStoreIsGone => {
+                        lock(&task.stores).remove(&R2);
+                    }
+                    Since::AnotherTaskHasTheRange => other = task.switching.try_enter(R2),
                 }
                 task.job(SnapJob::Collect(proof)).await;
+                drop(other);
                 let told = task.local.remove_first(|local| {
                     matches!(local, crate::server::Local::CollectionFinished { range, .. } if *range == R2)
                 });
                 let Some(crate::server::Local::CollectionFinished { result, .. }) = told else {
-                    panic!("heard {heard}: no answer, so the core stays held");
+                    panic!("{since:?}: no answer, so the core stays held");
                 };
-                assert_eq!(result.expect("the engine stays up"), !heard);
+                let deleted = result.expect("the engine stays up");
+                let marked = task.marks.of(R2).is_some();
+                assert_eq!((deleted, marked), (collects, collects), "{since:?}");
             });
             let removed = trace
                 .iter()
                 .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
                 .count();
-            assert_eq!(removed, usize::from(!heard));
+            assert_eq!(removed, usize::from(collects), "{since:?}");
         }
     }
 
