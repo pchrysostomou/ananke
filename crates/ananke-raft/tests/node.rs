@@ -64,6 +64,55 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
     });
 }
 
+/// A follower that is written by hand, for a test that is about the frames alone: it grants what
+/// it is asked, and takes every append. A quarantined one's answers echo 0.
+fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("follower", async move {
+        let sock = inner.net().bind(addr(id)).await.unwrap();
+        loop {
+            let (_, bytes) = sock.recv().await.unwrap();
+            let Ok(frame) = Frame::decode(bytes) else {
+                continue;
+            };
+            let answer = match frame.message {
+                Message::PreVote { term, .. } => Message::PreVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::AppendEntries {
+                    term,
+                    prev_index,
+                    entries,
+                    sent,
+                    ..
+                } => Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index,
+                    match_index: prev_index + entries.len() as u64,
+                    hint: 0,
+                    echo: if quarantined { 0 } else { sent },
+                    local: 1,
+                    incarnation: if quarantined { 2 } else { 1 },
+                    refused: false,
+                },
+                _ => continue,
+            };
+            let frame = Frame {
+                from: ServerId(id),
+                message: answer,
+            };
+            let _ = sock.send(addr(1), frame.encode()).await;
+        }
+    });
+}
+
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers
 /// echo 0 answers a read `NotLeader` **naming nobody**, as a server that knows no leader
 /// does. A client that follows hints retries a named server with no sleep (`sim/raft.rs`,
@@ -80,55 +129,8 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
     let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     spawn_server(&sim, server, node_config(1, &[1, 2, 3]));
-    for (at, &node) in followers.iter().enumerate() {
-        let id = at as u64 + 2;
-        let env = sim.env(node);
-        let inner = env.clone();
-        env.spawn("quarantined", async move {
-            let sock = inner.net().bind(addr(id)).await.unwrap();
-            let mut log_end = 0;
-            loop {
-                let (_, bytes) = sock.recv().await.unwrap();
-                let Ok(frame) = Frame::decode(bytes) else {
-                    continue;
-                };
-                let answer = match frame.message {
-                    Message::PreVote { term, .. } => Message::PreVoteResponse {
-                        term,
-                        granted: true,
-                    },
-                    Message::RequestVote { term, .. } => Message::RequestVoteResponse {
-                        term,
-                        granted: true,
-                    },
-                    Message::AppendEntries {
-                        term,
-                        prev_index,
-                        entries,
-                        ..
-                    } => {
-                        log_end = (prev_index + entries.len() as u64).max(log_end);
-                        Message::AppendEntriesResponse {
-                            term,
-                            success: true,
-                            prev_index,
-                            match_index: prev_index + entries.len() as u64,
-                            hint: 0,
-                            echo: 0,
-                            local: 1,
-                            incarnation: 2,
-                            refused: false,
-                        }
-                    }
-                    _ => continue,
-                };
-                let frame = Frame {
-                    from: ServerId(id),
-                    message: answer,
-                };
-                let _ = sock.send(addr(1), frame.encode()).await;
-            }
-        });
+    for (id, &node) in (2..).zip(&followers) {
+        spawn_follower(&sim, node, id, true);
     }
     sim.run_for(Duration::from_millis(500));
     let replies = on_node(&mut sim, client, |env| {
@@ -300,6 +302,78 @@ fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server()
         for (a, b) in first.iter().zip(other.iter()) {
             assert_eq!(a, b, "servers 1 and {server} applied differently");
         }
+    }
+}
+
+/// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
+/// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
+/// went first the leader would give up its office with the answers of a majority at hand. But only
+/// an append waits for the ticks of a late loop. An answer has its turn by lot, as in a loop that
+/// is on time, and on none of these seeds do ten ticks win the lot one after another.
+// D-215: an append waits for the ticks of a late loop, and nothing else does.
+#[test]
+fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
+    let ms = Duration::from_millis;
+    // From the last tick of one window of check quorum until past the last tick of the next.
+    let late = ms(115);
+    let heartbeat = |event: &TraceEvent| {
+        let TraceEvent::MessageSent { from, payload, .. } = event else {
+            return false;
+        };
+        *from == addr(1)
+            && matches!(
+                Frame::decode(payload.clone()).map(|frame| frame.message),
+                Ok(Message::AppendEntries { entries, .. }) if entries.is_empty()
+            )
+    };
+    for seed in 0..20 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let server = sim.add_node();
+        let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
+        let client = sim.add_node();
+        spawn_server(&sim, server, node_config(1, &[1, 2, 3]));
+        for (id, &node) in (2..).zip(&followers) {
+            spawn_follower(&sim, node, id, false);
+        }
+        sim.run_for(ms(300));
+        // Its first heartbeat leaves at the second tick of its office, and every tenth ends a
+        // window.
+        let records = sim.trace();
+        let first = records.iter().find(|record| heartbeat(&record.event));
+        let first = first.expect("server 1 leads by now").at;
+        let ends = first + ms(80 + 200);
+        // A write comes just after that, and before the answers to that tick's heartbeats.
+        sim.run_for(ends.duration_since(sim.now()) - Duration::from_micros(500));
+        let env = sim.env(client);
+        env.clone().spawn("client", async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let request = Request {
+                client: 1,
+                seq: 0,
+                command: Command::Put {
+                    key: Bytes::from_static(b"k"),
+                    value: Bytes::from_static(b"v"),
+                },
+            };
+            sock.send(addr(1), request.encode()).await.unwrap();
+        });
+        sim.run_for(ms(1));
+        sim.set_disk_delay(server, late, late);
+        sim.run_for(Duration::from_micros(250));
+        sim.set_disk_delay(server, Duration::ZERO, Duration::ZERO);
+        sim.run_for(late + ms(50));
+        let records = sim.trace();
+        let next = records
+            .iter()
+            .find(|record| record.at > ends + ms(1) && heartbeat(&record.event));
+        let next = next.expect("it goes on").at;
+        assert!(next >= ends + late, "seed {seed}: the loop is late");
+        let lost =
+            |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { server: 1, .. });
+        assert!(
+            !records.iter().any(|record| lost(&record.event)),
+            "seed {seed}: the leader gives up its office"
+        );
     }
 }
 
@@ -706,4 +780,116 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
         Some(record_before),
         "the refusal rewrote the format record"
     );
+}
+
+/// Never committed: a leader of one group whose loop is late, with an append of a former leader
+/// in front of the answers that keep it in office.
+#[test]
+fn verify_a_late_leader_and_an_append_of_a_former_leader() {
+    use ananke_raft::core::{Variant, Variants};
+    let ms = Duration::from_millis;
+    let late = ms(115);
+    let heartbeat = |event: &TraceEvent| {
+        let TraceEvent::MessageSent { from, payload, .. } = event else {
+            return false;
+        };
+        *from == addr(1)
+            && matches!(
+                Frame::decode(payload.clone()).map(|frame| frame.message),
+                Ok(Message::AppendEntries { entries, .. }) if entries.is_empty()
+            )
+    };
+    let after = Variants::from(Variant::LateTicksAfterMessages);
+    for (name, variants, former) in [
+        ("correct, no old append", Variants::correct(), false),
+        ("correct, an old append", Variants::correct(), true),
+        ("ticks after messages, no old append", after, false),
+        ("ticks after messages, an old append", after, true),
+    ] {
+        let (mut lost, mut terms) = (0, 0);
+        for seed in 0..50 {
+            let mut sim = Sim::new(SimConfig::new(seed));
+            let server = sim.add_node();
+            let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
+            let client = sim.add_node();
+            // Its store is of term 5, whose leader was server 2.
+            on_node(&mut sim, server, |env| {
+                Box::pin(async move {
+                    let (store, _) = RaftStore::open_dir(env.clone(), engine_config(), prefix())
+                        .await
+                        .unwrap();
+                    let persist = Persist {
+                        term: 5,
+                        vote: Some(ServerId(2)),
+                        truncate_from: None,
+                        append: Vec::new(),
+                        config: None,
+                        compact_to: None,
+                    };
+                    store.persist(&persist).await.unwrap();
+                })
+            });
+            let mut config = node_config(1, &[1, 2, 3]);
+            config.raft.variants = variants;
+            spawn_server(&sim, server, config);
+            for (id, &node) in (2..).zip(&followers) {
+                spawn_follower(&sim, node, id, false);
+            }
+            sim.run_for(ms(600));
+            let records = sim.trace();
+            let first = records.iter().find(|record| heartbeat(&record.event));
+            let mut ends = first.expect("server 1 leads by now").at + ms(80);
+            while ends <= sim.now() + ms(5) {
+                ends += ms(100);
+            }
+            sim.run_for(ends.duration_since(sim.now()) - Duration::from_micros(500));
+            let env = sim.env(client);
+            env.clone().spawn("client", async move {
+                let sock = env.net().bind(addr(9)).await.unwrap();
+                let request = Request {
+                    client: 1,
+                    seq: 0,
+                    command: Command::Put {
+                        key: Bytes::from_static(b"k"),
+                        value: Bytes::from_static(b"v"),
+                    },
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+                env.clock().sleep(Duration::from_micros(500)).await;
+                if former {
+                    let frame = Frame {
+                        from: ServerId(2),
+                        message: Message::AppendEntries {
+                            term: 5,
+                            prev_index: 0,
+                            prev_term: 0,
+                            entries: Vec::new(),
+                            commit: 0,
+                            sent: 1,
+                        },
+                    };
+                    sock.send(addr(1), frame.encode()).await.unwrap();
+                }
+            });
+            sim.run_for(ms(1));
+            sim.set_disk_delay(server, late, late);
+            sim.run_for(Duration::from_micros(250));
+            sim.set_disk_delay(server, Duration::ZERO, Duration::ZERO);
+            sim.run_for(late + ms(300));
+            let records = sim.trace();
+            let count = |is: &dyn Fn(&TraceEvent) -> bool| {
+                records
+                    .iter()
+                    .filter(|record| record.at > ends && is(&record.event))
+                    .count()
+            };
+            lost += usize::from(
+                count(&|event| matches!(event, TraceEvent::RaftQuorumLost { server: 1, .. })) > 0,
+            );
+            terms += count(&|event| matches!(event, TraceEvent::RaftLeader { server: 1, .. }));
+        }
+        println!(
+            "STALE {name}: of 50 leaders {lost} give up the office, {terms} are elected again"
+        );
+    }
 }
