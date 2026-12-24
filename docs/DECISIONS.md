@@ -35370,15 +35370,17 @@ not taken office yet.
   away. The range waits for that voter: no write commits and nobody leads. No lost vote can elect
   anybody there without the old set, so a finer rule could go on. It would need a second kind of
   majority for this one case. A loss that the leader hears of before the joint entry does not come
-  to this, whoever leads afterwards, but for one case. The voters in force commit that fence alone,
-  and the joint entry waits until the arriving server has been told (point 3). The one case is a
-  server that a leader brings in, takes out and brings in again within its term. The leader has
-  forgotten its fence (point 6). If an answer with the mark from before the word arrives only after
-  that, the leader puts another fence behind a store that has been told, and this one needs the
-  voter that stays. If that voter loses its store as well, the group stops for good with every
-  server up ([51599112964](https://github.com/pchrysostomou/ananke/actions/runs/51599112964)).
-  No range comes to it: a move is refused while the node still holds a replica, and a rebuilt node
-  without one gives the mark again. An operator of the one-group server can.
+  to this under that leader or a later one, but for one case. The voters in force commit that fence
+  alone, and the joint entry waits until the arriving server has been told (point 3). The one case
+  is a server that the leader takes out and brings in again within its term, after it has heard of
+  the loss. The leader has forgotten its fence by then (point 6). If an answer with the mark from
+  before the word arrives only after the joint entry that brings the server back, the leader puts
+  another fence behind a store that has been told, and this one needs the voter that stays. If that
+  voter loses its store as well, the group stops for good with every server up
+  ([51599112964](https://github.com/pchrysostomou/ananke/actions/runs/51599112964),
+  [51609127049](https://github.com/pchrysostomou/ananke/actions/runs/51609127049)). No range
+  comes to it: a move is refused while the node still holds a replica, and a rebuilt node without
+  one gives the mark again. An operator of the one-group server can.
 - **A change brings in a server on a rebuilt store.** The joint entry waits for the word and for one
   more no-op. After the commit of the fence that is a heartbeat at most and two round trips, and it
   needs no server that the change did not need before. A range was moved onto a node whose engine a
@@ -35503,8 +35505,10 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
   well and the leader hears of that before the fence is committed
   ([51600176368](https://github.com/pchrysostomou/ananke/actions/runs/51600176368)). That
   takes two losses while the third voter is away, and it is then the stop of two lost stores with no
-  fence committed (Cost). The wait would end both stops and costs one round trip at most. It is left
-  to #377.
+  fence committed (Cost). With the wait both groups go on for as long as their leader stays, and
+  nobody is elected after it, since a store that was lost never votes (D-035;
+  [51609127049](https://github.com/pchrysostomou/ananke/actions/runs/51609127049)). It costs one
+  round trip at most. It is left to #377.
 - **Never to count a re-seeded store.** From a loss until a move replaces the replica, the range
   would then stand no other failure. The danger lasts one round trip.
 - **To read the loss off what an answer says already.** A changed incarnation tells nothing to a
@@ -35534,7 +35538,7 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 21 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
+Its 22 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
 quicker than its fence or than the word, a late answer of a learner's lost store, the word said too
 early, a crash that takes the word, and what a leader may not remember. `sim/tests/cores.rs` adds
 random schedules: 300 for each seed in each of six worlds, of three and five voters, with changes to
