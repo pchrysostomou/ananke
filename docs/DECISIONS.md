@@ -37602,9 +37602,12 @@ of 200,000. There a server came back with its first store, and had held the old 
 the change. Those joint entries did no harm, but nothing in the trace says that the answer was not
 an old one ([51623519033](https://github.com/pchrysostomou/ananke/actions/runs/51623519033)).
 
-**D-212 repairs the leader there.** With it the leader takes back the round of a server that lost
-its store, and starts another one behind a no-op that it appends then. That target too is an entry
-of the leader's term from after the acceptance, so the check reads the same.
+**D-212 repairs the leader there, but for one case.** With it the leader takes back the catch-up of a
+server that lost its store, where its round had ended or its answer has the re-seeded mark. It starts
+another round behind a no-op that it appends then. That target too is an entry of the leader's term
+from after the acceptance, so the check reads the same. Where the round is still open and the next
+store gives no mark, a late answer of the lost store still ends it. The check fails that run, and it is
+right to: D-212 says what is open ("A round that is still open").
 
 ### 2. Check 21 reads the incarnation (#359)
 
@@ -37886,9 +37889,10 @@ creations on another node and of another range, which end no removal, are among 
 - `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` and
   `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` (the same file) are the
   two schedules of the last review, on the core before D-212 (`ReseededCountsAtOnce`). In the first
-  two servers join, and one loses its store after its round. The correct core takes that round back. In the second one server joins, and the lost store's answer comes
-  last. `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` has a server that loses
-  two stores, and its leader hears the second one after that is lost.
+  two servers join, and one loses its store after its round. The correct core takes that round back.
+  In the second one server joins, and the lost store's answer comes last. There the correct core
+  names the server too. `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` has a
+  server that loses two stores, and its leader hears the second one after that is lost.
 - `a_new_voter_that_has_said_that_it_has_no_store_fails_check_13` and
   `a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13` have the same core and
   a server that answers with the number 0. In the first it has lost the store that ended the round.
@@ -39766,7 +39770,8 @@ A server's *first store* is the one that could vote. A *later store* is one that
    starts the catch-up over: the leader appends one more no-op, and the first round runs to that
    one. A learner that had caught up and then answers from another store starts over too, with the
    mark or without it. So a server whose loss its leader has heard of is brought in only once that
-   loss is settled and the server has been told so.
+   loss is settled and the server has been told so. One case is left open: see "A round that is still
+   open".
 4. **The word.** From then on this leader's appends to that follower say `settled`. A marked replica
    takes the word only from the leader of its own term. It stores it with its quarantine flag, in
    the batch that stores the term, before the answer leaves. After that its answers carry no mark,
@@ -39829,6 +39834,23 @@ say that yet. It may be late, from a store that had the word and is lost by now.
 says that it is another store, and not whether it is a later one. But the no-op is appended after
 the last mark has come, so whoever acknowledges it answers after that. It is the store that gave the
 mark or a later one, and it has been told.
+
+**A round that is still open.** The leader takes a catch-up back where it had ended, or where the
+answer has the mark. Where the round is open and the next store gives no mark, it goes on. An answer
+of the lost store that comes late then ends it, and the joint entry names a server whose log is empty.
+Check 13 fails that run (`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`),
+and no sweep comes to it. A wider rule closes it: an answer from another store than the one heard
+before takes the open round back as well, but for the first store of a server that had said it has
+none. It passes its tests, and each of its plants fails one
+([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in,
+because it moves runs of the correct system
+([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it and
+[51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In
+D-211's `collection-held-success` all 100 seeds change. The first answer that the leader hears there
+is a late one of the replica that was removed before the change, and the next one says that there is no
+store. So the leader takes back a round in which nothing was lost, and appends one more no-op. Three of
+180,000 schedules of the cores and 38 of 1,000 walks of D-211 change too. What stands above holds for
+every loss but this one.
 
 **Two ways to get the word wrong.** With five voters each has a short schedule.
 
