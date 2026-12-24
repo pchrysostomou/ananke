@@ -36183,14 +36183,15 @@ and the sharded sweep print the count.
 
 ### The exception of #220
 
-Meta has to name each right half within a bound. The bound asks nothing of one that can elect no leader
-(D-113 §6, #220). For that it counts a voter as one that cannot vote if a split's apply made its R on a
-quarantined P (D-142). Beside D that apply makes no R now. So the bound would ask of a range that it did not
-ask of before, and could fail on a correct node. The exception now counts such a voter too
-(`RightHalf::beside_a_part`): it had a vote in P at `s`, its P was quarantined, and its node has not lost its
-store again and has not been given an R since. On a correct node this excuses no range that was not excused
-with the apply as it was. The sharded sweep prints the ranges that only this excuses. At 1,000 seeds there is
-none ([51584964208](https://github.com/pchrysostomou/ananke/actions/runs/51584964208)).
+Meta has to name each right half within a bound. The bound asks nothing of one that can elect no leader (D-113
+§6, #220). For that it counts a voter as one that cannot vote if a split's apply made its R on a quarantined P
+(D-142). Beside D that apply makes no R now. So the bound would ask of a range that it did not ask of before,
+and could fail on a correct node. The exception now counts such a voter too (`RightHalf::beside_a_part`): it had
+a vote in P at `s`, its P was quarantined, and its node has not lost its store again and has not been given an R
+since ([ruling](https://github.com/pchrysostomou/ananke/issues/220#issuecomment-8012013733)). On a correct node
+this excuses no range that was not excused with the apply as it was. The sharded sweep prints the ranges that
+only this excuses. At 1,000 seeds there is none
+([51584964208](https://github.com/pchrysostomou/ananke/actions/runs/51584964208)).
 
 A node that R itself reached holds an R that an install made. D-142 leaves a range with such a voter asked,
 and puts the wider reading to the owner. This entry does not touch that reading, but the range can now be
@@ -36360,12 +36361,13 @@ Three of the shapes run in the multi-threaded driver too, and give the sequentia
   voter counts after a start of its node too, and not where P's quarantine had ended before the split.
 
 **Each line taken out.** 55 plants and a control, in one run
-([51584924230](https://github.com/pchrysostomou/ananke/actions/runs/51584924230)). Each ran the unit tests
-of `server.rs`, `install.rs`, `invariants.rs` and `sim/shard.rs`, and the directed tests at 20 seeds. So where a
+([51584924230](https://github.com/pchrysostomou/ananke/actions/runs/51584924230)). Each ran the unit tests of
+`server.rs`, `install.rs`, `invariants.rs` and `sim/shard.rs`, and the directed tests at 20 seeds. So where a
 row names no run, every run passed. The control passes. In the table a word is the unit test above that has it
-in its name: "held" is the first, for "holds as it is", "end" is "both end", and "vote" is the last, for "cannot
-vote". "Lock" stands for the two tests that count the table's lock (D-114). Runs 1 to 6 are the correct node's,
-by the rows of the table before. Runs 3 and 5 are one test.
+in its name: "held" is the first, for "holds as it is", "meet" is the third, for "meet in one span", "end" is
+"both end", and "vote" is the last, for "cannot vote". "Hold" is the fourth, the test of the hold. "Lock" stands
+for the two tests that count the table's lock (D-114). Runs 1 to 6 are the correct node's, by the rows of the
+table before. Runs 3 and 5 are one test.
 
 | Taken out or changed | Tests that failed |
 |---|---|

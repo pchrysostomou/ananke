@@ -3057,8 +3057,9 @@ impl RightHalf {
     }
 
     /// Whether the range is excused only by D-214's reading: excused, with a voter in
-    /// `beside_a_part`, which kept the range asked before D-214. Where `quarantined` has another
-    /// voter, the exception needs both readings, and D-142's list has the range too.
+    /// `beside_a_part`, which D-142's reading alone would keep the range asked by. Where
+    /// `quarantined` has another voter, the exception needs both readings, and D-142's list has the
+    /// range too.
     // D-214
     #[must_use]
     pub fn excused_beside_a_part(&self) -> bool {
