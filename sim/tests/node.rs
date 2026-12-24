@@ -4613,23 +4613,31 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
          on the pinned seeds {GRANTS_FOUND:?} as found and {GRANTS_PINNED:?} as the node stands, \
          each the agreement branch at index 2 of range 0"
     );
-    // D-216: how often the checks that can have nothing to judge had something.
+    // D-216: how often the checks that can have nothing to judge had something. The run asks
+    // check 13 itself as it goes, and this test compares the range layer's folds.
     let judged = std::sync::Mutex::new(Judged::default());
+    let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let correct = range_folds_under("the correct membership node", compared, |seed| {
-        let records = membership::run_on_node(
+        let report = membership::run_on_node(
             Cluster::Node,
             seed,
             Variants::default(),
             NodeVariants::correct(),
             RangeVariants::correct(),
-        )
-        .records;
-        *tally(&judged) += invariants::judged(&records);
-        records
+        );
+        *tally(&judged) += invariants::judged(&report.records);
+        if let Ok(voters) = report.checked() {
+            *tally(&incoming) += voters;
+        }
+        report.records
     });
     println!(
         "range folds, the correct membership node: {}",
         judged.into_inner().unwrap()
+    );
+    println!(
+        "range folds, the correct membership node: {}",
+        incoming.into_inner().unwrap()
     );
     for (seed, outcome) in correct.iter().enumerate() {
         // D-107: check 8's right half's clause is compared and printed above,
@@ -10680,7 +10688,7 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
     );
-    let outcomes: Vec<Result<Judged, String>> = sweep(seeds, |seed| {
+    let outcomes: Vec<Result<(Judged, IncomingJudged), String>> = sweep(seeds, |seed| {
         let folds = |run: &r#move::ReceiverRestart, system: &str, expected: &[(Fold, &str)]| {
             if seed >= compared {
                 return Ok(());
@@ -10727,7 +10735,7 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
                  said {said:?}"
             ));
         }
-        Ok(judged)
+        Ok((judged, incoming))
     });
     let failed: Vec<Result<(), String>> = outcomes
         .iter()
@@ -10736,25 +10744,35 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     if let Err(violation) = verdict(&failed) {
         panic!("{violation}");
     }
-    let mut judged = Judged::default();
+    let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
     for outcome in outcomes.into_iter().flatten() {
-        judged += outcome;
+        judged += outcome.0;
+        incoming += outcome.1;
     }
     println!(
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
          23's fourth clause alone on every one; the correct node: {judged}"
     );
+    println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
 /// The correct move of shape (a) on one seed: one change, every check to the run's end, check
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
-/// collected it, what the nodes left and came back to, and what the checks had to judge. With
-/// `compare` the folds are compared too, and none is in violation.
+/// collected it, what the nodes left and came back to, and what the checks had to judge, check
+/// 13 last. With `compare` the folds are compared too, and none is in violation.
 fn the_correct_move_holds(
     seed: u64,
     compare: bool,
-) -> Result<(Duration, Duration, collection::Returns, Judged), String> {
+) -> Result<
+    (
+        Duration,
+        Duration,
+        collection::Returns,
+        (Judged, IncomingJudged),
+    ),
+    String,
+> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;
@@ -10774,7 +10792,12 @@ fn the_correct_move_holds(
         .ok_or_else(|| format!("seed {seed}: {system} left the hold's write unanswered"))?;
     let returns = collection::Returns::of(&run.records);
     let judged = invariants::judged(&run.records);
-    Ok((latency, run.outgoing_collected()?, returns, judged))
+    Ok((
+        latency,
+        run.outgoing_collected()?,
+        returns,
+        (judged, incoming),
+    ))
 }
 
 /// The removal-first move of shape (a) on one seed: two changes, check 15 at the first one's
@@ -10911,7 +10934,7 @@ struct HeldArms {
     latency: Duration,
     collected: Duration,
     returns: collection::Returns,
-    judged: Judged,
+    judged: (Judged, IncomingJudged),
     removal_first: (usize, usize),
     placeholder: (String, String),
 }
@@ -10976,11 +10999,13 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     let mut returns = collection::Returns::default();
     arms.iter().for_each(|arm| returns.add(arm.returns));
     println!("move (a): the correct move: {returns} (D-211)");
-    let mut judged = Judged::default();
+    let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
     for arm in &arms {
-        judged += arm.judged;
+        judged += arm.judged.0;
+        incoming += arm.judged.1;
     }
     println!("move (a): the correct move: {judged}");
+    println!("move (a): the correct move: {incoming}");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
          a snapshot frame of X dropped and an append of X delivered toward node 4 in the hold \
@@ -11000,14 +11025,19 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
 
 /// Shape (c) of `sim/move.rs` on one seed, on the correct node: what the crash's window held,
 /// once every check passed to the run's end, the removal was traced at its switch and the start
-/// after the crash stated no replica of X. With `compare` the folds are compared too, and none
-/// is in violation.
+/// after the crash stated no replica of X. What the checks had to judge is with it, check 13
+/// last. With `compare` the folds are compared too, and none is in violation.
 // D-167
-fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<Window, String> {
+// D-216: what the checks had to judge.
+fn a_durable_removal_stays(
+    seed: u64,
+    leaves: Leaves,
+    compare: bool,
+) -> Result<(Window, (Judged, IncomingJudged)), String> {
     let system = "the correct collection";
     let run = collecting::crash_collecting(seed, leaves, RangeVariants::correct());
     let window = run.window()?;
-    run.check()?;
+    let incoming = run.checked()?;
     run.removed_at_its_switch()?;
     if window.back {
         return Err(format!(
@@ -11018,7 +11048,7 @@ fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<W
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
     }
-    Ok(window)
+    Ok((window, (invariants::judged(&run.records), incoming)))
 }
 
 /// The same under `RemovalNotDurable`. Where the start after the crash states X again check 21
@@ -11084,9 +11114,16 @@ fn an_unsynced_removal_is_undone_or_not(
 fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     let (seeds, share) = (seeds(), high_rate_share());
     let compared = range_folds_compared();
+    // D-216: how often the checks that can have nothing to judge had something.
+    let asked = std::sync::Mutex::new((Judged::default(), IncomingJudged::default()));
     let outcomes: Vec<Result<[Option<Window>; 2], String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let durable = a_durable_removal_stays(seed, leaves, compare)?;
+        let (durable, (judged, incoming)) = a_durable_removal_stays(seed, leaves, compare)?;
+        {
+            let mut sums = tally(&asked);
+            sums.0 += judged;
+            sums.1 += incoming;
+        }
         let unsynced =
             (seed < share).then(|| an_unsynced_removal_is_undone_or_not(seed, leaves, compare));
         Ok([Some(durable), unsynced.transpose()?])
@@ -11098,6 +11135,9 @@ fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     if let Err(violation) = verdict(&failed) {
         panic!("{violation}");
     }
+    let (judged, incoming) = asked.into_inner().unwrap();
+    println!("move (c): {leaves:?}, the correct node: {judged}");
+    println!("move (c): {leaves:?}, the correct node: {incoming}");
     let windows: Vec<[Option<Window>; 2]> = outcomes.into_iter().flatten().collect();
     let starts_with_x = |arm: usize, system: &str| {
         let of: Vec<Window> = windows.iter().filter_map(|seed| seed[arm]).collect();

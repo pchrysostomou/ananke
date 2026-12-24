@@ -38211,8 +38211,8 @@ What each check had to judge in 1,000 seeds:
 Of the takes 214 more were not read back in time, 50 of them in the node sweep. Check 21 had nothing
 to judge anywhere, since no node on the tree of these runs removes a replica.
 
-**Every test that runs the correct node over seeds, and has it pass these checks, prints this**, so
-that a check with nothing to look at shows. The first form of this change printed it in the eleven
+**Every test that runs the correct node over seeds, and has it pass these checks, prints this**, but
+for three that are named below, so that a check with nothing to look at shows. The first form of this change printed it in the eleven
 above, and this entry called them every sweep. Twenty-three more tests ran the correct node and said
 nothing. They print it now. Several run fewer seeds at every tier. In the same run they had, the
 third row from a run of its own
@@ -38238,9 +38238,44 @@ third row from a run of its own
 | a client across a split, in seven tests | 1,000 each | none | 1 and 5 in one of them |
 
 Every install was compared but nine of the second row, 5 with no take and 4 cut. So the seven tests
-of a client have next to nothing for any of the checks, and now that shows. One more sweep runs the
-correct node, expects its runs to fail and says nothing
-(`clients_cut_off_past_the_bound_after_the_heal_…` in `sim/tests/shard.rs`).
+of a client have next to nothing for any of the checks, and now that shows.
+
+**Forty-seven more tests said nothing of one check or of both** (2026-12-24, after the branches were
+joined). In a copy of the tree each check says when it is asked, and that names every test whose runs
+pass one and which prints no count
+([51640550453](https://github.com/pchrysostomou/ananke/actions/runs/51640550453),
+[51641250435](https://github.com/pchrysostomou/ananke/actions/runs/51641250435)).
+They print it now. At 100 seeds, where a tenth of the tier is twenty, they had
+([51641721231](https://github.com/pchrysostomou/ananke/actions/runs/51641721231)):
+
+| The correct system in | runs | recoveries after removals | starts after a crash, and the replicas they had to name | installs compared, and the takes read back | voters that check 13 compared |
+|---|---|---|---|---|---|
+| the collector's shapes, in twenty tests | 580 | 300 after 478 | 280 and 1,280 | 569 and 604 | 524 |
+| a split beside its right half, in five tests | 360 | none | 380 and 780 | 600 and 600 | 560 |
+| a split after its right half was left | 20 | 20 after 20 | 20 and 40 | 60 and 40 | 40 |
+| an install beside deletes that wait | 100 | none | none | 100 and 100 | none |
+| the move, shape (a) | 100 | none after 100 | 100 and 600 | 105 and 559 | 100 |
+| the move, the receiver's restart | 100 | none after 100 | 100 and 100 | 100 and 481 | 100 |
+| the move, shape (c), in two tests | 200 | none after 200 | 200 and 1,000 | 200 and 1,157 | 200 |
+| a move to a rebuilt engine, and its control | 8 | none after 16 | 24 and 96 | 23 and 104 | 16 |
+| membership on the node, its folds one by one | 100 | 236 after 890 | none | 1,038 and 591 | 826 |
+| the six shapes of the lease on the node | 600 | none | 300 and 1,800 | 1 and 6 | not asked |
+| a re-seed cut short, in two tests | 161 | none | 162 and 324 | 752 and 5,305 | not asked |
+| a restart with a server far behind, in two tests | 120 | none | 480 and 2,320 | 651 and 3,344 | not asked |
+| the worlds of a change that stops half way | 100 seeds | not asked | not asked | not asked | 8,996 |
+| that change built on purpose, on both clusters | 200 | not asked | not asked | not asked | 200 |
+| a start after the removal, and a lead handed over, on both | 600 | not asked | not asked | not asked | none |
+
+So check 13 has nobody to compare in the two tests of the last row, nor where a node lost its store
+and no voter changes: the first three shapes of the second row, and the fourth row. The move's two
+tests asserted their count before and did not print it. 1,000 seeds were not run with these prints.
+
+Three tests run the correct node over seeds and still print nothing. One expects its runs to fail
+(`clients_cut_off_past_the_bound_after_the_heal_…` in `sim/tests/shard.rs`). One compares traces and
+asks no check (`a_seed_of_a_node_scenario_inside_the_driver_…` in `sim/tests/parallel.rs`): its
+membership run asks check 13 as it goes. And one runs variants, and the correct node only on a seed
+where a variant's read bound fired (`the_pair_on_the_node_is_the_stream_half_alone_…` in
+`sim/tests/node.rs`).
 
 Check 13 compared the logs of 230 voters in the one-group membership sweep, of 8,290 on the node,
 and of 12,400 in the four tests of D-180 (the fourth to the seventh row). Those four printed the

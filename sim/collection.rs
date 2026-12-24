@@ -113,7 +113,7 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variant};
-use ananke_raft::invariants;
+use ananke_raft::invariants::{self, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
@@ -776,29 +776,32 @@ impl Report {
     }
 
     /// Raft's checks under membership changes, and that no store was told twice that its loss is
-    /// settled (D-212).
+    /// settled (D-212). It returns how often check 13 had an incoming voter to judge.
     ///
     /// # Errors
     ///
     /// The first violation.
-    pub fn raft_checks(&self) -> Result<(), String> {
-        self.raft_checks_before(self.records.len())?;
-        invariants::settled_once(crate::traced(&self.records))
+    // D-216: the count.
+    pub fn raft_checks(&self) -> Result<IncomingJudged, String> {
+        let judged = self.raft_checks_before(self.records.len())?;
+        invariants::settled_once(crate::traced(&self.records)).map(|()| judged)
     }
 
-    /// Raft's checks under membership changes, of the records before record `end`.
+    /// Raft's checks under membership changes, of the records before record `end`, and how often
+    /// check 13 had an incoming voter to judge there.
     ///
     /// # Errors
     ///
     /// The first violation.
     // D-211
-    pub fn raft_checks_before(&self, end: usize) -> Result<(), String> {
+    // D-216: the count.
+    pub fn raft_checks_before(&self, end: usize) -> Result<IncomingJudged, String> {
         let mut checker = invariants::Checker::for_membership(
             BOOTSTRAP as usize,
             RaftConfig::default().election_ticks.0,
         );
         checker.extend(crate::traced(&self.records[..end]));
-        checker.verdict()
+        checker.verdict().map(|()| checker.incoming_judged())
     }
 
     /// The first of `servers` to lead the range between the marks [`Mark::Cut`] and
@@ -835,12 +838,14 @@ impl Report {
     /// check 14 and the re-add window among them, the payload's shape and the first rises of
     /// a match, no node stopped or lost its store, and no vote after a loss where the shape has
     /// one (D-212). [`Shape::Abandoned`] moves a replica, so it asks check 15 too (D-168). The
-    /// other shapes take voters off X on purpose.
+    /// other shapes take voters off X on purpose. It returns how often check 13 had an incoming
+    /// voter to judge.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
-    pub fn check(&self) -> Result<(), String> {
+    // D-216: the count.
+    pub fn check(&self) -> Result<IncomingJudged, String> {
         self.checked_by(match self.shape {
             Shape::Abandoned(_) => ananke_shard::invariants::all_for_moves,
             _ => ananke_shard::invariants::all,
@@ -853,7 +858,7 @@ impl Report {
     /// # Errors
     ///
     /// The first violation of any other check, with the seed.
-    pub fn check_beside_the_readd_window(&self) -> Result<(), String> {
+    pub fn check_beside_the_readd_window(&self) -> Result<IncomingJudged, String> {
         self.checked_by(|records| {
             let folded = ananke_shard::invariants::folded(records);
             for fold in Fold::VERDICT {
@@ -875,7 +880,10 @@ impl Report {
             .judged(&lost.into_iter().collect())
     }
 
-    fn checked_by(&self, ranges: fn(&[TraceRecord]) -> Result<(), String>) -> Result<(), String> {
+    fn checked_by(
+        &self,
+        ranges: fn(&[TraceRecord]) -> Result<(), String>,
+    ) -> Result<IncomingJudged, String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         for record in &self.records {
@@ -891,9 +899,10 @@ impl Report {
                 _ => {}
             }
         }
-        if let Err(violation) = self.raft_checks() {
-            return fail(violation);
-        }
+        let judged = match self.raft_checks() {
+            Ok(judged) => judged,
+            Err(violation) => return fail(violation),
+        };
         if let Err(violation) = ranges(&self.records) {
             return fail(violation);
         }
@@ -906,7 +915,10 @@ impl Report {
             return fail(violation);
         }
         // D-212: last, as every scenario asks it.
-        invariants::no_vote_after_a_loss(crate::traced(&self.records)).or_else(fail)
+        match invariants::no_vote_after_a_loss(crate::traced(&self.records)) {
+            Ok(()) => Ok(judged),
+            Err(violation) => fail(violation),
+        }
     }
 }
 

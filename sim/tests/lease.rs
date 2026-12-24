@@ -3,14 +3,25 @@
 //! In two a leader gets an answer to an append of an earlier office (RAFT.md §1, D-215). On each
 //! seed the correct system passes every check, and the system without the rule runs beside it.
 
+use std::sync::Mutex;
+
 use ananke_raft::core::Variant;
+use ananke_shard::invariants::{self, Judged};
 use ananke_sim::lease::{self, Late, Report};
 use ananke_sim::raft::Cluster;
-use ananke_sim::{VariantOutcome, assert_decided, seeds, sweep, verdict, violations, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, seeds, sweep, tally, verdict, violations, write_trace,
+};
 
 /// What [`Report::check`] says of the correct system's run. The trace of a run that fails is
-/// written.
-fn checked(shape: &str, run: &Report) -> Result<(), String> {
+/// written. On the node, `judged` gets what the range layer's checks had to judge that can have
+/// nothing: the one-group server has no range layer.
+// D-216
+fn checked(shape: &str, run: &Report, judged: &Mutex<Judged>) -> Result<(), String> {
+    if run.checked.cluster == Cluster::Node {
+        let of_the_run = invariants::judged(&run.checked.records);
+        *tally(judged) += of_the_run;
+    }
     let result = run.check();
     if result.is_err() {
         let name = format!(
@@ -20,6 +31,14 @@ fn checked(shape: &str, run: &Report) -> Result<(), String> {
         write_trace(&name, &run.checked.jsonl());
     }
     result
+}
+
+/// Prints what [`checked`] added up over the correct node's runs of a shape.
+// D-216
+fn print_judged(shape: &str, cluster: Cluster, judged: Mutex<Judged>) {
+    if cluster == Cluster::Node {
+        println!("lease, {shape}: {}", judged.into_inner().unwrap());
+    }
 }
 
 /// How many of a run's checks say `what`, beside all of them.
@@ -59,14 +78,16 @@ fn breaks_promises(
 /// lease does not serve that read (#361). While `TimeoutNow` left the lease as it was, it did,
 /// and the read missed the write.
 fn read_at_a_leader_that_handed_over(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let run = lease::hand_over(cluster, seed, Variant::Correct);
-        let correct = checked("hand-over", &run);
+        let correct = checked("hand-over", &run, &judged);
         let by_the_lease = run.reads_at_old().0;
         let run = lease::hand_over(cluster, seed, Variant::LeaseOutlivesHandOver);
         let caught = VariantOutcome::reported(run.checked.check());
         (correct, by_the_lease, caught, run.promises())
     });
+    print_judged("hand-over", cluster, judged);
     let (mut correct, mut caught, mut promises) = (Vec::new(), Vec::new(), Vec::new());
     for (seed, (verdict, by_the_lease, outcome, kept)) in runs.into_iter().enumerate() {
         assert_eq!(by_the_lease, 0, "seed {seed}: the lease served the read");
@@ -100,9 +121,10 @@ fn a_leader_whose_lease_outlives_its_hand_over_is_caught_on_the_node() {
 /// the lease that the leader still holds serves no stale read (#362). While a start forgot the
 /// promise, it voted.
 fn read_at_the_leader_of_a_follower_that_restarted(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let run = lease::restart(cluster, seed, Variant::Correct);
-        let correct = checked("restart", &run);
+        let correct = checked("restart", &run, &judged);
         let refused = run.pre_votes().first() == Some(&false);
         let by_the_lease = run.reads_at_old().0;
         let run = lease::restart(cluster, seed, Variant::PromiseForgottenAtStart);
@@ -110,6 +132,7 @@ fn read_at_the_leader_of_a_follower_that_restarted(cluster: Cluster) {
         let broken = VariantOutcome::reported(run.promises());
         ((correct, refused, by_the_lease), (caught, broken))
     });
+    print_judged("restart", cluster, judged);
     let (mut correct, mut caught, mut broken) = (Vec::new(), Vec::new(), Vec::new());
     let mut leased = 0;
     for (seed, ((verdict, refused, by_the_lease), (stale, vote))) in runs.into_iter().enumerate() {
@@ -142,14 +165,16 @@ fn a_server_that_forgets_its_promise_at_a_start_is_caught_on_the_node() {
 /// their promises. While the mark was kept they carried it, on just the seeds on which that
 /// server stands again. With three servers that does no harm that another check sees.
 fn election_after_a_lost_hand_over(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let run = lease::lost_hand_over(cluster, seed, Variant::Correct);
-        let correct = checked("lost-hand-over", &run);
+        let correct = checked("lost-hand-over", &run, &judged);
         let (reads, stood) = (run.reads_at_old(), run.stood().len());
         let run = lease::lost_hand_over(cluster, seed, Variant::HandOverMarkKept);
         let others = VariantOutcome::reported(run.checked.check());
         ((correct, reads, stood), (run.promises(), others))
     });
+    print_judged("lost-hand-over", cluster, judged);
     let seeds = runs.len();
     let (mut correct, mut caught, mut others) = (Vec::new(), Vec::new(), Vec::new());
     for (seed, ((verdict, reads, stood), (marks, rest))) in runs.into_iter().enumerate() {
@@ -191,15 +216,18 @@ fn a_server_that_keeps_the_mark_of_a_lost_hand_over_is_caught_on_the_node() {
 /// when another leader is elected (#367). While the lot said which came first, those ticks could
 /// be counted against the promise, and it ended while the lease ran.
 fn read_at_the_leader_of_a_late_follower(cluster: Cluster, why: Late) {
+    let judged = Mutex::new(Judged::default());
+    let shape = format!("late-{why:?}");
     let runs = sweep(seeds(), |seed| {
         let run = lease::late_voter(cluster, seed, Variant::Correct, why);
-        let correct = checked(&format!("late-{why:?}"), &run);
+        let correct = checked(&shape, &run, &judged);
         let by_the_lease = run.reads_at_old().0;
         let run = lease::late_voter(cluster, seed, Variant::LateTicksAfterMessages, why);
         let caught = VariantOutcome::reported(run.checked.check());
         let broken = VariantOutcome::reported(run.promises());
         (correct, by_the_lease, caught, broken)
     });
+    print_judged(&shape, cluster, judged);
     let (mut correct, mut caught, mut broken) = (Vec::new(), Vec::new(), Vec::new());
     for (seed, (verdict, by_the_lease, stale, vote)) in runs.into_iter().enumerate() {
         assert_eq!(by_the_lease, 0, "seed {seed}: the lease served the read");
@@ -235,14 +263,16 @@ fn a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node() {
 /// its lease lasted for about as long as its last process had been up. No promise is broken
 /// then: the leader counts on one that nobody made.
 fn read_at_a_leader_that_led_before(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let run = lease::earlier_office(cluster, seed, Variant::Correct);
-        let correct = checked("earlier-office", &run);
+        let correct = checked("earlier-office", &run, &judged);
         let (by_the_lease, late) = (run.reads_at_old().0, run.late_answers());
         let run = lease::earlier_office(cluster, seed, Variant::AnswerToAnEarlierTermCounts);
         let caught = VariantOutcome::reported(run.checked.check());
         ((correct, by_the_lease, late), (caught, run.promises()))
     });
+    print_judged("earlier-office", cluster, judged);
     let (mut correct, mut caught, mut promises) = (Vec::new(), Vec::new(), Vec::new());
     for (seed, ((verdict, by_the_lease, late), (stale, kept))) in runs.into_iter().enumerate() {
         assert!(late > 0, "seed {seed}: the heartbeat gets no late answer");
@@ -283,15 +313,17 @@ fn a_leader_that_counts_an_answer_to_an_earlier_office_is_caught_on_the_node() {
 /// answer for one to its present office, it waited for a snapshot of a log in which nothing was
 /// committed, and nothing ever was.
 fn group_whose_first_append_comes_late(cluster: Cluster) {
+    let judged = Mutex::new(Judged::default());
     let runs = sweep(seeds(), |seed| {
         let correct = lease::late_first_append(cluster, seed, Variant::Correct).map_or_else(
             || Err(format!("seed {seed}: the group commits nothing")),
-            |run| checked("late-first-append", &run),
+            |run| checked("late-first-append", &run, &judged),
         );
         let variant = Variant::AnswerToAnEarlierTermCounts;
         let commits = lease::late_first_append(cluster, seed, variant).is_some();
         (correct, commits)
     });
+    print_judged("late-first-append", cluster, judged);
     let (correct, commits): (Vec<_>, Vec<bool>) = runs.into_iter().unzip();
     verdict(&correct).unwrap();
     let stuck = commits.iter().filter(|commits| !**commits).count();

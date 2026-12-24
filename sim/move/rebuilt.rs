@@ -13,13 +13,16 @@
 // D-212: a re-seeded follower counts behind a fence.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Environment, NodeId, RebalancePhase, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::IncomingJudged;
 use ananke_raft::store::mark_store_lost;
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use bytes::Bytes;
@@ -28,7 +31,7 @@ use super::{INCOMING, OUTGOING, checked, compact_first_range, id, ready_cluster}
 use crate::raft::{leader_of_range, server_addr};
 use crate::ranges::FIRST_RANGE;
 use crate::ranges::fixture::{Cluster, MoveResult, start, start_move};
-use crate::{sweep, verdict};
+use crate::{sweep, tally, verdict};
 
 /// How many seeds the test runs. There are no faults but the driver's.
 const SEEDS: u64 = 8;
@@ -172,6 +175,15 @@ fn serves_with_node_4_alone(seed: u64, cluster: &mut Cluster) -> Result<(), Stri
 /// snapshot made the first too slow.
 #[test]
 fn a_node_on_a_rebuilt_engine_is_told_before_it_is_taken_on() {
+    // D-216: how often the checks that can have nothing to judge had something.
+    let asked = Mutex::new((IncomingJudged::default(), Judged::default()));
+    let checked = |seed: u64, records: &[TraceRecord]| -> Result<(), String> {
+        let (incoming, judged) = (checked(seed, records)?, invariants::judged(records));
+        let mut sums = tally(&asked);
+        sums.0 += incoming;
+        sums.1 += judged;
+        Ok(())
+    };
     let run = |seed: u64| -> Result<[Duration; 3], String> {
         let control = moved(seed, false).sim.trace();
         checked(seed, &control)?;
@@ -209,6 +221,9 @@ fn a_node_on_a_rebuilt_engine_is_told_before_it_is_taken_on() {
     let ended = |run: &Result<_, String>| run.as_ref().map(|_| ()).map_err(Clone::clone);
     let ended: Vec<Result<(), String>> = runs.iter().map(ended).collect();
     verdict(&ended).expect("node 4 is told, and a later leader counts it");
+    let (incoming, judged) = *tally(&asked);
+    println!("X on a rebuilt engine and its control: {judged}");
+    println!("X on a rebuilt engine and its control: {incoming}");
     let runs: Vec<[Duration; 3]> = runs.into_iter().flatten().collect();
     let what = [
         "after the change, node 4 on its first engine",

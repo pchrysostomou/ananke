@@ -49,7 +49,7 @@ use ananke_env::{ApplyEffect, Environment, Instant, Network, NodeId, Socket, Tra
 use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, Variants};
-use ananke_raft::invariants::{Checker, Traced};
+use ananke_raft::invariants::{Checker, IncomingJudged, Traced};
 use ananke_raft::message::{self, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::run as run_server;
@@ -111,6 +111,9 @@ pub struct World {
     pub settled_in: Option<u64>,
     /// What checks 1 to 4 and 13 say of everything the world traced.
     pub verdict: Result<(), String>,
+    /// How often check 13 had an incoming voter to judge in it.
+    // D-216
+    pub incoming: IncomingJudged,
 }
 
 impl World {
@@ -189,6 +192,7 @@ pub fn world(number: u64, variants: impl Into<Variants>) -> World {
         vouched: bench.vouched,
         settled_in,
         verdict: bench.checker.verdict(),
+        incoming: bench.checker.incoming_judged(),
     }
 }
 
@@ -1155,8 +1159,10 @@ impl Report {
             .collect()
     }
 
-    /// Raft's own checks over the whole run, every range of it.
-    fn invariants(&self) -> Result<(), String> {
+    /// Raft's own checks over the whole run, every range of it, and how often check 13 had an
+    /// incoming voter to judge.
+    // D-216: the count.
+    fn invariants(&self) -> Result<IncomingJudged, String> {
         let mut checker = Checker::for_membership(
             usize::try_from(INITIAL_VOTERS).expect("small"),
             RaftConfig::default().election_ticks.0,
@@ -1164,6 +1170,7 @@ impl Report {
         checker.extend(crate::traced(&self.records));
         checker
             .verdict()
+            .map(|()| checker.incoming_judged())
             .map_err(|why| format!("seed {}: {why}", self.seed))
     }
 
@@ -1238,14 +1245,16 @@ impl Report {
     /// [`unfinished`]: Raft's checks, and the range goes on without its old leader. The voter
     /// that leaves leads first, since nobody else can; it leaves office in the step that
     /// commits its first entry and asks for nothing after that; and one of the voters that are
-    /// up leads at the end of the hold.
+    /// up leads at the end of the hold. It returns how often check 13 had an incoming voter to
+    /// judge.
     ///
     /// # Errors
     ///
     /// The first of these that does not hold.
-    pub fn check_unfinished(&self) -> Result<(), String> {
+    // D-216: the count.
+    pub fn check_unfinished(&self) -> Result<IncomingJudged, String> {
         self.unfinished_was_built()?;
-        self.invariants()?;
+        let judged = self.invariants()?;
         let led = self.led();
         let Some(&(first, term)) = led.first() else {
             return Err(self.no(format_args!(
@@ -1260,7 +1269,7 @@ impl Report {
         if ![self.cast.third, self.cast.joins].contains(&last) {
             return Err(self.no(format_args!("no voter leads after it: {led:?}")));
         }
-        Ok(())
+        Ok(judged)
     }
 
     /// Whether [`handed_over`] built its situation: the old leader left office in the new term
@@ -1280,14 +1289,16 @@ impl Report {
     }
 
     /// [`handed_over`]: Raft's checks, and the lead stays where it was handed. The old leader
-    /// asks for no vote in the hold and nobody leads a newer term.
+    /// asks for no vote in the hold and nobody leads a newer term. It returns how often check 13
+    /// had an incoming voter to judge.
     ///
     /// # Errors
     ///
     /// The first of these that does not hold.
-    pub fn check_handed_over(&self) -> Result<(), String> {
+    // D-216: the count.
+    pub fn check_handed_over(&self) -> Result<IncomingJudged, String> {
         self.handed_over_was_built()?;
-        self.invariants()?;
+        let judged = self.invariants()?;
         let led = self.led();
         if let Some(&(server, term)) = led.iter().find(|&&(_, term)| term > self.mark) {
             return Err(self.no(format_args!(
@@ -1302,7 +1313,7 @@ impl Report {
                 at.duration_since(self.hold.0)
             )));
         }
-        Ok(())
+        Ok(judged)
     }
 
     /// Whether [`started_again`] built its situation: the server that is out has started again
@@ -1343,14 +1354,16 @@ impl Report {
     }
 
     /// [`started_again`]: Raft's checks, and the server that is out asks for votes exactly where
-    /// its store does not tell it that it is out. If it wins, it leaves office and is silent.
+    /// its store does not tell it that it is out. If it wins, it leaves office and is silent. It
+    /// returns how often check 13 had an incoming voter to judge.
     ///
     /// # Errors
     ///
     /// The first of these that does not hold.
-    pub fn check_started_again(&self, removal: Removal) -> Result<(), String> {
+    // D-216: the count.
+    pub fn check_started_again(&self, removal: Removal) -> Result<IncomingJudged, String> {
         self.started_again_was_built(removal)?;
-        self.invariants()?;
+        let judged = self.invariants()?;
         let out = self.cast.leader;
         match (removal, self.stood(out).first()) {
             (Removal::Applied, Some(at)) => {
@@ -1365,8 +1378,8 @@ impl Report {
             _ => {}
         }
         match self.led().iter().find(|&&(server, _)| server == out) {
-            Some(&(_, term)) => self.went_quiet(out, term),
-            None => Ok(()),
+            Some(&(_, term)) => self.went_quiet(out, term).map(|()| judged),
+            None => Ok(judged),
         }
     }
 }
