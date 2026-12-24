@@ -26,6 +26,7 @@ pub mod client;
 pub mod core;
 pub mod format;
 pub mod invariants;
+pub mod invariants_before;
 pub mod message;
 pub mod node;
 pub mod queue;
