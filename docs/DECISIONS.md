@@ -35975,22 +35975,22 @@ plants ([51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584
 [51584352767](https://github.com/pchrysostomou/ananke/actions/runs/51584352767)).
 
 The review after that found more lines without a test
-([51590153829](https://github.com/pchrysostomou/ananke/actions/runs/51590153829)). A hold that nothing ends could
-be measured by a true clock and not by its node's, and it could be excused on a replica that leads, that was re-seeded
-or that has no term in the trace. In the node, a deletion that the engine refuses could count as done, and one whose
-switch fails could give the core back. Tests ask for all of it now, and for the hold that the next one cuts
-([51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846), beside three controls). The last
-review found two more: a hold could be measured by another server's clock, and a crash of another node could cut
-one ([51604313361](https://github.com/pchrysostomou/ananke/actions/runs/51604313361), beside a control).
+([51590153829](https://github.com/pchrysostomou/ananke/actions/runs/51590153829)). A hold that nothing ends
+could be measured by a true clock and not by its node's, and it could be excused on a replica that leads, that
+was re-seeded or that has no term in the trace. In the node, a deletion that the engine refuses could count as
+done, and one whose switch fails could give the core back. Tests ask for all of it now, and for the hold that
+the next one cuts ([51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846), beside three
+controls). The last review found three more: a hold could be measured by another server's clock, and a crash of
+another node could cut a hold or forget one that nothing ends
+([51604313361](https://github.com/pchrysostomou/ananke/actions/runs/51604313361), beside a control).
 
-The last part has these
-([51444641219](https://github.com/pchrysostomou/ananke/actions/runs/51444641219),
+The last part has these ([51444641219](https://github.com/pchrysostomou/ananke/actions/runs/51444641219),
 [51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), for the first
-[51439829581](https://github.com/pchrysostomou/ananke/actions/runs/51439829581), and for the hold that
-nothing ends and what is asked again [51584244263](https://github.com/pchrysostomou/ananke/actions/runs/51584244263)
-and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678); for the next hold, the clocks,
-the replicas that owe no election and the deletion that is refused or whose switch fails
-[51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846) and
+[51439829581](https://github.com/pchrysostomou/ananke/actions/runs/51439829581), and for the hold that nothing
+ends and what is asked again [51584244263](https://github.com/pchrysostomou/ananke/actions/runs/51584244263) and
+[51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678); for the next hold, the clocks,
+a crash of another node, the replicas that owe no election and the deletion that is refused or whose switch
+fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846) and
 [51604313361](https://github.com/pchrysostomou/ananke/actions/runs/51604313361)):
 
 | taken out or changed | what failed |

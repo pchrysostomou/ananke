@@ -6409,7 +6409,7 @@ impl Report {
     /// replay's state goes on past a reported gap exactly as if nothing had been
     /// reported, so a gap closes only when the server is reset, campaigns, leads,
     /// is re-seeded or crashes. The gap of a hold closes at the replica's next hold or at a
-    /// crash, and at nothing else. `gap` returning `Break` stops the replay.
+    /// crash of its node, and at nothing else. `gap` returning `Break` stops the replay.
     ///
     /// [`Report::timers_fire`] is this replay under [`TimerResets::ALL`], stopped at
     /// the first gap; the pinned seeds' predicates are the same replay with an arm
