@@ -14,7 +14,7 @@
 //! latency stay.
 // D-214
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
@@ -36,7 +36,8 @@ pub const PARENT: u64 = FIRST_RANGE;
 const SPLIT_KEY: &str = "k1";
 /// P's end, which is the right half's too, but in [`Case::Twice`].
 const END: &str = "k2";
-/// The key P splits at first in [`Case::Twice`], which is the right half's end there.
+/// The key P splits at first in [`Case::Twice`], which is the right half's end there. The first
+/// split's right half begins at it, and it is written there after that split.
 const EARLIER_KEY: &str = "k15";
 /// The right half's keys, written after the split. P's log names none of them, so no replay of
 /// it writes one. Where the right half splits too, it splits at the second.
@@ -115,8 +116,9 @@ pub struct Beside {
     pub held: u64,
     /// The index of the split in P's log.
     pub split: u64,
-    /// Where the node installed that range.
-    pub installed: usize,
+    /// Where the node installed that range, and in [`Case::Twice`] the first split's right half:
+    /// one range for each split of P's.
+    pub installed: BTreeMap<u64, usize>,
     /// Where it applied the split.
     pub applied: usize,
     /// The user keys from the split's to P's old end on the node's disk at the end.
@@ -166,6 +168,7 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
     if case == Case::Twice {
         let (earlier, _) = run.split(PARENT, EARLIER_KEY, voters)?;
         run.lead(earlier, second, voters)?;
+        put(&mut run, earlier, EARLIER_KEY)?;
         given.push(earlier);
     }
     let (right, split) = run.split(PARENT, SPLIT_KEY, voters)?;
@@ -196,20 +199,21 @@ pub fn beside(seed: u64, case: Case, range: RangeVariants) -> Result<Beside, Str
         run.change(held, back)?;
     }
     given.push(held);
-    let mut installed = from;
+    let mut installed = BTreeMap::new();
     for range in given {
-        installed = run.until(from, "the node was not fed the right half", |record| {
+        let at = run.until(from, "the node was not fed the right half", |record| {
             on(record, node)
                 && matches!(record.event, TraceEvent::RangeCreated {
                     range: of, cause: RangeCause::Snapshot, ..
                 } if of == range)
         })?;
         // The creation is traced at the switch. The replica runs once its store is open.
-        run.until(installed, "the range did not start there", |record| {
+        run.until(at, "the range did not start there", |record| {
             on(record, node)
                 && matches!(record.event, TraceEvent::RaftRecovered { range: of, .. }
                     if of == range)
         })?;
+        installed.insert(range, at);
     }
     if case == Case::Restarted {
         run.crash(node);
@@ -263,7 +267,8 @@ fn put(run: &mut Run, range: u64, key: &'static str) -> Result<(), String> {
 impl Beside {
     /// The correct node's verdict: the split changed P and nothing else. The run is sound, so
     /// no node refused an entry. Since its loss the node made one replica in R's span, the
-    /// install's. It has every key of that range, the one written after the split too. The fold
+    /// install's. It has every key of that range, the one written after the split too. Where P
+    /// splits twice, the first right half is made once as well, and its key is there. The fold
     /// counts each split that found its right half, which is every one of P's. Where the node
     /// voted in the split and has a part of R alone, the fold has it wait for R from its apply
     /// on. It made none.
@@ -298,10 +303,10 @@ impl Beside {
         let splits = 1 + usize::from(self.case == Case::Twice);
         let counted = folds.owners().splits_beside_their_right_half();
         let (made, found) = (self.made(), self.found());
-        if (counted, made) != (splits, 1) {
+        if counted != splits || made != vec![1; splits] {
             wrong.push(format!(
-                "{counted} splits found their right half, and the node made {made} replicas in \
-                 the last one's span"
+                "{counted} splits found their right half, and the node made {made:?} replicas in \
+                 their spans"
             ));
         }
         let waits: Vec<_> = folds
@@ -318,7 +323,8 @@ impl Beside {
         if waits != waits_for {
             wrong.push(format!("the node waits for {waits:?}, not {waits_for:?}"));
         }
-        if found.kept < self.case.keys().len() || !found.follows {
+        let earlier = splits == 1 || self.keys.contains(EARLIER_KEY.as_bytes());
+        if found.kept < self.case.keys().len() || !found.follows || !earlier {
             wrong.push(format!("{found:?}, keys {:?}", self.keys));
         }
         self.verdict(wrong, found)
@@ -371,7 +377,8 @@ impl Beside {
             follows: refused.is_empty(),
         };
         let did = (self.made(), found, self.refused());
-        if did != (1 + usize::from(votes), left, refused) {
+        let made = vec![1 + usize::from(votes); self.installed.len()];
+        if did != (made, left, refused) {
             wrong.push(format!(
                 "the replicas made, what is left, what is refused: {did:?}"
             ));
@@ -393,20 +400,25 @@ impl Beside {
         folds.verdict_of(Fold::Overlap).err()
     }
 
-    /// How many replicas the node made in the right half's span, from its install on.
-    fn made(&self) -> usize {
-        self.records[self.installed..]
-            .iter()
-            .filter(|record| {
-                on(record, self.node)
-                    && matches!(record.event, TraceEvent::RangeCreated { range, .. }
-                        if range == self.right || range == self.held)
-            })
-            .count()
+    /// How many replicas the node made in the span of each split's right half, from the install
+    /// there on.
+    fn made(&self) -> Vec<usize> {
+        let made = |(&held, &installed): (&u64, &usize)| {
+            let right = if held == self.held { self.right } else { held };
+            self.records[installed..]
+                .iter()
+                .filter(|record| {
+                    on(record, self.node)
+                        && matches!(record.event, TraceEvent::RangeCreated { range, .. }
+                            if range == right || range == held)
+                })
+                .count()
+        };
+        self.installed.iter().map(made).collect()
     }
 
     fn found(&self) -> Found {
-        let at = self.records[self.installed..self.applied]
+        let at = self.records[self.installed[&self.held]..self.applied]
             .iter()
             .filter(|record| on(record, self.node))
             .filter_map(|record| match record.event {
