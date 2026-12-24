@@ -39021,8 +39021,9 @@ a copy proposed again. The copies that this entry lets through can show such a r
 way.
 
 `the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset`
-asserts that nothing but liveness catches this variant. So it fails there, and the batch's audit
-has to admit this catch. What the variant does is older than this entry: the node before it
+asserts that nothing but liveness catches this variant. So it failed there. With all of the batch in it
+passes over the nightly's thousand seeds, so the audit had no catch to admit
+([51643964196](https://github.com/pchrysostomou/ananke/actions/runs/51643964196), D-221). What the variant does is older than this entry: the node before it
 installs such records on seeds 2047 and 3478
 ([51378561053](https://github.com/pchrysostomou/ananke/actions/runs/51378561053)). On the correct
 node none of the 16,049 installs of 1,000 seeds differs from its take
@@ -41482,4 +41483,148 @@ Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_te
 
 ---
 
-_Next entry: D-221. Add one before implementing anything not covered above._
+## D-221 — One audit settles the pins that ten decisions moved, once all ten stand together (CLAUDE.md's rule on pinned seeds; D-055, D-061; after D-209 to D-220; decided under the owner's delegation)
+
+A pinned seed is a run that a test holds to a mechanism. The test names the seed, asserts what happens
+in its run, and says which check has to speak. A rule that changes what a server sends, or when, gives
+the run of a seed another schedule. The seed then no longer shows what the test asks for, and the pin
+has to be settled again.
+
+Ten decisions change what a run does: D-209 to D-215, D-217, D-219 and D-220. D-216 and D-218 change
+what the checks ask, and move no run. With all of them on one branch, 32 tests that hold a pinned seed
+or a rare rate failed. This entry settles them.
+
+**Decided 2026-12-24** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### One audit, and not one for each decision
+
+A pin that one rule moves, the next rule moves again. Seed 137 has its shape back only where D-209,
+D-210 and D-215 stand together. Settled after the first of them, it would have been given another
+seed, and that one would have moved with the second. A search for a new seed also costs a thousand
+runs for each pin. So each of these entries names the pins that it moves and leaves them red, and the
+audit ran once, after the last of them had joined.
+
+### How a pin was settled
+
+1. Each seed ran under each decision alone, under all but each, with all of them out and with all of
+   them in. That says which decision moves the pin. A decision is taken out by its variant, which gives
+   the behaviour of before.
+2. A run **as found** has all of these variants on. `ranges_as_found`, `raft_as_found` and
+   `node_as_found` (`sim/lib.rs`) turn them on for the range layer, the cores and the node. They give
+   the run that the seed was pinned for, and the test asserts the old shape there.
+3. Where the seed no longer shows the shape, seeds 0 to 999 were searched for it on the code as it
+   stands. A seed that has it is pinned beside the old one.
+4. The test also asserts that the old seed does not show the shape as it stands. The day it does
+   again, the test says so.
+5. Where the seed keeps its shape with other numbers, the test has the new numbers, and no run as
+   found.
+
+No test was taken out and no bound was widened.
+
+### The tables
+
+**The one-group tests, the two library tests and the tied read peak.** Sixteen tests failed. Unless a line says otherwise, the figures come from [one run on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51631323441). It ran each seed under each decision alone, under all but each, with all of them out and with all of them in, and searched seeds 0 to 999. With the decisions out (`RAFT_AS_FOUND`), every pin of `sim/tests/raft.rs` holds with its old numbers. D-213 moves no run of these tests on one group, since no server is left out there.
+
+| Test | Seed | Pinned for | Moved by | What the run does now | What the test asserts now |
+|---|---|---|---|---|---|
+| `the_seed_42_trace_is_written_for_the_studio` | 42 | the trace itself | D-212, D-215, D-219; first at 2.869 s, where a leader that has just stepped down waits now | it passes every check | the new hash, `27d69a7de32d2221` |
+| `seed_5909_passes_under_both_bugs_together_which_is_the_finding` | 5909 | D-042's half alone, harmless | D-212 under `IgnoreIncarnation`; D-212, D-215, D-219 under the other two | under the pair, server 1's progress is stale and server 1 is uncounted; the other two runs leave nothing stale | the same half, on server 1 under the pair |
+| `seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget` | 3085, 4065 | a window of many reads open at once (D-080) | D-215 on both; D-212 as well on 4065 | no key has even 8 operations open at once | the window on the seeds as found; its absence on the server as it stands; the window on seed 954 there (564 operations, 289 gets, 12 open) |
+| `seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge` | 132 | no wedge, and which run refuses a store | D-215, first at 6.710 s | the two runs that share a snapshot directory refuse server 3; the other two refuse nothing | no wedge; D-042's half under the pair, on server 3; its fix under `SharedSnapshotDir` alone |
+| `seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges` | 680 | no wedge, and D-042's half absent | D-212 and D-219 | D-042's half is back under `IgnoreIncarnation` alone, on server 1 | that half, and still no wedge |
+| `seed_687_which_the_premerge_found_stays_green` | 687 | a quiesced engine does no work, and the store is refused again (D-044) | D-219, first at 3.614 s | no store is refused | all of the old pin on the seed as found; no refusal for lost state on the server as it stands |
+| `seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark` (new) | 5 | the same, refused on the durable mark | | server 2 is refused at 18.822 s and again at 18.854 s, on the mark | both refusals, the restart between them, and no work of the engine |
+| `the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` | 2509 of eleven | which runs step a leader down with a follower uncounted | D-212 | leader 2 does, in terms 7 and 8, with server 3 uncounted | seed 2509 is the one that does |
+| `the_nightlies_removed_catches_meet_the_sweeps_assertions` | 4814, 5153 and 2305 of 28 | which runs keep the isolation a nightly named, and which are caught over their own bug | D-215, and D-212 as well on 5153 | 4814 has lost the isolation; 5153 and 2305 are caught by the same check, at another time and on another server | five seeds that keep it; the two catches in their new words |
+| `seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time` | 1 | a rise decided before an isolation and traced inside it (D-047) | D-215, first at 1.231 s | the same shape, seven times; the first isolation begins at 1.24263 s | the same, with the new times |
+| `seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation` | 4 | a message received before an isolation and taken inside it (D-050) | D-215, first at 1.210 s | the same shape, once, at server 2's change from term 9 to 10 | the same, with the new times |
+| `the_reseed_episode_record_is_identical_with_one_worker_and_four` | 514, 7124 | a tie, to test how a maximum is kept | D-215 on 514, D-212 on 7124 | 55 and 200 entries, no tie | the tie on the seeds as found |
+| `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | 512 | `FollowerNeverCompacts` breaks the bound of 768 entries | D-212 and D-219 | 614 entries, inside the bound | the catch on 512 as found and on seed 324 as it stands (1,025 entries); 512 passes as it stands |
+| `seed_21_a_refused_followers_zero_opens_no_window` | 21 | `RefusalNotDurable` caught because the refusal is read | D-215, first at 1.217 s | no store is refused | the catch on 21 as found and on seed 59 as it stands; 21 quiet as it stands |
+| `a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is` | 1972 | a run to cut the shape from (D-103) | D-209 and D-213 together | where range 5 is cut, range 4 still waits for a write that it gets later | the same shape on seed 1969 |
+| `a_split_from_restarted_with_no_split_done_is_its_settle_alone` | 0 | a split asked and not done (D-120) | D-209 and D-210, each alone | the split is done | the same on seed 20 |
+| `the_node_names_the_same_tied_read_peak_with_one_worker_and_four` | 2, 3 | a tie, to test how a maximum is kept | D-209, D-210, D-215, D-219 | 7 and 4 reads, no tie | the tie on the seeds as found |
+
+- **Seed 1972 cannot run as found.** As found, the node keeps a bug that check 23 catches since D-211 (a leader's lease answers a collector), so the whole run fails. The seed only gives a run to cut the shape from, and 91 of seeds 1969 to 2268 can.
+- **The variants are caught as often as before.** `RefusalNotDurable` is caught on 62 of 1,000 seeds, and D-113 counted 54. `FollowerNeverCompacts` is caught on 5 of 1,000, as before. `IgnoreIncarnation` leaves a leader's progress stale on 409 of 1,000.
+- **The pair of `IgnoreIncarnation` and `SharedSnapshotDir` is caught on none of 1,000 seeds,** where D-078 counted four. `SharedSnapshotDir` alone is caught on none of them either, though it scrambles a live stream that the follower never installs afterwards on 80 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51634142774)). Its catch is asserted at 10,000 seeds only. There it is caught on 7, each time by the liveness check ([run](https://github.com/pchrysostomou/ananke/actions/runs/51635235115)). The last nightly of `main` caught it on 9 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51565322154)).
+- **The settled tests pass** at 20 and at 1,000 seeds ([raft.rs, and the other tests at 20](https://github.com/pchrysostomou/ananke/actions/runs/51632726382), [the library at 1,000](https://github.com/pchrysostomou/ananke/actions/runs/51634142774)). In the first run one case is red because it asked for more seeds than the workflow allows. No test ran in it.
+
+**The tests on the node and on the sharded database.** Sixteen tests failed. Unless a line says otherwise, the figures come from [one run on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51639764459). It ran each seed under each decision alone, under all but each, with all of them out and with all of them in, and searched seeds 0 to 999. With the decisions out every pin holds as it was found, but for seed 3478 and the correct half of check 7's test. "As found" is that run, and "now" is the node as it stands.
+
+| Test | Seed | Pinned for | Moved by | What the run does now | What the test asserts now |
+|---|---|---|---|---|---|
+| `seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound` | 2272 | A right half that can never have a majority is excused from the meta bound (#220). | D-209 and D-219 together bring it back. | Node 2's log rots at 4.274 s and its store is refused, while node 3 still lags behind range 2's split at 146. Both are installed past the split, at 155, so node 1 alone holds range 19. Meta had named the range at 3.862 s, before it was owed. | The seed as found, unchanged. On the correct node: the three conditions, of whichever range is excused, and that the bound holds there without the exception too. |
+| `seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken` | 2272 | The bound trips with one condition broken. | As above. | As above, so no condition decides the verdict there. | The seed as found, unchanged. Absent from the correct node: a right half that fails the bound without the exception. |
+| `seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read` | 128, 643, 986 | The situation's absence, since no store was refused. | D-209 (643) | A crash at 5.170 s rots node 1's log on seed 643, and its store is refused at 5.576 s. No store is refused on the other two. | Fewer than two stores refused, which is what the situation needs. The rest is unchanged. |
+| `the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival` | 12, 30; new 15, 327; record of 20 | A parent's first generation that meta applies after its second. | D-209, D-210 and D-215, and D-219 on seed 12 | On 12, 20 and 30 meta applies no first generation after the second. Seed 20 splits ranges 3 and 4. | 12 and 30 as found, and 15 and 327 on the node as it stands. Seed 20's split parents are 3 and 4, and check 16 is quiet there. |
+| `the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps` | 41, 74, 81, 82; new 66, 113, 117, 123 | Two groups of range 0 grant one block at index 2 to two runs. | D-209 | Check 7 still trips, and the grants clause does not. | The four old seeds as found, and the four new ones on the node as it stands. |
+| `seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling` | 137 | A left half that is wedged beside a right half that is live. | D-209, D-210 and D-215 together bring it back. D-195 had moved it off. | Range 3 splits at `k3`. Its left half is wedged, and range 22, the right half, is live. | The shape, on the node as it stands. |
+| `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | 2388; new 538 | A right half that a voter got by an install, to take out of the trace as a plant. | D-209, D-219 | On 2388 range 5 does not split. On 538 node 1 gets range 38 past range 3's split at 46. | The plant, on 2388 as found and on 538 now. |
+| `seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder` | 2388; new 538 | A voter that is installed past a split gets the right half by its placeholder. | D-209, D-219 | As above. | The same, on 2388 as found and on 538 now. |
+| `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second` | 522; new 8, 568 | The correct half: the node makes the range once, by the split, and refuses the snapshot for it. | D-209, D-210, D-215 | On 522 no node refuses a snapshot so. On 8 node 3 refuses range 54's before the split, on 568 node 2 refuses range 6's after it. | 522 as found, and one new seed for each order. |
+| `seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry` | 2994 | A replica that lost its log votes, and its vote elects a leader that has the entry. | D-209, D-212 | The same shape with other numbers: ranges 5, 2 and 1, candidate 1 in term 2, voter 2. | The same, with these numbers. |
+| `seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse` | 204, 8; new 20 | A wedge that the run's true end alone would excuse, on a whole range and on a split one. | D-209, D-210 and D-215 on both, D-217 on 204, D-219 on 8 | 204 has the split range's shape now, on range 4. On 8 the wedged ranges are whole ones. 20 has the whole range's shape, on range 5. | 204 and 8 as found, 20 and 204 now, and the old shapes' absence. |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it` (was seed 3478) | 3478; new 1684 | An install puts down an older snapshot's table (D-216). | D-166's question to the range's leader, which has no variant. With it out as well, 3478 holds. | 3478 has no such install. On 1684 node 3 installs range 3's snapshot at 227 and holds the two keys of 209. | The shape on 1684 now, check 24's words, and that without this install the read bound alone speaks. Check 24's silence on 3478. |
+| `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | 32; new 468 | A half of a split that is asked for no write until long after the heal, and is not slow. | D-209, D-210, D-217, D-219 | On 32 range 3 answers a write inside the bound. On 468 range 5 has the shape. | 32 as found, 468 now, and the shape's absence from 32. |
+| `seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse` | 145; new 9 | A stall that older evidence would excuse (D-102). | D-209, D-215 | 145 fails on `k3`, and no such stall is there. 9 has it, on `k1` of range 2. | 145 as found and 9 now. |
+| `seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it` | 89; new 394 | A read waits because an install that is under way holds its range. | D-209, D-215 | On 89 no install holds a read. On 394 server 3's replica of range 2 does. | 89 as found and 394 now. |
+| `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep` | the first thousand; new 868, 257 | Both ways to trip the write bound: no write after the heal, and a late one. | D-195, long before this batch | 1 run of 500 has no write and 5 have a late one. | One seed for each way at every tier, and the two together over the thousand. |
+
+- **The five rows on seeds 2272, 128, 643 and 986 and on checks 16 and 7** were measured before D-215's rules 5 and 6 joined ([run](https://github.com/pchrysostomou/ananke/actions/runs/51636328372), records in [another](https://github.com/pchrysostomou/ananke/actions/runs/51638042640)). Those two rules move none of these pins: each test answers the same with only them out as with everything in.
+- **The write bound is tripped less often since D-195.** Of the 500 uniform runs of the first thousand seeds, 1 has no write and 5 have a late one. With the ten decisions out it is 3 and 1, and with D-195's answers out as well 17 and 6. Over seeds 0 to 2999 it is 5 and 10 of 1,500. How D-195's answers do it was not traced.
+- **Seed 3478 cannot run as it was found.** A node that holds a silent replica asks the range's leader about it (D-166), and no variant takes the question out. With the question out in a copy of the tree the seed holds.
+- **D-217 does not prevent that install.** The clean-up goes by the takes' numbers, 127 and 128 on seed 1684, and under the variant the directory's own number stays 0. A copy of the tree that prints the files shows the clean-up empty the directory while the next take writes there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51643391573)). It is rare: none of seeds 0 to 999 has it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51641221581)).
+- **The correct half of check 7's test cannot run as found.** With D-211's rule for a leader's lease out, check 23 names seed 0.
+- **The correct node passes** all checks on seeds 0 to 999 of the node's sweep and of its quorum scenario.
+- **The settled tests pass**: all of these files at 20 seeds, where seed 3478's test alone failed, which seed 1684's replaces, and `shard.rs`, `raft.rs`, `ranges.rs` and the library at 1,000 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51642705198)). Seed 1684's test passes in [its own run](https://github.com/pchrysostomou/ananke/actions/runs/51643964196).
+
+### What else came out of it
+
+**The correct system did nothing wrong.** The correct server on one group passes seeds 0 to 999
+([51631323441](https://github.com/pchrysostomou/ananke/actions/runs/51631323441)). The correct node passes them in its sweep and in its quorum scenario
+([51639764459](https://github.com/pchrysostomou/ananke/actions/runs/51639764459)).
+
+**Four rates are low, and one pin replaces two of them at every tier.** The tables have the numbers.
+`SharedSnapshotDir` on one group and its pair with `IgnoreIncarnation` were caught on none of a
+thousand seeds. The catch is asserted at 10,000 seeds alone, and holds there. The write bound's two
+arms under `ClientIgnoresMismatch` are rare since D-195, and seeds 868 and 257 hold one each. The
+older table of the shared directory is on none of a thousand seeds, and seed 1684 holds it.
+On the node this variant and its pair with `IgnoreIncarnation` are caught by liveness alone over the
+nightly's thousand seeds ([51643964196](https://github.com/pchrysostomou/ananke/actions/runs/51643964196)). D-210 had met one more catch there, on seed
+17, and it is gone.
+
+**Four pins cannot run as found, or only in part.** Seed 3478 is one: D-166's question to the range's
+leader has no variant. Seed 1972 is another. As found the node has D-211's bug of a leader's lease,
+which check 23 names, so the run fails as a whole. The correct half of check 7's test fails for the
+same reason on seed 0. And seed 2994 belongs to the quorum scenario, whose node takes no range set.
+Each of them runs on the code as it stands.
+
+### Two tests that were settled when the branches joined
+
+- `a_node_that_refuses_only_one_range_is_caught_by_the_disks_rot_on_the_sharded_sweep`. It asserted
+  that state machine safety fails some run, and the gate's 20 seeds no longer had one. That is chance.
+  Of 1,000 seeds it fails first on 73, and on 87 with every new rule out. Check 20 catches the variant on
+  269, and on 278 with them out ([51625247721](https://github.com/pchrysostomou/ananke/actions/runs/51625247721)). So check 20's catch is asserted at every tier now, and
+  state machine safety's from 1,000 seeds on (D-061).
+- `a_split_that_ignores_a_right_half_makes_one_over_it`. D-212 gave the run a second way to end, and the
+  harness's words had room for one. D-214 has the cause and the numbers.
+
+### The nightly's rows
+
+The pin of seed 5 is a new row of 0.2 CPU seconds, in shard 5 and in CI's group 1, the lightest of the six
+([51596037570](https://github.com/pchrysostomou/ananke/actions/runs/51596037570)). The other 30 tests of the
+audit that have a row were weighed again, each alone beside the reference test on two machines
+([51644838173](https://github.com/pchrysostomou/ananke/actions/runs/51644838173)). Fourteen take more than a
+tenth longer and have new weights, most of them because they run a seed as found and a new one. The write
+bound's test runs a thousand seeds at most, and its two pins add less than a tenth. Shard 22 is the longest,
+with 7,876.1 CPU seconds.
+
+Replay with `cargo test --profile sweep -p ananke-sim --all-features --test raft --test node --test shard`
+and `cargo test --profile sweep -p ananke-sim --all-features --lib`. The tests named above run their
+seeds at every tier. `ANANKE_SEEDS=1000` gives the rates.
+
+---
+
+_Next entry: D-222. Add one before implementing anything not covered above._
