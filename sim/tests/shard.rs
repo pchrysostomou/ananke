@@ -63,6 +63,9 @@ struct Seen {
     /// Those of them only D-142's reading excuses: a replica quarantined under D-130 counted as
     /// a voter that cannot vote, by the owner's ruling of 2026-11-15.
     meta_excused_by_the_quarantine: Vec<(u64, shard::MetaLag)>,
+    /// Those of them only D-214's reading excuses: a voter whose split's apply made no replica of
+    /// the right half beside a part of it, counted as one that cannot vote.
+    meta_excused_beside_a_part: Vec<(u64, shard::MetaLag)>,
     /// Whether every key the fixed map would ask is asked by the write bound.
     keys_asked: Result<(), String>,
     slowest_write: Option<Duration>,
@@ -342,6 +345,11 @@ fn seen_of(seed: u64) -> Seen {
             .into_iter()
             .map(|lag| (seed, lag))
             .collect(),
+        meta_excused_beside_a_part: report
+            .meta_lags_excused_beside_a_part()
+            .into_iter()
+            .map(|lag| (seed, lag))
+            .collect(),
         keys_asked: every_key_still_asked(&report),
         slowest_write,
         recovery_from_heal: from_heal,
@@ -616,6 +624,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             .count(),
         by_the_quarantine
             .iter()
+            .map(|(seed, lag)| (*seed, lag.range, lag.generation))
+            .collect::<Vec<_>>(),
+    );
+    // D-214: and what a voter beside a part of the range adds to it.
+    println!(
+        "shard: of those, excused only because a voter whose split's apply made no replica beside \
+         a part of the range counts as one that cannot vote (D-214), as (seed, range, \
+         generation): {:?}",
+        seen.iter()
+            .flat_map(|s| &s.meta_excused_beside_a_part)
             .map(|(seed, lag)| (*seed, lag.range, lag.generation))
             .collect::<Vec<_>>(),
     );

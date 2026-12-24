@@ -2324,7 +2324,9 @@ impl<E: Environment> Task<E> {
     /// table: it waits, finds the range here and leaves it as it is. And this install waits for
     /// a split that is in flight. If that split made the right half, the second ask refuses the
     /// install. If it removed the right half's span, on a node that was no voter, the install
-    /// goes in after it. `SplitIgnoresHeldRightHalf` asks once and holds nothing.
+    /// goes in after it. The second ask also refuses the install where the parent has got a
+    /// descriptor over that span since the first: by its log, or when the host stepped an install
+    /// of its own (D-133). `SplitIgnoresHeldRightHalf` asks once and holds nothing.
     ///
     /// Otherwise the repair is a placeholder's: the stream's term, no vote, no kept
     /// tail and an incarnation drawn fresh from the node's generator (Q26, D-042). **A node
@@ -6608,7 +6610,7 @@ pub(crate) mod tests {
     /// nowhere else (D-214). R9 is being made over `[k5, k7)` and is let go after 5 ms. A range
     /// next to it on either side does not wait. One that shares a key with it does, whether it
     /// reaches past the start, past the end or past both, and so does R9 itself, wherever it is
-    /// made. Nothing is held at the end.
+    /// made. One that waits holds nothing meanwhile, and nothing is held at the end.
     // D-214
     #[test]
     fn two_that_make_a_replica_wait_where_their_spans_meet_and_nowhere_else() {
@@ -6627,9 +6629,11 @@ pub(crate) mod tests {
                 let made = switching.enter_to_make(&env, R9, key("k5")..key("k7"));
                 let made = made.await;
                 env.spawn("made", {
-                    let env = env.clone();
+                    let (env, switching) = (env.clone(), switching.clone());
                     async move {
-                        env.clock().sleep(HELD).await;
+                        env.clock().sleep(HELD / 2).await;
+                        assert!(!switching.holds(R5), "one that waits holds nothing");
+                        env.clock().sleep(HELD / 2).await;
                         drop(made);
                     }
                 });

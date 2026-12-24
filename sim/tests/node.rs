@@ -1842,8 +1842,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         coverage.crash_cut_installs,
         coverage.crash_cut_install_seeds,
     );
-    // D-214. Printed and not asserted. It takes a lost store, a parent whose log nobody
-    // compacted, and a right half that reaches the node before its parent does.
+    // D-214. Printed and not asserted. It takes a lost store, a parent whose leader still has
+    // its log from before the split, and a right half that reaches the node before that log does.
     println!(
         "node: splits that found their right half, or a part of it, on their node already \
          (D-214): {} on {}/{seeds} seeds",
