@@ -11,7 +11,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ClientOp, DropReason, Instant, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
-use ananke_raft::invariants::{self, Checker};
+use ananke_raft::invariants::{self, Checker, IncomingJudged};
 use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
@@ -4064,11 +4064,20 @@ fn the_membership_scenario_has_byte_identical_traces_for_one_seed() {
 #[test]
 fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
     let coverage = Mutex::new(MembershipCoverage::default());
+    let judged = Mutex::new(IncomingJudged::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::Correct);
         tally(&coverage).add(&report);
         report
-            .check()
+            .checked()
+            // D-216: a grow takes on servers 4 and 5, so check 13 had their logs to judge.
+            .and_then(|incoming| {
+                *tally(&judged) += incoming;
+                if report.grow_completed && incoming.voters < 2 {
+                    return Err(format!("seed {seed}: the grow completed, and {incoming}"));
+                }
+                Ok(())
+            })
             // PROPOSED(D-058): a joining server fed by snapshot, on every seed.
             .and_then(|()| {
                 let fed = report.snapshot_fed_joiners();
@@ -4103,6 +4112,7 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Membership: {coverage:?}");
+    eprintln!("Membership: {}", judged.into_inner().unwrap());
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
