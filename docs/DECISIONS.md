@@ -35393,8 +35393,10 @@ begins, and at first it exempted its replica to the end of the run where nothing
 core go passed. Now such a hold is a gap itself, once it has lasted longer than the bound, by the clock of its node.
 The check asks for the length of the hold alone. An append that reaches the node does not put the gap off, since a
 held core takes none. That the replica is a learner does not excuse it, nor that it leads, was re-seeded or has no
-term in the trace yet. A crash cuts a hold and does not end it. The gap has words of its own, and no trace event is
-new for it. Every scenario that asks the timer check asks this.
+term in the trace yet. A crash cuts a hold and does not end it. The next hold of the same replica cuts it too. A held
+core cannot be held again, so the node had let it go before that and had not said so. The first hold is then asked
+how long it stood until the next one began. The gap has words of its own, and no trace event is new for it. Every
+scenario that asks the timer check asks this.
 
 An install's hold has no record before its switch or its release. So one that comes to neither has none, and the
 check reads its core as one that runs. One whose switch is traced and whose core is never given back is still
@@ -35410,8 +35412,8 @@ Three limits stay. A hold that does end is exempt however long it lasted, as an 
 that collect print the longest. The timer check is asked of uniform runs alone, and of ranges with a majority up.
 And a hold that a crash or the end of the run cuts past the bound fails a correct node. A hold lasts as long as the
 disk takes, and as long as the jobs before it in the queue of the snapshot task take. Neither has to do with an
-election. No run of this tree has such a hold. Where the disk takes up to 10 ms for an operation and not 2, four of
-200 membership seeds end inside one, and the check fails each
+election. No run of this tree has such a hold. Where the disk takes up to 10 ms for an operation and not 2, the
+check fails four of 200 membership seeds, whose runs end inside one
 ([51591146716](https://github.com/pchrysostomou/ananke/actions/runs/51591146716)). The installs of the
 sharded sweep wait in the same queue, and hold a core for up to 959 ms: 225 of their 8,556 holds at 1,000 seeds are
 past 400 ms ([51590088826](https://github.com/pchrysostomou/ananke/actions/runs/51590088826)). So before
@@ -35806,7 +35808,9 @@ cap, install, and all of `collection` with 1,000 runs of each shape
 With the rule on a hold that nothing ends, the node, membership on the node and the sharded sweep passed at 1,000
 seeds again, and every shape of `collection` at 1,000 runs. What the two checks had to judge there is what the table
 above says ([51583096650](https://github.com/pchrysostomou/ananke/actions/runs/51583096650) and
-[51585605751](https://github.com/pchrysostomou/ananke/actions/runs/51585605751)).
+[51585605751](https://github.com/pchrysostomou/ananke/actions/runs/51585605751)). The rule that the next hold cuts
+the one before it came in after that. Membership on the node and every shape passed with it once more, and every figure
+of the table is the same ([51593602677](https://github.com/pchrysostomou/ananke/actions/runs/51593602677)).
 
 **Plants.** Each line of the rule was taken out alone, beside a control that passed, and a test failed each time.
 The commits that brought the lines say which. The first half has the refusal and its two causes, the void, the
@@ -35826,6 +35830,13 @@ and with them the refusal of a question that does not carry its asker's client. 
 plants ([51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678) and
 [51584352767](https://github.com/pchrysostomou/ananke/actions/runs/51584352767)).
 
+The review after that found more lines without a test
+([51590153829](https://github.com/pchrysostomou/ananke/actions/runs/51590153829)). A hold that nothing ends could
+be measured by a true clock and not by its node's, and it could be excused on a replica that leads, that was re-seeded
+or that has no term in the trace. In the node, a deletion that the engine refuses could count as done, and one that
+fails could give the core back. Tests ask for all of it now, and for the hold that the next one cuts
+([51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846), beside three controls).
+
 The last part has these
 ([51444641219](https://github.com/pchrysostomou/ananke/actions/runs/51444641219),
 [51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), for the first
@@ -35843,6 +35854,10 @@ and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/515842646
 | the end of a hold is no decision that can move a verdict | `a_timer_catch_removed_by_the_hold_of_a_collection_at_the_flags_decision` |
 | a hold that nothing ends is exempt; every hold is asked for its length, also one that ends; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound` and `a_removed_voter_is_no_violation_and_is_counted`, each |
 | a crash ends a hold, or the end of the next hold counts for it; the end of another replica's hold does, four plants; a replica with no vote is excused; an append puts the gap off; the gap outlives a crash | the first of these two, each |
+| a hold is ended by the end of the replica's next one; the next one leaves the first counting, or does not start a count of its own; the hold of another range or another server cuts it | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
+| a hold that nothing ends is measured by a true clock; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
+| a deletion that the engine refuses counts as done; one that fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
+| the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
 | the snapshot task does not ask for the silence, the span, the incarnation or the range's hold before the mark | the same, each |
 | a proof is taken by a replica that leads, that has heard a leader, or that has another descriptor or incarnation | `a_proof_that_its_replica_has_moved_on_from_holds_no_core`, each |
