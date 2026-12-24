@@ -6270,9 +6270,10 @@ impl Report {
     /// resets its clock (PROPOSED D-134). So is a replica whose core the node holds to
     /// delete it, from its `RangeCollectionHeld`: the deletion ends it, and where the node
     /// lets it go with nothing deleted, its `RangeCollectionReleased` ends the hold and
-    /// resets its clock (D-166). The first gap [`Report::replay_timers`] finds
-    /// under every reset arm, in a range whose unimpaired replicas form a majority
-    /// (SHARD.md §8), is the violation.
+    /// resets its clock. A hold of that kind that neither of the two ends is a gap itself,
+    /// once it has lasted longer than the bound (D-166). The first gap
+    /// [`Report::replay_timers`] finds under every reset arm, in a range whose unimpaired
+    /// replicas form a majority (SHARD.md §8), is the violation.
     ///
     /// The check is per (range, server) (SHARD.md §8): a replica's timer is its
     /// own, reset by what reaches *it*, so one range's heartbeats must not stand in
@@ -6388,8 +6389,32 @@ impl Report {
             )
     }
 
+    /// Whether anything ends the hold of a collection that the record at `index` opens: the
+    /// deletion, or the release where nothing was deleted. A crash does not. It cuts the hold,
+    /// and the trace does not say what the node would have done.
+    ///
+    /// An install's hold needs no such question. Its one record is traced where it ends, so a
+    /// hold that nothing ends has none, and nothing exempts it (PROPOSED D-091, D-134).
+    // D-166
+    fn collection_ends(records: &[TraceRecord], index: usize, range: u64, server: u64) -> bool {
+        let ended = records[index + 1..].iter().find_map(|r| match &r.event {
+            TraceEvent::RangeRemoved { range: g, .. } => {
+                let on = r.node.map(|node| u64::from(node.get()));
+                ((*g, on) == (range, Some(server))).then_some(true)
+            }
+            TraceEvent::RangeCollectionReleased {
+                server: s,
+                range: g,
+            } => ((*g, *s) == (range, server)).then_some(true),
+            TraceEvent::NodeCrashed { node } => (u64::from(node.get()) == server).then_some(false),
+            _ => None,
+        });
+        ended == Some(true)
+    }
+
     /// The timer check's replay, with the reset arms `resets` names switched on,
-    /// handing `gap` every stretch in which a running follower went past its bound:
+    /// handing `gap` every stretch in which a running follower went past its bound,
+    /// and every hold of a collection that went past it and that nothing ends (D-166):
     /// once per stretch, at the first record past the bound, in record order. The
     /// replay's state goes on past a reported gap exactly as if nothing had been
     /// reported, so a gap closes only when the server is reset, campaigns, leads,
@@ -6442,6 +6467,12 @@ impl Report {
         // does not measure a replica whose core is held.
         // D-166: nor one whose core the node holds to delete it.
         let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // The replicas in the hold of a collection that nothing ends, each since when. Their
+        // nodes hold them for good, so what is asked of them is the length of the hold, whatever
+        // reaches the replica meanwhile, and whether or not it owes an election. A crash ends
+        // that, as it ends every hold.
+        // D-166
+        let mut endless: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
         // The placeholders, from each `RangeReplicaCreated` to its replica's
         // `RangeCreated` (SHARD.md §8): a placeholder has no core and so no election
         // timer, and the check skips it. A crash forgets every placeholder on the node,
@@ -6814,11 +6845,16 @@ impl Report {
                 // the hold is as long as the disk makes it. The node traces where it takes
                 // the hold, as it takes it, so the exemption opens there under either
                 // reading of the records. Mostly the replica's `RangeRemoved` ends it, above.
-                TraceEvent::RangeCollectionHeld { server, range }
-                    if resets.collection_hold && up.contains(&(*range, *server)) =>
-                {
-                    up.remove(&(*range, *server));
-                    held.insert((*range, *server));
+                // A hold that nothing ends would exempt its replica for the rest of the run,
+                // which an install's never does, so that one is asked how long it lasts.
+                TraceEvent::RangeCollectionHeld { server, range } if resets.collection_hold => {
+                    let replica = (*range, *server);
+                    if up.remove(&replica) {
+                        held.insert(replica);
+                    }
+                    if !Self::collection_ends(&self.records, index, *range, *server) {
+                        endless.insert(replica, at);
+                    }
                 }
                 // D-166: **and its close where nothing was deleted.** The core goes on, so the
                 // replica is back in the running set and its clock starts here, as at the
@@ -6885,30 +6921,32 @@ impl Report {
                     // replica is down for the ordinary reason now, and its restart's
                     // `RaftTerm` is what re-admits it.
                     held.retain(|&(_, s)| s != server);
+                    endless.retain(|&(_, s), _| s != server);
                     // D-109: and so do its placeholders, which held nothing.
                     placeholders.retain(|&(_, s)| s != server);
                 }
                 _ => {}
             }
             let mut flagged = BTreeSet::new();
-            for &(range, server) in &up {
-                if leaders.contains(&(range, server))
-                    || reseeded.contains(&(range, server))
-                    || placeholders.contains(&(range, server))
-                    || removed.contains(&(range, server))
+            for &(range, server) in up.iter().chain(endless.keys()) {
+                // D-166: since when a hold that nothing ends has lasted.
+                let hold = endless.get(&(range, server)).copied();
+                if hold.is_none()
+                    && (leaders.contains(&(range, server))
+                        || reseeded.contains(&(range, server))
+                        || placeholders.contains(&(range, server))
+                        || removed.contains(&(range, server)))
                 {
                     continue;
                 }
                 // D-174: asked last, so that what is counted is the replicas this skip
                 // alone answers for.
-                if non_voters.contains(&(range, server)) {
+                if hold.is_none() && non_voters.contains(&(range, server)) {
                     replay.skips.non_voters.insert((range, server));
                     continue;
                 }
-                let since = clocks
-                    .last_reset
-                    .get(&(range, server))
-                    .copied()
+                let since = hold
+                    .or_else(|| clocks.last_reset.get(&(range, server)).copied())
                     .unwrap_or(at);
                 if at.duration_since(since) > bound_for(server)
                     && reported.get(&(range, server)) != Some(&since)
@@ -6933,6 +6971,7 @@ impl Report {
                             .get(&(range, server))
                             .copied()
                             .unwrap_or(0),
+                        held: hold.is_some(),
                     };
                     if gap(found).is_break() {
                         return replay;
@@ -7071,7 +7110,8 @@ pub struct TimerResets {
     pub released_hold: bool,
     /// The hold that a node takes to delete its own replica: the replica leaves the replay's
     /// running set at its `RangeCollectionHeld`, and its `RangeCollectionReleased` puts it
-    /// back, its clock reset, where nothing was deleted.
+    /// back, its clock reset, where nothing was deleted. A hold that nothing ends is a gap
+    /// once it is past the bound.
     // D-166
     pub collection_hold: bool,
 }
@@ -7152,7 +7192,9 @@ impl TimerResets {
 }
 
 /// One stretch in which a running follower, neither leading nor re-seeded, went
-/// past its timer bound in the timer check's replay ([`Report::timer_gaps`]).
+/// past its timer bound in the timer check's replay ([`Report::timer_gaps`]), or in which
+/// a node held a replica's core to delete it for longer than that, and nothing ended the
+/// hold (D-166).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerGap {
     /// The server.
@@ -7161,7 +7203,7 @@ pub struct TimerGap {
     /// replica's, not the node's (SHARD.md §8).
     // PROPOSED(D-071): the timer check is per (range, server).
     pub range: u64,
-    /// Its clock's last reset under the replay's arms.
+    /// Its clock's last reset under the replay's arms, or the beginning of the hold.
     pub since: Instant,
     /// The first record past its bound: where the check would have reported it.
     pub at: Instant,
@@ -7185,6 +7227,9 @@ pub struct TimerGap {
     // PROPOSED(D-091): the node's live install holds one range, and the replay does
     // not measure a replica whose core is held.
     pub live_installs: usize,
+    /// Whether it is the hold of a collection that nothing ends, and no core that ran.
+    // D-166
+    pub held: bool,
 }
 
 impl TimerGap {
@@ -7193,6 +7238,13 @@ impl TimerGap {
     // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
     // names.
     pub fn violation(&self) -> String {
+        // D-166
+        if self.held {
+            return format!(
+                "timers: server {} has held the core of its replica of range {} since {:?} to delete it, and had neither deleted the replica nor let the core go by {:?}",
+                self.server, self.range, self.since, self.at
+            );
+        }
         format!(
             "timers: server {}'s replica of range {} heard from no leader of its term and granted no vote since {:?} and had not campaigned by {:?}",
             self.server, self.range, self.since, self.at
@@ -12979,6 +13031,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a snapshot the server took is not a completed install and excuses nothing",
         );
@@ -13014,6 +13067,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 1,
                 live_installs: 0,
+                held: false,
             }],
         );
 
@@ -13032,6 +13086,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a restated server is running again and measured again",
         );
@@ -13079,6 +13134,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 1,
                 live_installs: 0,
+                held: false,
             }],
             "the check as it stood on 1a1cad2 flags the window",
         );
@@ -13187,6 +13243,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 1,
+                held: false,
             }],
             "the check as it stood on 1d17dcc flags the stretch the hold runs through",
         );
@@ -13207,6 +13264,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a restated replica is running again and measured again, from its restatement",
         );
@@ -13619,6 +13677,7 @@ mod tests {
         let mut late = followers[..1].to_vec();
         late.push(silence(ms(410)));
         late.push(on(420, 1, held(1, SINGLE_GROUP)));
+        late.push(on(800, 1, range_removed(SINGLE_GROUP)));
         late.push(silence(ms(2000)));
         assert_eq!(gaps(late), [(1, SINGLE_GROUP, ms(0), ms(410))]);
 
@@ -13644,6 +13703,141 @@ mod tests {
         ));
         never_held.push(silence(ms(410)));
         assert_eq!(gaps(never_held), [(1, SINGLE_GROUP, ms(0), ms(410))]);
+    }
+
+    /// What exempts a held core is a hold that ends: at the deletion, however late, or at the
+    /// release. One that nothing ends is a gap once it has lasted longer than the bound, as an
+    /// install's is, which has no record then and reads as a core that runs. Here the hold
+    /// begins at 300 ms and the bound is 400 ms. The end of another replica's hold does not end
+    /// it. An append of the leader does not put the gap off, since a held core takes none, and
+    /// that the replica is a learner does not excuse it. A crash cuts the hold and does not end
+    /// it: one that was within the bound then is no gap, and one that was past it is, whatever
+    /// becomes of the next hold.
+    // D-166
+    #[test]
+    fn a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound() {
+        const OTHER_RANGE: u64 = SINGLE_GROUP + 1;
+        let on = |millis: u64, node: u64, event: TraceEvent| {
+            record(ms(millis), ms(millis), Some(node), event)
+        };
+        let quiet = |millis: u64| silence(ms(millis));
+        let hold = |millis: u64| {
+            let (server, range) = (1, SINGLE_GROUP);
+            on(millis, 1, TraceEvent::RangeCollectionHeld { server, range })
+        };
+        let let_go = |server, range| TraceEvent::RangeCollectionReleased { server, range };
+        let gaps = |rest: Vec<TraceRecord>| -> Vec<TimerGap> {
+            let mut records = vec![on(0, 1, term(1, 1, "follower", None))];
+            records.extend(rest);
+            report(records, Vec::new()).timer_gaps(TimerResets::ALL)
+        };
+        let times = |rest: Vec<TraceRecord>| -> Vec<(Instant, Instant, bool)> {
+            let found = gaps(rest);
+            found
+                .iter()
+                .map(|gap| (gap.since, gap.at, gap.held))
+                .collect()
+        };
+        let endless = [(ms(300), ms(710), true)];
+
+        assert_eq!(times(vec![hold(300), quiet(700)]), []);
+        assert_eq!(times(vec![hold(300), quiet(710), quiet(2000)]), endless);
+        assert_eq!(times(vec![quiet(410)]), [(ms(0), ms(410), false)]);
+        assert_eq!(
+            gaps(vec![hold(300), quiet(710)])[0].violation(),
+            format!(
+                "timers: server 1 has held the core of its replica of range {SINGLE_GROUP} since \
+                 Instant(300ms) to delete it, and had neither deleted the replica nor let the \
+                 core go by Instant(710ms)"
+            )
+        );
+
+        for end in [range_removed(SINGLE_GROUP), let_go(1, SINGLE_GROUP)] {
+            let ended = vec![hold(300), quiet(710), on(900, 1, end), quiet(950)];
+            assert_eq!(times(ended), []);
+        }
+        for (node, end) in [
+            (1, range_removed(OTHER_RANGE)),
+            (2, range_removed(SINGLE_GROUP)),
+            (1, let_go(1, OTHER_RANGE)),
+            (2, let_go(2, SINGLE_GROUP)),
+        ] {
+            let another = vec![hold(300), on(500, node, end), quiet(710)];
+            assert_eq!(times(another), endless);
+        }
+
+        let id = ananke_env::MessageId::new(1);
+        let (from, to) = (server_addr(2), server_addr(1));
+        let append = Frame {
+            from: ServerId(2),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 0,
+            },
+        };
+        let sent = TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload: append.encode(),
+        };
+        let delivered = TraceEvent::MessageDelivered {
+            id,
+            from,
+            to,
+            len: 1,
+            dup: false,
+        };
+        assert_eq!(
+            times(vec![
+                hold(300),
+                on(595, 2, sent),
+                on(600, 1, delivered),
+                quiet(710)
+            ]),
+            endless
+        );
+        let learner = on(
+            0,
+            1,
+            TraceEvent::RaftConfig {
+                server: 1,
+                range: SINGLE_GROUP,
+                index: 1,
+                old: vec![2, 3],
+                new: Vec::new(),
+                joint: false,
+                learners: vec![1],
+            },
+        );
+        assert_eq!(times(vec![learner.clone(), quiet(710)]), []);
+        assert_eq!(times(vec![learner, hold(300), quiet(710)]), endless);
+
+        let crash = |millis: u64| {
+            let node = ananke_env::NodeId::new(1);
+            record(
+                ms(millis),
+                ms(millis),
+                None,
+                TraceEvent::NodeCrashed { node },
+            )
+        };
+        let next = || {
+            vec![
+                on(1100, 1, term(1, 1, "follower", None)),
+                hold(1200),
+                on(1210, 1, range_removed(SINGLE_GROUP)),
+                quiet(2000),
+            ]
+        };
+        let within = [vec![hold(300), quiet(700), crash(700)], next()].concat();
+        assert_eq!(times(within), []);
+        let past = [vec![hold(300), quiet(710), crash(710)], next()].concat();
+        assert_eq!(times(past), endless);
     }
 
     /// The timer check reads every server that the run has, and not this scenario's three

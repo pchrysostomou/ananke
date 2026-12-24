@@ -30,7 +30,7 @@ pub struct Judged {
     /// Of those, how often it let the core go with nothing deleted.
     pub let_go: usize,
     /// The longest of those holds. The timer check would call a hold past the timer's bound a
-    /// gap if it did not know of it.
+    /// gap if it did not know of it, and does where nothing ends the hold.
     pub longest_hold: Duration,
     /// The runs that were scheduled uniformly. The timer check is asked of no other, since the
     /// other policy may starve a task (D-016).
@@ -147,7 +147,8 @@ impl Report {
     /// the run was scheduled uniformly. `lost` are the nodes whose store was lost: what such a
     /// node holds since has no vote (D-035), so it may be a voter that can help elect nobody.
     /// No other voter may be one, and every range has a majority that is up, or is at a dead
-    /// end, which is counted. A replica that a node collects is one whose core it held.
+    /// end, which is counted. A replica that a node collects is one whose core it held. That
+    /// a hold ends is the timer check's to ask.
     ///
     /// # Errors
     ///
@@ -366,8 +367,9 @@ mod tests {
     /// of its own configuration, and campaigned at 200 ms. Its node holds it at 290 ms to delete
     /// it. Removed at 300 ms it is neither a gap nor a voter that is missing, however long its
     /// node is without the range, and the report counts it. It is no gap either while its node
-    /// holds it, however long that takes. Let go at 300 ms, or never held, it owes an election.
-    /// A node that deletes a replica without a hold is a violation.
+    /// holds it, however long that takes, if the hold ends. Where nothing ends it, it is a
+    /// violation once it is past the bound of 400 ms. Let go at 300 ms, or never held, the
+    /// replica owes an election. A node that deletes a replica without a hold is a violation.
     #[test]
     fn a_removed_voter_is_no_violation_and_is_counted() {
         let mut dropped = Vec::new();
@@ -434,9 +436,26 @@ mod tests {
             run(&[held.clone(), quiet(800), removed_at(900), quiet(950)]),
             Ok(slowly)
         );
+        // The two servers that are left state different voters.
+        let cut = Judged {
+            removed: 0,
+            longest_hold: Duration::from_millis(400),
+            owed: 0,
+            disputed: 1,
+            ..briefly
+        };
+        assert_eq!(run(&[held.clone(), quiet(690)]), Ok(cut));
+        assert_eq!(
+            run(&[held.clone(), quiet(690), quiet(900)]),
+            Err(
+                "seed 0: timers: server 3 has held the core of its replica of range 2 since \
+                 Instant(290ms) to delete it, and had neither deleted the replica nor let the \
+                 core go by Instant(900ms)"
+                    .to_owned()
+            )
+        );
 
         let campaigns = at(600, Some(3), term(3, "pre-candidate"));
-        // The two servers that are left state different voters.
         let kept = Judged {
             removed: 0,
             let_go: 1,
