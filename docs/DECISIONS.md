@@ -40426,10 +40426,11 @@ install.
   that would add to them is held. If they bring the store to `L`, the install has nothing to switch and is
   answered as installed (D-132).
 - **The table and the store agree.** Between the switch and `Switched` the engine holds the installed state.
-  What reads the table there is the overlap rule, a split's look for its right half (D-214), a collection's
-  look for what overlaps its range, the scan for ranges that are quiet, the answer to a probe, and every answer
-  that names the node's ranges: at receipt, when a read is served, at a write's apply, and for a range that the
-  node does not hold. Each gets what the engine has.
+  What reads the table there is the overlap rule, a split's look for its right half (D-214), a collection's look
+  for what overlaps its range, the scan for ranges that are quiet, a leader's question, after a refused stream,
+  whether its range has changed since, the answer to a probe, and every answer that names the node's ranges: at
+  receipt, when a read is served, at a write's apply, and for a range that the node does not hold. Each gets
+  what the engine has.
 - **The read-back is over what the switch replaced.** An install reads back the span that the range had in the
   table until the switch, and the snapshot's where it had none, as it did before this entry. So a key that a
   switch leaves in a part that the range gave up shows in the record of the install.
@@ -40468,7 +40469,9 @@ In the run below that is built so that the two meet, a job waits 59 ms on averag
 **How long.** A job waits until the host has stepped `Switched`. Before that the install reads back every key
 of the range (D-083), so the wait grows with the range. The range's own core waits as long, and did before this
 entry. While a job waits, the jobs of the node's other ranges wait behind it, since one task runs them all in
-order (Q14).
+order (Q14). An install into a placeholder that waits for the host's step stops the node's `snapshot` task for
+as long, and with it the streams of its other ranges. The step comes at most 50.4 ms after the read-back in 3,000
+sharded seeds ([51588403760](https://github.com/pchrysostomou/ananke/actions/runs/51588403760)).
 
 ### Not chosen
 
@@ -40615,12 +40618,12 @@ sharded sweep and 4,500 of three split scenarios, 12,669 replicas were made over
 given up, the nearest 41.6 ms after the host's step
 ([51589620289](https://github.com/pchrysostomou/ananke/actions/runs/51589620289), the review's run).
 
-**What an install read back** (`install.rs`). A write between the numbering and the switch, in the part that
-the range gives up, leaves a key there, and the read-back counts it. D-216 checks an install against its take
-by that count. A switch that replaces the installed span alone leaves such keys, and D-216's check names it on
-770 of 1,500 runs. It names none of them if the read-back covers the installed span alone
-([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's
-run on D-216's branch).
+**What an install read back** (`install.rs`). A write between the numbering and the switch, in the part that the
+range gives up, leaves a key there, and the read-back counts it. D-216 checks an install against its take by
+that count and by a digest of the keys. A switch that replaces the installed span alone leaves such keys, and
+D-216's check names it on 770 of 1,500 runs. It names none of them if the read-back covers the installed span
+alone ([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's run on
+D-216's branch).
 
 On the tree that has both entries, check 24 also names every run of `JobsRunInsideTheSwitch` on whole nodes in
 which the node leads its range on with a key gone. This entry was built without that check, and only a client's
@@ -40728,10 +40731,14 @@ tests of the shard crate and one of the simulator, which have no rows.
   took, or the read-back of the install that took them. Check 8 names neither. On the correct node no split
   runs inside its range's switch, so this hides only another defect.
 - **The wait of the node's other ranges**, above, with the queues that would take it away.
-- **A wait that nothing ends.** If the `raft` task ends with an error before it steps `Switched`, whoever waits
-  for that range asks every millisecond for ever: the `apply` task with a job of it, or the `snapshot` task
-  with a placeholder over what the range gave up. The node has failed by then, so nothing is lost but a task.
-  Before this entry a split, a change of voters and a registration could wait so.
+- **A wait that nothing ends.** If the `raft` task ends before it steps `Switched`, whoever waits for that range
+  asks every millisecond for ever: the `apply` task with a job of it, or the `snapshot` task with a placeholder
+  over what the range gave up. The node has failed or its socket has ended by then, so nothing is lost but a
+  task. Before this entry a split, a change of voters and a registration could wait so.
+- **A key that window 2 of #248 puts into a span that is given up.** A replica that its log brought back after a
+  lost store has no descriptor, and its entries are held to no span. One that writes there between the numbering
+  and the read-back is counted, so check 24 (D-216) would name the install of a correct node. No run has shown
+  it.
 - **#225** has no open route after this entry. It can be closed by hand once this is on `main`.
 
 Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_tests -- --nocapture`,

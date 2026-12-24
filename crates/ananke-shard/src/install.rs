@@ -2377,8 +2377,9 @@ impl<E: Environment> Task<E> {
             .map(Box::new);
         // The state, over the span that the switch replaced: the one that the range had in the
         // table until then, and the snapshot's where it had none (D-083). So a key that the
-        // switch left in a part that the range gave up shows here. No one else can have one there
-        // yet on the correct node, since the range and that span are held until `Switched`. Under
+        // switch left in a part that the range gave up shows here. On the correct node no job of
+        // the range and no new replica has put one there: both wait until `Switched`. A parent
+        // that its log brought back after a lost store can (#248, window 2). Under
         // `JobsRunInsideTheSwitch` the table still has the descriptor from before the switch.
         // D-128: the creation's read-back reads the streamed span.
         // D-220
