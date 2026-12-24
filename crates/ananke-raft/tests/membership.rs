@@ -9,14 +9,20 @@
 //! sent before the acceptance ends no round, and a round is judged on what the
 //! answer that ends it acknowledged (D-196); a leader with the early joint entry has
 //! neither the round nor the no-op (D-169); a truncation reverts the
-//! configuration to the latest surviving entry; and the buggy variant that counts
-//! one merged majority is shown breaking its rule at the core level, before the
-//! simulator sees it (CLAUDE.md, the pair rule).
+//! configuration to the latest surviving entry; a change that stopped half way
+//! leaves a server that can lead, also where the last configuration leaves that
+//! server out, and it is silent once it knows that it is out (D-213); until then a
+//! removed server can win one term, also with what was written after its removal; each
+//! late copy of a vote request keeps the name of a leader that is gone for one timeout
+//! more; a leader that an answer deposes waits the election timeout that it had drawn
+//! (D-219); and the buggy variant that counts one merged majority is shown breaking
+//! its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
+//! rule).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
-use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, Variant, Variants};
+use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId};
@@ -66,6 +72,9 @@ struct Group {
     /// numbers its first store 1 (`FIRST_INCARNATION`), but the core reads only
     /// whether the number changed (D-087), so the harness's numbers serve.
     incarnations: BTreeMap<ServerId, u64>,
+    /// What the cores have asked of their snapshot tasks, oldest first. The harness
+    /// has no such task: a test that needs one answers for it.
+    asked: Vec<(ServerId, SnapshotAction)>,
 }
 
 impl Group {
@@ -101,6 +110,7 @@ impl Group {
             inbox: Vec::new(),
             events: Vec::new(),
             incarnations: BTreeMap::new(),
+            asked: Vec::new(),
         }
     }
 
@@ -116,6 +126,7 @@ impl Group {
                     self.inbox.push((id, *to, message));
                 }
                 Output::Trace(event) => self.events.push(event.clone()),
+                Output::Snapshot(action) => self.asked.push((id, action.clone())),
                 _ => {}
             }
         }
@@ -294,7 +305,12 @@ fn membership_changes_wait_for_the_leaders_first_apply_in_its_term() {
 /// and one command committed: the configuration in force plain and committed, with
 /// no change asked yet.
 fn before_the_change(variant: Variant) -> Group {
-    let mut group = Group::new(
+    committed_once(&config(variant))
+}
+
+/// [`before_the_change`] with these parameters of the cores.
+fn committed_once(config: &RaftConfig) -> Group {
+    let mut group = Group::with_config(
         &[
             (1, &[1, 2, 3]),
             (2, &[1, 2, 3]),
@@ -302,7 +318,7 @@ fn before_the_change(variant: Variant) -> Group {
             (4, &[]),
             (5, &[]),
         ],
-        variant,
+        config,
     );
     group.elect(s(1));
     group.propose(s(1), "a");
@@ -1782,4 +1798,1797 @@ fn a_server_with_no_configuration_sits_quiet() {
         outputs.is_empty(),
         "no sends, no persists, no role changes: {outputs:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// D-213: a change that stopped half way, and a server that may not stand.
+
+/// The maximum election timeout of [`config`], in ticks.
+const TIMEOUT: u64 = 20;
+
+impl Group {
+    /// Starts `id` again on its store: the term, the vote and the log it had, and `applied`,
+    /// the index its state machine had reached. The commit index is on no disk.
+    fn restart(&mut self, id: ServerId, applied: Index) {
+        let old = &self.cores[&id];
+        let mut core = Raft::restore(
+            id,
+            initially(id),
+            old.config().clone(),
+            id.0 * 104_729,
+            old.term(),
+            old.vote(),
+            old.log().to_vec(),
+        );
+        core.step(Input::Applied(applied));
+        self.cores.insert(id, core);
+    }
+
+    /// What the server of `id` does with a finished stream of a checkpoint at `at`, its last
+    /// index and term, taken where `membership` was in force (RAFT.md §1). The replica starts
+    /// again on the checkpoint. It has its own term and vote, and of its own log it keeps what
+    /// follows the checkpoint, if its log agrees with the checkpoint there. Returns how many
+    /// entries it kept.
+    fn install(&mut self, id: ServerId, at: (Index, u64), membership: Configuration) -> usize {
+        let old = &self.cores[&id];
+        let (index, term) = at;
+        let tail: Vec<Entry> = if old.term_at(index) == Some(term) {
+            old.log()
+                .iter()
+                .filter(|entry| entry.index > index)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let kept = tail.len();
+        let core = Raft::restore_compacted(
+            id,
+            initially(id),
+            old.config().clone(),
+            id.0 * 15_485_863,
+            old.term(),
+            old.vote(),
+            index,
+            term,
+            Some(membership),
+            tail,
+            old.quarantined(),
+        );
+        // The snapshot task's record, so that the checks see the replica's floor.
+        self.events.push(TraceEvent::RaftSnapshot {
+            server: id.0,
+            range: core.config().range,
+            last_index: index,
+            last_term: term,
+            taken: false,
+        });
+        self.cores.insert(id, core);
+        kept
+    }
+
+    /// `ticks` ticks of the servers `up`, the mail among them delivered after each and the
+    /// mail of the others lost.
+    fn live(&mut self, up: &[u64], ticks: u64) {
+        for _ in 0..ticks {
+            for &id in up {
+                self.tick(s(id), 1);
+            }
+            loop {
+                self.inbox
+                    .retain(|(from, to, _)| up.contains(&from.0) && up.contains(&to.0));
+                if !self.deliver_where(&|_, _, _| true) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Ticks `id` until `done`, and delivers what `allow` lets through after each tick. Fails
+    /// where that takes longer than ten election timeouts.
+    fn tick_until(
+        &mut self,
+        id: ServerId,
+        done: impl Fn(&Self) -> bool,
+        allow: impl Fn(ServerId, ServerId, &Message) -> bool,
+    ) {
+        for _ in 0..10 * TIMEOUT {
+            if done(self) {
+                return;
+            }
+            self.tick(id, 1);
+            self.settle_where(&allow);
+        }
+        panic!("ten election timeouts of server {} were not enough", id.0);
+    }
+
+    /// The servers that took the lead after the first `from` events, in order.
+    fn led_since(&self, from: usize) -> Vec<u64> {
+        self.events[from..]
+            .iter()
+            .filter_map(|event| match event {
+                TraceEvent::RaftLeader { server, .. } => Some(*server),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How often `id` asked for votes or pre-votes after the first `from` events.
+    fn stood_since(&self, id: u64, from: usize) -> usize {
+        self.events[from..]
+            .iter()
+            .filter(|event| {
+                matches!(event, TraceEvent::RaftTerm { server, role, .. }
+                    if *server == id && (*role == "pre-candidate" || *role == "candidate"))
+            })
+            .count()
+    }
+
+    /// The leader among `up` that is a voter of a plain configuration and has committed all
+    /// of its log.
+    fn settled_leader(&self, up: &[u64]) -> Option<u64> {
+        up.iter().copied().find(|&id| {
+            let core = &self.cores[&s(id)];
+            core.role() == Role::Leader
+                && core.membership().new_voters.is_none()
+                && core.membership().is_voter(s(id))
+                && core.commit() == core.last_index()
+        })
+    }
+}
+
+/// The configuration that a store of server `id` starts with, in the groups that begin with
+/// the voters 1, 2 and 3.
+fn initially(id: ServerId) -> Configuration {
+    if id.0 <= 3 {
+        Configuration::of(&ids(&[1, 2, 3]))
+    } else {
+        Configuration::default()
+    }
+}
+
+/// Whether an append carries an entry past `index`.
+fn carries_past(message: &Message, index: Index) -> bool {
+    matches!(message, Message::AppendEntries { entries, .. }
+        if entries.iter().any(|e| e.index > index))
+}
+
+/// One voter of three swapped, and the change stopped after its first half. Server 1 leads
+/// {1, 2, 3} to {1, 2, 4}. Server 2 is cut off and has none of it. The joint entry reaches 3
+/// and 4 and commits, and the last configuration reaches server 3 alone, as the answer to
+/// the acknowledgement that committed the joint entry. Then server 1 is gone. Each side of
+/// the change has a majority up, {2, 3} and {2, 4}, and the best log is server 3's, which
+/// its latest configuration leaves out. Returns the index of the last configuration too.
+fn one_voter_swapped(variant: Variant) -> (Group, Index) {
+    let mut group = before_the_change(variant);
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let away = |from: ServerId, to: ServerId| from == s(2) || to == s(2);
+    group.settle_where(|from, to, m| !away(from, to) && !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    assert!(group.membership(s(1)).new_voters.is_some(), "joint");
+    // The joint entry to 3 and 4, with 3's answer held: 1 alone is no majority of {1, 2, 3}.
+    group.settle_where(|from, to, _| !away(from, to) && from != s(3));
+    assert_eq!(group.commit(s(1)), joint - 1, "the joint entry waits for 3");
+    // 3's answer commits it, and what follows it goes to 3 with that answer.
+    group.settle_where(|from, to, _| from == s(3) || to == s(3));
+    assert_eq!(group.commit(s(1)), joint);
+    assert_eq!(group.cores[&s(3)].membership_index(), joint + 1);
+    assert_eq!(group.membership(s(3)).voters, ids(&[1, 2, 4]));
+    assert_eq!(group.cores[&s(4)].membership_index(), joint);
+    assert_eq!(group.cores[&s(2)].membership_index(), 0);
+    group.inbox.clear();
+    (group, joint + 1)
+}
+
+/// The dead end of #349, one server down. The server that the last configuration leaves out
+/// has the best log. It stands, wins with the votes of that configuration's voters alone,
+/// commits it, leaves office in the same step and stays silent, and one of the voters leads.
+/// In the core as built before D-213 nobody leads for as long as server 1 is away.
+// D-213
+#[test]
+fn a_left_out_server_with_the_best_log_finishes_the_change_and_goes() {
+    for variant in [Variant::Correct, Variant::LeftOutNeverStands] {
+        let (mut group, last) = one_voter_swapped(variant);
+        let from = group.events.len();
+        let up = [2, 3, 4];
+        group.live(&up, 20 * TIMEOUT);
+        let led = group.led_since(from);
+        if variant == Variant::LeftOutNeverStands {
+            assert!(led.is_empty(), "nobody can lead: {led:?}");
+            assert_eq!(group.settled_leader(&up), None);
+        } else {
+            assert_eq!(led.first(), Some(&3), "only 3 can win: {led:?}");
+            let leader = group.settled_leader(&up).expect("a leader that stays");
+            assert_ne!(leader, 3, "3 is out");
+            assert!(group.commit(s(3)) >= last, "3 committed what leaves it out");
+            assert_eq!(group.cores[&s(3)].role(), Role::Follower);
+            // It knows now that it is out, and is silent from here.
+            let from = group.events.len();
+            group.live(&up, 20 * TIMEOUT);
+            assert_eq!(group.stood_since(3, from), 0, "3 is silent");
+            assert_eq!(group.led_since(from), Vec::<u64>::new(), "{leader} stays");
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+}
+
+/// The same with every server up. {1, 2, 3} shrinks to {2}. Server 2 has the joint entry and
+/// needs a vote of 1 or 3, whose logs are longer by the configuration that leaves them out.
+// D-213
+#[test]
+fn a_change_that_stops_with_every_server_up_leaves_a_server_that_can_lead() {
+    for variant in [Variant::Correct, Variant::LeftOutNeverStands] {
+        let mut group = Group::new(
+            &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
+            variant,
+        );
+        group.elect(s(1));
+        group.settle();
+        group.apply_committed(s(1));
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[2])))));
+        let joint = group.cores[&s(1)].membership_index();
+        // 2's answer commits the joint entry; what follows it does not reach 2. 3's answer
+        // comes later, and brings 3 what follows.
+        group.settle_where(|from, to, m| from != s(3) && !(to == s(2) && carries_past(m, joint)));
+        group.settle_where(|from, to, _| from == s(3) || to == s(3));
+        assert_eq!(group.commit(s(1)), joint);
+        assert_eq!(group.cores[&s(2)].membership_index(), joint);
+        assert_eq!(group.cores[&s(3)].membership_index(), joint + 1);
+        group.inbox.clear();
+        group.restart(s(1), 1);
+        assert_eq!(group.cores[&s(1)].membership_index(), joint + 1);
+        let from = group.events.len();
+        let up = [1, 2, 3];
+        group.live(&up, 20 * TIMEOUT);
+        let led = group.led_since(from);
+        if variant == Variant::LeftOutNeverStands {
+            assert!(led.is_empty(), "nobody can lead: {led:?}");
+        } else {
+            assert_ne!(led.first(), Some(&2), "2's log is the shortest: {led:?}");
+            assert_eq!(group.settled_leader(&up), Some(2));
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+}
+
+/// The best log can be on a server that an earlier change removed. {1, 2, 3} became
+/// {1, 2, 4}, and server 3 is out. In the change to {1, 2, 5} the joint entry commits on 1
+/// and 2, and the last configuration goes to server 3 alone, as the answer to an
+/// acknowledgement that was late. Then 1 and 4 are gone. {2, 5} is a majority of the last
+/// configuration, and server 2 needs {1, 2, 4} too: only server 3 can win, and it was no
+/// voter of the configuration before the last one either.
+// D-213
+#[test]
+fn a_server_that_an_earlier_change_removed_can_be_the_one_that_is_needed() {
+    for variant in [Variant::Correct, Variant::LeftOutNeverStands] {
+        let mut group = before_the_change(variant);
+        let late = |from: ServerId, to: ServerId| from == s(3) && to == s(1);
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+        group.settle_where(|from, to, _| !late(from, to));
+        assert_eq!(group.membership(s(1)).voters, ids(&[1, 2, 4]));
+        assert!(!group.cores[&s(1)].changing(), "the first change is over");
+        group.apply_committed(s(1));
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 5])))));
+        // 5 catches up to the change's no-op, through the entries of the first change.
+        let noop = group.cores[&s(1)].last_index();
+        group.settle_where(|from, to, m| !late(from, to) && !carries_past(m, noop));
+        let joint = group.cores[&s(1)].membership_index();
+        assert_eq!(joint, noop + 1, "the joint entry follows the catch-up");
+        assert!(group.membership(s(1)).new_voters.is_some(), "joint");
+        group.settle_where(|from, to, m| !late(from, to) && !carries_past(m, joint));
+        assert_eq!(group.commit(s(1)), joint);
+        assert_eq!(group.cores[&s(1)].membership_index(), joint + 1);
+        group.settle_where(|from, to, _| from == s(3) || to == s(3));
+        assert_eq!(group.cores[&s(3)].membership_index(), joint + 1);
+        assert_eq!(group.membership(s(3)).voters, ids(&[1, 2, 5]));
+        group.inbox.clear();
+        let from = group.events.len();
+        let up = [2, 3, 5];
+        group.live(&up, 20 * TIMEOUT);
+        let led = group.led_since(from);
+        if variant == Variant::LeftOutNeverStands {
+            assert!(led.is_empty(), "nobody can lead: {led:?}");
+        } else {
+            assert_eq!(led.first(), Some(&3), "only 3 can win: {led:?}");
+            assert!(matches!(group.settled_leader(&up), Some(2 | 5)));
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+}
+
+/// Why a left-out server asks a second question. Lost messages and one restart lead there.
+///
+/// Server 3 is out of {1, 2, 4} and is being added back. It restarts before it has applied
+/// its removal, wins a term from outside and appends an entry that nobody takes. Server 1
+/// leads the next term. From it server 2 takes the joint entry of the change, and never the
+/// entry of the new term that follows it. Nothing that server 1 appends reaches 3 or 4. After
+/// two minimum election timeouts without a word from server 3 the leader orders a stream of
+/// its checkpoint for it (D-037). Server 3 learns there that its removal is committed, and
+/// it keeps its own entry, because its log agrees with the checkpoint (RAFT.md §1). Then
+/// server 1 is gone. Server 2 needs a vote of 1 or 3, and server 3's log is the better one.
+// D-213
+#[test]
+fn a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committed() {
+    for variant in [Variant::Correct, Variant::LeftOutForgetsItsTail] {
+        // The leader has a checkpoint as soon as there is something to take.
+        let small = RaftConfig {
+            snapshot_threshold: 1,
+            ..config(variant)
+        };
+        let mut group = committed_once(&small);
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+        group.settle();
+        let removal = group.cores[&s(1)].membership_index();
+        assert_eq!(group.commit(s(1)), removal);
+        assert_eq!(group.membership(s(1)).voters, ids(&[1, 2, 4]));
+        group.apply_committed(s(1));
+        // Back to {1, 2, 3}: everybody takes the change's no-op, and the joint entry stays
+        // at 1.
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 3])))));
+        group.settle_where(|_, _, m| !carries_config(m) || !carries_past(m, removal));
+        let noop = removal + 1;
+        assert_eq!(
+            group.cores[&s(1)].membership_index(),
+            noop + 1,
+            "joint at 1"
+        );
+        assert_eq!(group.commit(s(1)), noop);
+        group.apply_committed(s(1));
+        assert_eq!(group.cores[&s(3)].last_index(), noop);
+        assert_eq!(group.cores[&s(3)].membership_index(), removal);
+        assert!(group.commit(s(3)) >= removal, "it knew");
+        group.inbox.clear();
+        group.restart(s(3), removal - 1);
+        // 3 wins term 2 with the votes of 2 and 4, and nobody takes its entry.
+        group.tick(s(2), TIMEOUT / 2);
+        group.tick(s(4), TIMEOUT / 2);
+        group.inbox.clear();
+        group.tick_until(
+            s(3),
+            |group| group.cores[&s(3)].role() == Role::Leader,
+            |_, _, m| !matches!(m, Message::AppendEntries { .. }),
+        );
+        assert_eq!(group.cores[&s(3)].term(), 2);
+        assert_eq!(group.cores[&s(3)].last_index(), noop + 1);
+        group.inbox.clear();
+        // 1 leads term 3. Its log is the best of {1, 2, 4}. Its old heartbeats reach 2, which
+        // tells it of term 2. What it appends as the new leader reaches nobody yet.
+        group.tick(s(2), TIMEOUT / 2);
+        group.tick(s(4), TIMEOUT / 2);
+        group.inbox.clear();
+        group.tick_until(
+            s(1),
+            |group| group.cores[&s(1)].role() == Role::Leader && group.cores[&s(1)].term() == 3,
+            |from, to, m| {
+                let append = matches!(m, Message::AppendEntries { .. });
+                let lost = append && (to == s(4) || carries_past(m, noop));
+                from != s(3) && to != s(3) && !lost
+            },
+        );
+        group.inbox.clear();
+        // From here messages arrive between 1 and 2 only, and not the entry of term 3. The
+        // snapshot task of 1 does what it is asked. What it recorded while 1 followed has no
+        // files to stream, so the first streams fail and the leader asks for a checkpoint
+        // (D-065).
+        let mut files = false;
+        let mut ordered = None;
+        for _ in 0..4 * TIMEOUT {
+            for id in 1..=4 {
+                group.tick(s(id), 1);
+            }
+            group.settle_where(|from, to, m| {
+                matches!((from.0, to.0), (1, 2) | (2, 1)) && !carries_past(m, noop + 1)
+            });
+            group.inbox.clear();
+            for (by, action) in std::mem::take(&mut group.asked) {
+                match action {
+                    SnapshotAction::Take | SnapshotAction::Record if by == s(1) => {
+                        files |= action == SnapshotAction::Take;
+                        let index = group.cores[&s(1)].applied();
+                        let term = group.cores[&s(1)].term_at(index).expect("in its log");
+                        group.step(s(1), Input::SnapshotTaken { index, term });
+                    }
+                    SnapshotAction::Install { to, .. } if by == s(1) && !files => {
+                        group.step(s(1), Input::SnapshotFailed { to, retake: true });
+                    }
+                    SnapshotAction::Install { to, index, term } if (by, to) == (s(1), s(3)) => {
+                        ordered = Some((index, term));
+                    }
+                    _ => {}
+                }
+            }
+            if ordered.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            ordered,
+            Some((noop, 1)),
+            "the leader streams its checkpoint"
+        );
+        assert_eq!(group.cores[&s(1)].term(), 3, "1 has led all the time");
+        assert_eq!(group.commit(s(1)), noop, "and has committed nothing");
+        assert_eq!(
+            (
+                group.cores[&s(2)].membership_index(),
+                group.cores[&s(2)].last_index()
+            ),
+            (noop + 1, noop + 1),
+            "2 has the joint entry and nothing after it"
+        );
+        assert_eq!(group.cores[&s(4)].last_index(), noop);
+        // The stream reaches 3.
+        let membership = group.cores[&s(1)].applied_membership();
+        assert_eq!(membership, Configuration::of(&ids(&[1, 2, 4])));
+        assert_eq!(group.install(s(3), (noop, 1), membership.clone()), 1);
+        let third = &group.cores[&s(3)];
+        assert!(third.commit() >= third.membership_index(), "it is out");
+        assert_eq!((third.last_term(), third.last_index()), (2, noop + 1));
+        // 1 is gone.
+        let from = group.events.len();
+        let up = [2, 3, 4];
+        group.live(&up, 20 * TIMEOUT);
+        let led = group.led_since(from);
+        if variant == Variant::LeftOutForgetsItsTail {
+            assert!(led.is_empty(), "nobody can lead: {led:?}");
+        } else {
+            assert_eq!(led.first(), Some(&3), "only 3 can win: {led:?}");
+            // 2's joint entry is of the checkpoint's own term, so 2 sends the new leader back
+            // to the start of that term, below what it still has. It orders 2 a stream, and 2
+            // keeps its log, which agrees with the checkpoint.
+            assert_eq!(group.cores[&s(3)].role(), Role::Leader);
+            assert!(
+                group.asked.contains(&(
+                    s(3),
+                    SnapshotAction::Install {
+                        to: s(2),
+                        index: noop,
+                        term: 1
+                    }
+                )),
+                "{:?}",
+                group.asked
+            );
+            group.install(s(2), (noop, 1), membership);
+            let installed = Input::SnapshotInstalled {
+                to: s(2),
+                index: noop,
+                incarnation: group.incarnation(s(2)),
+            };
+            group.step(s(3), installed);
+            group.live(&up, 20 * TIMEOUT);
+            assert!(matches!(group.settled_leader(&up), Some(2 | 4)));
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+}
+
+/// A left-out server does not count its own vote. {1, 2, 3} shrinks to {2}: server 1 holds
+/// the last configuration and servers 2 and 3 the joint one. With its own vote server 1 would
+/// win a term alone, and servers 2 and 3 elect server 2 in the same term.
+// D-213
+#[test]
+fn a_left_out_server_counts_no_vote_of_its_own() {
+    for variant in [Variant::Correct, Variant::LeftOutCountsItself] {
+        let mut group = Group::new(
+            &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
+            variant,
+        );
+        group.elect(s(1));
+        group.settle();
+        group.apply_committed(s(1));
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[2])))));
+        let joint = group.cores[&s(1)].membership_index();
+        group.settle_where(|_, _, m| !carries_past(m, joint));
+        assert_eq!(group.cores[&s(1)].membership_index(), joint + 1);
+        group.inbox.clear();
+        group.restart(s(1), 1);
+        // Server 1 stands with every message of it lost.
+        group.live(&[1], 2 * TIMEOUT);
+        let alone = group.cores[&s(1)].role();
+        // Servers 2 and 3 elect one of them without it.
+        group.live(&[2, 3], 10 * TIMEOUT);
+        let verdict = invariants::all(&group.events);
+        if variant == Variant::LeftOutCountsItself {
+            assert_eq!(alone, Role::Leader, "it elected itself");
+            let why = verdict.expect_err("two leaders of one term");
+            assert!(why.starts_with("election safety"), "{why}");
+        } else {
+            assert_eq!(alone, Role::PreCandidate, "nobody answers it");
+            assert_eq!(group.settled_leader(&[2, 3]), Some(2));
+            verdict.unwrap();
+        }
+    }
+}
+
+/// How many servers these outputs ask for a vote or a pre-vote.
+fn asks(outputs: &[Output]) -> usize {
+    outputs
+        .iter()
+        .filter(|output| {
+            matches!(
+                output,
+                Output::Send {
+                    message: Message::PreVote { .. } | Message::RequestVote { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// A server outside its configuration: what it is, its checkpoint's index and term, the log
+/// past that, its applied index, whether its store was re-seeded, and whether it is silent.
+type Outsider = (&'static str, (Index, u64), Vec<Entry>, Index, bool, bool);
+
+/// Who stays silent (RAFT.md §1): a server with no configuration, a learner that is up to
+/// date, a replica made again from a checkpoint that leaves it out, a server that knows its
+/// removal is committed, before and after a restart, and a re-seeded server even where its
+/// configuration's entry is not committed. And who does not: the same servers where they do
+/// not know, a restart among them that forgot. The range layer's ask, which is repeated every
+/// heartbeat interval (D-100), is under the same rule. A leader's wish is not: only a voter
+/// follows it.
+// D-213
+#[test]
+fn who_stays_silent_outside_its_configuration() {
+    let entry = |term, index| Entry {
+        term,
+        index,
+        payload: Payload::Noop,
+    };
+    let out = |term, index| Entry {
+        term,
+        index,
+        payload: Payload::Config(Configuration::of(&ids(&[1, 2, 3]))),
+    };
+    let checkpoint = Some(Configuration::of(&ids(&[1, 2, 3])));
+    let cases: Vec<Outsider> = vec![
+        (
+            "no configuration and no log",
+            (0, 0),
+            vec![],
+            0,
+            false,
+            true,
+        ),
+        (
+            "a replica made from a checkpoint",
+            (7, 2),
+            vec![],
+            7,
+            false,
+            true,
+        ),
+        (
+            "a learner in the checkpoint's term",
+            (7, 2),
+            vec![entry(2, 8), entry(2, 9)],
+            7,
+            false,
+            true,
+        ),
+        (
+            "a removal that is applied",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2)],
+            2,
+            false,
+            true,
+        ),
+        (
+            "a removal in the last term, applied, and more",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2), entry(1, 3)],
+            2,
+            false,
+            true,
+        ),
+        (
+            "a removal that is not applied",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2)],
+            1,
+            false,
+            false,
+        ),
+        (
+            "a removal that is applied, and a newer term",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2), entry(2, 3)],
+            2,
+            false,
+            false,
+        ),
+        (
+            "the same, and the newer term applied",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2), entry(2, 3)],
+            3,
+            false,
+            true,
+        ),
+        (
+            "a re-seeded server, a removal that is not applied",
+            (0, 0),
+            vec![entry(1, 1), out(1, 2)],
+            1,
+            true,
+            true,
+        ),
+    ];
+    // The leader is heard, and asks the server to take over.
+    let wished = |core: &mut Raft| {
+        let term = core.term().max(1);
+        let heartbeat = Message::AppendEntries {
+            term,
+            prev_index: core.last_index(),
+            prev_term: core.last_term(),
+            entries: vec![],
+            commit: 0,
+            sent: 0,
+        };
+        for message in [heartbeat, Message::TimeoutNow { term }] {
+            core.step(Input::Message {
+                from: s(1),
+                message,
+                now: 0,
+            });
+        }
+        assert_eq!(core.role() == Role::Follower, core.leader() == Some(s(1)));
+        core.role()
+    };
+    for (what, (index, term), log, applied, quarantined, silent) in cases {
+        let start = || {
+            let mut core = Raft::restore_compacted(
+                s(4),
+                Configuration::default(),
+                config(Variant::Correct),
+                4,
+                log.last().map_or(term, |e| e.term),
+                None,
+                index,
+                term,
+                (index > 0).then(|| checkpoint.clone()).flatten(),
+                log.clone(),
+                quarantined,
+            );
+            core.step(Input::Applied(applied));
+            core
+        };
+        let mut waits = start();
+        let asked: usize = (0..10 * TIMEOUT)
+            .map(|_| asks(&waits.step(Input::Tick)))
+            .sum();
+        assert_eq!(asked == 0, silent, "{what}: {asked} pre-votes at its timer");
+        let mut hurried = start();
+        for (when, input) in [
+            ("when asked", Input::Campaign),
+            ("a tick later", Input::Tick),
+            ("a heartbeat later", Input::Tick),
+        ] {
+            let asked = asks(&hurried.step(input));
+            let silent = silent || when == "a tick later";
+            assert_eq!(asked == 0, silent, "{what}: {asked} pre-votes {when}");
+        }
+        assert_eq!(hurried.role() == Role::Follower, silent, "{what}");
+        assert_eq!(wished(&mut start()), Role::Follower, "{what}");
+    }
+    let holds = |log| {
+        let voters = Configuration::of(&ids(&[1, 2, 4]));
+        Raft::restore(s(4), voters, config(Variant::Correct), 4, 1, None, log)
+    };
+    let mut voter = holds(vec![entry(1, 1)]);
+    assert_eq!(wished(&mut voter), Role::Candidate, "a voter follows it");
+    // What a leader says to be committed counts before it is applied.
+    let mut told = holds(vec![entry(1, 1), out(1, 2)]);
+    told.step(Input::Message {
+        from: s(1),
+        message: Message::AppendEntries {
+            term: 1,
+            prev_index: 2,
+            prev_term: 1,
+            entries: vec![],
+            commit: 2,
+            sent: 0,
+        },
+        now: 0,
+    });
+    assert_eq!((told.commit(), told.applied()), (2, 0));
+    let asked: usize = (0..10 * TIMEOUT)
+        .map(|_| asks(&told.step(Input::Tick)))
+        .sum();
+    assert_eq!(asked, 0, "a removal that it heard to be committed");
+}
+
+/// A server that may not stand does not answer for a leader that it no longer hears (#368).
+/// Server 4 is a learner with the whole log, and no configuration in it names server 4. The
+/// leader goes silent. From the first time that server 4's timer runs out, it says yes to
+/// every pre-vote. A server that keeps the leader's name says no for a minimum election
+/// timeout after each time, which is most of the time. A re-seeded server grants nothing, so
+/// nobody waits for its answer, and it keeps the name.
+// D-213
+#[test]
+fn a_server_that_may_not_stand_forgets_a_leader_it_no_longer_hears() {
+    for variant in [Variant::Correct, Variant::SilentServerKeepsItsLeader] {
+        let mut group = before_the_change(variant);
+        assert!(!rejected(
+            &group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])))
+        ));
+        group.settle_where(|_, _, m| !carries_config(m));
+        let mut learner = group.cores.remove(&s(4)).expect("server 4");
+        assert_eq!(learner.leader(), Some(s(1)));
+        assert!(!learner.membership().is_voter(s(4)), "it is a learner");
+        let ask = Message::PreVote {
+            term: learner.term() + 1,
+            last_index: learner.last_index(),
+            last_term: learner.last_term(),
+        };
+        let mut refused = 0;
+        for tick in 1..=10 * TIMEOUT {
+            let silent = learner.step(Input::Tick);
+            assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
+            let answer = learner.step(Input::Message {
+                from: s(3),
+                message: ask.clone(),
+                now: 0,
+            });
+            let granted = answer.iter().any(|o| {
+                matches!(
+                    o,
+                    Output::Send {
+                        message: Message::PreVoteResponse { granted: true, .. },
+                        ..
+                    }
+                )
+            });
+            if tick >= TIMEOUT && !granted {
+                refused += 1;
+            }
+        }
+        if variant == Variant::SilentServerKeepsItsLeader {
+            assert!(
+                refused > 5 * TIMEOUT,
+                "refused {refused} of {}",
+                9 * TIMEOUT
+            );
+        } else {
+            assert_eq!(refused, 0, "it answers for nobody");
+        }
+    }
+    let mut reseeded = Raft::restore_compacted(
+        s(3),
+        Configuration::of(&ids(&[1, 2, 3])),
+        config(Variant::Correct),
+        3,
+        0,
+        None,
+        0,
+        0,
+        None,
+        vec![],
+        true,
+    );
+    reseeded.step(Input::Message {
+        from: s(1),
+        message: Message::AppendEntries {
+            term: 1,
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![],
+            commit: 0,
+            sent: 0,
+        },
+        now: 0,
+    });
+    for _ in 0..2 * TIMEOUT {
+        let silent = reseeded.step(Input::Tick);
+        assert!(!silent.iter().any(|o| matches!(o, Output::Send { .. })));
+    }
+    assert_eq!(reseeded.leader(), Some(s(1)));
+}
+
+/// For how long a server names a leader that it no longer hears: until its timer runs out, and
+/// for one timeout more each time that it grants a vote request of that leader's own term. The
+/// network can bring a copy of such a request late. The candidate has the vote already, gets it
+/// again, and that starts the timer. So two maximum timeouts are the bound only where no message
+/// is doubled. Each copy comes at the worst moment here, just before the timer runs out. Server
+/// 3 is a voter, and server 4 may not stand.
+// D-213
+#[test]
+fn a_late_copy_of_a_vote_request_keeps_the_name_of_a_leader_no_longer_heard() {
+    let request = Input::Message {
+        from: s(2),
+        message: Message::RequestVote {
+            term: 2,
+            last_index: 0,
+            last_term: 0,
+            transfer: false,
+        },
+        now: 0,
+    };
+    for id in [3, 4] {
+        let named = |arrivals: u64, seed: u64| {
+            let mut core = Raft::restore(
+                s(id),
+                Configuration::of(&ids(&[1, 2, 3])),
+                config(Variant::Correct),
+                seed,
+                1,
+                None,
+                vec![],
+            );
+            core.step(Input::Message {
+                from: s(1),
+                message: Message::AppendEntries {
+                    term: 2,
+                    prev_index: 0,
+                    prev_term: 0,
+                    entries: vec![],
+                    commit: 0,
+                    sent: 0,
+                },
+                now: 0,
+            });
+            let (mut left, mut ticks) = (arrivals, 0);
+            while core.leader() == Some(s(1)) {
+                let mut next = core.clone();
+                next.step(Input::Tick);
+                if left > 0 && next.leader().is_none() {
+                    core.step(request.clone());
+                    left -= 1;
+                }
+                core.step(Input::Tick);
+                ticks += 1;
+            }
+            ticks
+        };
+        let longest: Vec<u64> = (0..=4)
+            .map(|arrivals| (0..2_000).map(|seed| named(arrivals, seed)).max())
+            .map(|most| most.expect("two thousand seeds"))
+            .collect();
+        println!("server {id} names it for {longest:?} ticks at the most, by the arrivals");
+        for (timeouts, ticks) in (1..).zip(&longest) {
+            assert!(*ticks <= timeouts * TIMEOUT, "{timeouts}: {longest:?}");
+        }
+        assert!(longest.is_sorted_by(|a, b| a < b), "{longest:?}");
+        assert!(longest[2] > 2 * TIMEOUT, "one copy: {longest:?}");
+    }
+}
+
+/// {1, 2, 3} became {1, 2, 4}, and a client wrote before the last configuration was committed.
+/// Server 3's answer to the joint entry came late, after that write, and the leader answered it
+/// with all that was new in its log: the last configuration and the write. Both have committed
+/// since. Server 3 holds both and has heard of neither commit, and its answer to them is on its
+/// way. Returns the index of the last configuration, which the write follows.
+fn removed_with_a_write() -> (Group, Index) {
+    let mut group = before_the_change(Variant::Correct);
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    let late = |from: ServerId, to: ServerId| (from, to) == (s(3), s(1));
+    // 2 and 4 commit the joint entry, and the last configuration is on its way to them.
+    group.settle_where(|from, to, m| !late(from, to) && !carries_past(m, joint));
+    assert_eq!(group.commit(s(1)), joint);
+    let last = group.cores[&s(1)].membership_index();
+    assert_eq!(last, joint + 1);
+    group.propose(s(1), "b");
+    group.deliver_where(&|from, to, _| late(from, to));
+    group.deliver_where(&|_, to, _| to == s(3));
+    assert_eq!(group.commit(s(1)), joint, "nothing has committed since");
+    group.settle_where(|from, to, _| !late(from, to));
+    assert_eq!(group.commit(s(1)), last + 1, "the write has committed");
+    assert_eq!(group.cores[&s(3)].last_index(), last + 1, "3 holds it");
+    assert_eq!(
+        group.commit(s(3)),
+        joint,
+        "3 knows of the joint entry alone"
+    );
+    (group, last)
+}
+
+/// What a removed server costs. Each answer to a late acknowledgement brings it all that is new
+/// in the leader's log, so it can hold what was written after its removal, and win one term with
+/// that after it has committed. The first entry that commits while it is neither in its log nor
+/// on its way there ends this for good: it goes on asking and can win no more. And it is told
+/// that it is out where one more of its answers finds something new in the leader's log, since
+/// that brings it the commit index. Where nothing is new, it is told nothing.
+// D-213
+#[test]
+fn a_removed_server_can_win_until_it_lacks_a_committed_entry_or_knows_that_it_is_out() {
+    let sound = |group: &Group| {
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    };
+    // The leader is gone, and 2 and 4 have heard nobody for one minimum timeout: 3 wins,
+    // though its removal and the write after it have committed.
+    let (mut group, last) = removed_with_a_write();
+    group.tick(s(2), TIMEOUT / 2);
+    group.tick(s(4), TIMEOUT / 2);
+    group.inbox.clear();
+    let from = group.events.len();
+    group.tick_until(
+        s(3),
+        |group| !group.led_since(from).is_empty(),
+        |from, to, _| from != s(1) && to != s(1),
+    );
+    assert_eq!(group.led_since(from), [3]);
+    // It has committed its first entry in the same step, and with that it knows.
+    assert_eq!(group.commit(s(3)), last + 2);
+    assert_eq!(group.cores[&s(3)].role(), Role::Follower, "one term");
+    let from = group.events.len();
+    group.live(&[2, 3, 4], 10 * TIMEOUT);
+    assert_eq!(group.stood_since(3, from), 0, "3 is silent");
+    assert!(matches!(group.settled_leader(&[2, 3, 4]), Some(2 | 4)));
+    sound(&group);
+
+    // One more write that 3 does not get, since its answer is lost.
+    let (mut group, last) = removed_with_a_write();
+    group.inbox.clear();
+    group.propose(s(1), "c");
+    group.settle();
+    assert_eq!(group.commit(s(1)), last + 2);
+    let from = group.events.len();
+    group.live(&[2, 3, 4], 10 * TIMEOUT);
+    assert!(group.stood_since(3, from) > 0, "3 goes on asking");
+    let led = group.led_since(from);
+    assert!(!led.is_empty() && !led.contains(&3), "3 lacks it: {led:?}");
+    sound(&group);
+
+    // 3's answer arrives, with one more write in the leader's log or with none.
+    for new in [true, false] {
+        let (mut group, last) = removed_with_a_write();
+        if new {
+            group.propose(s(1), "c");
+        }
+        group.settle();
+        assert_eq!(group.commit(s(3)) >= last, new, "whether 3 is told");
+        let from = group.events.len();
+        group.live(&[1, 2, 3, 4], 10 * TIMEOUT);
+        assert_eq!(group.stood_since(3, from) == 0, new, "whether 3 is silent");
+        assert_eq!(group.led_since(from), Vec::<u64>::new(), "1 stays");
+        sound(&group);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// D-219: a leader that a newer term makes a follower.
+
+/// Server 1 has led {1, 2, 3} for longer than its election timeout and hands the lead to
+/// server 2. The request that server 2 sends it is lost, server 3 has voted, and server 1
+/// hears of the new term from server 3's answer to its heartbeat.
+fn deposed_by_an_answer(variant: Variant) -> Group {
+    let mut group = before_the_change(variant);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    assert_eq!(group.cores[&s(1)].role(), Role::Leader);
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle_where(|from, to, m| {
+        matches!(m, Message::TimeoutNow { .. }) || (from == s(2) && to == s(3))
+    });
+    assert_eq!(group.cores[&s(3)].vote(), Some(s(2)), "3 voted for 2");
+    assert_eq!(
+        group.cores[&s(2)].role(),
+        Role::Candidate,
+        "3's vote is under way"
+    );
+    let term = group.cores[&s(3)].term();
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)),
+    );
+    assert_eq!(group.cores[&s(1)].term(), term);
+    group
+}
+
+/// A leader that an answer deposes waits an election timeout before it stands (#353). The
+/// server that the third one has voted for takes the lead in that time and keeps it. With the
+/// timer it had in office the old leader stands at its next tick, and the third server, which
+/// has no leader yet, elects it again.
+// D-219
+#[test]
+fn a_leader_that_an_answer_deposes_waits_an_election_timeout() {
+    for variant in [Variant::Correct, Variant::DeposedLeaderStandsAtOnce] {
+        let mut group = deposed_by_an_answer(variant);
+        let from = group.events.len();
+        // The new leader's mail is slow: three heartbeats' time of the old leader and the
+        // third server alone.
+        for _ in 0..3 * 2 {
+            group.tick(s(1), 1);
+            group.settle_where(|from, to, _| from != s(2) && to != s(2));
+        }
+        let early = group.stood_since(1, from);
+        // From here every message arrives.
+        group.live(&[1, 2, 3], 10 * TIMEOUT);
+        let leader = group.settled_leader(&[1, 2, 3]);
+        if variant == Variant::DeposedLeaderStandsAtOnce {
+            assert!(early > 0, "it stood at once");
+            assert_eq!(leader, Some(1), "and took the lead back");
+        } else {
+            assert_eq!(early, 0, "it waits");
+            assert_eq!(leader, Some(2), "the lead stays where it was handed");
+            assert_eq!(group.stood_since(1, from), 0);
+        }
+        invariants::all(&group.events).unwrap();
+    }
+}
+
+/// What it waits is the timeout that it had drawn when it last stood. A new draw would move
+/// every later choice of a run. And every message in a newer term but a vote request starts the
+/// timer: an answer to an append, one to a vote request of long ago, and the new leader's
+/// append.
+// D-219
+#[test]
+fn a_deposed_leader_waits_the_timeout_that_it_had_drawn() {
+    let stands = |core: &mut Raft| (1..=TIMEOUT).find(|_| asks(&core.step(Input::Tick)) > 0);
+    let mut drawn = BTreeSet::new();
+    for seed in 1..=20 {
+        let mut group = Group::new(
+            &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
+            Variant::Correct,
+        );
+        let old = Raft::restore(
+            s(1),
+            initially(s(1)),
+            config(Variant::Correct),
+            seed,
+            0,
+            None,
+            vec![],
+        );
+        group.cores.insert(s(1), old);
+        for id in [2, 3] {
+            group.tick(s(id), TIMEOUT / 2);
+        }
+        group.inbox.clear();
+        group.tick_until(
+            s(1),
+            |group| group.cores[&s(1)].role() == Role::Candidate,
+            |_, _, m| matches!(m, Message::PreVote { .. } | Message::PreVoteResponse { .. }),
+        );
+        // It has drawn its last timeout. With no answer it would stand again after that.
+        let timeout = stands(&mut group.cores[&s(1)].clone()).expect("within the maximum");
+        drawn.insert(timeout);
+        group.settle();
+        group.live(&[1, 2, 3], 3 * TIMEOUT);
+        assert_eq!(group.cores[&s(1)].role(), Role::Leader);
+        let term = group.cores[&s(1)].term() + 1;
+        for message in [
+            Message::AppendEntriesResponse {
+                term,
+                success: false,
+                prev_index: 1,
+                match_index: 0,
+                hint: 0,
+                echo: 0,
+                local: 0,
+                incarnation: 0,
+                refused: false,
+            },
+            Message::RequestVoteResponse {
+                term,
+                granted: false,
+            },
+            Message::AppendEntries {
+                term,
+                prev_index: 1,
+                prev_term: 1,
+                entries: vec![],
+                commit: 0,
+                sent: 0,
+            },
+        ] {
+            let mut deposed = group.cores[&s(1)].clone();
+            let what = format!("seed {seed}, {message:?}");
+            deposed.step(Input::Message {
+                from: s(3),
+                message,
+                now: 0,
+            });
+            assert_eq!(deposed.role(), Role::Follower, "{what}");
+            assert_eq!(stands(&mut deposed), Some(timeout), "{what}");
+        }
+    }
+    assert!(drawn.len() > 1, "the seeds draw different timeouts");
+}
+
+/// And one that refuses its successor the vote does not wait. Its own log is the better one,
+/// and the range may need it at once. Its timer ran out in office, so it stands at its next
+/// tick.
+// D-219
+#[test]
+fn a_leader_whose_log_beats_its_successors_stands_at_its_next_tick() {
+    let mut group = before_the_change(Variant::Correct);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    let term = group.cores[&s(1)].term();
+    group.propose(s(1), "b");
+    group.inbox.clear();
+    let from = group.events.len();
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(2),
+            message: Message::RequestVote {
+                term: term + 1,
+                last_index: 2,
+                last_term: term,
+                transfer: true,
+            },
+            now: 0,
+        },
+    );
+    assert_eq!(group.cores[&s(1)].role(), Role::Follower);
+    assert_eq!(group.cores[&s(1)].vote(), None, "its log is longer");
+    assert_eq!(group.stood_since(1, from), 0);
+    group.tick(s(1), 1);
+    assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+}
+
+/// Nobody else waits. A leader that check quorum removes stands at its next tick, since no
+/// newer term means that nobody else has stood. A candidate that an answer in a newer term
+/// puts back keeps the timer that it started when it stood.
+// D-219
+#[test]
+fn only_a_leader_that_a_newer_term_deposes_waits() {
+    let mut group = before_the_change(Variant::Correct);
+    let mut stays = group.cores.remove(&s(2)).expect("server 2");
+
+    let (from, term) = (group.events.len(), group.cores[&s(1)].term());
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |_, _, _| false,
+    );
+    assert_eq!(group.cores[&s(1)].term(), term, "it heard from nobody");
+    assert_eq!(group.stood_since(1, from), 0);
+    group.tick(s(1), 1);
+    assert_eq!(group.stood_since(1, from), 1, "at its next tick");
+
+    stays.step(Input::Message {
+        from: s(1),
+        message: Message::TimeoutNow { term },
+        now: 0,
+    });
+    for _ in 0..5 {
+        stays.step(Input::Tick);
+    }
+    assert_eq!(stays.role(), Role::Candidate);
+    let mut back = stays.clone();
+    back.step(Input::Message {
+        from: s(3),
+        message: Message::RequestVoteResponse {
+            term: term + 2,
+            granted: false,
+        },
+        now: 0,
+    });
+    assert_eq!(back.role(), Role::Follower);
+    let stands = |core: &mut Raft| (1..=TIMEOUT).find(|_| asks(&core.step(Input::Tick)) > 0);
+    let next = stands(&mut stays);
+    assert!(next.is_some(), "within one election timeout");
+    assert_eq!(stands(&mut back), next);
+}
+
+// ---------------------------------------------------------------------------------------
+// A second reader's questions.
+
+/// Starts `id` again on its store, as [`Group::restart`], with a seed of its own.
+fn again(group: &mut Group, id: u64, applied: Index, seed: u64) {
+    // The cores draw with a xorshift from `seed | 1`, so close seeds would be one stream.
+    let seed = (seed * 1_000_003 + id).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1;
+    let old = &group.cores[&s(id)];
+    let mut core = Raft::restore(
+        s(id),
+        initially(s(id)),
+        old.config().clone(),
+        seed,
+        old.term(),
+        old.vote(),
+        old.log().to_vec(),
+    );
+    core.step(Input::Applied(applied));
+    group.cores.insert(s(id), core);
+}
+
+/// The majority rule of the sweeps (D-186, D-213) over the servers `up`.
+fn rule_calls_it_live(group: &Group, up: &[u64]) -> bool {
+    let end = |id: u64| {
+        let core = &group.cores[&s(id)];
+        (core.last_term(), core.last_index())
+    };
+    up.iter().any(|&candidate| {
+        let grant: Vec<ServerId> = up
+            .iter()
+            .filter(|&&voter| end(voter) <= end(candidate))
+            .map(|&voter| s(voter))
+            .collect();
+        group.cores[&s(candidate)].membership().has_majority(&grant)
+    })
+}
+
+/// "The first entry that commits while it is neither in the log of the removed server nor on
+/// its way there ends this for good." Here `x` is that entry. Server 3's late answer brings it
+/// `x` and the commit index, and then server 3 starts again before it has applied its removal.
+#[test]
+fn second_a_removed_server_wins_after_the_first_entry_that_it_did_not_have() {
+    let (mut first, mut voter_after) = (0, 0);
+    for seed in 0..1_000 {
+        let mut group = before_the_change(Variant::Correct);
+        assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+        group.settle_where(|_, _, m| !carries_config(m));
+        let joint = group.cores[&s(1)].membership_index();
+        let late = |from: ServerId, to: ServerId| (from, to) == (s(3), s(1));
+        group.settle_where(|from, to, _| !late(from, to));
+        let last = joint + 1;
+        assert_eq!(group.cores[&s(1)].membership_index(), last);
+        assert_eq!(group.commit(s(1)), last, "the removal has committed");
+        group.propose(s(1), "x");
+        let lacks_x = |group: &Group| {
+            group.cores[&s(3)].last_index() < last + 1
+                && !group
+                    .inbox
+                    .iter()
+                    .any(|(_, to, m)| *to == s(3) && carries_past(m, joint))
+        };
+        assert!(lacks_x(&group));
+        group.settle_where(|from, to, _| !late(from, to));
+        assert_eq!(group.commit(s(1)), last + 1, "x has committed");
+        assert!(lacks_x(&group), "x is not at 3 and not on its way there");
+        let committed = group.events.len();
+        // 3's late answers arrive, and what the leader has to say to them.
+        group.settle();
+        assert_eq!(group.cores[&s(3)].last_index(), last + 1);
+        assert!(group.commit(s(3)) >= last, "3 is told");
+        let mut told = group.cores[&s(3)].clone();
+        let asked: usize = (0..5 * TIMEOUT)
+            .map(|_| asks(&told.step(Input::Tick)))
+            .sum();
+        assert_eq!(asked, 0, "and it is silent");
+        // 3 crashes before it has applied its removal, and starts again. 1 is gone.
+        again(&mut group, 2, last, seed);
+        again(&mut group, 3, 2, seed);
+        again(&mut group, 4, last, seed);
+        group.live(&[2, 3, 4], 10 * TIMEOUT);
+        let led = group.led_since(committed);
+        first += usize::from(led.first() == Some(&3));
+        voter_after += usize::from(matches!(group.settled_leader(&[2, 3, 4]), Some(2 | 4)));
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+    println!(
+        "SECOND after the first entry that 3 did not have, and a restart of 3: 3 leads first in \
+         {first} of 1000, a voter leads at the end in {voter_after}"
+    );
+    assert!(first > 0);
+}
+
+/// The same sentence, and no restart after that entry. Server 3 stands, the two voters grant,
+/// and their answers are on the wire for a while. A voter wins the next term meanwhile and
+/// commits an entry that server 3 has not got. Then the answers arrive.
+#[test]
+fn second_answers_on_the_wire_give_a_removed_server_an_older_term_after_that_entry() {
+    let (mut led_late, mut most) = (0, 0);
+    for seed in 0..2_000 {
+        let (mut group, last) = removed_with_a_write();
+        group.inbox.clear();
+        for id in 2..=4 {
+            again(&mut group, id, 2, seed);
+        }
+        let mut held = Vec::new();
+        for tick in 1..=60_u64 {
+            for id in 2..=4 {
+                group.tick(s(id), 1);
+            }
+            loop {
+                let mail = std::mem::take(&mut group.inbox);
+                for (from, to, m) in mail {
+                    if from == s(1) || to == s(1) {
+                        continue;
+                    }
+                    if to == s(3) && matches!(m, Message::RequestVoteResponse { .. }) {
+                        held.push((tick, from, to, m));
+                    } else {
+                        group.inbox.push((from, to, m));
+                    }
+                }
+                if !group.deliver_where(&|_, _, _| true) {
+                    break;
+                }
+            }
+            let voter = [2, 4].into_iter().find(|&id| {
+                group.cores[&s(id)].role() == Role::Leader && group.commit(s(id)) >= last + 2
+            });
+            let Some(voter) = voter else { continue };
+            assert!(
+                group.cores[&s(3)].last_index() <= last + 1,
+                "3 has not got it"
+            );
+            let newer = group.cores[&s(voter)].term();
+            let from = group.events.len();
+            let since = held.first().map_or(tick, |(at, ..)| *at);
+            for (_, by, to, message) in held.drain(..) {
+                let now = 0;
+                group.step(
+                    to,
+                    Input::Message {
+                        from: by,
+                        message,
+                        now,
+                    },
+                );
+            }
+            if group.led_since(from) == [3] {
+                led_late += 1;
+                most = most.max(tick - since);
+                assert!(group.cores[&s(3)].term() < newer);
+            }
+            break;
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
+    }
+    println!(
+        "SECOND 3 takes an older term after a voter has committed an entry that it lacks: \
+         {led_late} of 2000, its votes on the wire for at most {most} ticks"
+    );
+    assert!(led_late > 0);
+}
+
+/// "An append that is sent to the removed server after that says that its removal is
+/// committed." Here a voter has won a newer term and committed that entry, and server 1 is
+/// still in office in its own term. Server 3's late answer reaches it.
+#[test]
+fn second_an_old_leader_in_office_answers_a_removed_server_and_tells_it_nothing() {
+    let (mut told_nothing, mut runs) = (0, 0);
+    for seed in 0..200 {
+        for phase in 0..10 {
+            let mut group = before_the_change(Variant::Correct);
+            assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+            group.settle_where(|_, _, m| !carries_config(m));
+            let joint = group.cores[&s(1)].membership_index();
+            let late = |from: ServerId, to: ServerId| (from, to) == (s(3), s(1));
+            group.settle_where(|from, to, m| !late(from, to) && !carries_past(m, joint));
+            assert_eq!(group.commit(s(1)), joint);
+            let last = joint + 1;
+            for id in [2, 4] {
+                again(&mut group, id, 2, seed);
+            }
+            for _ in 0..phase {
+                for id in 1..=4 {
+                    group.tick(s(id), 1);
+                }
+                group.settle_where(|from, to, m| !late(from, to) && !carries_past(m, joint));
+            }
+            // The last configuration reaches 2 and 4, and then 1 hears nobody and nobody
+            // hears it.
+            group.deliver_where(&|_, to, m| to != s(3) && carries_past(m, joint));
+            group.inbox.retain(|(from, to, _)| late(*from, *to));
+            for _ in 0..30 {
+                for id in 1..=4 {
+                    group.tick(s(id), 1);
+                }
+                group.settle_where(|from, to, _| matches!((from.0, to.0), (2, 4) | (4, 2)));
+                let voter = [2, 4].into_iter().find(|&id| {
+                    group.cores[&s(id)].role() == Role::Leader && group.commit(s(id)) > last
+                });
+                if voter.is_none() {
+                    continue;
+                }
+                runs += 1;
+                if group.cores[&s(1)].role() != Role::Leader {
+                    break;
+                }
+                // The entry of the newer term has committed. It is not at 3 and not on its
+                // way there. A client writes at 1, and 3's late answers arrive.
+                assert_eq!(group.cores[&s(3)].last_index(), joint);
+                group.inbox.retain(|(from, to, _)| late(*from, *to));
+                group.propose(s(1), "w");
+                group.settle_where(|from, to, _| matches!((from.0, to.0), (1, 3) | (3, 1)));
+                let third = &group.cores[&s(3)];
+                assert_eq!(third.last_index(), last + 1, "an append reached 3");
+                assert_eq!(third.membership_index(), last);
+                assert!(third.commit() < last, "which says nothing of the removal");
+                told_nothing += 1;
+                break;
+            }
+            invariants::all(&group.events).unwrap();
+        }
+    }
+    println!(
+        "SECOND an append to 3 after that entry has committed, and nothing said of the removal: \
+         {told_nothing} of {runs} runs in which a voter committed it"
+    );
+    assert!(told_nothing > 0);
+}
+
+/// "A sitting leader without such a majority commits only by what a quarantined replica
+/// acknowledges, or by what a voter acknowledged before it went down." Here the voter that had
+/// acknowledged is up. It has taken an entry of a newer leader since.
+#[test]
+fn second_a_leader_commits_by_an_old_answer_of_a_voter_that_is_up() {
+    let mut seen = 0;
+    for seed in 0..200 {
+        for phase in 0..10 {
+            let mut group = before_the_change(Variant::Correct);
+            for id in [2, 3] {
+                again(&mut group, id, 2, seed);
+            }
+            for _ in 0..phase {
+                for id in 1..=3 {
+                    group.tick(s(id), 1);
+                }
+                group.settle();
+            }
+            group.propose(s(1), "e");
+            let e = group.cores[&s(1)].last_index();
+            group.deliver_where(&|from, _, _| from == s(1));
+            // 2's answer is on its way, and everything else of 1's links is lost.
+            let answer = group
+                .inbox
+                .iter()
+                .find(|(from, to, m)| {
+                    (*from, *to) == (s(2), s(1))
+                        && matches!(m, Message::AppendEntriesResponse { success: true, match_index, .. }
+                            if *match_index >= e)
+                })
+                .cloned()
+                .expect("2 has acknowledged it");
+            group.inbox.clear();
+            let mut led = false;
+            for _ in 0..30 {
+                for id in 1..=3 {
+                    group.tick(s(id), 1);
+                }
+                group.settle_where(|from, to, _| from != s(1) && to != s(1));
+                group.inbox.clear();
+                if group.cores[&s(3)].role() == Role::Leader && group.commit(s(3)) > e {
+                    led = true;
+                    break;
+                }
+                if group.cores[&s(2)].role() == Role::Leader {
+                    break;
+                }
+            }
+            if !led || group.cores[&s(1)].role() != Role::Leader {
+                continue;
+            }
+            group.apply_committed(s(3));
+            assert!(!rejected(&group.step(s(3), Input::Change(ids(&[1, 3])))));
+            group.settle_where(|from, to, _| (from, to) == (s(3), s(2)));
+            assert!(
+                group.membership(s(2)).new_voters.is_some(),
+                "2 has the joint entry"
+            );
+            // 3 goes down. 1 and 2 are up, and 2 has never been down.
+            assert!(
+                !rule_calls_it_live(&group, &[1, 2]),
+                "the rule excuses the group"
+            );
+            assert_eq!(group.commit(s(1)), e - 1);
+            let (by, to, message) = answer;
+            group.step(
+                to,
+                Input::Message {
+                    from: by,
+                    message,
+                    now: 0,
+                },
+            );
+            assert_eq!(group.commit(s(1)), e, "the leader has committed");
+            seen += 1;
+            invariants::all(&group.events).unwrap();
+            invariants::commit_majority(&group.events, 3).unwrap();
+        }
+    }
+    println!("SECOND a leader commits by an old answer of a voter that is up: {seen} of 2000");
+    assert!(seen > 0);
+}
+
+/// "A `TimeoutNow` ... brings no newer term: it goes only to a server that has answered its
+/// sender in that term." Server 3 is away while server 2 wins term 2, writes and takes a
+/// checkpoint. What reaches server 3 first is the stream. Its server takes that, since the term
+/// is not below its own, and no core sees it. The replica starts again with its own term, and
+/// says so in its answer, which the sender's core gets without a term.
+#[test]
+fn second_a_timeout_now_brings_a_newer_term_to_a_server_that_has_installed() {
+    let small = RaftConfig {
+        snapshot_threshold: 1,
+        ..config(Variant::Correct)
+    };
+    let mut group =
+        Group::with_config(&[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])], &small);
+    group.elect(s(1));
+    group.propose(s(1), "a");
+    group.settle();
+    let here = |from: ServerId, to: ServerId, _: &Message| from != s(3) && to != s(3);
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle_where(here);
+    group.inbox.clear();
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    assert_eq!(
+        (group.cores[&s(2)].term(), group.cores[&s(3)].term()),
+        (2, 1)
+    );
+    for word in ["b", "c", "d"] {
+        group.propose(s(2), word);
+    }
+    group.settle_where(here);
+    group.inbox.clear();
+    group.apply_committed(s(2));
+    group.asked.clear();
+    let mut ordered = None;
+    for _ in 0..5 * TIMEOUT {
+        for id in [1, 2] {
+            group.tick(s(id), 1);
+        }
+        group.settle_where(here);
+        group.inbox.clear();
+        for (by, action) in std::mem::take(&mut group.asked) {
+            match action {
+                SnapshotAction::Take | SnapshotAction::Record => {
+                    let index = group.cores[&by].applied();
+                    let term = group.cores[&by].term_at(index).expect("in its log");
+                    group.step(by, Input::SnapshotTaken { index, term });
+                }
+                SnapshotAction::Install { to, index, term } if (by, to) == (s(2), s(3)) => {
+                    ordered = Some((index, term));
+                }
+                _ => {}
+            }
+        }
+        if ordered.is_some() {
+            break;
+        }
+    }
+    let at = ordered.expect("the leader orders a stream");
+    println!(
+        "SECOND the stream is of {at:?}, the leader's log ends at {}",
+        group.cores[&s(2)].last_index()
+    );
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    assert_eq!(at.0, group.cores[&s(2)].last_index(), "nobody writes");
+    group.inbox.clear();
+    let membership = group.cores[&s(2)].applied_membership();
+    group.install(s(3), at, membership);
+    assert_eq!(
+        group.cores[&s(3)].term(),
+        1,
+        "its own term, as both servers write it"
+    );
+    let incarnation = group.incarnation(s(3));
+    group.step(
+        s(2),
+        Input::SnapshotInstalled {
+            to: s(3),
+            index: at.0,
+            incarnation,
+        },
+    );
+    println!(
+        "SECOND what the leader sends to 3 after the install: {:?}",
+        group.inbox
+    );
+    group.step(s(2), Input::Transfer(s(3)));
+    let wish = group
+        .inbox
+        .iter()
+        .find(|(_, to, m)| *to == s(3) && matches!(m, Message::TimeoutNow { .. }))
+        .cloned()
+        .expect("the lead is offered to 3");
+    let before = group.cores[&s(3)].term();
+    println!(
+        "SECOND {:?} reaches server 3, whose term is {before}",
+        wish.2
+    );
+    assert!(wish.2.term() > before, "it brings a newer term");
+    let from = group.events.len();
+    group.step(
+        s(3),
+        Input::Message {
+            from: s(2),
+            message: wish.2,
+            now: 0,
+        },
+    );
+    println!(
+        "SECOND server 3 is in term {} now, and stood {} times",
+        group.cores[&s(3)].term(),
+        group.stood_since(3, from)
+    );
+    assert_eq!(group.cores[&s(3)].term(), 2);
+}
+
+/// What the random worlds of [`second_random_worlds`] saw of server 3, which the change removes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wins {
+    /// Worlds in which an entry of a leader's own term, from the last configuration on, committed
+    /// while it was neither in the log of server 3 nor on its way there.
+    ended: usize,
+    /// Terms that server 3 won before that, or in worlds where it never came to that.
+    before: usize,
+    /// Terms that it won after that, older than the term of that leader.
+    older: usize,
+    /// Terms that it won after that, newer than that one.
+    later: usize,
+    /// Those of them before which, and after that entry, it had not started again with its
+    /// removal not applied.
+    unexplained: usize,
+    /// Appends sent to it after that which carry an entry from the last configuration on and
+    /// say nothing of its commit.
+    told_nothing: usize,
+}
+
+/// One world: the change from {1, 2, 3} to {1, 2, 4} with late, lost and doubled messages, cut
+/// links, and a leader that may go away for good. Its last configuration removes server 3.
+fn second_world(seed: u64, restarts: bool, wins: &mut Wins) {
+    let mut rng = (seed * 2 + u64::from(restarts) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 11) % n
+    };
+    let mut group = before_the_change(Variant::Correct);
+    for id in 2..=4 {
+        again(&mut group, id, 2, seed);
+    }
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 4])))));
+    let gone_at = below(120);
+    let mut cut: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut read = group.events.len();
+    let mut commits: BTreeMap<u64, Index> = BTreeMap::new();
+    let mut end: Option<(u64, Index)> = None;
+    let mut forgot = false;
+    let mut writes = 0;
+    for round in 0..150 {
+        let up: Vec<u64> = (1..=4).filter(|&id| id != 1 || round < gone_at).collect();
+        if round == gone_at {
+            group.inbox.retain(|(_, to, _)| *to != s(1));
+        }
+        // What this round does, one thing after another.
+        let mut todo: Vec<(u64, u64)> = up.iter().map(|&id| (0, id)).collect();
+        todo.push((1, 0));
+        for _ in 0..=group.inbox.len() {
+            todo.push((2, 0));
+        }
+        for (what, id) in todo {
+            let held = group.inbox.len();
+            match what {
+                0 if below(10) < 9 => group.tick(s(id), 1),
+                1 => match below(100) {
+                    0..=24 => {
+                        let leads = up
+                            .iter()
+                            .copied()
+                            .find(|&id| group.cores[&s(id)].role() == Role::Leader);
+                        if let Some(id) = leads {
+                            writes += 1;
+                            group.propose(s(id), &format!("w{writes}"));
+                        }
+                    }
+                    25..=39 => {
+                        let id = up[below(up.len() as u64) as usize];
+                        group.apply_committed(s(id));
+                    }
+                    40..=43 => {
+                        cut.insert((1 + below(4), 1 + below(4)));
+                    }
+                    44..=46 => cut.clear(),
+                    47..=52 if restarts => {
+                        let id = if below(2) == 0 {
+                            3
+                        } else {
+                            up[below(up.len() as u64) as usize]
+                        };
+                        let applied = group.cores[&s(id)].applied();
+                        if id == 3 && end.is_some_and(|(_, last)| applied < last) {
+                            forgot = true;
+                        }
+                        again(&mut group, id, applied, seed ^ (round << 20));
+                    }
+                    _ => {}
+                },
+                2 if held > 0 => {
+                    let at = below(held as u64) as usize;
+                    let (from, to, _) = group.inbox[at];
+                    // The answers of server 3 are the late ones.
+                    let late = (from, to) == (s(3), s(1));
+                    let chance = below(100);
+                    if cut.contains(&(from.0, to.0)) || chance < 4 {
+                        group.inbox.swap_remove(at);
+                    } else if chance < if late { 20 } else { 70 } {
+                        let (from, to, message) = if below(20) == 0 {
+                            group.inbox[at].clone()
+                        } else {
+                            group.inbox.swap_remove(at)
+                        };
+                        if up.contains(&to.0) {
+                            group.step(
+                                to,
+                                Input::Message {
+                                    from,
+                                    message,
+                                    now: 0,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // What came of it.
+            for (_, to, message) in group.inbox.iter().skip(held) {
+                if let (Some((_, last)), true) = (end, *to == s(3))
+                    && let Message::AppendEntries { commit, .. } = message
+                    && carries_past(message, last - 1)
+                    && *commit < last
+                {
+                    wins.told_nothing += 1;
+                }
+            }
+            for event in group.events[read..].to_vec() {
+                match event {
+                    TraceEvent::RaftCommit { server, index, .. } => {
+                        let from = commits.insert(server, index).unwrap_or(0);
+                        let core = &group.cores[&s(server)];
+                        let (term, last) = (core.term(), core.membership_index());
+                        let removes = core.membership().new_voters.is_none()
+                            && core.membership().voters == ids(&[1, 2, 4]);
+                        if core.role() != Role::Leader || !removes || end.is_some() {
+                            continue;
+                        }
+                        for at in from.max(last - 1) + 1..=index {
+                            if core.term_at(at) != Some(term) {
+                                continue;
+                            }
+                            let there = group.cores[&s(3)].term_at(at) == Some(term)
+                                || group.inbox.iter().any(|(_, to, m)| {
+                                    *to == s(3)
+                                        && matches!(m, Message::AppendEntries { entries, .. }
+                                            if entries.iter().any(|e| (e.index, e.term) == (at, term)))
+                                });
+                            if !there {
+                                end = Some((term, last));
+                                wins.ended += 1;
+                                break;
+                            }
+                        }
+                    }
+                    TraceEvent::RaftLeader {
+                        server: 3, term, ..
+                    } => match end {
+                        None => wins.before += 1,
+                        Some((ended, _)) if term > ended => {
+                            wins.later += 1;
+                            wins.unexplained += usize::from(!forgot);
+                        }
+                        Some(_) => wins.older += 1,
+                    },
+                    _ => {}
+                }
+            }
+            read = group.events.len();
+        }
+    }
+    invariants::all(&group.events).unwrap_or_else(|why| panic!("seed {seed}: {why:?}"));
+}
+
+/// When a removed server still wins. A leader commits with an entry of its own term. Once such an
+/// entry, from the last configuration on, has committed that server 3 neither has nor is about to
+/// get, server 3 wins a later term only if it starts again before it has applied its removal.
+#[test]
+fn second_random_worlds() {
+    for restarts in [false, true] {
+        let mut wins = Wins::default();
+        for seed in 0..40_000 {
+            second_world(seed, restarts, &mut wins);
+        }
+        println!("SECOND 40000 random worlds, restarts {restarts}: {wins:?}");
+        assert_eq!(wins.unexplained, 0);
+        assert_eq!(wins.later > 0, restarts);
+    }
 }
