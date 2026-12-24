@@ -746,11 +746,11 @@ fn switched_spans(
 /// split writes nothing of a replica that it finds.
 ///
 /// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
-/// and then R. The `snapshot` task holds nothing while it waits for a range, and once it holds
-/// one it waits only for the engine and the disk, and for no job of the `apply` task: a take or
-/// a record that it needs is one that has ended. The host waits for no hold, and it steps
-/// `Switched` whatever waits. The engine runs one install at a time, and an install that runs
-/// has every hold it needs.
+/// and then R. The `snapshot` task holds nothing while it waits for a range or for the span that
+/// an install gave up, and once it holds one it waits only for the engine and the disk, and for
+/// no job of the `apply` task: a take or a record that it needs is one that has ended. The host
+/// waits for no hold, and it steps `Switched` whatever waits. The engine runs one install at a
+/// time, and an install that runs has every hold it needs.
 ///
 /// The node's hold stops a range's core and not the `apply` task, so without this one an apply
 /// job queued before that hold lands while the switch runs (`Task::finish`, the re-checks).
@@ -775,6 +775,13 @@ fn switched_spans(
 /// `Switched`, every entry of the job waits until the range's applied index is the installed
 /// one.
 ///
+/// **The span that the range had before the switch is held as long** ([`Inside::until_switched`]).
+/// The table has the installed descriptor from the switch on, and the trace gets it at the host's
+/// step. Where the install narrowed the range, a replica that an install into a placeholder made
+/// in between over the part given up would overlap the range in the trace, and check 8 would
+/// name it. So `enter_to_make` waits there until `Switched`. Before D-220 the table had the
+/// whole span until then, and the overlap rule refused such an install.
+///
 /// Each side asks again every `INSTALL_RETRY` (`server.rs`, a millisecond) while the
 /// other holds the range, as a non-voter's split waits out another install
 /// (`apply_removing_unless_installed`). Nothing awaits where the range is free, so a run in
@@ -797,12 +804,13 @@ pub struct SwitchOrSplit {
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
-/// at `Switched`, and the span of each that a replica may be made of.
+/// at `Switched`, and the span of each that no one else may make a replica over: the one that
+/// its holder may make one of, or the one that a switched range had before its switch.
 #[derive(Debug, Default)]
 struct Holds {
     held: BTreeSet<RangeId>,
     until_switched: BTreeSet<RangeId>,
-    // D-214
+    // D-214, D-220
     making: BTreeMap<RangeId, KeyRange<Bytes>>,
 }
 
@@ -852,9 +860,10 @@ impl SwitchOrSplit {
     }
 
     /// Holds `range` as [`enter`](Self::enter) does, for one that may make a replica of it over
-    /// `span`: once no one else may make one over any key of `span` either. While it waits for
-    /// that it holds nothing.
-    // D-214
+    /// `span`: once no one else may make one over any key of `span` either, and the host has
+    /// stepped the `Switched` of every range that had a key of it before its switch. While it
+    /// waits for that it holds nothing.
+    // D-214, D-220
     pub(crate) async fn enter_to_make<E: Environment>(
         self: &Arc<Self>,
         env: &E,
@@ -885,6 +894,7 @@ impl SwitchOrSplit {
         let mut state = lock(&self.state);
         if state.until_switched.remove(&range) {
             state.held.remove(&range);
+            state.making.remove(&range);
         }
     }
 
@@ -910,10 +920,13 @@ impl Inside {
     }
 
     /// A switch made: the hold is the host's to let go of, when it steps `Switched` and
-    /// the range's applied index is restated (`SwitchOrSplit::switched`).
-    pub(crate) fn until_switched(mut self) {
+    /// the range's applied index is restated (`SwitchOrSplit::switched`). Until then no replica
+    /// is made over `had` either, the span that the range had in the table before the switch.
+    pub(crate) fn until_switched(mut self, had: Option<KeyRange<Bytes>>) {
         if let Some(owner) = self.owner.take() {
-            lock(&owner.state).until_switched.insert(self.range);
+            let mut state = lock(&owner.state);
+            state.until_switched.insert(self.range);
+            state.making.extend(had.map(|span| (self.range, span)));
         }
     }
 }
@@ -2246,11 +2259,12 @@ impl<E: Environment> Task<E> {
         // The hold is the host's from here: it lets go when it steps `Switched` and has
         // restated the range's applied index. A job that waits on the range goes on after that.
         // An entry at or below the snapshot's index is the install's, and one past it applies
-        // once, after the restate (PROPOSED D-133, D-220).
+        // once, after the restate (PROPOSED D-133, D-220). An install into a placeholder waits as
+        // long where it would make a replica over a key that the range had until the switch.
         let had = before
             .as_ref()
             .map(|before| before.start.clone()..before.end.clone());
-        inside.until_switched();
+        inside.until_switched(had.clone());
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -2293,7 +2307,7 @@ impl<E: Environment> Task<E> {
         // The state, over the span that the switch replaced: the one that the range had in the
         // table until then, and the snapshot's where it had none (D-083). So a key that the
         // switch left in a part that the range gave up shows here. No one else can have one there
-        // yet on the correct node, since the range is held until `Switched`. Under
+        // yet on the correct node, since the range and that span are held until `Switched`. Under
         // `JobsRunInsideTheSwitch` the table still has the descriptor from before the switch.
         // D-128: the creation's read-back reads the streamed span.
         // D-220
@@ -6410,7 +6424,7 @@ pub(crate) mod tests {
                     .expect("an apply");
             }
             one_key(&store, "k7x").await;
-            task.switching.enter(&env, R9).await.until_switched();
+            task.switching.enter(&env, R9).await.until_switched(None);
             let at = Identity {
                 term: 2,
                 last_index: 30,
@@ -6688,6 +6702,8 @@ pub(crate) mod tests {
                 checkpoint_with(&env, R2, 50, Some(&left), &["k0x"], &staged).await;
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
                 kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+                // And at `Switched(B)`, which lets go of the part that B gave up.
+                task.switching.switched(R2);
 
                 let second = r9(60);
                 checkpoint_with(&env, R9, 60, Some(&right), &["k7x"], &second.source).await;
@@ -6750,6 +6766,122 @@ pub(crate) mod tests {
                 && why.contains("its replica of range 9"),
             "B's switch, and not R9's creation: {why}"
         );
+    }
+
+    /// An install of R2 gives up part of its span, and a placeholder's install of R9 over that
+    /// part comes right behind the switch. The trace has R2 over the whole span until the host
+    /// steps `Switched`, [`LATER`] here, so an R9 made before that would overlap it in check 8. On
+    /// the correct node R9's install waits for the step, R9 is made after it, and check 8 names
+    /// nothing. Under `JobsRunInsideTheSwitch` the table has the whole span until the step, and the
+    /// overlap rule refuses R9.
+    // D-220
+    #[test]
+    fn a_placeholder_over_a_span_that_an_install_gave_up_waits_for_the_hosts_step() {
+        const LATER: Duration = Duration::from_millis(200);
+        let told = |env: &ananke_env::sim::SimEnv, of: &RangeDescriptor, applied: Index| {
+            env.trace(TraceEvent::RaftRecovered {
+                server: 1,
+                range: of.range.get(),
+                term: 2,
+                applied,
+                last_index: applied,
+                incarnation: 7,
+                state: ananke_env::RecoveredAs::Neither,
+            });
+            env.trace(TraceEvent::RangeDescriptor {
+                range: of.range.get(),
+                index: applied,
+                applied,
+                start: of.start.clone(),
+                end: of.end.clone(),
+                generation: of.generation,
+                voters: of.voters.iter().map(|voter| voter.0).collect(),
+                state: of.state,
+            });
+        };
+        let run = |variants: NodeVariants| {
+            on_a_node_with_a_disk(move |env| async move {
+                let wide = described(R2, "k0", "k9", 1);
+                told(&env, &wide, 1);
+                env.trace(TraceEvent::RangesRestated {
+                    ranges: vec![R2.get()],
+                    run: 1,
+                    departed: Vec::new(),
+                });
+                let (mut task, store, local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&wide)).await;
+                task.variants = variants;
+                let at = |index: Index| Identity {
+                    term: 2,
+                    last_index: index,
+                    last_term: 2,
+                };
+                let left = described(R2, "k0", "k5", 2);
+                let staged = completed(&mut task, R2, at(30));
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let first = Install {
+                    range: R9,
+                    from: FOLLOWER,
+                    at: at(40),
+                    source: PathBuf::from("/n1/staging-r9-s3"),
+                    spans: vec![KeyPrefix::group(R9.get()).span()],
+                    repair_in_switch: true,
+                    reopens_engine: false,
+                    adopted: false,
+                };
+                let right = described(R9, "k5", "k9", 2);
+                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &first.source).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                    descriptor: Some(switched),
+                    ..
+                })) = local.remove_first(|_| true)
+                else {
+                    panic!("R2's install switched");
+                };
+                let asked = env.clock().now();
+                env.clone().spawn("the host", {
+                    let (env, descriptors) = (env.clone(), task.descriptors.clone());
+                    let switching = task.switching.clone();
+                    async move {
+                        env.clock().sleep(LATER).await;
+                        lock(&descriptors).insert(R2, (*switched).clone());
+                        told(&env, &switched, 30);
+                        switching.switched(R2);
+                    }
+                });
+                task.install_placeholder(R9, FOLLOWER, first).await;
+                let took = env.clock().now().duration_since(asked);
+                env.clock().sleep_until(asked + LATER * 2).await;
+                let made = lock(&task.stores).contains_key(&R9);
+                let its_key = store.engine().get(&key("k7x")).await.expect("a read");
+                let free = lock(&task.switching.state).making.is_empty()
+                    && !task.switching.holds(R2)
+                    && !task.switching.holds(R9);
+                (made, its_key.is_some(), took >= LATER, free)
+            })
+        };
+        for (variants, goes_in) in [
+            (NodeVariants::correct(), true),
+            (
+                NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+                false,
+            ),
+        ] {
+            let ((made, its_key, waited, free), trace) = run(variants);
+            let mut checker = crate::invariants::Checker::new(true);
+            checker.extend(&trace);
+            assert_eq!(checker.verdict(), Ok(()), "{variants}");
+            assert_eq!(
+                (made, its_key, waited),
+                (goes_in, goes_in, goes_in),
+                "{variants}"
+            );
+            assert!(
+                free,
+                "{variants}: nothing is held once the host has stepped"
+            );
+        }
     }
 
     /// What an install read back is what stands in the span that its switch replaced, and not in

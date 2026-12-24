@@ -6900,7 +6900,7 @@ mod tests {
                                     decided: held,
                                 }
                             } else {
-                                switching.enter(&env, R2).await.until_switched();
+                                switching.enter(&env, R2).await.until_switched(None);
                                 if finish == Finish::Restored {
                                     // Observe both indices at the store lookup that traces the
                                     // restored replica. A split must still be excluded here.
