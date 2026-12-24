@@ -998,6 +998,16 @@ impl fmt::Display for NodeVariants {
     }
 }
 
+/// Temporary, never committed: `variants` with those of the parts that this process has off.
+#[must_use]
+pub fn forced_node(variants: NodeVariants) -> NodeVariants {
+    let forced: &[(u64, NodeVariant)] = &[
+    ];
+    forced.iter().fold(variants, |set, (part, variant)| {
+        if ananke_raft::forced::off(*part) { set.with(*variant) } else { set }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -758,6 +758,7 @@ impl Drop for Sim {
     /// Breaks the cycle between the shared state and the futures it owns, which hold
     /// environment handles pointing back at it.
     fn drop(&mut self) {
+        tap::print(&self.trace());
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
             recording::finishing(&self.shared, &st);
@@ -863,5 +864,71 @@ impl Environment for SimEnv {
         self.shared
             .lock()
             .record_decided(Some(self.node), decided.instant(), event);
+    }
+}
+
+mod tap {
+    use std::collections::hash_map::DefaultHasher;
+    use std::fmt::Write as _;
+    use std::hash::Hasher as _;
+
+/// The events that one side of a comparison may not have, and that only say more.
+const LATER: [&str; 9] = [
+    "RangeCollectionHeld",
+    "RangeCollectionReleased",
+    "RaftSwitchWaited",
+    "NodePaused",
+    "NodeResumed",
+    "DiskDelaySet",
+    "ClockStarted",
+    "FramesHeld",
+    "FramesReleased",
+];
+fn without(text: &mut String, from: &str, to: impl Fn(&str) -> usize) {
+    if let Some(start) = text.find(from) {
+        let end = start + to(&text[start..]);
+        text.replace_range(start..end, "");
+    }
+}
+
+/// Takes out of a record's text what D-211 only adds to it.
+fn normal(text: &mut String) {
+    without(text, ", departed: [", |rest| {
+        rest.find(']').expect("a list ends") + 1
+    });
+    if text.contains("RangeRemoved {") {
+        without(text, ", kept: ", |rest| {
+            rest.rfind(" } }").expect("a record ends")
+        });
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..].find("-dynamic-r") {
+        let number = from + at + "-dynamic-r".len();
+        let end = text[number..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(text.len(), |n| number + n);
+        if text[end..].starts_with("-g") {
+            let quote = text[end..].find('"').map_or(text.len(), |n| end + n);
+            text.replace_range(end..quote, "");
+        }
+        from = end;
+    }
+}
+
+
+    pub(super) fn print(records: &[super::TraceRecord]) {
+        let mut hash = DefaultHasher::new();
+        let mut text = String::new();
+        let mut kept = 0;
+        for record in records {
+            text.clear();
+            write!(text, "{record:?}").expect("a string takes it");
+            let at = text.find("event: ").expect("an event") + "event: ".len();
+            if LATER.iter().any(|name| text[at..].starts_with(name)) { continue; }
+            normal(&mut text);
+            hash.write(text.as_bytes());
+            kept += 1;
+        }
+        println!("TAP {} {:016x} {kept}", std::thread::current().name().unwrap_or("-"), hash.finish());
     }
 }
