@@ -1,0 +1,818 @@
+//! What a node does when a switch of a range meets a job that the range's core left to the
+//! `apply` task. The switch is an install's or a collection's. The `raft` task, the `apply`
+//! task and the `snapshot` task are each the real one, on one node whose every disk operation
+//! takes a millisecond or two.
+//!
+//! The job reaches the `apply` task at every point of the switch in turn, half a millisecond
+//! apart: before the switch reads what it replaces, in flight there, between its numbering and
+//! the switch, between that and the host's step of `Switched`, and after it. Wherever it comes,
+//! the node must end as the range's leader stands.
+//!
+//! The pair is [`NodeVariant::JobsRunInsideTheSwitch`], under which each kind of job does its
+//! own harm at some of those points (#225).
+// D-220
+
+use ananke_env::NodeId;
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
+
+use super::collection_tests::{
+    X, at, described, plain, running, server_one, server_over, servers, silent, snapshot_task,
+};
+use super::*;
+use crate::install::tests::{FOLLOWER, completed};
+
+/// How far apart the points lie that a job is given at.
+const STEP: Duration = Duration::from_micros(500);
+
+/// How long after the core's hold a job comes that meets no install.
+const LATE: Duration = Duration::from_millis(400);
+
+/// The last entry that the node had applied when its core was held.
+const HELD: Index = 7;
+
+/// The last entry of the snapshot.
+const SNAPSHOT: Index = 11;
+
+/// The last entry of the leader's log.
+const LAST: Index = 13;
+
+/// The term of every entry.
+const TERM: Term = 1;
+
+/// The node before D-220.
+const INSIDE: NodeVariants = NodeVariants::correct().with(NodeVariant::JobsRunInsideTheSwitch);
+
+/// The job that the replaced core left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// The entries after [`HELD`] through this one, which it had committed.
+    Through(Index),
+    /// A take.
+    Take,
+    /// A follower's compaction record.
+    Record,
+    /// The entries after [`HELD`] through this one, and a record right behind them.
+    RecordBehind(Index),
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    /// The node holds what its leader holds, and so does its next start after a crash.
+    AsTheLeader,
+    /// One of the two holds something else.
+    Otherwise,
+    /// The range's applies failed.
+    Failed,
+    /// The next start cannot open the range's store.
+    Unopened,
+}
+
+/// What one run came to.
+struct Met {
+    end: End,
+    /// The entries that the node applied, in order.
+    applied: Vec<Index>,
+    /// How many of them it applied between the numbering of the switch and the replica that
+    /// the switch built.
+    inside: usize,
+    /// How often a job waited for the switch, and the switch for a job.
+    waited: (usize, usize),
+    /// The waits that the trace says something else of than it should ([`misplaced`]).
+    misplaced: Vec<TraceRecord>,
+    /// How long the core was held.
+    hold: Duration,
+}
+
+/// What the runs of one node came to, over every point of the switch.
+#[derive(Debug, Default)]
+struct Seen {
+    ends: BTreeMap<End, usize>,
+    /// Runs that applied an entry inside the switch.
+    inside: usize,
+    /// Runs in which a job waited for the switch, and in which the switch waited for a job.
+    waited: (usize, usize),
+}
+
+/// A disk whose every operation takes a millisecond or two, so that a switch takes tens of them.
+fn slow_disk() -> SimConfig {
+    let mut config = SimConfig::new(5);
+    config.fs.latency_min = Duration::from_millis(1);
+    config.fs.latency_max = Duration::from_millis(2);
+    config
+}
+
+/// Runs `body` on `node` to its end.
+fn ran<T, F>(sim: &mut Sim, node: NodeId, body: impl FnOnce(SimEnv) -> F) -> T
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let env = sim.env(node);
+    let out: Arc<Mutex<Option<T>>> = Arc::default();
+    env.clone().spawn("test", {
+        let (body, out) = (body(env), out.clone());
+        async move {
+            let value = body.await;
+            *lock(&out) = Some(value);
+        }
+    });
+    for _ in 0..2_000 {
+        sim.run_for(Duration::from_millis(5));
+        let value = lock(&out).take();
+        if let Some(value) = value {
+            return value;
+        }
+    }
+    panic!("the test comes to its end")
+}
+
+/// A replica's applied index, and what it holds in the span of its range.
+type State = (Index, Vec<(Bytes, Bytes)>);
+
+async fn state_of(store: &RaftStore<SimEnv>, range: &Range) -> State {
+    let span = range.span();
+    let version = store.engine().snapshot();
+    let held = store
+        .engine()
+        .scan(&span.start[..]..&span.end[..], &version)
+        .await
+        .expect("a scan");
+    (store.applied(), held)
+}
+
+/// Server `id` with a replica of `range` whose log is `log` and which has applied nothing: its
+/// host and its `apply` task. The descriptor is in a table by the time a job reads it, so a job
+/// asks the disk between its look at the applied index and its write.
+async fn replica(
+    env: &SimEnv,
+    id: u64,
+    range: &Range,
+    log: Vec<Entry>,
+    local: &Queue<Local>,
+) -> (ServerHost<SimEnv>, ServerApplier<SimEnv>) {
+    let mut config = EngineConfig::new(PathBuf::from(format!("/n{id}")));
+    config.memtable_bytes = 1 << 10;
+    let prefix = KeyPrefix::group(range.id.get());
+    let (store, _) = RaftStore::open_dir(env.clone(), config, prefix)
+        .await
+        .expect("the store opens");
+    let span = range.span();
+    let held = RangeDescriptor {
+        range: range.id,
+        start: span.start,
+        end: span.end,
+        generation: FIRST_GENERATION,
+        voters: servers(&[1, 2, 3]),
+        state: RangeState::Live,
+    };
+    let mut first = WriteBatch::new();
+    first.put(store.prefix().descriptor_key(), held.encode());
+    store.engine().write(first, true).await.expect("a write");
+    let log = Persist {
+        term: TERM,
+        vote: None,
+        truncate_from: None,
+        append: log,
+        config: None,
+        compact_to: None,
+    };
+    store.persist(&log).await.expect("a persist");
+    server_over(env, id, &held, store, local).await
+}
+
+/// One run: server 1's core of `range` is held for the install of the leader's snapshot, and
+/// `after` that the job that the core left reaches the `apply` task. `log` gives the command of
+/// each entry.
+fn met(
+    range: &Range,
+    log: fn(Index) -> Command,
+    left: Left,
+    after: Duration,
+    variants: NodeVariants,
+) -> Met {
+    let mut sim = Sim::new(slow_disk());
+    let node = sim.add_node();
+    let (leaders, live) = {
+        let range = range.clone();
+        ran(&mut sim, node, move |env| async move {
+            meeting(&env, range, log, left, after, variants).await
+        })
+    };
+    let trace = sim.trace();
+    sim.crash(node);
+    sim.restart(node);
+    let restarted = {
+        let range = range.clone();
+        ran(&mut sim, node, move |env| async move {
+            let config = EngineConfig::new(PathBuf::from("/n1"));
+            let prefix = KeyPrefix::group(range.id.get());
+            match RaftStore::open_dir(env, config, prefix).await {
+                Ok((store, _)) => Some(state_of(&store, &range).await),
+                Err(_) => None,
+            }
+        })
+    };
+    let failed = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftServerFailed { .. });
+    let end = match restarted {
+        _ if trace.iter().any(failed) => End::Failed,
+        None => End::Unopened,
+        Some(restarted) if live == leaders && restarted == leaders => End::AsTheLeader,
+        Some(_) => End::Otherwise,
+    };
+    summed(&trace, end)
+}
+
+/// The run of [`met`] up to the crash: what the leader and server 1 hold at the end of it.
+async fn meeting(
+    env: &SimEnv,
+    range: Range,
+    log: fn(Index) -> Command,
+    left: Left,
+    after: Duration,
+    variants: NodeVariants,
+) -> (State, State) {
+    let id = range.id;
+    let entries = move |from: Index, through: Index| -> Vec<Entry> {
+        (from..=through)
+            .map(|index| Entry {
+                term: TERM,
+                index,
+                payload: Payload::Command(log(index).encode()),
+            })
+            .collect()
+    };
+    let job = |from, through| ApplyJob {
+        range: id,
+        work: ApplyWork::Entries(entries(from, through)),
+    };
+
+    // Server 1 has applied up to `HELD`, and its core holds what the job carries.
+    let through = match left {
+        Left::Through(through) | Left::RecordBehind(through) => through,
+        Left::Take | Left::Record => HELD,
+    };
+    let local = Queue::new();
+    let (mut host, mut applier) = replica(env, 1, &range, entries(1, through), &local).await;
+    host.node = variants;
+    applier.node_variants = variants;
+    applier.run(job(1, HELD)).await;
+    while local.remove_first(|_| true).is_some() {}
+    let config = RaftConfig {
+        range: id.get(),
+        ..RaftConfig::default()
+    };
+    let voters = plain(&[1, 2, 3]);
+    let log = entries(1, through);
+    let mut core = Raft::restore(ServerId(1), voters.clone(), config, 7, TERM, None, log);
+    core.step(Input::Applied(HELD));
+
+    // Server 2 leads. It streams its snapshot to server 1, and applies the rest.
+    let (_, leader) = replica(env, 2, &range, entries(1, LAST), &Queue::new()).await;
+    leader.run(job(1, SNAPSHOT)).await;
+    let mut snapshot = snapshot_task(env, &host, &local);
+    let identity = Identity {
+        term: TERM,
+        last_index: SNAPSHOT,
+        last_term: TERM,
+    };
+    let staged = completed(&mut snapshot, id, identity);
+    let leads = lock(&leader.stores)[&id].clone();
+    let record = SnapshotRecord {
+        last_index: SNAPSHOT,
+        last_term: TERM,
+        config: voters,
+        dir: String::new(),
+        taken: true,
+        take: 1,
+    };
+    leads.record_snapshot(&record).await.expect("a record");
+    let spans = leader.checkpoint_spans(id).expect("the range has a span");
+    let spans: Vec<KeyRange<&[u8]>> = spans
+        .iter()
+        .map(|span| &span.start[..]..&span.end[..])
+        .collect();
+    let taken = leads.engine().checkpoint_spans(&spans, &staged).await;
+    taken.expect("a checkpoint");
+    leader.run(job(SNAPSHOT + 1, LAST)).await;
+    let leaders = state_of(&leads, &range).await;
+
+    // The core of server 1 asks for the job.
+    let inbox = Inbox::new(1 << 20);
+    let (asked, given) = (host.jobs.clone(), Queue::new());
+    let one = |work| ApplyJob { range: id, work };
+    match left {
+        Left::Through(through) | Left::RecordBehind(through) => {
+            let admitted = inbox.admit(append(env, id, through, Vec::new(), through));
+            assert!(admitted.is_admitted());
+        }
+        Left::Take => asked.push(one(ApplyWork::Take)),
+        Left::Record => asked.push(one(ApplyWork::Record)),
+    }
+    env.clone()
+        .spawn("snapshot", async move { snapshot.run().await });
+    let store = lock(&host.stores)[&id].clone();
+    let idle = Arc::new(Mutex::new(false));
+    env.clone().spawn("apply", {
+        let (given, idle) = (given.clone(), idle.clone());
+        async move {
+            apply(&given, &applier, variants).await;
+            *lock(&idle) = true;
+        }
+    });
+    // The core is held. The `apply` task is behind: it gets the job `after` that, and whatever
+    // the range's core asks for later behind the job.
+    env.clone().spawn("behind", {
+        let (env, local, given) = (env.clone(), local.clone(), given.clone());
+        async move {
+            let mut next = asked.pop().await;
+            local.push(Local::Snapshot(SnapAnswer::Ready {
+                range: id,
+                from: FOLLOWER,
+                at: identity,
+            }));
+            env.clock().sleep(after).await;
+            let mut record = matches!(left, Left::RecordBehind(_));
+            while let Some(job) = next {
+                given.push(job);
+                if std::mem::take(&mut record) {
+                    given.push(one(ApplyWork::Record));
+                }
+                next = asked.pop().await;
+            }
+        }
+    });
+    // The leader goes on, and sends the rest again until server 1 has applied it.
+    env.clone().spawn("the leader", {
+        let (env, store) = (env.clone(), store.clone());
+        let (inbox, local) = (inbox.clone(), local.clone());
+        async move {
+            for _ in 0..100 {
+                env.clock().sleep(Duration::from_millis(10)).await;
+                if store.applied() >= LAST {
+                    break;
+                }
+                let rest = entries(SNAPSHOT + 1, LAST);
+                let _ = inbox.admit(append(&env, id, SNAPSHOT, rest, LAST));
+            }
+            given.close();
+            while !*lock(&idle) {
+                env.clock().sleep(Duration::from_millis(1)).await;
+            }
+            local.close();
+        }
+    });
+    let mut node = running(env, host, core);
+    node.raft(&inbox, &local).await.expect("the raft task ends");
+    (leaders, state_of(&store, &range).await)
+}
+
+/// Server 2's append to server 1, as the `net` task hands it over.
+fn append(
+    env: &SimEnv,
+    range: RangeId,
+    prev_index: Index,
+    entries: Vec<Entry>,
+    commit: Index,
+) -> Received {
+    Received {
+        range,
+        from: ServerId(2),
+        sender: at(2),
+        message: Message::AppendEntries {
+            term: TERM,
+            prev_index,
+            prev_term: TERM,
+            entries,
+            commit,
+            sent: now_nanos(env),
+        },
+        bytes: 64,
+        received: env.decision(),
+    }
+}
+
+/// The waits in `trace` that are not what they say. One takes time, and is decided where it began
+/// (D-047). A job that waited goes on once the replica that the switch built is there, which is at
+/// `built` in the trace. A switch that waited goes on before the engine numbers it, at `numbered`.
+/// An install that finds the store at the snapshot after its wait numbers none.
+fn misplaced(
+    trace: &[TraceRecord],
+    numbered: Option<usize>,
+    built: Option<usize>,
+) -> Vec<TraceRecord> {
+    let wrong = trace.iter().enumerate().filter(|(at, record)| {
+        let TraceEvent::RaftSwitchWaited { install, .. } = record.event else {
+            return false;
+        };
+        let in_its_place = if install {
+            numbered.is_none_or(|numbered| *at < numbered)
+        } else {
+            built.is_some_and(|built| *at > built && record.decided < trace[built].at)
+        };
+        !in_its_place || record.decided >= record.at
+    });
+    wrong.map(|(_, record)| record.clone()).collect()
+}
+
+/// What `trace` says of server 1's run, which ended as `end`.
+fn summed(trace: &[TraceRecord], end: End) -> Met {
+    let first =
+        |want: &dyn Fn(&TraceEvent) -> bool| trace.iter().position(|record| want(&record.event));
+    let numbered = first(
+        &|event| matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install"),
+    );
+    let built = first(&|event| matches!(event, TraceEvent::RaftRecovered { server: 1, .. }));
+    let misplaced = misplaced(trace, numbered, built);
+    // Where nothing was switched nothing was applied inside.
+    let (numbered, built) = (numbered.unwrap_or(0), built.unwrap_or(0));
+    let applies: Vec<(usize, Index)> = trace
+        .iter()
+        .enumerate()
+        .filter_map(|(at, record)| match record.event {
+            TraceEvent::RaftApply {
+                server: 1, index, ..
+            } => Some((at, index)),
+            _ => None,
+        })
+        .collect();
+    let waited = |of: bool| {
+        let waits = trace.iter().filter(|record| {
+            matches!(record.event, TraceEvent::RaftSwitchWaited { install, .. } if install == of)
+        });
+        waits.count()
+    };
+    let installed = trace.iter().find(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftSnapshot {
+                server: 1,
+                taken: false,
+                ..
+            }
+        )
+    });
+    Met {
+        end,
+        applied: applies.iter().map(|(_, index)| *index).collect(),
+        inside: applies
+            .iter()
+            .filter(|(at, _)| (numbered..built).contains(at))
+            .count(),
+        waited: (waited(false), waited(true)),
+        misplaced,
+        hold: installed.map_or(Duration::ZERO, |installed| {
+            trace[built].at.duration_since(installed.decided)
+        }),
+    }
+}
+
+/// [`met`] at every point of the install. On the correct node each run must end as the leader
+/// stands, with each entry applied once and none inside the switch, and the trace says of each
+/// wait whose it was and when.
+fn everywhere(
+    range: &Range,
+    log: fn(Index) -> Command,
+    left: Left,
+    variants: NodeVariants,
+) -> Seen {
+    let alone = met(range, log, left, LATE, NodeVariants::correct());
+    assert_eq!(alone.end, End::AsTheLeader, "{left:?} after the install");
+    assert!(
+        !alone.hold.is_zero() && alone.hold < LATE,
+        "an install that meets no job takes {:?}",
+        alone.hold
+    );
+    let mut seen = Seen::default();
+    let points = (0..).map(|point| STEP * point);
+    for after in points.take_while(|after| *after <= alone.hold + STEP * 4) {
+        let met = met(range, log, left, after, variants);
+        if variants.is_correct() {
+            let run = format!("{left:?} given {after:?} after the hold: {:?}", met.applied);
+            assert_eq!(met.end, End::AsTheLeader, "{run}");
+            assert!(
+                met.applied.is_sorted_by(|one, next| one < next),
+                "{run}: each entry is applied once"
+            );
+            assert_eq!(met.inside, 0, "{run}: none inside the switch");
+            assert_eq!(
+                met.misplaced,
+                [],
+                "{run}: the trace says who waited, and when"
+            );
+        }
+        *seen.ends.entry(met.end).or_default() += 1;
+        seen.inside += usize::from(met.inside > 0);
+        seen.waited.0 += usize::from(met.waited.0 > 0);
+        seen.waited.1 += usize::from(met.waited.1 > 0);
+    }
+    println!(
+        "{left:?} of range {}, {variants}, an install of {:?}: {seen:?}",
+        range.id.get(),
+        alone.hold
+    );
+    seen
+}
+
+/// The pair, for a job that meets an install of its range: on the correct node every run ends as
+/// the leader stands ([`everywhere`]), and the points reach a job that waits for the switch and a
+/// switch that waits for the job. Under `JobsRunInsideTheSwitch` the runs end in each of `harms`,
+/// and in nothing else but the leader's state.
+fn pair(range: &Range, log: fn(Index) -> Command, left: Left, harms: &[End]) {
+    let correct = everywhere(range, log, left, NodeVariants::correct());
+    assert!(
+        correct.waited.0 > 0 && correct.waited.1 > 0,
+        "{left:?}: the points reach both waits: {correct:?}"
+    );
+    let inside = everywhere(range, log, left, INSIDE);
+    let ends: Vec<End> = inside.ends.keys().copied().collect();
+    let expected: Vec<End> = [End::AsTheLeader].iter().chain(harms).copied().collect();
+    assert_eq!(ends, expected, "{left:?} under the variant: {inside:?}");
+}
+
+/// The range of the user's keys.
+fn user_range() -> Range {
+    Range {
+        id: X,
+        start: Bytes::from_static(b"k0"),
+        end: Bytes::from_static(b"k9"),
+    }
+}
+
+/// A user range's log. 8 and 9, which the replaced core left, write to the keys that the
+/// snapshot's last two entries write again, and nothing after the snapshot touches those.
+fn user_log(index: Index) -> Command {
+    let key = |name: &'static str| Bytes::from_static(name.as_bytes());
+    let put = |name| Command::Put {
+        key: key(name),
+        value: Bytes::from(index.to_string()),
+    };
+    match index {
+        9 => Command::Delete { key: key("k1") },
+        12 => Command::Delete { key: key("k3") },
+        1 | 10 => put("k1"),
+        2 | 8 | 11 => put("k2"),
+        3 => put("k3"),
+        _ => put("k4"),
+    }
+}
+
+/// Entries that the replaced core had committed below the snapshot, at its last entry, and past
+/// it. Those that the install covers are skipped once it has switched, and the one past it is
+/// applied once, on top of it.
+///
+/// Under the variant what is written between the numbering and the switch lies on top of the
+/// snapshot. A core that had not committed as far as the snapshot leaves it there: a delete takes
+/// a key that the snapshot has again, and a write puts an older value over the snapshot's (route
+/// 1 of #225, seed 2047 of the node sweep under `SharedSnapshotDir`). One that had commits the
+/// same writes as the snapshot has. In both cases an entry that asked for the applied index
+/// before the install moved it, and reaches the store after that, is refused, and the range
+/// applies nothing more (route 3).
+#[test]
+fn an_entry_that_meets_an_install_of_its_range_comes_before_the_switch_or_after_it() {
+    let harms: [(Index, &[End]); 3] = [
+        (9, &[End::Otherwise, End::Failed]),
+        (SNAPSHOT, &[End::Failed]),
+        (12, &[End::Failed]),
+    ];
+    for (through, harms) in harms {
+        pair(&user_range(), user_log, Left::Through(through), harms);
+    }
+}
+
+/// A refill on range 0 that meets range 0's install. Under the variant the counter goes back
+/// behind what the snapshot had granted, so the node's next refills grant ids that others hold
+/// (route 1 of #225).
+#[test]
+fn a_refill_that_meets_an_install_of_range_0_does_not_take_the_id_counter_back() {
+    let refill = |index| Command::Refill {
+        node: index % 3 + 1,
+        run: index,
+    };
+    pair(
+        &Range::root(),
+        refill,
+        Left::Through(9),
+        &[End::Otherwise, End::Failed],
+    );
+}
+
+/// An update of the meta range that meets its install. Under the variant a range's record goes
+/// back to a generation before the snapshot's (route 1 of #225).
+#[test]
+fn a_meta_update_that_meets_an_install_of_range_1_does_not_take_a_record_back() {
+    // One range's descriptor to the snapshot, and another's past it.
+    let update = |index| {
+        let (range, start, end) = if index > SNAPSHOT {
+            (RangeId(6), b"k5", b"k9")
+        } else {
+            (RangeId(5), b"k0", b"k5")
+        };
+        let descriptor = RangeDescriptor {
+            range,
+            start: user_key(start),
+            end: user_key(end),
+            generation: index,
+            voters: servers(&[1, 2, 3]),
+            state: RangeState::Live,
+        };
+        Command::MetaUpdate {
+            descriptors: vec![descriptor.encode()],
+        }
+    };
+    pair(
+        &Range::meta(),
+        update,
+        Left::Through(9),
+        &[End::Otherwise, End::Failed],
+    );
+}
+
+/// A take, and a follower's compaction record, that meet an install of their range. On the
+/// correct node each is of what was installed, or the install replaces it. Under the variant one
+/// that lands inside the switch writes a record at 7 over the install's at 11. The log goes on at
+/// 12, so the range's store does not open after a crash (route 1 of #225).
+#[test]
+fn a_take_or_a_record_that_meets_an_install_is_of_what_was_installed() {
+    for left in [Left::Take, Left::Record] {
+        pair(&user_range(), user_log, left, &[End::Unopened]);
+    }
+}
+
+/// What a collection that met a job came to.
+struct Collected {
+    /// The keys of X that the engine holds at the end, or `None` where the collection was given
+    /// up and the replica stays.
+    keys: Option<usize>,
+    /// How long the collection took.
+    took: Duration,
+    /// Whether the job waited for it.
+    waited: bool,
+}
+
+/// Server 1 collects its replica of X, and `work` reaches the `apply` task `after` the collection
+/// was asked for.
+fn collecting(work: ApplyWork, after: Duration, variants: NodeVariants) -> Collected {
+    let mut sim = Sim::new(slow_disk());
+    let node = sim.add_node();
+    let (keys, took) = ran(&mut sim, node, move |env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let local = Queue::new();
+        let (mut host, mut applier) = server_one(&env, &held, &local).await;
+        host.node = variants;
+        applier.node_variants = variants;
+        let proof = silent(&env, &mut host);
+        let config = RaftConfig {
+            range: X.get(),
+            ..RaftConfig::default()
+        };
+        let voters = plain(&[1, 2, 3]);
+        let core = Raft::restore_compacted(
+            ServerId(1),
+            voters.clone(),
+            config,
+            7,
+            1,
+            None,
+            1,
+            1,
+            Some(voters),
+            Vec::new(),
+            false,
+        );
+        let store = lock(&host.stores)[&X].clone();
+        let mut snapshot = snapshot_task(&env, &host, &local);
+        env.clone()
+            .spawn("snapshot", async move { snapshot.run().await });
+        let (asked, given) = (host.jobs.clone(), Queue::new());
+        let idle = Arc::new(Mutex::new(false));
+        env.clone().spawn("apply", {
+            let (given, idle) = (given.clone(), idle.clone());
+            async move {
+                apply(&given, &applier, variants).await;
+                *lock(&idle) = true;
+            }
+        });
+        let took = Arc::new(Mutex::new(Duration::ZERO));
+        env.clone().spawn("behind", {
+            let (env, local, took) = (env.clone(), local.clone(), took.clone());
+            let replicas = host.replicas.clone();
+            async move {
+                given.push(asked.pop().await.expect("the collection"));
+                let asked_at = env.clock().now();
+                let step = Duration::from_micros(100);
+                env.clone().spawn("the job", {
+                    let (env, given) = (env.clone(), given.clone());
+                    async move {
+                        env.clock().sleep(after).await;
+                        given.push(ApplyJob { range: X, work });
+                    }
+                });
+                let over = asked_at + LATE;
+                while lock(&replicas).contains_key(&X) && env.clock().now() < over {
+                    env.clock().sleep(step).await;
+                }
+                *lock(&took) = env.clock().now().duration_since(asked_at);
+                env.clock().sleep_until(asked_at + after + step).await;
+                given.close();
+                while !*lock(&idle) {
+                    env.clock().sleep(step).await;
+                }
+                local.close();
+            }
+        });
+        local.push(Local::RemovalVerified(proof));
+        let mut node = running(&env, host, core);
+        node.raft(&Inbox::new(1024), &local)
+            .await
+            .expect("the raft task ends");
+        let took = *lock(&took);
+        if lock(&node.host().stores).contains_key(&X) {
+            return (None, took);
+        }
+        let version = store.engine().snapshot();
+        let mut keys = 0;
+        for span in [store.prefix().span(), held.start..held.end] {
+            let found = store
+                .engine()
+                .scan(&span.start[..]..&span.end[..], &version)
+                .await;
+            keys += found.expect("a scan").len();
+        }
+        (Some(keys), took)
+    });
+    let waited = |record: &TraceRecord| {
+        matches!(
+            record.event,
+            TraceEvent::RaftSwitchWaited { install: false, .. }
+        )
+    };
+    Collected {
+        keys,
+        took,
+        waited: sim.trace().iter().any(waited),
+    }
+}
+
+/// A collection's removal is a switch of the same kind. A job of the range that is in flight when
+/// the collection begins keeps the range: the collection is given up, and the collector asks
+/// again. One that comes at any point after that waits for the removal, finds that the node has
+/// left the range, and writes nothing.
+///
+/// The node gives its `apply` task no such job: the range's core is held from before the
+/// collection is asked for, and had none left. Under the variant what one writes between the
+/// deletion's numbering and its switch stays on a node that has left the range.
+#[test]
+fn a_job_that_meets_a_collection_of_its_range_leaves_nothing_there() {
+    let put = Command::Put {
+        key: Bytes::from_static(b"k5"),
+        value: Bytes::from_static(b"2"),
+    };
+    let entry = Entry {
+        term: 1,
+        index: 2,
+        payload: Payload::Command(put.encode()),
+    };
+    for (name, work) in [
+        ("an entry", ApplyWork::Entries(vec![entry])),
+        ("a take", ApplyWork::Take),
+        ("a record", ApplyWork::Record),
+    ] {
+        let alone = collecting(work.clone(), LATE, NodeVariants::correct());
+        assert_eq!(alone.keys, Some(0), "a removal that meets no job");
+        for variants in [NodeVariants::correct(), INSIDE] {
+            let points = (0..).map(|point| STEP * point);
+            let runs: Vec<Collected> = points
+                .take_while(|after| *after <= alone.took + STEP * 4)
+                .map(|after| collecting(work.clone(), after, variants))
+                .collect();
+            let count = |of: &dyn Fn(&Collected) -> bool| runs.iter().filter(|run| of(run)).count();
+            let kept = count(&|run| run.keys.is_none());
+            let left = count(&|run| run.keys.is_some_and(|keys| keys > 0));
+            let waited = count(&|run| run.waited);
+            println!(
+                "{name}, {variants}, a removal of {:?}: of {} runs {kept} kept the range, {left} \
+                 left keys of it, and the job waited in {waited}",
+                alone.took,
+                runs.len()
+            );
+            let inside = variants == INSIDE;
+            assert_eq!(
+                (left > 0, waited > 0),
+                (inside, !inside),
+                "{name}, {variants}: {left} runs left keys, and the job waited in {waited}"
+            );
+        }
+    }
+}
+
+/// VERIFY 3: entries through one past the snapshot, and a record that the replaced core asked for
+/// right behind them.
+#[test]
+fn verify_3_a_record_behind_an_entry_past_the_snapshot() {
+    for through in [SNAPSHOT, 12] {
+        let left = Left::RecordBehind(through);
+        let seen = everywhere(&user_range(), user_log, left, NodeVariants::correct());
+        assert!(seen.waited.0 > 0 && seen.waited.1 > 0, "{seen:?}");
+    }
+}
