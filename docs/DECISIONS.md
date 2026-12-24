@@ -35600,7 +35600,7 @@ six groups.
   and never leads, so no client reads the old value from it. This entry changes nothing there.
 - **Window 3 of #248.** Keys that P's replay left outside a snapshot's span stay until an install replaces
   them. The rule adds one way to such keys: the rest of R's span, where only D is there.
-- **A fourth window, not in #248.** P's log can give P a descriptor below `s`, while R is there. An earlier
+- **A fourth window (#372).** P's log can give P a descriptor below `s`, while R is there. An earlier
   split of P does, whose apply leaves P with R's span still in its own. A change of P's voters does, with P's
   whole old span (D-160). Check 8's overlap clause then names P and R, on the correct node, until the split at
   `s`. Three of the runs above reach that on every seed and assert it open. Of 400 random runs of a node that
