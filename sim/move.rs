@@ -23,10 +23,13 @@
 //! starts again. Its start states X, whose replica it has from the move alone and not from its
 //! configuration: check 23's fourth clause asks for it, and no other check does (D-211, D-216).
 //!
-//! Shapes (b), X's leader cut off with the last configuration uncommitted, and (c), a crash
-//! at the collection of node 3's replica, are not built here yet.
+//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
+//! X's leader cut off with the last configuration uncommitted, is not built here yet.
 // D-168
 // D-216: the receiver's restart.
+// D-167: shape (c).
+
+pub mod collecting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -562,13 +565,9 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         seen += fresh.len();
     };
 
-    let node = |server: u64| {
-        let found = cluster.nodes.iter().find(|(node, _)| id(*node) == server);
-        found.expect("one of the four").clone()
-    };
-    let ((victim, victim_config), (incoming, _)) = (node(stayer), node(INCOMING));
+    let ((victim, victim_config), (incoming, _)) = (cluster.node(stayer), cluster.node(INCOMING));
     for server in 1..=NODES {
-        let (sender, _) = node(server);
+        let (sender, _) = cluster.node(server);
         cluster.sim.limit_frames(sender, incoming, FRAME_LIMIT);
     }
     cluster.sim.crash(victim);

@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Fifteen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Sixteen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -29,7 +29,8 @@
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
-//!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166), and three that
+//!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
+//!   [`RangeVariant::RemovalNotDurable`] (the same, D-167), and three that
 //!   break D-211's rules for it, [`RangeVariant::LeaseAnswersACollector`],
 //!   [`RangeVariant::ReturnsBelowRemoval`] and
 //!   [`RangeVariant::ReturnsInTheStreamsTerm`]. The
@@ -89,6 +90,7 @@
 // variants for what such an answer rests on and for how the node comes back.
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
 // D-209, D-210: the `meta` task and its two commands as they were.
+// D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
 
 use std::fmt;
 
@@ -330,6 +332,14 @@ pub enum RangeVariant {
     /// term, or a second vote (SHARD.md §8, §10).
     // D-211
     ReturnsInTheStreamsTerm,
+    /// A collection deletes its replica with a batch of tombstones that it does not sync, and
+    /// says that the replica is gone as soon as the batch can be read. SHARD.md §7 has the
+    /// deletion durable by then. A node has one log for all its ranges, so the next sync that
+    /// any of them asks for saves the batch. A crash before it can bring the replica back, with
+    /// the mark of its removal beside it (D-211). Check 21 sees the replica at that start
+    /// (SHARD.md §8, §10).
+    // D-167
+    RemovalNotDurable,
     /// A split's apply does not ask whether its node holds the right half already, or a range
     /// that the right half has split into since. This is the apply as it was built. On a voter
     /// it makes the right half whatever is there. Over the same range it writes a new one's
@@ -399,6 +409,7 @@ impl RangeVariant {
         RangeVariant::LeaseAnswersACollector,
         RangeVariant::ReturnsBelowRemoval,
         RangeVariant::ReturnsInTheStreamsTerm,
+        RangeVariant::RemovalNotDurable,
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::AppliedCopyDropped,
         RangeVariant::MetaHintOutlivesItsLeader,
@@ -454,7 +465,9 @@ impl RangeVariant {
             RangeVariant::PlaceholderAcknowledges => 1 << 19,
             // D-166: a leader that answers the collector of a node it names.
             RangeVariant::CollectionAnswersNamedAsker => 1 << 20,
-            // Bits 21 to 23 are left to branches that this tree does not carry.
+            // D-167: a collection that does not sync its deletion.
+            RangeVariant::RemovalNotDurable => 1 << 21,
+            // Bits 22 and 23 are left to branches that this tree does not carry.
             // D-210: a copy of an applied refill or meta update dropped.
             RangeVariant::AppliedCopyDropped => 1 << 24,
             // D-209: a hint kept when nothing answers, and a turn moved twice.
@@ -490,7 +503,8 @@ impl RangeVariant {
             | RangeVariant::CollectionAnswersNamedAsker
             | RangeVariant::LeaseAnswersACollector
             | RangeVariant::ReturnsBelowRemoval
-            | RangeVariant::ReturnsInTheStreamsTerm => true,
+            | RangeVariant::ReturnsInTheStreamsTerm
+            | RangeVariant::RemovalNotDurable => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -535,6 +549,7 @@ impl RangeVariant {
             RangeVariant::LeaseAnswersACollector => "LeaseAnswersACollector",
             RangeVariant::ReturnsBelowRemoval => "ReturnsBelowRemoval",
             RangeVariant::ReturnsInTheStreamsTerm => "ReturnsInTheStreamsTerm",
+            RangeVariant::RemovalNotDurable => "RemovalNotDurable",
             RangeVariant::SplitIgnoresHeldRightHalf => "SplitIgnoresHeldRightHalf",
             RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
             RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
@@ -674,15 +689,16 @@ mod tests {
         // the range-id blocks, D-109's one for placeholders, D-110's one for the
         // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
         // one for its learner, D-170's second one for placeholders, D-166's one for a
-        // leader's answer to a collector and D-211's three, for what that answer rests on
-        // and for how the node comes back, all of them §10's; and the two instruments
+        // leader's answer to a collector, D-211's three, for what that answer rests on
+        // and for how the node comes back, and D-167's one for the deletion itself, all of
+        // them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, and D-209's two and D-210's one for the `meta`
         // task and its commands as they were, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 28);
+        assert_eq!(RangeVariant::BUGS.len(), 29);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -695,7 +711,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 15, "§10's fifteen built so far");
+        assert_eq!(counted, 16, "§10's sixteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

@@ -167,6 +167,18 @@ That moves some of the sweeps' schedules. A pin found before it runs as it was
 found with `node_as_found`, and the pins that moved are repaired by the batch's
 one audit. An entry of an old core can still apply under an install's switch
 (#225), and check 24 fails a run where that changes what the install leaves.
+**2026-12-23, Stage D, a node crashes at its collection (D-167, #313).** The
+engine traces a collection's `RangeRemoved` itself, at the switch that makes the
+deletion durable, and no longer the node after the engine has cleaned up. So a
+crash leaves a removal with no record only inside that switch. The mark that the
+next start states says so then, and checks 8 and 23 read it there. Shape (c) of
+the directed moves is `sim/move/collecting.rs`: node 3 crashes within 5 ms of its
+removal, once cut off through the move and once connected. `RemovalNotDurable`,
+bit 21, does not sync the deletion, and check 21 catches it on about half of the
+runs. Two shapes of `sim/collection.rs` crash a node inside the switch. A node
+holds the span of a replica while it collects it, so that a split's apply never
+finds one that the trace says is gone. The record alone moved: 35,300 whole traces
+are the base's without it. No sweep draws a crash at a collection yet.
 
 **2026-12-23, Stage D, a range that comes back to a node (D-211).** Before a
 node deletes its replica of a range it keeps three numbers outside the engine:

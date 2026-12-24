@@ -71,6 +71,13 @@
 //! range dropped it. Either way it collects the right half and keeps X, and a restart gives it
 //! X back and not the right half.
 //!
+//! **A crash inside the switch of a collection** ([`Shape::InTheSwitch`], D-167). `n` collects a
+//! right half as in [`Shape::SplitBorn`], and crashes when the deletion has given `CURRENT` its
+//! new name and has not synced the directory. The crash keeps the new name or loses it. Where it
+//! keeps it the replica is gone, and no record of the trace says so: the switch and the removal
+//! are traced after the sync. What tells of the removal is the mark, which `n` states when it
+//! starts again (D-211). Where it loses it `n` still holds the replica, and collects it then.
+//!
 //! **A request after a collection** ([`Shape::Unheld`], D-195). Requests go to `n` one after
 //! another, from before its collector asks until after it has deleted the replica, and then the
 //! sweeps' client is sent there. What comes after the deletion gets the refusal of a node with
@@ -98,8 +105,9 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    ClientOp, Clock, CollectionRefusal, Either, Environment, Instant, MessageId, Network, NodeId,
-    RangeCause, RangeRemovedCause, RebalancePhase, Socket, StartOver, TraceEvent, race,
+    ClientOp, Clock, CollectionRefusal, DirEntryOp, Either, Environment, Instant, MessageId,
+    Network, NodeId, RangeCause, RangeRemovedCause, RebalancePhase, Socket, StartOver, TraceEvent,
+    race,
 };
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
@@ -256,6 +264,9 @@ pub enum Shape {
     Voided,
     /// A right half and its own change.
     SplitBorn(SplitBorn),
+    /// The same, and `n` crashes inside the switch that deletes the right half.
+    // D-167
+    InTheSwitch(SplitBorn),
     /// A request after a collection (D-195).
     Unheld,
     /// A success of the replica that is gone.
@@ -267,7 +278,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -283,6 +294,8 @@ impl Shape {
         Shape::Voided,
         Shape::SplitBorn(SplitBorn::LedOut),
         Shape::SplitBorn(SplitBorn::CreatedLate),
+        Shape::InTheSwitch(SplitBorn::LedOut),
+        Shape::InTheSwitch(SplitBorn::CreatedLate),
         Shape::Unheld,
         Shape::HeldSuccess,
         Shape::Back(Back::TakenInTheMove),
@@ -316,6 +329,8 @@ impl Shape {
             Shape::Voided => "collection-voided",
             Shape::SplitBorn(SplitBorn::LedOut) => "collection-led-out",
             Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
+            Shape::InTheSwitch(SplitBorn::LedOut) => "collection-led-out-in-the-switch",
+            Shape::InTheSwitch(SplitBorn::CreatedLate) => "collection-created-late-in-the-switch",
             Shape::Unheld => "collection-unheld",
             Shape::HeldSuccess => "collection-held-success",
             Shape::Back(how) => how.name(),
@@ -692,6 +707,61 @@ impl Report {
             }
         }
         held
+    }
+
+    /// Whether the crash of [`Shape::InTheSwitch`] kept the new name of `CURRENT`, and the
+    /// deletion of the asker's replica with it. The trace says that the name was lost
+    /// (`DirectoryEntryLost`). It does not say that it was kept: the replica is gone then, and
+    /// the switch is in no record.
+    ///
+    /// # Errors
+    ///
+    /// The crash was not inside the switch.
+    // D-167
+    pub fn kept_in_the_switch(&self) -> Result<bool, String> {
+        let events: Vec<&TraceEvent> = self.records[..=self.at(Mark::Restarted)]
+            .iter()
+            .filter(|record| node_of(record) == Some(self.asker))
+            .map(|record| &record.event)
+            .collect();
+        let crash = events
+            .iter()
+            .position(|event| matches!(event, TraceEvent::NodeCrashed { .. }))
+            .ok_or("the asker did not crash")?;
+        let deleting = events[..crash].iter().rev().find_map(|event| match event {
+            TraceEvent::SpanInstalled {
+                manifest,
+                added,
+                repair: None,
+                ..
+            } if added.is_empty() => Some(*manifest),
+            _ => None,
+        });
+        let switching = events[..crash].iter().rev().find_map(|event| match event {
+            TraceEvent::ManifestWritten { number, .. } => Some(Some(*number)),
+            TraceEvent::CurrentSwitched { .. } => Some(None),
+            _ => None,
+        });
+        if deleting.is_none() || switching != Some(deleting) {
+            return Err(format!(
+                "manifest {deleting:?} deletes the asker's replica, and the asker crashed in the \
+                 switch to {switching:?}"
+            ));
+        }
+        let lost = events[..crash].iter().any(|event| {
+            matches!(event, TraceEvent::DirectoryEntryLost { entry, op: DirEntryOp::Rename, .. }
+                if entry.ends_with("CURRENT"))
+        });
+        let held = events[crash..].iter().any(|event| {
+            matches!(event, TraceEvent::RangesRestated { ranges, .. }
+                if ranges.contains(&self.range))
+        });
+        match (lost, held) {
+            (true, true) => Ok(false),
+            (false, false) => Ok(true),
+            (true, false) => Err("CURRENT has its old name, and the replica is gone".to_owned()),
+            (false, true) => Err("the crash came before CURRENT had its new name".to_owned()),
+        }
     }
 
     /// Check 23's verdict on what the nodes kept of the replicas that they deleted, and on what
@@ -1170,6 +1240,7 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
         Shape::Abandoned(how) => bench.abandoned(how),
         Shape::Voided => bench.voided(),
         Shape::SplitBorn(how) => bench.split_born(how),
+        Shape::InTheSwitch(how) => bench.in_the_switch(how),
         Shape::Unheld => bench.unheld(),
         Shape::HeldSuccess => bench.held_success(),
         Shape::Back(how) => bench.back(how),
@@ -2285,6 +2356,50 @@ impl Bench {
 
     /// See [`Shape::SplitBorn`].
     fn split_born(&mut self, how: SplitBorn) -> Result<(), String> {
+        let (from, [l, m, n]) = self.right_half_dropped(how)?;
+        self.collects(from)?;
+        // `n` is a voter of X still, and applies what X writes.
+        self.writes(X, &[l, m, n])?;
+        self.writes(self.report.range, &[l, m])?;
+        // It restates what it holds, which is X past the split, and the right half it owes no
+        // more (check 8).
+        let restarted = self.reboot(n)?;
+        self.mark(Mark::Restarted, restarted);
+        self.writes(X, &[l, m, n])?;
+        Ok(())
+    }
+
+    /// See [`Shape::InTheSwitch`]. A run of the same seed that nothing cuts says when the switch
+    /// of the deletion ends, which is when the removal is traced. This one is the same run up to
+    /// its crash, which comes before that by less than the disk's least delay. So the directory's
+    /// sync is under way, and the rename before it is done.
+    // D-167
+    fn in_the_switch(&mut self, how: SplitBorn) -> Result<(), String> {
+        let of = &self.report;
+        let mut whole = Self::new(of.seed, of.shape, of.range_variants);
+        let (from, _) = whole.right_half_dropped(how)?;
+        let removed = whole.collects(from)?;
+        let ends = whole.report.records[removed].at;
+        let (_, [l, m, n]) = self.right_half_dropped(how)?;
+        let least = config(self.report.seed).fs.latency_min.as_nanos();
+        let short = 1 + self.draw.below(u64::try_from(least).expect("small") - 1);
+        let crash = ends
+            .checked_sub(Duration::from_nanos(short))
+            .ok_or("the switch ends as the run starts")?;
+        self.sim.run_until(crash);
+        let restarted = self.reboot(n)?;
+        self.mark(Mark::Restarted, restarted);
+        if !self.report.kept_in_the_switch()? {
+            self.collects(restarted)?;
+        }
+        self.writes(X, &[l, m, n])?;
+        self.writes(self.report.range, &[l, m])?;
+        Ok(())
+    }
+
+    /// X splits, and the right half's own change drops `n`: the record it all follows, and the
+    /// nodes, `n` last.
+    fn right_half_dropped(&mut self, how: SplitBorn) -> Result<(usize, [u64; 3]), String> {
         let [l, m, n] = self.bootstrap_drawn();
         let led = how == SplitBorn::LedOut;
         self.cast(if led { m } else { l }, n);
@@ -2317,16 +2432,7 @@ impl Bench {
             // dropped it.
             self.sim.heal();
         }
-        self.collects(from)?;
-        // `n` is a voter of X still, and applies what X writes.
-        self.writes(X, &[l, m, n])?;
-        self.writes(right, &[l, m])?;
-        // It restates what it holds, which is X past the split, and the right half it owes no
-        // more (check 8).
-        let restarted = self.reboot(n)?;
-        self.mark(Mark::Restarted, restarted);
-        self.writes(X, &[l, m, n])?;
-        Ok(())
+        Ok((from, [l, m, n]))
     }
 
     /// X's leader `l` has a block of range ids. It names a right half from its node's block, which

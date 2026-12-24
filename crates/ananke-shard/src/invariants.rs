@@ -801,14 +801,17 @@ pub struct Excused {
 /// a P that it stated past `s` is past `s`, whatever the later start states of P: the same,
 /// an index below `s`, or nothing. A refusal of the store forgets it.
 ///
-/// A crash can fall after a removal of R is durable and before its `RangeRemoved` is traced. A
-/// collection (D-166) leaves some room for it: the switch is the engine's, and the engine
-/// deletes the tables and the log that the switch let go before it answers. The restart rightly
-/// states no R. It names R among the ranges its node has left, at the generation of the removal,
-/// and the clause takes the replica for removed where that is no lower than the generation the
-/// replica stated last (D-211). A start that names no such removal has lost R. A replica that
-/// came back at the very generation of its removal and has stated no later one cannot be told
-/// from one that was collected again.
+/// A crash can leave a removal of R in force and no `RangeRemoved` of it. A collection (D-166)
+/// has one place for that. It traces the record at the switch of its deletion (D-167), and a
+/// switch is a rename of `CURRENT` and then a sync of its directory. A crash between the two can
+/// keep the rename. The restart rightly states no R. It names R among the ranges its node has
+/// left, at the generation of the removal, and the clause takes the replica for removed where
+/// that is no lower than the generation the replica stated last (D-211). A start that names no
+/// such removal has lost R. A replica that came back at the very generation of its removal and
+/// has stated no later one cannot be told from one that was collected again.
+///
+/// A removal's switch names R's Raft keys, as an install's does. It puts nothing in their place,
+/// and it is no install: a crash that undoes it leaves R as it was (D-167).
 ///
 /// **The install clause** (D-128): the spans an engine's install replaced,
 /// from its `SpanInstalled`, overlap no span the node holds of a replica other than the
@@ -1429,11 +1432,18 @@ impl OneOwnerPerKey {
                 }
             }
             // D-128
-            TraceEvent::SpanInstalled { spans, .. } => {
+            TraceEvent::SpanInstalled {
+                spans,
+                added,
+                repair,
+                ..
+            } => {
                 self.replaced(node, spans);
                 // PROPOSED(D-141): the switch of an install of each range whose Raft
                 // keys it names, read back at its `RaftSnapshot` unless a crash cuts it.
-                if self.restated.contains(&node) {
+                // D-167: a switch that puts nothing in is a deletion, which has no read-back.
+                let installs = !added.is_empty() || repair.is_some();
+                if installs && self.restated.contains(&node) {
                     for range in spans.iter().filter_map(|(start, _)| raft_group_of(start)) {
                         self.switching.entry((node, range)).or_insert(record.at);
                     }
@@ -1445,9 +1455,8 @@ impl OneOwnerPerKey {
                 }
                 self.held_since.remove(&(node, *range));
                 // D-218: the node owes the range no more, and what the trace said of the
-                // replica goes with it. The removal's own switch names the range's Raft
-                // keys, as an install's does. A restatement is never open here: a node
-                // removes a replica only once it has restated all of them.
+                // replica goes with it. A restatement is never open here: a node removes a
+                // replica only once it has restated all of them.
                 self.let_go(node, *range);
                 // D-211
                 if let Some(kept) = kept {
@@ -4617,9 +4626,20 @@ mod tests {
         assert!(apart.verdict().is_ok(), "{:?}", apart.verdict());
     }
 
-    /// An engine's install, as `SpanInstalled` traces it: only `spans` is read.
+    /// An engine's install, as `SpanInstalled` traces it: `spans` are read, and that it puts a
+    /// table in.
     // D-128
     fn switched(node: u64, spans: Vec<(Bytes, Bytes)>) -> TraceRecord {
+        let mut switch = deleted(node, spans);
+        if let TraceEvent::SpanInstalled { added, .. } = &mut switch.event {
+            added.push((8, Bytes::new(), Bytes::new()));
+        }
+        switch
+    }
+
+    /// The engine's deletion of `spans`, which puts nothing in their place.
+    // D-167
+    fn deleted(node: u64, spans: Vec<(Bytes, Bytes)>) -> TraceRecord {
         record(
             node,
             TraceEvent::SpanInstalled {
@@ -4632,6 +4652,17 @@ mod tests {
                 repair: None,
             },
         )
+    }
+
+    /// An engine's install that puts in a repair and no table, as a split's step does on a node
+    /// without a vote.
+    // D-167
+    fn repaired(node: u64, spans: Vec<(Bytes, Bytes)>) -> TraceRecord {
+        let mut switch = deleted(node, spans);
+        if let TraceEvent::SpanInstalled { repair, .. } = &mut switch.event {
+            *repair = Some((10, 8, Bytes::new(), Bytes::new()));
+        }
+        switch
     }
 
     /// `range`'s Raft interval, as a span of an install.
@@ -6143,7 +6174,7 @@ mod tests {
     /// the split, and a crash cuts that apply from the trace: its restart states range 2
     /// past the split and no right half, and is caught, whether the first replica had
     /// applied the split or had been installed past it. And a wait is measured from the
-    /// switch of the install that opened it, not from the removal's before it, which names
+    /// switch of the install that opened it, not from the deletion's before it, which names
     /// range 2's Raft keys too.
     // D-218
     #[test]
@@ -6171,8 +6202,8 @@ mod tests {
         }
         let mut waiting = a_split_node_3_lags();
         waiting.extend([
-            at_ms(300, switched(3, vec![raft_span(2), keys(b"a", b"z")])),
-            at_ms(310, removed(3, 2)),
+            at_ms(300, deleted(3, vec![raft_span(2), keys(b"a", b"z")])),
+            at_ms(300, removed(3, 2)),
             at_ms(400, switched(3, vec![raft_span(2), keys(b"a", b"m")])),
             at_ms(401, installed_as_created(3, 2, 12, b"a", b"m", 2)),
             at_ms(401, snapshot_installed(3, 2, 12)),
@@ -6183,6 +6214,44 @@ mod tests {
             owners.installed_voters()[0].since,
             Instant::from_nanos(400_000_000)
         );
+    }
+
+    /// The switch of a deletion is no install that a crash can cut before its read-back. Node 3's
+    /// apply of the split is cut from the trace with a switch of range 2 after it, and its start
+    /// states range 2 past the split and no right half. An install of range 2 past the split
+    /// explains that. Its deletion explains nothing: a crash undid it, and range 2 is as it was,
+    /// so the right half is lost. Where the crash left the deletion in force, the start states no
+    /// range 2 and says that the node left it, and nothing is owed. A switch that puts in a repair
+    /// and no table is an install all the same.
+    // D-167
+    #[test]
+    fn a_deletion_that_a_crash_undoes_is_no_install() {
+        let spans = || vec![raft_span(2), keys(b"a", b"m")];
+        let undone = || node_3_restarts(420, false);
+        let kept = || vec![crashed(3), restated_leaving(3, &[], &[(2, 3)])];
+        for (case, switch, start, lost, installs) in [
+            ("an install, cut", switched(3, spans()), undone(), false, 1),
+            ("a repair, cut", repaired(3, spans()), undone(), false, 1),
+            ("a deletion, undone", deleted(3, spans()), undone(), true, 0),
+            ("a deletion, kept", deleted(3, spans()), kept(), false, 0),
+        ] {
+            let mut records = a_split_node_3_lags();
+            records.push(at_ms(400, switch));
+            records.extend(start);
+            let owners = folded_owners(&records);
+            assert_eq!(owners.crash_cut_installs(), installs, "{case}");
+            let verdict = owners.right_half_verdict();
+            if lost {
+                let why = verdict.expect_err(case);
+                assert!(
+                    why.contains("its replica of range 2 has applied it")
+                        && why.contains("at its restatement it holds no replica of the right half"),
+                    "{case}: {why}"
+                );
+            } else {
+                assert_eq!(verdict, Ok(()), "{case}");
+            }
+        }
     }
 
     /// Node 1 restarts holding range 2 at `at`, past the split, and the right half where

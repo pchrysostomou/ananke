@@ -743,10 +743,17 @@ fn switched_spans(
 /// what the earlier one made. This hold ends in the table and not at `Switched`, since the
 /// split writes nothing of a replica that it finds.
 ///
+/// **A collection takes that hold as well**, over the span that it deletes, until its range is
+/// out of the table (D-167). The range can be one that R has split into. Then the split of
+/// R's parent finds it, and it stays until the split is traced, or the split finds it gone and
+/// makes R. Without the hold the split could find it when its deletion was in force already. The
+/// trace then had a node that held neither R nor a part of it, and whose split made no R.
+///
 /// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
 /// and then R. The `snapshot` task holds nothing while it waits for a range, and once it holds
-/// one it waits only for the engine and the disk. The host waits for no hold. The engine runs
-/// one install at a time, and an install that runs has every hold it needs.
+/// one it waits only for the engine and the disk. A collection waits for no hold: where another
+/// has its range or its span, it ends, and the collector asks again later. The host waits for no
+/// hold. The engine runs one install at a time, and an install that runs has every hold it needs.
 ///
 /// The node's hold stops a range's core and not the `apply` task, so an apply job queued
 /// before the hold still lands while the switch runs (`Task::finish`, the re-checks).
@@ -775,19 +782,20 @@ fn switched_spans(
 /// [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right half.
 // PROPOSED(D-133)
 // D-214: the right half, held by its parent's split and by an install into a placeholder.
+// D-167: and a part of it, by its collection.
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
-/// at `Switched`, and the span of each that a replica may be made of.
+/// at `Switched`, and the span of each whose replica may be made there or deleted.
 #[derive(Debug, Default)]
 struct Holds {
     held: BTreeSet<RangeId>,
     until_switched: BTreeSet<RangeId>,
-    // D-214
-    making: BTreeMap<RangeId, KeyRange<Bytes>>,
+    // D-214, D-167
+    spans: BTreeMap<RangeId, KeyRange<Bytes>>,
 }
 
 impl SwitchOrSplit {
@@ -797,6 +805,23 @@ impl SwitchOrSplit {
             range,
         })
     }
+
+    /// Holds `range` for one that may make a replica of it over `span`, or delete one there, if
+    /// no one holds `range` and no one else has such a hold over any key of `span`.
+    // D-214, D-167
+    fn try_enter_over(self: &Arc<Self>, range: RangeId, span: &KeyRange<Bytes>) -> Option<Inside> {
+        let mut state = lock(&self.state);
+        let meets = |other: &KeyRange<Bytes>| other.start < span.end && span.start < other.end;
+        if state.spans.values().any(meets) || !state.held.insert(range) {
+            return None;
+        }
+        state.spans.insert(range, span.clone());
+        Some(Inside {
+            owner: Some(self.clone()),
+            range,
+        })
+    }
+
     /// Holds `range` for the caller once no one holds it, until the [`Inside`] handed back
     /// is dropped or handed to the host ([`Inside::until_switched`]).
     pub(crate) async fn enter<E: Environment>(self: &Arc<Self>, env: &E, range: RangeId) -> Inside {
@@ -809,8 +834,8 @@ impl SwitchOrSplit {
     }
 
     /// Holds `range` as [`enter`](Self::enter) does, for one that may make a replica of it over
-    /// `span`: once no one else may make one over any key of `span` either. While it waits for
-    /// that it holds nothing.
+    /// `span`: once no one else may make one over any key of `span` either, or delete one there.
+    /// While it waits for that it holds nothing.
     // D-214
     pub(crate) async fn enter_to_make<E: Environment>(
         self: &Arc<Self>,
@@ -819,19 +844,9 @@ impl SwitchOrSplit {
         span: KeyRange<Bytes>,
     ) -> Inside {
         loop {
-            let inside = self.enter(env, range).await;
-            {
-                let mut state = lock(&self.state);
-                let taken = state
-                    .making
-                    .values()
-                    .any(|made| made.start < span.end && span.start < made.end);
-                if !taken {
-                    state.making.insert(range, span);
-                    return inside;
-                }
+            if let Some(inside) = self.try_enter_over(range, &span) {
+                return inside;
             }
-            drop(inside);
             env.clock().sleep(crate::server::INSTALL_RETRY).await;
         }
     }
@@ -874,7 +889,7 @@ impl Drop for Inside {
         if let Some(owner) = self.owner.take() {
             let mut state = lock(&owner.state);
             state.held.remove(&self.range);
-            state.making.remove(&self.range);
+            state.spans.remove(&self.range);
         }
     }
 }
@@ -1173,7 +1188,8 @@ impl<E: Environment> Task<E> {
     }
 
     /// The apply queue drained before this job and the Raft core remains held.
-    /// Serialize the switch with split applies and with this task's installs.
+    /// Serialize the switch with split applies and with this task's installs: of this range, and
+    /// of every range whose span shares a key with it (`SwitchOrSplit`).
     ///
     /// The range's mark is written first, and is durable before anything goes ([`Mark`]): the
     /// answer's generation, and the replica's last term and vote. Its core is held and its last
@@ -1190,13 +1206,22 @@ impl<E: Environment> Task<E> {
     /// (`ServerHost::refuse_unheld`). A descriptor or a store left there would read as a
     /// replica being created here, and the client would hear `NotLeader` for as long as it
     /// stayed.
+    ///
+    /// The engine traces the replica's `RangeRemoved` at the switch, before it deletes the
+    /// tables and the log that the switch let go (`Engine::delete_ranges_traced`). So the trace
+    /// says that the replica is gone from the instant from which a start finds none. A deletion
+    /// that is refused, or that fails, traces none. A crash can still fall after the rename of
+    /// `CURRENT` and before its directory is synced. The replica can then be gone with no
+    /// record of it, and the mark is all that tells the next start.
     // D-166, D-195
     // D-211: the mark, and all that it keeps.
+    // D-167: the record at the switch, and the hold of the span.
     async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
         let candidate = &proof.candidate;
         let descriptor = &candidate.descriptor;
         let range = descriptor.range;
-        let Some(_hold) = self.switching.try_enter(range) else {
+        let span = descriptor.start.clone()..descriptor.end.clone();
+        let Some(_hold) = self.switching.try_enter_over(range, &span) else {
             return Ok(false);
         };
         // What the collector asked of the leader's answer, asked again where the deletion
@@ -1239,22 +1264,8 @@ impl<E: Environment> Task<E> {
         {
             return Ok(false);
         }
-        let spans = vec![
-            store.prefix().span(),
-            descriptor.start.clone()..descriptor.end.clone(),
-        ];
-        if let Err(error) = store.engine().delete_ranges(spans).await {
-            if store.engine().quiesced() {
-                return Err(error);
-            }
-            return Ok(false);
-        }
-        lock(&self.stores).remove(&range);
-        lock(&self.descriptors).remove(&range);
-        lock(&self.applied).remove(&range);
-        lock(&self.placeholders).remove(&range);
-        self.as_placeholder.remove(&range);
-        self.env.trace(TraceEvent::RangeRemoved {
+        let spans = vec![store.prefix().span(), span];
+        let removed = TraceEvent::RangeRemoved {
             range: range.get(),
             generation: descriptor.generation,
             incarnation: candidate.incarnation,
@@ -1265,7 +1276,28 @@ impl<E: Environment> Task<E> {
                 term: mark.term,
                 vote: mark.vote.map(|vote| vote.0),
             }),
-        });
+        };
+        // D-167: traced at the switch, by the engine.
+        let deleted = if self
+            .range_variants
+            .contains(RangeVariant::RemovalNotDurable)
+        {
+            self.delete_unsynced(&store, spans, removed).await
+        } else {
+            let deletion = store.engine().delete_ranges_traced(spans, removed);
+            deletion.await.map(|_| ())
+        };
+        if let Err(error) = deleted {
+            if store.engine().quiesced() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        lock(&self.stores).remove(&range);
+        lock(&self.descriptors).remove(&range);
+        lock(&self.applied).remove(&range);
+        lock(&self.placeholders).remove(&range);
+        self.as_placeholder.remove(&range);
         let staged: Vec<_> = self
             .receiving
             .keys()
@@ -1281,6 +1313,29 @@ impl<E: Environment> Task<E> {
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
         Ok(true)
+    }
+
+    /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
+    /// `spans` hold, all in one batch of `store`'s engine, which is not synced. `removed` is
+    /// traced as soon as the batch can be read.
+    // D-167
+    async fn delete_unsynced(
+        &self,
+        store: &RaftStore<E>,
+        spans: Vec<KeyRange<Bytes>>,
+        removed: TraceEvent,
+    ) -> io::Result<()> {
+        let engine = store.engine();
+        let now = engine.snapshot();
+        let mut deletes = ananke_storage::WriteBatch::new();
+        for span in spans {
+            for (key, _) in engine.scan(&span.start[..]..&span.end[..], &now).await? {
+                deletes.delete(key);
+            }
+        }
+        engine.write(deletes, false).await?;
+        self.env.trace(removed);
+        Ok(())
     }
 
     fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
@@ -4429,64 +4484,26 @@ pub(crate) mod tests {
     /// replica or the mark when it starts again, and mostly both or the mark alone: the mark is
     /// durable before the engine drops anything. On sixty seeds the crash lands before the mark,
     /// between the two and after the deletion.
-    // D-211
+    ///
+    /// The trace says that the replica went exactly where it holds the deletion's
+    /// `CurrentSwitched`, however long before the end of the clean-up the crash falls (D-167).
+    // D-211, D-167
     #[test]
     fn a_crash_in_a_collection_never_leaves_a_deleted_replica_without_its_mark() {
         let mut seen: BTreeMap<(bool, bool), u64> = BTreeMap::new();
         for seed in 0..60 {
-            let mut config = ananke_env::sim::SimConfig::new(seed);
-            config.fs.latency_min = Duration::from_millis(1);
-            config.fs.latency_max = Duration::from_millis(2);
-            let mut sim = ananke_env::sim::Sim::new(config);
-            let node = sim.add_node();
-            let ready: Arc<std::sync::Mutex<bool>> = Arc::default();
-            sim.env(node).spawn("collects", {
-                let (env, ready) = (sim.env(node), ready.clone());
-                async move {
-                    let (mut task, _, proof, _) = out_at_four(&env, (5, Some(ServerId(3)))).await;
-                    *lock(&ready) = true;
-                    env.clock().sleep(Duration::from_millis(5)).await;
-                    let _ = task.collect(proof).await;
-                    std::future::pending::<()>().await;
-                }
-            });
-            while !*lock(&ready) {
-                sim.run_for(Duration::from_millis(1));
-            }
-            sim.run_for(Duration::from_millis(4 + seed * 2));
-            sim.crash(node);
-            sim.restart(node);
-            let found: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
-            sim.env(node).spawn("starts again", {
-                let (env, found) = (sim.env(node), found.clone());
-                async move {
-                    let names = env
-                        .fs()
-                        .read_dir(Path::new("/"))
-                        .await
-                        .expect("a directory");
-                    let marked = names
-                        .iter()
-                        .any(|name| name.as_path() == Path::new("n1-dynamic-r2-g4-t5-v3"));
-                    let prefix = KeyPrefix::group(R2.get());
-                    let (store, _) = RaftStore::open_dir(
-                        env.clone(),
-                        ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
-                        prefix.clone(),
-                    )
-                    .await
-                    .expect("the store opens");
-                    let descriptor = store.engine().get(&prefix.descriptor_key()).await;
-                    let held = descriptor.expect("a read").is_some();
-                    *lock(&found) = Some((held, marked));
-                }
-            });
-            sim.run_for(Duration::from_secs(5));
-            let (held, marked) = lock(&found).expect("the node started again");
+            let CollectedAndCrashed {
+                held,
+                marked,
+                said,
+                switched,
+            } = collected_and_crashed(seed, RangeVariants::correct());
             assert!(
                 held || marked,
                 "seed {seed}: the replica is gone and nothing says that it was here"
             );
+            assert_eq!(said, switched, "seed {seed}: the record and the switch");
+            assert!(!said || !held, "seed {seed}: the replica said to be gone");
             *seen.entry((held, marked)).or_default() += 1;
         }
         println!("collected: (the replica is there, the mark is there) {seen:?}");
@@ -4631,6 +4648,120 @@ pub(crate) mod tests {
                     .count();
                 assert_eq!(removed, 1, "the next try alone deletes it");
             }
+        }
+    }
+
+    /// Under `RemovalNotDurable` a node says that its replica is gone, and a crash can bring the
+    /// replica back. Its mark is beside it then.
+    // D-167
+    #[test]
+    fn a_collection_that_is_not_synced_can_lose_the_removal_that_it_said() {
+        let variants = RangeVariants::of(&[RangeVariant::RemovalNotDurable]);
+        let (mut said, mut back) = (0, Vec::new());
+        for seed in 0..60 {
+            let run = collected_and_crashed(seed, variants);
+            assert!(!run.switched, "seed {seed}: the variant switches nothing");
+            if run.said {
+                assert!(run.marked, "seed {seed}: the mark comes first");
+                said += 1;
+                back.extend(run.held.then_some(seed));
+            }
+        }
+        println!(
+            "RemovalNotDurable: {said} of 60 runs say that the replica is gone, and it is back at \
+             the next start on {}: {back:?}",
+            back.len()
+        );
+        assert!(!back.is_empty(), "no crash lost the unsynced deletion");
+    }
+
+    /// What a crash in or after a collection of R2 left: whether the next start finds the
+    /// replica and its mark, whether the trace says that the replica is gone, and whether it
+    /// holds the switch of a deletion.
+    // D-167
+    struct CollectedAndCrashed {
+        held: bool,
+        marked: bool,
+        said: bool,
+        switched: bool,
+    }
+
+    /// A node under `variants` with a replica of R2 at generation 2 collects it on an answer of
+    /// generation 4 and crashes `2 * seed` milliseconds later or about that, on a disk whose
+    /// operations take one or two milliseconds each. Then it starts again.
+    // D-211, D-167
+    fn collected_and_crashed(seed: u64, variants: RangeVariants) -> CollectedAndCrashed {
+        let mut config = ananke_env::sim::SimConfig::new(seed);
+        config.fs.latency_min = Duration::from_millis(1);
+        config.fs.latency_max = Duration::from_millis(2);
+        let mut sim = ananke_env::sim::Sim::new(config);
+        let node = sim.add_node();
+        let ready: Arc<std::sync::Mutex<bool>> = Arc::default();
+        sim.env(node).spawn("collects", {
+            let (env, ready) = (sim.env(node), ready.clone());
+            async move {
+                let (mut task, _, proof, _) = out_at_four(&env, (5, Some(ServerId(3)))).await;
+                task.range_variants = variants;
+                *lock(&ready) = true;
+                env.clock().sleep(Duration::from_millis(5)).await;
+                let _ = task.collect(proof).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        while !*lock(&ready) {
+            sim.run_for(Duration::from_millis(1));
+        }
+        sim.run_for(Duration::from_millis(4 + seed * 2));
+        sim.crash(node);
+        sim.restart(node);
+        let found: Arc<std::sync::Mutex<Option<(bool, bool)>>> = Arc::default();
+        sim.env(node).spawn("starts again", {
+            let (env, found) = (sim.env(node), found.clone());
+            async move {
+                let names = env
+                    .fs()
+                    .read_dir(Path::new("/"))
+                    .await
+                    .expect("a directory");
+                let marked = names
+                    .iter()
+                    .any(|name| name.as_path() == Path::new("n1-dynamic-r2-g4-t5-v3"));
+                let prefix = KeyPrefix::group(R2.get());
+                let (store, _) = RaftStore::open_dir(
+                    env.clone(),
+                    ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
+                    prefix.clone(),
+                )
+                .await
+                .expect("the store opens");
+                let descriptor = store.engine().get(&prefix.descriptor_key()).await;
+                let held = descriptor.expect("a read").is_some();
+                *lock(&found) = Some((held, marked));
+            }
+        });
+        sim.run_for(Duration::from_secs(5));
+        let (held, marked) = lock(&found).expect("the node started again");
+        let (mut deletes, mut switched, mut said) = (None, false, false);
+        for record in sim.trace() {
+            match record.event {
+                TraceEvent::SpanInstalled {
+                    manifest,
+                    added,
+                    repair: None,
+                    ..
+                } if added.is_empty() => deletes = Some(manifest),
+                TraceEvent::CurrentSwitched { manifest } => {
+                    switched |= deletes == Some(manifest);
+                }
+                TraceEvent::RangeRemoved { .. } => said = true,
+                _ => {}
+            }
+        }
+        CollectedAndCrashed {
+            held,
+            marked,
+            said,
+            switched,
         }
     }
 
@@ -6742,6 +6873,155 @@ pub(crate) mod tests {
         }
     }
 
+    /// A split, and the collection of a range that the split's right half has split into, come one
+    /// after the other (D-167). Node 1 is back from the loss of its store. It got R12, over
+    /// `[k7, k9)`, before R2's log reached the split at `k5` that makes R9, and R12's group has
+    /// left the node out since. Its collection begins 15 ms into a run, and the split comes at
+    /// each millisecond from the first to the eightieth.
+    ///
+    /// Where the split is first it finds R12 and makes nothing, and the collection ends or is put
+    /// off. Where the collection is first the split waits for it, finds nothing and makes R9.
+    /// Check 8 passes each time. Without the hold of R12's span the split can find R12 after the
+    /// trace has it gone. It makes nothing, and check 8 misses an R9 on node 1.
+    // D-167
+    #[test]
+    fn a_split_and_the_collection_of_a_part_of_its_right_half_come_one_after_the_other() {
+        use crate::collection::{Candidate, QuietRanges, RemovalProof};
+        use crate::invariants::Fold;
+
+        const SPLIT: Index = 9;
+        const R12: RangeId = RangeId(12);
+        let mut seen: BTreeMap<(bool, bool), u64> = BTreeMap::new();
+        for at in 0..80 {
+            let mut config = ananke_env::sim::SimConfig::new(at);
+            config.fs.latency_min = Duration::from_millis(1);
+            config.fs.latency_max = Duration::from_millis(2);
+            let (collected, trace) = on_a_node_of(config, move |env| async move {
+                let part = described(R12, "k7", "k9", 4);
+                let (mut task, store, _local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&part)).await;
+                for index in 1..SPLIT {
+                    store
+                        .apply(index, ananke_storage::WriteBatch::new())
+                        .await
+                        .expect("an apply");
+                }
+                let prefix = KeyPrefix::group(R12.get());
+                let (held, _) = store.open_sibling(prefix.clone()).await.expect("its store");
+                let mut writes = ananke_storage::WriteBatch::new();
+                writes.put(prefix.descriptor_key(), part.encode());
+                writes.put(key("k8"), Bytes::from_static(b"v"));
+                held.apply(1, writes).await.expect("an apply");
+                env.trace(TraceEvent::RangeDescriptor {
+                    range: R12.get(),
+                    index: 1,
+                    applied: 1,
+                    start: part.start.clone(),
+                    end: part.end.clone(),
+                    generation: part.generation,
+                    voters: vec![1, 2, 3],
+                    state: part.state,
+                });
+                let last_contact = env.clock().now();
+                let quiet = QuietRanges::silent_since(R12, last_contact);
+                task.quiet = Some(Arc::new(std::sync::Mutex::new(quiet)));
+                let proof = RemovalProof {
+                    excluded_at: 5,
+                    seq: 18,
+                    candidate: Candidate {
+                        descriptor: part,
+                        node: ServerId(1),
+                        incarnation: held.incarnation(),
+                        last_contact,
+                    },
+                };
+                lock(&task.stores).insert(R12, Arc::new(held));
+                let took: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+                env.spawn("split", {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        task.switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let (env, took) = (env.clone(), took.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_millis(at)).await;
+                        let ranges = (R2, R9);
+                        let split = (SPLIT, &b"k5"[..]);
+                        let applied =
+                            crate::server::split_applied_by(&env, &store, wired, by, ranges, split)
+                                .await;
+                        // As the node's apply loop traces the entry.
+                        env.trace(TraceEvent::RaftApply {
+                            server: 1,
+                            range: R2.get(),
+                            index: SPLIT,
+                            entry_term: 1,
+                            hash: 0,
+                            key: None,
+                            effect: ananke_env::ApplyEffect::Took,
+                        });
+                        *lock(&took) = Some(applied);
+                    }
+                });
+                env.clock().sleep(Duration::from_millis(15)).await;
+                let collected = task.collect(proof).await.expect("the engine stays up");
+                while lock(&took).is_none() {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(*lock(&took), Some(true), "the split takes");
+                collected
+            });
+            let first = |is: &dyn Fn(&TraceEvent) -> bool| {
+                trace.iter().position(|record| is(&record.event))
+            };
+            let split = first(&|event| matches!(event, TraceEvent::RangeSplit { .. }));
+            let gone = first(&|event| matches!(event, TraceEvent::RangeRemoved { .. }));
+            let made = first(&|event| matches!(event, TraceEvent::RangeCreated { range: 9, .. }));
+            // Another node made R12 at R9's own split: what says that it is a part of R9.
+            let mut checker = crate::invariants::Checker::new(true);
+            checker.push(&ananke_env::sim::TraceRecord {
+                at: ananke_env::Instant::from_nanos(0),
+                decided: ananke_env::Instant::from_nanos(0),
+                node: Some(ananke_env::NodeId::new(2)),
+                event: TraceEvent::RangeCreated {
+                    range: R12.get(),
+                    cause: ananke_env::RangeCause::Split,
+                    parent: Some(R9.get()),
+                    start: key("k7"),
+                    end: key("k9"),
+                    generation: 4,
+                    voters: vec![1, 2, 3],
+                    floor_index: 20,
+                    floor_term: 1,
+                    incarnation: 1,
+                },
+            });
+            checker.extend(&trace);
+            for fold in [Fold::RightHalf, Fold::Overlap, Fold::CreatedTwice] {
+                assert_eq!(checker.verdict_of(fold), Ok(()), "split at {at} ms");
+            }
+            assert_eq!(gone.is_some(), collected, "split at {at} ms");
+            assert_eq!(
+                made.is_some(),
+                gone.is_some_and(|gone| Some(gone) < split),
+                "split at {at} ms: R9 is made where R12 is gone, and only there"
+            );
+            *seen.entry((made.is_some(), collected)).or_default() += 1;
+        }
+        println!("a split and a collection: (R9 is made, R12 is collected) {seen:?}");
+        for way in [(false, true), (false, false), (true, true)] {
+            assert!(seen.contains_key(&way), "no run went {way:?}: {seen:?}");
+        }
+    }
+
     /// Two that may each make a replica wait for each other where their spans share a key, and
     /// nowhere else (D-214). R9 is being made over `[k5, k7)` and is let go after 5 ms. A range
     /// next to it on either side does not wait. One that shares a key with it does, whether it
@@ -6779,7 +7059,7 @@ pub(crate) mod tests {
                 waits.push(env.clock().now() >= asked + HELD);
                 env.clock().sleep(HELD * 2).await;
                 assert!(!switching.holds(R5) && !switching.holds(R9));
-                assert!(lock(&switching.state).making.is_empty());
+                assert!(lock(&switching.state).spans.is_empty());
             }
             waits
         });
