@@ -6,7 +6,10 @@
 //! routed by (Q10). The envelope is [`ananke_raft::client`]'s request and response
 //! with the range in front of them: `tag | range: u64 | generation: u64 | the raft
 //! packet` for a request and `tag | range: u64 | the raft packet` for a response,
-//! little-endian.
+//! little-endian. One request is a node's own: the read a silent replica's node asks to
+//! learn whether the range dropped it ([`CollectionRead`]; SHARD.md §7, Q27) has a tag of
+//! its own and names the node that asks, `tag | range: u64 | generation: u64 |
+//! asker: u64 | the raft packet`.
 //!
 //! It is an envelope and not a field inside [`ananke_raft::client::Request`] on
 //! purpose. The range layer's boundary (Q40) is that `ananke-raft` names a range only
@@ -18,16 +21,20 @@
 //! It is advisory — a server checks every key against its own descriptor, never the
 //! client's — so a stale cache costs a round trip and never a wrong answer (§3).
 // D-097: the generation on every request, and the client's cache.
+// D-166: a collection read names the node that asks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
+use ananke_raft::apply::Command;
 use ananke_raft::client::{Request, Response};
 use ananke_raft::types::ServerId;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use moirae_trace::Json;
 
 use crate::descriptor::RangeDescriptor;
+use crate::frame::int;
 use crate::range::RangeId;
 
 /// The first byte of a ranged request: above [`ananke_raft::client::RESPONSE_TAG`]
@@ -36,6 +43,10 @@ use crate::range::RangeId;
 pub const RANGED_REQUEST_TAG: u8 = 0x50;
 /// The first byte of a ranged response.
 pub const RANGED_RESPONSE_TAG: u8 = 0x51;
+/// The first byte of a [`CollectionRead`]: a tag of its own, so the receiver can discard
+/// superseding polls while one is outstanding, and so the packet can carry its asker.
+// D-166
+pub const COLLECTION_READ_TAG: u8 = 0x52;
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
@@ -47,7 +58,7 @@ fn bad(what: &str) -> io::Error {
 pub fn is_ranged(payload: &[u8]) -> bool {
     matches!(
         payload.first(),
-        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG)
+        Some(&RANGED_REQUEST_TAG | &RANGED_RESPONSE_TAG | &COLLECTION_READ_TAG)
     )
 }
 
@@ -62,6 +73,29 @@ pub struct RangedRequest {
     // D-097
     pub generation: u64,
     /// The request.
+    pub request: Request,
+}
+
+/// A read a node asks about a silent replica of its own, to learn whether the range
+/// dropped it (SHARD.md §7, Q27): the location of the replica's span, asked of the meta
+/// range, or the range's descriptor, asked of the range.
+///
+/// It names the node that asks, because the range's leader answers the second by who asks
+/// it: a node its configuration in force or its change in flight names is refused. The
+/// asker is a field of its own and is not read back from the request's client id. That id
+/// is the node's with high bits set over it, which gives the node back only while node ids
+/// stay below 2^62, and tells a collector from the node's `meta` task only below 2^61, and
+/// nothing holds ids to either. The receiver holds the two against each other instead.
+// D-166
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionRead {
+    /// The range asked.
+    pub range: RangeId,
+    /// The generation the asker believes that range is at, as on a [`RangedRequest`].
+    pub generation: u64,
+    /// The node that asks, whose replica is silent.
+    pub asker: ServerId,
+    /// The read: a [`Command::Lookup`] or a [`Command::DescribeRange`], and no other.
     pub request: Request,
 }
 
@@ -107,11 +141,61 @@ impl RangedRequest {
         if bytes.len() < 8 {
             return Err(bad("ranged client packet too short"));
         }
+        Ok(Self {
+            range,
+            generation: bytes.get_u64_le(),
+            request: Request::decode(bytes)?,
+        })
+    }
+}
+
+impl CollectionRead {
+    /// The node whose removal the answer can prove: the asker of a descriptor read. A
+    /// lookup's answer only says where the range is, so it proves nobody's.
+    #[must_use]
+    pub fn proving(&self) -> Option<ServerId> {
+        (self.request.command == Command::DescribeRange).then_some(self.asker)
+    }
+
+    /// The wire form.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let inner = self.request.encode();
+        let mut out = BytesMut::with_capacity(25 + inner.len());
+        out.put_u8(COLLECTION_READ_TAG);
+        out.put_u64_le(self.range.get());
+        out.put_u64_le(self.generation);
+        out.put_u64_le(self.asker.0);
+        out.put_slice(&inner);
+        out.freeze()
+    }
+
+    /// Parses a collection read.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` for anything a collector does not send: a packet
+    /// [`encode`](Self::encode) did not produce, and one whose command is not one of the
+    /// two reads.
+    pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
+        let range = header(&mut bytes, COLLECTION_READ_TAG)?;
+        if bytes.len() < 16 {
+            return Err(bad("ranged client packet too short"));
+        }
         let generation = bytes.get_u64_le();
+        let asker = ServerId(bytes.get_u64_le());
+        let request = Request::decode(bytes)?;
+        if !matches!(
+            request.command,
+            Command::Lookup { .. } | Command::DescribeRange
+        ) {
+            return Err(bad("a collection read is a location or a descriptor read"));
+        }
         Ok(Self {
             range,
             generation,
-            request: Request::decode(bytes)?,
+            asker,
+            request,
         })
     }
 }
@@ -140,6 +224,65 @@ impl RangedResponse {
             response: Response::decode(bytes)?,
         })
     }
+}
+
+/// The studio's view of a ranged client packet ([`is_ranged`]), and `None` for any other
+/// payload: what `ananke-raft`'s decoder shows of the packet inside, with the envelope's fields
+/// after its `type`.
+///
+/// | packet | `type` | the envelope's fields |
+/// |---|---|---|
+/// | [`RangedRequest`] | `client.request` | `range`, `routedGeneration` |
+/// | [`RangedResponse`] | `client.response` | `range` |
+/// | [`CollectionRead`] | `shard.collection-read` | `range`, `routedGeneration`, `asker` |
+///
+/// A packet that its parser refuses is `client.malformed`, with its length. A move's request
+/// has a `generation` of its own, so the envelope's goes by another name.
+/// [`crate::frame::studio`] asks this first.
+// D-166
+#[must_use]
+pub fn studio(payload: &[u8]) -> Option<Json> {
+    if !is_ranged(payload) {
+        return None;
+    }
+    let bytes = Bytes::copy_from_slice(payload);
+    let decoded = match payload[0] {
+        RANGED_REQUEST_TAG => RangedRequest::decode(bytes).map(|ranged| {
+            let envelope = vec![
+                ("range", ranged.range.get()),
+                ("routedGeneration", ranged.generation),
+            ];
+            ("client.request", envelope, ranged.request.encode())
+        }),
+        RANGED_RESPONSE_TAG => RangedResponse::decode(bytes).map(|ranged| {
+            let envelope = vec![("range", ranged.range.get())];
+            ("client.response", envelope, ranged.response.encode())
+        }),
+        _ => CollectionRead::decode(bytes).map(|read| {
+            let envelope = vec![
+                ("range", read.range.get()),
+                ("routedGeneration", read.generation),
+                ("asker", read.asker.0),
+            ];
+            ("shard.collection-read", envelope, read.request.encode())
+        }),
+    };
+    let Ok((kind, envelope, inner)) = decoded else {
+        return Some(Json::obj(vec![
+            ("type", Json::str("client.malformed")),
+            ("len", int(payload.len() as u64)),
+        ]));
+    };
+    let mut fields = vec![("type".to_owned(), Json::str(kind))];
+    fields.extend(
+        envelope
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), int(value))),
+    );
+    if let Some(Json::Object(packet)) = ananke_raft::client::studio(&inner) {
+        fields.extend(packet.into_iter().filter(|(name, _)| name != "type"));
+    }
+    Some(Json::Object(fields))
 }
 
 /// One entry of a [`Cache`]: a span the client believes a range owns, at the
@@ -348,7 +491,7 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
-    use ananke_raft::apply::{Command, Outcome};
+    use ananke_raft::apply::Outcome;
     use ananke_raft::client::{Reply, is_client};
 
     use super::*;
@@ -379,6 +522,56 @@ mod tests {
         assert_eq!(RangedRequest::decode(wire).unwrap(), ranged);
     }
 
+    /// The collector's envelope, `tag | range | generation | asker | request`: the packet
+    /// carries the node that asks beside what a ranged request carries, field by field in
+    /// that order, for each of the two reads and for no other command. Each envelope is
+    /// told by its first byte and refused by the other's parser, so no packet is taken for
+    /// a read whose asker it does not state.
+    // D-166
+    #[test]
+    fn a_collection_read_carries_its_asker_and_only_a_location_or_descriptor_read() {
+        for command in [
+            Command::Lookup {
+                key: Bytes::from_static(b"k"),
+            },
+            Command::DescribeRange,
+        ] {
+            let read = CollectionRead {
+                range: RangeId(7),
+                generation: 3,
+                asker: ServerId(5),
+                request: Request {
+                    command,
+                    ..request()
+                },
+            };
+            let wire = read.encode();
+            assert!(is_ranged(&wire));
+            assert!(!is_client(&wire));
+            assert_eq!(wire[0], COLLECTION_READ_TAG);
+            let field =
+                |at: usize| u64::from_le_bytes(wire[at..at + 8].try_into().expect("eight bytes"));
+            assert_eq!([field(1), field(9), field(17)], [7, 3, 5]);
+            assert_eq!(wire.slice(25..), read.request.encode());
+            assert_eq!(CollectionRead::decode(wire.clone()).unwrap(), read);
+
+            let ranged = RangedRequest {
+                range: read.range,
+                generation: read.generation,
+                request: read.request.clone(),
+            };
+            assert!(RangedRequest::decode(wire).is_err());
+            assert!(CollectionRead::decode(ranged.encode()).is_err());
+        }
+        let write = CollectionRead {
+            range: RangeId(7),
+            generation: 3,
+            asker: ServerId(5),
+            request: request(),
+        };
+        assert!(CollectionRead::decode(write.encode()).is_err());
+    }
+
     #[test]
     fn a_ranged_response_carries_the_range_it_was_answered_for() {
         let ranged = RangedResponse {
@@ -394,6 +587,86 @@ mod tests {
         assert_eq!(RangedResponse::decode(wire).unwrap(), ranged);
     }
 
+    /// The studio sees a ranged packet as the client's packet inside it, with its range and
+    /// the generation it was routed by, and a collection read under a type of its own, with
+    /// the node that asks. One that no parser takes is malformed, and a frame is not a client
+    /// packet at all. `frame::studio`, which a scenario names, shows each the same way.
+    // D-166
+    #[test]
+    fn the_studio_sees_a_ranged_packet_with_its_range_and_a_collectors_read_with_its_asker() {
+        let read = CollectionRead {
+            range: RangeId(7),
+            generation: 3,
+            asker: ServerId(5),
+            request: Request {
+                command: Command::DescribeRange,
+                ..request()
+            },
+        };
+        let ranged = RangedRequest {
+            range: RangeId(7),
+            generation: 3,
+            request: request(),
+        };
+        let answered = RangedResponse {
+            range: RangeId(4),
+            response: Response {
+                client: 3,
+                seq: 9,
+                reply: Reply::Outcome(Outcome::Done),
+            },
+        };
+        for (packet, shown) in [
+            (
+                read.encode(),
+                vec![
+                    ("type", Json::str("shard.collection-read")),
+                    ("range", Json::Int(7)),
+                    ("routedGeneration", Json::Int(3)),
+                    ("asker", Json::Int(5)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("op", Json::str("describe-range")),
+                ],
+            ),
+            (
+                ranged.encode(),
+                vec![
+                    ("type", Json::str("client.request")),
+                    ("range", Json::Int(7)),
+                    ("routedGeneration", Json::Int(3)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("op", Json::str("put")),
+                    ("key", Json::str("k")),
+                ],
+            ),
+            (
+                answered.encode(),
+                vec![
+                    ("type", Json::str("client.response")),
+                    ("range", Json::Int(4)),
+                    ("client", Json::Int(3)),
+                    ("seq", Json::Int(9)),
+                    ("reply", Json::str("done")),
+                ],
+            ),
+            (
+                read.encode().slice(..25),
+                vec![
+                    ("type", Json::str("client.malformed")),
+                    ("len", Json::Int(25)),
+                ],
+            ),
+        ] {
+            let shown = Json::obj(shown);
+            assert_eq!(studio(&packet), Some(shown.clone()));
+            assert_eq!(crate::frame::studio(&packet), shown);
+        }
+        assert_eq!(studio(&[crate::frame::VERSION]), None);
+        assert_eq!(studio(&[]), None);
+    }
+
     #[test]
     fn a_torn_or_mistagged_packet_is_refused() {
         let wire = RangedRequest {
@@ -406,6 +679,21 @@ mod tests {
         assert!(RangedRequest::decode(wire.slice(0..12)).is_err());
         assert!(RangedResponse::decode(wire.clone()).is_err());
         assert!(RangedRequest::decode(Bytes::new()).is_err());
+
+        let read = CollectionRead {
+            range: RangeId(1),
+            generation: 1,
+            asker: ServerId(2),
+            request: Request {
+                command: Command::DescribeRange,
+                ..request()
+            },
+        }
+        .encode();
+        // Torn anywhere before the request it wraps, the asker's eight bytes included.
+        for end in 0..=25 {
+            assert!(CollectionRead::decode(read.slice(0..end)).is_err(), "{end}");
+        }
     }
 
     fn descriptor(
