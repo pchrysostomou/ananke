@@ -35264,8 +35264,9 @@ with the collection envelope is eight, and all twenty seeds pass the
 original quarantine assertion with the read-registration bound of 38.
 
 On the membership run for seeds 0 through 19, OneGroup's twenty traces were
-unchanged. All twenty Node traces changed. Seed 0 first diverged at the
-existing meta task's poll at 3.395140138 s and collected six replicas.
+unchanged. All twenty Node traces changed. In the first build seed 0 first
+diverged at the existing meta task's poll at 3.395140138 s and collected six
+replicas. It collects seven now.
 Across the twenty Node seeds, 135 collections followed the first observed
 commit covering the applied exclusion by 1.758–2.210 s (median 2.121 s).
 The timer counts from leader contact. The 260 accepted changes all followed
@@ -35346,8 +35347,10 @@ next start names the range as left, and check 8 reads the removal there
 (D-211). One gap stays open, and no sweep reaches it today. A crash can fall
 between a re-add's switch and its `RangeCreated`. Then check 21 fails the next
 start (D-174). In the thousand runs of the membership scenario above the first
-of the two is at most 26.4 ms long. In the same runs, done again, the second
-is at most 12.6 ms
+of the two is at most 16.2 ms long
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51463570964)). In the
+same runs, done again, the second is at most 12.6 ms long, counted from the plan
+of its switch
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51365238940)). That scenario
 crashes no node, and the sharded sweep removes no replica. The gap has to be
 settled before one sweep does both. The timer check also reads servers 1
@@ -36428,7 +36431,7 @@ engine cleans up. X leaves n's tables. What X had staged and its checkpoints go.
 
 | n crashes | its next start finds | the trace has |
 |---|---|---|
-| before the mark is durable | the replica, and no new mark | nothing of a removal |
+| before the mark is durable | the replica, and the new mark or none | nothing of a removal |
 | after that, and before `CURRENT` has its new name | the replica with the mark beside it | nothing of a removal |
 | after that, and before the directory is synced | either: the replica with the mark, or the mark alone | nothing of a removal |
 | after that | the mark alone | `RangeRemoved` |
@@ -36527,7 +36530,7 @@ No check failed here and no rule was needed. D-211's mark is enough.
 ### The older entries
 
 - **D-166.** "The node traces collection after the switch" is: at the switch, by the engine. Its gap of up to
-  26.4 ms between the two is closed, and the time inside the switch is what is left of it. Its three figures for
+  16.2 ms between the two is closed, and the time inside the switch is what is left of it. Its three figures for
   the time from a commit to a collection were those of its first build. They are measured again (*Checked*, below)
   and corrected there, since the entry is not on main yet.
 - **D-211.** That a crash can cut a collection's `RangeRemoved` from the trace is so inside the switch alone.
@@ -36597,10 +36600,11 @@ the switch is left out ([51444583876](https://github.com/pchrysostomou/ananke/ac
 on the node, of the 26 shapes of a collection and of a return that were there, of the move, and of the node, the
 sharded, the one-group, `ranges`, split, re-seed and install sweeps, and 300 of quorum. The driver of a directed
 run acts on the removal's record. So for this run alone the branch traced each removal a second time, where the
-base has it. The removals say the same but for their time, 29,859 of them. The branch has five more: on five
-membership seeds the run ends inside the clean-up, 0.4 to 1.7 ms after the switch, and the base never came to its
-record ([51447067361](https://github.com/pchrysostomou/ananke/actions/runs/51447067361)). On 171 membership seeds
-the removals of two nodes change places. Every removal of the branch follows its switch at its instant.
+base has it. The removals say the same but for their time, 29,859 of them. The branch has five more: on five seeds
+of the shape whose joint entry the next leader holds (`collection-joint-survives`: 126, 412, 874, 952 and 973) the
+run ends inside the clean-up, 0.4 to 1.7 ms after the switch, and the base never came to its record
+([51447067361](https://github.com/pchrysostomou/ananke/actions/runs/51447067361)). On 171 membership seeds the
+removals of two nodes change places. Every removal of the branch follows its switch at its instant.
 
 **The pins.** Every test of `ananke-sim` ran at twenty seeds on both trees, and a digest compared each run's trace
 ([51445928508](https://github.com/pchrysostomou/ananke/actions/runs/51445928508) against
@@ -36619,6 +36623,7 @@ These tests name their seeds and have a removal that moved. Each asserts what it
 |---|---|
 | `a_membership_seed_replays_to_the_same_trace_on_the_node` | 7 |
 | `a_node_changes_two_of_its_ranges_at_once` | 1 |
+| `a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node` | 1 |
 | `seed_1969_no_longer_leaves_a_range_unasked_for_a_write_after_the_heal` | 1969 |
 | `a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is` | 1972 |
 | the three of `sim/move.rs`: `a_moves_check_asks_both_layers_to_the_runs_end`, `a_client_that_stops_before_the_holds_end_proves_no_silence`, `a_commit_is_on_node_4s_word_only_if_node_4_gave_it_and_held_nothing` | 0 |
