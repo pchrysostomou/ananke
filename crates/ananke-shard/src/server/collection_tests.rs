@@ -1057,6 +1057,7 @@ pub(super) fn running(
         id: host.id,
         tick: Duration::from_secs(60),
         variants: host.node,
+        cores: ananke_raft::core::Variants::correct(),
     };
     Node::new(env.clone(), task, cores, Outbox::new(), host)
 }

@@ -11,10 +11,10 @@ use std::time::Duration;
 use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig};
-use ananke_env::{Clock, Environment, FileSystem, Network, NodeId, Socket, TraceEvent};
+use ananke_env::{Clock, Environment, FileSystem, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
-use ananke_raft::core::Persist;
+use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
@@ -64,6 +64,103 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
     });
 }
 
+/// A follower that is written by hand, for a test that is about the frames alone: it grants what
+/// it is asked, and takes every append. A quarantined one's answers echo 0.
+fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("follower", async move {
+        let sock = inner.net().bind(addr(id)).await.unwrap();
+        loop {
+            let (_, bytes) = sock.recv().await.unwrap();
+            let Ok(frame) = Frame::decode(bytes) else {
+                continue;
+            };
+            let answer = match frame.message {
+                Message::PreVote { term, .. } => Message::PreVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::AppendEntries {
+                    term,
+                    prev_index,
+                    entries,
+                    sent,
+                    ..
+                } => Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index,
+                    match_index: prev_index + entries.len() as u64,
+                    hint: 0,
+                    echo: if quarantined { 0 } else { sent },
+                    local: 1,
+                    incarnation: if quarantined { 2 } else { 1 },
+                    refused: false,
+                    reseeded: false,
+                },
+                _ => continue,
+            };
+            let frame = Frame {
+                from: ServerId(id),
+                message: answer,
+            };
+            let _ = sock.send(addr(1), frame.encode()).await;
+        }
+    });
+}
+
+/// A peer that is written by hand too, and says these things to server 1 at these times, whatever
+/// it hears.
+fn spawn_script(sim: &Sim, node: NodeId, id: u64, script: Vec<(Duration, Message)>) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("script", async move {
+        let sock = inner.net().bind(addr(id)).await.unwrap();
+        for (at, message) in script {
+            inner.clock().sleep_until(Instant::ZERO + at).await;
+            let frame = Frame {
+                from: ServerId(id),
+                message,
+            };
+            sock.send(addr(1), frame.encode()).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+    });
+}
+
+/// An append of the leader of `term` behind the entry at `prev`, which is of term 1 if there is
+/// one, with one entry more or with none.
+fn append(term: u64, prev: u64, entry: bool) -> Message {
+    let next = entry.then(|| Entry {
+        term,
+        index: prev + 1,
+        payload: Payload::Command(Bytes::from_static(b"x")),
+    });
+    Message::AppendEntries {
+        term,
+        prev_index: prev,
+        prev_term: prev.min(1),
+        entries: next.into_iter().collect(),
+        commit: 0,
+        sent: 1,
+        settled: false,
+    }
+}
+
+/// What server `id` sends, if that is what the event tells.
+fn sent_by(id: u64, event: &TraceEvent) -> Option<Message> {
+    let TraceEvent::MessageSent { from, payload, .. } = event else {
+        return None;
+    };
+    let frame = Frame::decode(payload.clone()).ok()?;
+    (*from == addr(id)).then_some(frame.message)
+}
+
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers
 /// echo 0 answers a read `NotLeader` **naming nobody**, as a server that knows no leader
 /// does. A client that follows hints retries a named server with no sleep (`sim/raft.rs`,
@@ -81,56 +178,8 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
     let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     spawn_server(&sim, server, node_config(1, &[1, 2, 3]));
-    for (at, &node) in followers.iter().enumerate() {
-        let id = at as u64 + 2;
-        let env = sim.env(node);
-        let inner = env.clone();
-        env.spawn("quarantined", async move {
-            let sock = inner.net().bind(addr(id)).await.unwrap();
-            let mut log_end = 0;
-            loop {
-                let (_, bytes) = sock.recv().await.unwrap();
-                let Ok(frame) = Frame::decode(bytes) else {
-                    continue;
-                };
-                let answer = match frame.message {
-                    Message::PreVote { term, .. } => Message::PreVoteResponse {
-                        term,
-                        granted: true,
-                    },
-                    Message::RequestVote { term, .. } => Message::RequestVoteResponse {
-                        term,
-                        granted: true,
-                    },
-                    Message::AppendEntries {
-                        term,
-                        prev_index,
-                        entries,
-                        ..
-                    } => {
-                        log_end = (prev_index + entries.len() as u64).max(log_end);
-                        Message::AppendEntriesResponse {
-                            term,
-                            success: true,
-                            prev_index,
-                            match_index: prev_index + entries.len() as u64,
-                            hint: 0,
-                            echo: 0,
-                            local: 1,
-                            incarnation: 2,
-                            refused: false,
-                            reseeded: false,
-                        }
-                    }
-                    _ => continue,
-                };
-                let frame = Frame {
-                    from: ServerId(id),
-                    message: answer,
-                };
-                let _ = sock.send(addr(1), frame.encode()).await;
-            }
-        });
+    for (id, &node) in (2..).zip(&followers) {
+        spawn_follower(&sim, node, id, true);
     }
     sim.run_for(Duration::from_millis(500));
     let replies = on_node(&mut sim, client, |env| {
@@ -302,6 +351,231 @@ fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server()
         for (a, b) in first.iter().zip(other.iter()) {
             assert_eq!(a, b, "servers 1 and {server} applied differently");
         }
+    }
+}
+
+/// A leader whose own disk is slow is late too. Meanwhile ticks fall due, and the answers that
+/// keep it in office wait in its inbox. Check quorum counts its window in ticks, so if they all
+/// went first the leader would give up its office with the answers of a majority at hand. But an
+/// answer does not wait for the ticks of a late loop. It has its turn by lot, as in a loop that is
+/// on time, and on none of these seeds do ten ticks win the lot one after another.
+///
+/// An append of the former leader can lie in front of the answers. The server refuses it whatever
+/// comes first. So it does not wait either, and the answers do not wait behind it. They have their
+/// turn after it, each by lot. Ten ticks come before the first answer on 12 of 2,048 such draws, so
+/// one such leader in a hundred and seventy gives up its office. If the append waited all would.
+// D-215: an append of the core's own term or of a later one waits for the ticks of a late loop,
+// and nothing else does.
+#[test]
+fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
+    let ms = Duration::from_millis;
+    // From the last tick of one window of check quorum until past the last tick of the next.
+    let late = ms(115);
+    let heartbeat = |event: &TraceEvent| {
+        matches!(sent_by(1, event), Some(Message::AppendEntries { entries, .. })
+            if entries.is_empty())
+    };
+    let refuses = |event: &TraceEvent| {
+        sent_by(1, event).is_some_and(|message| message.answers_an_earlier_term())
+    };
+    // Whether the leader gives up its office, with such an append in front of the answers or without.
+    let gives_up = |seed, former: bool| {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let server = sim.add_node();
+        let followers: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
+        let client = sim.add_node();
+        // Server 2 led in term 5, and server 1 will lead in term 6.
+        on_node(&mut sim, server, |env| {
+            Box::pin(async move {
+                let (store, _) = RaftStore::open_dir(env.clone(), engine_config(), prefix())
+                    .await
+                    .unwrap();
+                let persist = Persist {
+                    term: 5,
+                    vote: Some(ServerId(2)),
+                    truncate_from: None,
+                    append: Vec::new(),
+                    config: None,
+                    compact_to: None,
+                    settled: false,
+                };
+                store.persist(&persist).await.unwrap();
+            })
+        });
+        spawn_server(&sim, server, node_config(1, &[1, 2, 3]));
+        for (id, &node) in (2..).zip(&followers) {
+            spawn_follower(&sim, node, id, false);
+        }
+        sim.run_for(ms(300));
+        // Its first heartbeat leaves at the second tick of its office, and every tenth ends a
+        // window.
+        let records = sim.trace();
+        let first = records.iter().find(|record| heartbeat(&record.event));
+        let first = first.expect("server 1 leads by now").at;
+        let ends = first + ms(80 + 200);
+        // A write comes just after that, and before the answers to that tick's heartbeats. So
+        // does the old append.
+        sim.run_for(ends.duration_since(sim.now()) - Duration::from_micros(500));
+        let env = sim.env(client);
+        env.clone().spawn("client", async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let request = Request {
+                client: 1,
+                seq: 0,
+                command: Command::Put {
+                    key: Bytes::from_static(b"k"),
+                    value: Bytes::from_static(b"v"),
+                },
+            };
+            sock.send(addr(1), request.encode()).await.unwrap();
+            if former {
+                env.clock().sleep(Duration::from_micros(500)).await;
+                let frame = Frame {
+                    from: ServerId(2),
+                    message: append(5, 0, false),
+                };
+                sock.send(addr(1), frame.encode()).await.unwrap();
+            }
+        });
+        sim.run_for(ms(1));
+        sim.set_disk_delay(server, late, late);
+        sim.run_for(Duration::from_micros(250));
+        sim.set_disk_delay(server, Duration::ZERO, Duration::ZERO);
+        sim.run_for(late + ms(50));
+        let records = sim.trace();
+        let next = records
+            .iter()
+            .find(|record| record.at > ends + ms(1) && heartbeat(&record.event));
+        let next = next.expect("it goes on").at;
+        assert!(next >= ends + late, "seed {seed}: the loop is late");
+        let events = || records.iter().map(|record| &record.event);
+        assert_eq!(events().any(refuses), former, "seed {seed}");
+        events().any(|event| matches!(event, TraceEvent::RaftQuorumLost { server: 1, .. }))
+    };
+    let of_20 = |former| (0..20).filter(|&seed| gives_up(seed, former)).count();
+    assert_eq!(of_20(false), 0);
+    let lost = of_20(true);
+    assert!(
+        lost <= 2,
+        "behind an old append {lost} of 20 leaders give up"
+    );
+}
+
+/// A follower whose disk is slow is late, and an append can wait for it. It steps the ticks that
+/// fell due meanwhile first, all but one, so the promise that it makes with its answer is as long
+/// as the leader's lease takes it to be. It refuses a pre-vote that is sent 70 ms after the
+/// append, and grants one that comes once the promise is over. So it does for a heartbeat, for an
+/// append with an entry, and for a heartbeat of a leader in a later term.
+///
+/// The pair: `LateTicksAfterMessages` is the server that lets the lot say which comes first. On
+/// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
+/// while the leader's lease runs.
+// D-215: an append of the core's own term or of a later one waits for the ticks of a late loop.
+#[test]
+fn a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append() {
+    let ms = Duration::from_millis;
+    let answers = |seed, waiting: &Message, variants: Variants| -> Vec<bool> {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let [server, leader, other] = [(); 3].map(|()| sim.add_node());
+        let mut config = node_config(1, &[1, 2, 3]);
+        config.raft.variants = variants;
+        spawn_server(&sim, server, config);
+        let appends = vec![(ms(5), append(1, 0, true)), (ms(78), waiting.clone())];
+        spawn_script(&sim, leader, 2, appends);
+        let question = Message::PreVote {
+            term: 3,
+            last_index: 2,
+            last_term: 1,
+        };
+        let questions = vec![(ms(148), question.clone()), (ms(185), question)];
+        spawn_script(&sim, other, 3, questions);
+        // It writes the entry of the first append from 6 ms until 86 ms.
+        sim.run_until(Instant::ZERO + Duration::from_micros(5_500));
+        sim.set_disk_delay(server, ms(80), ms(80));
+        sim.run_for(ms(1));
+        sim.set_disk_delay(server, Duration::ZERO, Duration::ZERO);
+        sim.run_until(Instant::ZERO + ms(200));
+        let records = sim.trace();
+        let answers = |event: &TraceEvent| {
+            matches!(
+                sent_by(1, event),
+                Some(Message::AppendEntriesResponse { .. })
+            )
+        };
+        let first = records.iter().find(|record| answers(&record.event));
+        let first = first.expect("it takes the append").at;
+        assert!(first >= Instant::ZERO + ms(86), "seed {seed}: it is late");
+        let votes = records.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftVote { granted, pre, .. } => {
+                assert!(pre, "nobody asks for a vote");
+                Some(granted)
+            }
+            _ => None,
+        });
+        votes.collect()
+    };
+    for waiting in [append(1, 1, false), append(1, 1, true), append(2, 1, false)] {
+        let mut broken = 0;
+        for seed in 0..20 {
+            assert_eq!(
+                answers(seed, &waiting, Variants::correct()),
+                [false, true],
+                "seed {seed}, {waiting:?}"
+            );
+            let late = answers(seed, &waiting, Variant::LateTicksAfterMessages.into());
+            assert!(
+                late[1],
+                "seed {seed}: the promise is over by then: {late:?}"
+            );
+            broken += usize::from(late[0]);
+        }
+        assert!(broken > 0, "the lot never gives it first: {waiting:?}");
+    }
+}
+
+/// A server reads its clock once for an append, and steps every tick that was due then but the
+/// last. A tick can take it longer than a tick is long. This one is the only voter of its group,
+/// so once its election timeout is over it elects itself and writes its new term, and here its
+/// disk takes 35 ms for that. The ticks that fall due meanwhile are younger than the append and
+/// come after it. If they went first too, a server whose ticks are slow would never come to its
+/// messages.
+///
+/// Its timer tells which ticks it has stepped, since it always runs for ten of them. The first
+/// append comes at 6 ms and takes until 136 ms to write. The second one waits by then, and twelve
+/// ticks go before it. The tenth of them makes the server a leader. The tenth from the last one
+/// that was due does it again, at 220 ms.
+// D-215: the loop reads its clock once for an append, and no tick is left out.
+#[test]
+fn a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append() {
+    let ms = Duration::from_millis;
+    for seed in 0..20 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let [server, peer] = [(); 2].map(|()| sim.add_node());
+        let mut config = node_config(1, &[1, 2]);
+        config.initial_voters = vec![ServerId(1)];
+        config.raft.election_ticks = (10, 11);
+        spawn_server(&sim, server, config);
+        let appends = vec![(ms(5), append(5, 0, true)), (ms(120), append(9, 0, false))];
+        spawn_script(&sim, peer, 2, appends);
+        // To write is two operations, one after the other.
+        let half = |of: Duration| of / 2;
+        sim.run_until(Instant::ZERO + ms(1));
+        sim.set_disk_delay(server, half(ms(130)), half(ms(130)));
+        sim.run_until(Instant::ZERO + ms(100));
+        sim.set_disk_delay(server, half(ms(35)), half(ms(35)));
+        sim.run_until(Instant::ZERO + ms(300));
+        let trace = sim.trace();
+        let offices = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftLeader { term, .. } => {
+                Some((term, record.decided.as_nanos() / 1_000_000))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            offices.collect::<Vec<_>>(),
+            [(6, 136), (10, 220)],
+            "seed {seed}"
+        );
     }
 }
 

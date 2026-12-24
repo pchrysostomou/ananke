@@ -391,6 +391,47 @@ fn the_first_marked_answer_raises_a_fence_before_anything_of_it_counts() {
     assert_eq!(before.commit(), 2);
 }
 
+/// A leader takes nothing from an answer to an append of an earlier term (D-215), and so not the
+/// mark in it either. Nothing of that answer counts, so nothing of it needs a fence. The next
+/// answer has the mark again, and that one raises the fence. The leader before D-215 raises it at
+/// the first one.
+#[test]
+fn a_mark_in_an_answer_to_an_earlier_term_is_heard_with_the_next_answer() {
+    for (variants, heard) in [
+        (Variants::default(), false),
+        (Variants::of(&[Variant::AnswerToAnEarlierTermCounts]), true),
+    ] {
+        let mut core = leader(voters(&[1, 2, 3]), variants);
+        answer(&mut core, 2, holds(1));
+        propose(&mut core);
+        let term = core.term();
+        let outputs = core.step(Input::Message {
+            from: s(3),
+            message: Message::AppendEntriesResponse {
+                term,
+                success: false,
+                prev_index: 1,
+                match_index: 0,
+                hint: 0,
+                echo: 0,
+                local: 1,
+                incarnation: 7,
+                refused: false,
+                reseeded: true,
+            },
+            now: 1,
+        });
+        if heard {
+            assert_eq!(fences(&outputs), [(3, 3)]);
+            continue;
+        }
+        assert!(outputs.is_empty(), "{outputs:?}");
+        let outputs = answer(&mut core, 3, rebuilt(2));
+        assert_eq!(fences(&outputs), [(3, 3)]);
+        assert_eq!(core.commit(), 1, "entry 2 is on servers 1 and 3 alone");
+    }
+}
+
 /// One fence serves a leader for a follower, however often that follower loses a store under
 /// it: before the fence is committed and after. No store but the first can have voted, and the
 /// fence came after the first was lost.

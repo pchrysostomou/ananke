@@ -5361,6 +5361,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             id,
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
+            cores: variants,
         },
         cores,
         Outbox::new(),
@@ -7323,6 +7324,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants: host.node,
+                        cores: Variants::correct(),
                     };
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
                     local.push(Local::Snapshot(SnapAnswer::Ready {
@@ -7703,6 +7705,7 @@ mod tests {
                         id: host.id,
                         tick: Duration::from_secs(2),
                         variants,
+                        cores: Variants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -7822,6 +7825,7 @@ mod tests {
                     id: host.id,
                     tick: Duration::from_secs(2),
                     variants: host.node,
+                    cores: Variants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
