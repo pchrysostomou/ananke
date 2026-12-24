@@ -56,9 +56,13 @@
 //! - [`mod@reseed`], Q15's whole-node refusal: a loss in the shared engine refuses
 //!   every replica the node holds, and the node re-seeds into a fresh engine in a new
 //!   directory beside the refused one, which stays marked lost and quiesced. This
-//!   module is the naming the two rules that meet there fix — D-041's directory that
-//!   held a store never opening fresh, and D-066's start opening the newest directory
-//!   not marked lost — decided over a listing rather than over a disk.
+//!   module is the naming the three rules that meet there fix — D-041's directory that
+//!   held a store never opening fresh, D-066's start looking at the newest directory, and
+//!   D-212's directory of a re-seed opening only when the re-seed finished — decided over
+//!   a listing rather than over a disk.
+//! - [`mod@collection`], how a node deletes its replica of a range that dropped it: whom it
+//!   asks, whom the leader refuses, which answer is proof, and what the node keeps of the
+//!   replica (SHARD.md §7, step 5; D-166, D-211).
 //! - [`mod@variant`], the node's known-buggy variants, each a plausible way to get
 //!   the round or the snapshot task wrong, built beside the correct code (CLAUDE.md's
 //!   pair rule).
@@ -66,9 +70,17 @@
 //!   build them, and the test instruments the range layer's checks need, carried
 //!   beside the node's and `ananke-raft`'s unchanged set (Q37).
 //!
-//! Descriptors, split, merge and the rebalancer are each a later slice's.
+//! What the node holds a range by is in modules that say so themselves: [`mod@descriptor`],
+//! [`mod@meta`], [`mod@ids`], [`mod@registry`], [`mod@movement`] and [`mod@system`]. A split
+//! is applied in [`mod@server`]. Merge and the rebalancer are each a later slice's.
+
+thread_local! {
+    /// Audit only: no node asks whether its range dropped it.
+    pub static NOASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub mod client;
+pub mod collection;
 pub mod descriptor;
 pub mod frame;
 pub mod ids;
@@ -90,7 +102,7 @@ pub mod snapshot;
 pub mod system;
 pub mod variant;
 
-pub use client::{RangedRequest, RangedResponse, is_ranged};
+pub use client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 pub use frame::{Decoded, Tagged, decode, encoded_len, studio};
 pub use inbox::{Admission, Inbox, Received, carries_data, is_heartbeat};
 pub use node::{
@@ -101,7 +113,8 @@ pub use outbox::{Dropped, Outbox, Oversized};
 pub use range::RangeId;
 pub use range_variant::{RangeVariant, RangeVariants};
 pub use reseed::{
-    Candidate, generation_dir, generation_of, newest_not_lost, next_generation, reseed_dir,
+    Candidate, StartDir, UNFINISHED_RESEED, generation_dir, generation_of, next_generation,
+    reseed_dir, start_dir,
 };
 pub use round::{Act, Cores, Meters, Round, Stamps, Unheld};
 pub use server::{Gaps, Local, Range, ServerConfig, ServerHost, run};
