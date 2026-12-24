@@ -16,11 +16,20 @@
 //! as long as the hold lasted, so that a write it reports unanswered was unanswered
 //! ([`HeldMove::hold_write`]). The verdict is [`HeldMove::check`]: every check of the range
 //! layer, check 15 among them, with check 16's clause for a run's end, and then every Raft
-//! check for a group whose voters change.
+//! check for a group whose voters change. Node 3 stays connected, so it collects the replica
+//! it lost before the run ends ([`HeldMove::outgoing_collected`]).
 //!
-//! Shapes (b), X's leader cut off with the last configuration uncommitted, and (c), a crash
-//! at the collection of node 3's replica, are not built here yet.
+//! **The receiver's restart** ([`restart_receiver`]). The move ends, and node 4 crashes and
+//! starts again. Its start states X, whose replica it has from the move alone and not from its
+//! configuration: check 23's fourth clause asks for it, and no other check does (D-211, D-216).
+//!
+//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
+//! X's leader cut off with the last configuration uncommitted, is not built here yet.
 // D-168
+// D-216: the receiver's restart.
+// D-167: shape (c).
+
+pub mod collecting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -36,7 +45,7 @@ use ananke_env::{
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::RaftConfig;
-use ananke_raft::invariants::Checker;
+use ananke_raft::invariants::{Checker, IncomingJudged, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::RangeDescriptor;
@@ -49,6 +58,9 @@ use crate::raft::{admin_addr, leader_of_range, messages_of, server_addr, to_comm
 use crate::ranges::fixture::{Cluster, MoveResult, add, config, start, start_move};
 use crate::ranges::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
 use crate::traced;
+
+#[cfg(test)]
+mod rebuilt;
 
 /// The replica X loses.
 const OUTGOING: u64 = 3;
@@ -97,23 +109,30 @@ fn id(node: NodeId) -> u64 {
 impl HeldMove {
     /// Every check of the run: the range layer's with check 15, to the run's end
     /// ([`invariants::all_for_moves`]), and then the Raft checks for a group whose voters
-    /// change, check 13 among them ([`Self::raft_checks`]).
+    /// change, check 13 among them ([`Self::raft_checks`]), that no store was told twice that
+    /// its loss is settled, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        invariants::all_for_moves(&self.records)
-            .and_then(|()| self.raft_checks().verdict())
-            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+        self.checked().map(|_| ())
+    }
+
+    /// [`Self::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-216
+    pub fn checked(&self) -> Result<IncomingJudged, String> {
+        checked(self.seed, &self.records)
     }
 
     /// [`raft_checker`]'s checks, folded over the whole run.
     #[must_use]
     pub fn raft_checks(&self) -> Checker {
-        let mut raft = raft_checker();
-        raft.extend(traced(&self.records));
-        raft
+        raft_checks(&self.records)
     }
 
     /// The hold check of SHARD.md §8: how long after the stayer's crash the client's write
@@ -256,6 +275,36 @@ impl HeldMove {
         lost("the leader made none")
     }
 
+    /// How long after it left the configuration in force on X's leader node 3 collected its
+    /// replica of X (SHARD.md §7, Q27). Node 3 stays connected and hears no leader of X any
+    /// more, so its collector asks, and X's leader, which names it in nothing, answers. That
+    /// the removal follows that answer is check 14's, which [`Self::check`] asks.
+    ///
+    /// # Errors
+    ///
+    /// Node 3 did not collect X once after it left, or a node collected something else.
+    // D-166
+    pub fn outgoing_collected(&self) -> Result<Duration, String> {
+        let left = self.records[self.departure].at;
+        let removed: Vec<(Option<u64>, u64, Instant)> = self
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeRemoved { range, .. } => {
+                    Some((record.node.map(id), range, record.at))
+                }
+                _ => None,
+            })
+            .collect();
+        match removed[..] {
+            [(Some(OUTGOING), FIRST_RANGE, at)] if at > left => Ok(at.duration_since(left)),
+            _ => Err(self.lost(&format!(
+                "node 3 left X at {left:?} and was to collect it once, and the removals are \
+                 {removed:?}"
+            ))),
+        }
+    }
+
     /// Where the hold lies, once its shape is read off the trace.
     fn hold(&self) -> Result<Hold, String> {
         let departure = &self.records[self.departure];
@@ -317,6 +366,26 @@ impl HeldMove {
     fn lost(&self, what: &str) -> String {
         format!("seed {}: {what}", self.seed)
     }
+}
+
+/// Every check over `records`, one seed's whole run of a move ([`HeldMove::check`]), and how
+/// often check 13 had an incoming voter to judge.
+fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String> {
+    invariants::all_for_moves(records)
+        .and_then(|()| {
+            let raft = raft_checks(records);
+            raft.verdict().map(|()| raft.incoming_judged())
+        })
+        .and_then(|judged| settled_once(traced(records)).map(|()| judged))
+        .and_then(|judged| no_vote_after_a_loss(traced(records)).map(|()| judged))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
+}
+
+/// [`raft_checker`]'s checks, folded over `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut raft = raft_checker();
+    raft.extend(traced(records));
+    raft
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
@@ -499,13 +568,9 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         seen += fresh.len();
     };
 
-    let node = |server: u64| {
-        let found = cluster.nodes.iter().find(|(node, _)| id(*node) == server);
-        found.expect("one of the four").clone()
-    };
-    let ((victim, victim_config), (incoming, _)) = (node(stayer), node(INCOMING));
+    let ((victim, victim_config), (incoming, _)) = (cluster.node(stayer), cluster.node(INCOMING));
     for server in 1..=NODES {
-        let (sender, _) = node(server);
+        let (sender, _) = cluster.node(server);
         cluster.sim.limit_frames(sender, incoming, FRAME_LIMIT);
     }
     cluster.sim.crash(victim);
@@ -539,6 +604,80 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         stayer,
         departure,
         listened,
+        records: cluster.sim.trace(),
+    }
+}
+
+/// One run in which node 4 restarts after a move put X on it.
+// D-216
+pub struct ReceiverRestart {
+    /// The seed.
+    pub seed: u64,
+    /// The place among the records of node 4's crash.
+    crash: usize,
+    /// The records, from the first start to a while after the restart.
+    pub records: Vec<TraceRecord>,
+}
+
+impl ReceiverRestart {
+    /// Every check of the run, as [`HeldMove::check`] asks them.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        checked(self.seed, &self.records).map(|_| ())
+    }
+
+    /// The ranges that node 4's start after the crash stated replicas of.
+    ///
+    /// # Errors
+    ///
+    /// No start of node 4 closed after the crash.
+    pub fn stated(&self) -> Result<&[u64], String> {
+        self.records[self.crash..]
+            .iter()
+            .find_map(|record| match &record.event {
+                TraceEvent::RangesRestated { ranges, .. }
+                    if record.node.map(id) == Some(INCOMING) =>
+                {
+                    Some(ranges.as_slice())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("seed {}: node 4 did not start again", self.seed))
+    }
+}
+
+/// The receiver's restart on one seed: X moves from node 3 to node 4, node 4 crashes a while
+/// after the move has ended, and it starts again.
+///
+/// # Panics
+///
+/// The move did not end on a live cluster. The message names the seed.
+// D-216
+#[must_use]
+pub fn restart_receiver(seed: u64, variants: RangeVariants) -> ReceiverRestart {
+    let mut cluster = ready_cluster(seed, variants);
+    let initial = compact_first_range(&mut cluster);
+    let attempt = start_move(&mut cluster, initial, OUTGOING, INCOMING);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *attempt.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done)),
+        "seed {seed}: the move did not end"
+    );
+    let receiver = cluster.nodes.iter().find(|(node, _)| id(*node) == INCOMING);
+    let (node, config) = receiver.expect("one of the four").clone();
+    let crash = cluster.sim.trace_len();
+    cluster.sim.crash(node);
+    cluster.sim.run_for(Duration::from_millis(100));
+    cluster.sim.restart(node);
+    start(&cluster.sim, node, config);
+    cluster.sim.run_for(Duration::from_secs(1));
+    ReceiverRestart {
+        seed,
+        crash,
         records: cluster.sim.trace(),
     }
 }
