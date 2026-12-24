@@ -41,6 +41,7 @@
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
+//! | `RaftFenced` / `RaftReseedSettled`       | `log` `ananke.raft.fenced` / `.reseed-settled` |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
@@ -52,6 +53,8 @@
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
+//! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
+//! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -964,6 +967,58 @@ fn convert(
                 ("voters", ids(voters)),
             ])),
         ),
+        TraceEvent::RangeCollectionAnswered {
+            server,
+            range,
+            asker,
+            seq,
+            index,
+            lease,
+            applied,
+            generation,
+            voters,
+        } => log(
+            "ananke.range.collection-answered",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("asker", int(*asker)),
+                ("seq", int(*seq)),
+                ("index", int(*index)),
+                ("lease", Json::Bool(*lease)),
+                ("applied", int(*applied)),
+                ("generation", generation.map_or(Json::Null, int)),
+                ("voters", ids(voters)),
+            ])),
+        ),
+        TraceEvent::RangeCollectionRefused {
+            server,
+            range,
+            asker,
+            cause,
+        } => log(
+            "ananke.range.collection-refused",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("asker", int(*asker)),
+                ("cause", Json::str(cause.as_str())),
+            ])),
+        ),
+        TraceEvent::RangeCollectionHeld { server, range } => log(
+            "ananke.range.collection-held",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+            ])),
+        ),
+        TraceEvent::RangeCollectionReleased { server, range } => log(
+            "ananke.range.collection-released",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+            ])),
+        ),
         TraceEvent::RaftLeaseRevoked {
             server,
             range,
@@ -997,7 +1052,7 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
             ];
-            // D-049: written only when a refused follower went uncounted, so a
+            // D-049: written only when a follower that answered went uncounted, so a
             // step-down the rule did not touch exports as it did before.
             if !uncounted.is_empty() {
                 fields.push((
@@ -1183,6 +1238,36 @@ fn convert(
                 ("range", int(*range)),
                 ("follower", int(*follower)),
                 ("incarnation", int(*incarnation)),
+            ])),
+        ),
+        // D-212: a re-seeded follower counts behind a fence.
+        TraceEvent::RaftFenced {
+            server,
+            range,
+            term,
+            follower,
+            index,
+        } => log(
+            "ananke.raft.fenced",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("index", int(*index)),
+            ])),
+        ),
+        // D-212: a re-seeded follower counts behind a fence.
+        TraceEvent::RaftReseedSettled {
+            server,
+            range,
+            term,
+        } => log(
+            "ananke.raft.reseed-settled",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
             ])),
         ),
         // D-043: snapshot versions and the streams pinned to them.
@@ -1438,10 +1523,32 @@ fn convert(
             ])),
         ),
         // PROPOSED(D-137): the run stated at the node's start.
-        TraceEvent::RangesRestated { ranges, run } => log(
-            "ananke.range.restated",
-            Some(Json::obj(vec![("ranges", ids(ranges)), ("run", int(*run))])),
-        ),
+        TraceEvent::RangesRestated {
+            ranges,
+            run,
+            departed,
+        } => {
+            let mut fields = vec![("ranges", ids(ranges)), ("run", int(*run))];
+            // D-211: written only by a node that has left a range, so every other start
+            // exports as it did before.
+            if !departed.is_empty() {
+                fields.push((
+                    "departed",
+                    Json::Array(
+                        departed
+                            .iter()
+                            .map(|(range, generation)| {
+                                Json::obj(vec![
+                                    ("range", int(*range)),
+                                    ("generation", int(*generation)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            log("ananke.range.restated", Some(Json::obj(fields)))
+        }
         TraceEvent::RangeReplicaCreated { range } => log(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
@@ -1562,15 +1669,23 @@ fn convert(
             generation,
             incarnation,
             cause,
-        } => log(
-            "ananke.range.removed",
-            Some(Json::obj(vec![
+            kept,
+        } => {
+            let mut fields = vec![
                 ("range", int(*range)),
                 ("generation", int(*generation)),
                 ("incarnation", int(*incarnation)),
                 ("cause", Json::str(cause.as_str())),
-            ])),
-        ),
+            ];
+            // D-211: what a collected replica leaves behind.
+            if let Some(kept) = kept {
+                fields.push(("answer", int(kept.seq)));
+                fields.push(("excludedAt", int(kept.excluded_at)));
+                fields.push(("term", int(kept.term)));
+                fields.push(("vote", kept.vote.map_or(Json::Null, int)));
+            }
+            log("ananke.range.removed", Some(Json::obj(fields)))
+        }
         TraceEvent::RangeMismatchSent {
             range,
             client,
@@ -1856,7 +1971,10 @@ mod tests {
 
     use super::*;
     use crate::sim::{Sim, SimConfig};
-    use crate::{Clock, Environment, File, FileSystem, Instant, Network, OpenOptions, Socket};
+    use crate::{
+        Clock, CollectionRefusal, Environment, File, FileSystem, Instant, Network, OpenOptions,
+        RangeRemovedCause, RemovalKept, Socket,
+    };
 
     fn addr(n: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, 1], n))
@@ -2159,6 +2277,122 @@ mod tests {
             "a message received as its step decided writes nothing new"
         );
         early.verify_moirae(&jsonl, &export).unwrap();
+    }
+
+    /// A collection's records are exported field by field. The number of an answered read
+    /// starts at a nonce, so one past what an integer line holds goes out as text; a version
+    /// with no descriptor has no generation; and a refusal says why. The hold that a collection
+    /// takes, and the one it lets go with nothing deleted, name the replica.
+    // D-166
+    #[test]
+    fn a_collectors_answer_its_refusal_and_its_hold_are_exported_by_name() {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let answered = |seq, generation, voters| TraceEvent::RangeCollectionAnswered {
+            server: 1,
+            range: 2,
+            asker: 3,
+            seq,
+            index: 7,
+            lease: true,
+            applied: 8,
+            generation,
+            voters,
+        };
+        env.trace(answered(18, Some(5), vec![1, 2, 4]));
+        env.trace(answered(u64::MAX, None, Vec::new()));
+        for cause in [
+            CollectionRefusal::Named,
+            CollectionRefusal::InChange,
+            CollectionRefusal::Voided,
+            CollectionRefusal::Mismatch,
+        ] {
+            env.trace(TraceEvent::RangeCollectionRefused {
+                server: 1,
+                range: 2,
+                asker: 3,
+                cause,
+            });
+        }
+        let (server, range) = (3, 2);
+        env.trace(TraceEvent::RangeCollectionHeld { server, range });
+        env.trace(TraceEvent::RangeCollectionReleased { server, range });
+        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        let lines: Vec<&str> = jsonl
+            .lines()
+            .filter_map(|line| {
+                line.split_once("\"event\":\"ananke.range.")
+                    .map(|cut| cut.1)
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":18,\"index\":7,\"lease\":true,\"applied\":8,\"generation\":5,\"voters\":[1,2,4]}}",
+                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":\"18446744073709551615\",\"index\":7,\"lease\":true,\"applied\":8,\"generation\":null,\"voters\":[]}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"named\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"in-change\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"voided\"}}",
+                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"mismatch\"}}",
+                "collection-held\",\"data\":{\"server\":3,\"range\":2}}",
+                "collection-released\",\"data\":{\"server\":3,\"range\":2}}",
+            ]
+        );
+    }
+
+    /// What a node keeps of a replica it collected is on the removal's line, and a start names
+    /// each range it has left. A start that has left none, and a replica that a merge ended,
+    /// are exported as before there was anything to keep.
+    // D-211
+    #[test]
+    fn what_a_collection_leaves_behind_is_exported_where_there_is_any() {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let removed = |cause, kept| TraceEvent::RangeRemoved {
+            range: 2,
+            generation: 4,
+            incarnation: 9,
+            cause,
+            kept,
+        };
+        let kept = |vote| {
+            Some(RemovalKept {
+                seq: 18,
+                excluded_at: 5,
+                term: 7,
+                vote,
+            })
+        };
+        env.trace(removed(RangeRemovedCause::Merged, None));
+        env.trace(removed(RangeRemovedCause::Collected, kept(Some(3))));
+        env.trace(removed(RangeRemovedCause::Collected, kept(None)));
+        for departed in [Vec::new(), vec![(2, 5), (7, 1)]] {
+            env.trace(TraceEvent::RangesRestated {
+                ranges: vec![0, 1],
+                run: 6,
+                departed,
+            });
+        }
+        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        let lines: Vec<&str> = jsonl
+            .lines()
+            .filter_map(|line| {
+                line.split_once("\"event\":\"ananke.range.")
+                    .map(|cut| cut.1)
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"merged\"}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":3}}",
+                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":null}}",
+                "restated\",\"data\":{\"ranges\":[0,1],\"run\":6}}",
+                "restated\",\"data\":{\"ranges\":[0,1],\"run\":6,\"departed\":[{\"range\":2,\"generation\":5},{\"range\":7,\"generation\":1}]}}",
+            ]
+        );
     }
 
     #[test]
