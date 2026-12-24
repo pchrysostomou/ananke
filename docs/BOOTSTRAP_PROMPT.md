@@ -140,7 +140,7 @@ proof at a later generation than the replica's own, or where it is the very same
 Check 14 holds each answer to what the leader held, and `CollectionAnswersNamedAsker` is
 its variant. SHARD.md §10 has twenty-eight variants with it and D-211's three. A node
 traces where it holds a core to delete it and where it lets it go, and the election timer
-check exempts that hold. The timer check and the majority rule read every server of a run
+check exempts that hold, if something ends it. The timer check and the majority rule read every server of a run
 now. Both are asked of runs in which nodes delete replicas: the membership sweep on the
 node, with 8,694 removals in 1,000 seeds, and the directed runs of `sim/collection.rs`.
 
