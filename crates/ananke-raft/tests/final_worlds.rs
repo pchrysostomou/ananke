@@ -589,6 +589,7 @@ impl Group {
         let durable = self.dice.one_in(2);
         let time = self.time();
         let variants = self.config.variants;
+        let mut told = Vec::new();
         let place = self.places.get_mut(&id).expect("a place");
         if place.busy.take().is_some() && durable {
             // The last process ended while its disk wrote: the batch is there, or it is not.
@@ -596,6 +597,10 @@ impl Group {
                 if let (Output::Persist(persist), Some(store)) = (output, place.store.as_mut()) {
                     store.write(persist);
                     self.tally.crashes_after_durable += 1;
+                }
+                // Raft's checks read the logs from the trace, and this batch is in the log.
+                if let Output::Trace(event) = output {
+                    told.push(event.clone());
                 }
             }
         }
@@ -606,6 +611,9 @@ impl Group {
         place.base = if first { time - phase } else { time - 1_000 };
         place.rate = rate;
         place.ticker = Ticker::new(Instant::ZERO, Duration::from_nanos(TICK), variants);
+        for event in told {
+            self.tell(id, &event);
+        }
         self.start(id);
     }
 
