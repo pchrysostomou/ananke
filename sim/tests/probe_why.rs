@@ -31,7 +31,7 @@ fn kind(name: &str, share: u64, off: u64, rules: Rules, walk: fn(u64, Rules) -> 
 fn share(share: u64) {
     let before = Rules { noop: false, ..Rules::CORRECT };
     for (what, walk) in [("plain", returning::walk as fn(u64, Rules) -> Ended), ("still", returning::walk_with_leaders_that_stand_still)] {
-        for (name, off) in [("nothing off", 0), ("no crash", 1), ("no start", 2), ("no crash and no start", 3), ("no term of a new replica", 4), ("no term under an install", 8), ("none of the records", 15), ("a store's end leaves nothing", 16)] {
+        for (name, off) in [("nothing off", 0), ("no crash", 1), ("no start", 2), ("no crash and no start", 3), ("no term of a new replica", 4), ("nothing of an install", 8), ("none of the records", 15), ("a store's end leaves nothing", 16)] {
             kind(&format!("{what}: {name}"), share, off, Rules::CORRECT, walk);
         }
         kind(&format!("{what}: an acceptance forgets nothing, before the no-op"), share, 32, before, walk);
