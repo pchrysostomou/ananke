@@ -38212,7 +38212,7 @@ Of the takes 214 more were not read back in time, 50 of them in the node sweep. 
 to judge anywhere, since no node on the tree of these runs removes a replica.
 
 **Every test that runs the correct node over seeds, and has it pass these checks, prints this**, but
-for three that are named below, so that a check with nothing to look at shows. The first form of this
+for those that are named below, so that a check with nothing to look at shows. The first form of this
 change printed it in the eleven above, and this entry called them every sweep. Twenty-three more
 tests ran the correct node and said nothing. They print it now. Several run fewer seeds at every
 tier. In the same run they had, the third row from a run of its own
@@ -38270,12 +38270,13 @@ So check 13 has nobody to compare in the two tests of the last row, nor where no
 three of the six shapes of the second row, and in the fourth row. The move's two tests asserted their
 count before and did not print it. 1,000 seeds were not run with these prints.
 
-Three tests run the correct node over seeds and still print nothing. One expects its runs to fail
+These run the correct node and still print nothing. One test expects its runs to fail
 (`clients_cut_off_past_the_bound_after_the_heal_…` in `sim/tests/shard.rs`). One compares traces and
 asks no check (`a_seed_of_a_node_scenario_inside_the_driver_…` in `sim/tests/parallel.rs`): its
-membership run asks check 13 as it goes. And one runs variants, and the correct node only on a seed
-where a variant's read bound fired (`the_pair_on_the_node_is_the_stream_half_alone_…` in
-`sim/tests/node.rs`).
+membership run asks check 13 as it goes. And a test of a variant can run the correct node on the
+seeds where the variant's read bound fired, to tell whose failure that is. At 20 seeds two did, both
+in `sim/tests/node.rs`: `the_pair_on_the_node_is_the_stream_half_alone_…` on two seeds, and
+`a_leader_that_shares_one_snapshot_directory_is_caught_on_the_node` on one.
 
 Check 13 compared the logs of 230 voters in the one-group membership sweep, of 8,290 on the node,
 and of 12,400 in the four tests of D-180 (the fourth to the seventh row). Those four printed the

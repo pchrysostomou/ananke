@@ -10,7 +10,7 @@ use super::returning::Returning;
 /// How often check 21, check 23's fourth clause and check 24 had something to judge, over a
 /// run or over the runs of a sweep added up. A check with nothing to look at passes and its
 /// verdict does not say so. So every test that runs the correct node over seeds, and has it
-/// pass these checks, prints this. D-216 names the three that do not.
+/// pass these checks, prints this. D-216 names those that do not.
 // D-216
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Judged {
