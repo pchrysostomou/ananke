@@ -127,6 +127,11 @@ request, by its own clock, as `sent + election_timeout_min × (1 − drift_bound
 heartbeat_margin`, over the earliest such time among a majority. A read arriving
 before `lease_end` is served at the commit index without the round.
 
+A read can ask for the round although the lease holds, and one does: the question of a
+replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
+the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
+one wrong answer. A deletion cannot be undone.
+
 The lease assumes bounded clock rate drift between the leader and each follower over
 one lease period, and the simulator will run with drift beyond `drift_bound` on some
 seeds (SPEC §3). The leader guards against what it assumed: every response also
@@ -585,7 +590,12 @@ PROPOSED D-083). A held core has no election timer to fire, so the bound is not 
 that replica across the hold either, fenced at both ends by named events — it opens on the
 install's decision and closes on the restored replica's restatement — and of that replica
 alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). One check is
+seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+(SHARD.md §7, step 5), and the bound is not asked of that one from its
+`RangeCollectionHeld` on. Where nothing was deleted, its `RangeCollectionReleased` ends the
+hold and its clock starts there. A hold of this kind that neither the deletion nor the
+release ends fails the check itself, once it has lasted longer than the bound (D-166). One
+check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
 (PROPOSED D-071): a replica on a server the schedule isolated has, at the heal,
 the term it had when the isolation began — a term is a range's, and one range's
@@ -794,7 +804,9 @@ It serves nothing: a client's request gets no answer, not even `NotLeader`, and 
 entries of an AppendEntries go into no log. The one thing it takes is its own re-seed:
 it assembles an `InstallSnapshot` stream and acknowledges it chunk by chunk as any
 receiver does (§1). The install it completes carries the stream's term, no vote, no
-log tail, the quarantine flag and a freshly drawn store incarnation; its answer that
+log tail, the quarantine flag and a freshly drawn store incarnation (on a node that had
+left the range, the term and the vote that it kept of its last replica there, where that
+term is not below the stream's: SHARD.md §5, D-211); its answer that
 the snapshot is installed carries that incarnation, and the server starts again on the
 adopted store: the adoption, the marker, the open and a new incarnation. A crash before
 the staged `CURRENT` is written leaves the lost mark, and the next start refuses again.
