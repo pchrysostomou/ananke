@@ -36667,10 +36667,11 @@ waits in any of the 8,000.
 
 **The correct node.** Every test passes at 1,000 seeds
 ([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699)): one group, the node, the
-membership, the sharded sweep and the scenarios. The scenarios of a re-seed and of an install stop at 200
-seeds there, and they pass at 1,000 too
-([51462059608](https://github.com/pchrysostomou/ananke/actions/runs/51462059608)). Beside the new tests and the
-count of the waits, eight printed lines differ from the base's
+membership, the sharded sweep and the scenarios. The scenarios of a re-seed and of a joiner's re-seed stop at
+200 seeds there. They pass at 1,000 too
+([51462059608](https://github.com/pchrysostomou/ananke/actions/runs/51462059608)), but for the split after a
+re-seed, which takes 20 seeds at every tier. Beside the new tests and the count of the waits, eight printed
+lines differ from the base's
 ([51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)). Six are the sharded sweep's.
 Its 96 moved runs change a few numbers: 163,215 answers for a range that the node does not hold, where there
 were 163,296, or 110,942 reads under a lease, where there were 110,884. One is that sweep's under
