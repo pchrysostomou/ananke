@@ -35622,7 +35622,7 @@ are D-211's. Each cell holds on 1,000 of 1,000 seeds, unless it says otherwise (
 | Schedule | The correct node |
 |---|---|
 | a leader drives its own removal and applies it; the same, and it restarts; a follower is fed past its removal | the replica is collected once, on a descriptor equal to its own |
-| a leader crashes as its own removal commits | collected once, on a later descriptor (990 seeds) or an equal one (10) |
+| a leader crashes as its own removal commits | collected once, on a later descriptor (990 seeds) or an equal one (10). With D-213 the server that was dropped can lead once more and apply its removal, and it is 878 and 122 ([51618493702](https://github.com/pchrysostomou/ananke/actions/runs/51618493702)) |
 | a leader that an install took past the removal answers node 4 (CE1) | collected once. Check 14 passes because the install states its configuration |
 | the leader of a right half drives its own removal; a node makes a right half after the range dropped it | the right half is collected, on an equal descriptor and on a later one. The left half stays, also over a restart |
 | a move is lost with its leader. Another node leads, or the old one again | node 4 collects what it was given, on an equal descriptor. In the second case the answer is of the leader that was adding node 4, one to three terms later |
