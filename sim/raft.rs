@@ -13677,6 +13677,7 @@ mod tests {
         let mut late = followers[..1].to_vec();
         late.push(silence(ms(410)));
         late.push(on(420, 1, held(1, SINGLE_GROUP)));
+        late.push(on(800, 1, range_removed(SINGLE_GROUP)));
         late.push(silence(ms(2000)));
         assert_eq!(gaps(late), [(1, SINGLE_GROUP, ms(0), ms(410))]);
 
