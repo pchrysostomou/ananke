@@ -35454,8 +35454,9 @@ whose logs are not ahead of its own. Then some able server that may stand can wi
 6. So the latest configuration of `w` is that of `s`, and `w` is a voter in it. It may stand, and
    every voter that `s` counts grants it.
 
-The condition asks for just the votes that a winner needs. Where no server meets it and no vote is on
-its way, nobody can win, under any rule. So D-186's check can use it word for word, and it does now.
+The condition asks for just the votes that a winner needs. Where no server meets it, nobody can win,
+under any rule, but with a vote that was given before. So D-186's check can use it word for word, and
+it does now.
 
 **In time.** Every server that may stand does so within one maximum timeout. A voter refuses its
 pre-vote for one of three reasons. Its own log is better, which the claim is about. Or it has heard
@@ -35531,8 +35532,8 @@ leader of a later term has that entry, and what brings it to the server also say
 committed. A server that starts again before it has applied that has forgotten it, and can win again
 (above, "A restart"). In 40,000 random worlds with restarts, removed servers won a later term 89 times
 after such an entry, each time after such a start. In 40,000 worlds without restarts none did
-([51470696955](https://github.com/pchrysostomou/ananke/actions/runs/51470696955)). Votes that were on
-their way can still give the server an older term, in which it commits nothing.
+([51470696955](https://github.com/pchrysostomou/ananke/actions/runs/51470696955)). A vote that was
+given before can still give the server an older term, in which it commits nothing.
 
 Two tables show what this costs where the removed server has the last configuration, was not told that
 it has committed, and nobody writes. On real cores, 4,000 worlds a row, with a leader that is silent
