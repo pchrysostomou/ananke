@@ -1,0 +1,206 @@
+//! Never committed: the sweeps with servers that stand still and disks that are slow at random.
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
+use ananke_env::sim::chaos;
+use ananke_raft::core::{Variant, Variants};
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::variant::NodeVariants;
+use ananke_sim::raft::Cluster;
+use ananke_sim::{lease, membership, raft, seeds, shard, sweep};
+
+/// What one run told.
+struct Told {
+    seed: u64,
+    checked: Result<(), String>,
+    promises: Result<(), String>,
+    made: usize,
+    pauses: usize,
+    offices: usize,
+    leaders: usize,
+    commits: u64,
+}
+
+fn told(seed: u64, records: &[TraceRecord], drifts: &[i64], checked: Result<(), String>) -> Told {
+    let count = |is: fn(&TraceEvent) -> bool| records.iter().filter(|one| is(&one.event)).count();
+    let (promises, made) = match lease::promises(records, drifts) {
+        Ok(told) => (Ok(()), told.made),
+        Err(why) => (Err(why), 0),
+    };
+    let mut commits: BTreeMap<u64, u64> = BTreeMap::new();
+    for record in records {
+        if let TraceEvent::RaftCommit { range, index, .. } = record.event {
+            let most = commits.entry(range).or_default();
+            *most = (*most).max(index);
+        }
+    }
+    Told {
+        seed,
+        checked,
+        promises,
+        made,
+        pauses: count(|event| matches!(event, TraceEvent::NodePaused { .. })),
+        offices: count(|event| matches!(event, TraceEvent::RaftQuorumLost { .. })),
+        leaders: count(|event| matches!(event, TraceEvent::RaftLeader { .. })),
+        commits: commits.values().sum(),
+    }
+}
+
+/// A failure without its figures.
+fn kind(why: &str) -> String {
+    let mut text = String::new();
+    for one in why.chars() {
+        if one.is_ascii_digit() {
+            if !text.ends_with('#') {
+                text.push('#');
+            }
+        } else {
+            text.push(one);
+        }
+    }
+    text.chars().take(110).collect()
+}
+
+fn say(name: &str, runs: &[Told]) {
+    let sum = |of: fn(&Told) -> usize| runs.iter().map(of).sum::<usize>();
+    let commits: u64 = runs.iter().map(|run| run.commits).sum();
+    println!(
+        "CHAOS {name}: {} runs, {} pauses, {} promises, {} quorums lost, {} leaders, {commits} commits, \
+         {} fail a check, {} break a promise",
+        runs.len(),
+        sum(|run| run.pauses),
+        sum(|run| run.made),
+        sum(|run| run.offices),
+        sum(|run| run.leaders),
+        runs.iter().filter(|run| run.checked.is_err()).count(),
+        runs.iter().filter(|run| run.promises.is_err()).count(),
+    );
+    let mut kinds: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    for run in runs {
+        for (what, result) in [("check", &run.checked), ("promise", &run.promises)] {
+            if let Err(why) = result {
+                let of = format!("{what}: {}", kind(why));
+                kinds.entry(of).or_default().push((run.seed, why.clone()));
+            }
+        }
+    }
+    for (kind, seeds) in kinds {
+        let (first, why) = &seeds[0];
+        let some: Vec<u64> = seeds.iter().take(6).map(|(seed, _)| *seed).collect();
+        println!(
+            "CHAOS {name} | {} | {kind} | seeds {some:?} | seed {first}: {}",
+            seeds.len(),
+            why.chars().take(300).collect::<String>().replace('\n', " ")
+        );
+    }
+}
+
+fn variants() -> Vec<(&'static str, Variants)> {
+    let all = [
+        ("correct", Variants::correct()),
+        ("late", Variants::from(Variant::LateTicksAfterMessages)),
+        (
+            "answer",
+            Variants::from(Variant::AnswerToAnEarlierTermCounts),
+        ),
+    ];
+    match std::env::var("ANANKE_ONLY") {
+        Ok(only) => all.into_iter().filter(|(name, _)| *name == only).collect(),
+        Err(_) => all.into_iter().collect(),
+    }
+}
+
+fn late(servers: u64, longest: u64, gap: u64) {
+    chaos::SERVERS.store(servers, Ordering::Relaxed);
+    chaos::LONGEST.store(longest, Ordering::Relaxed);
+    chaos::GAP.store(gap, Ordering::Relaxed);
+}
+
+fn one_group(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let run = raft::run(seed, variants);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} one group {variant}"), &runs);
+    }
+}
+
+fn node(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+            let run = raft::run_on_the_node(seed, variants, node, range);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} node {variant}"), &runs);
+    }
+}
+
+fn sharded(name: &str, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let (node, range) = (NodeVariants::correct(), RangeVariants::correct());
+            let run = shard::run_of(seed, variants, node, range);
+            let drifts = run.checked.schedule.drifts.clone();
+            told(seed, run.records(), &drifts, run.check())
+        });
+        say(&format!("{name} sharded {variant}"), &runs);
+    }
+}
+
+fn members(name: &str, cluster: Cluster, count: u64) {
+    for (variant, variants) in variants() {
+        let runs = sweep(count, |seed| {
+            let run = membership::run_on(cluster, seed, variants);
+            told(seed, &run.records, &run.schedule.drifts, run.check())
+        });
+        say(&format!("{name} members {cluster:?} {variant}"), &runs);
+    }
+}
+
+#[test]
+fn chaos_one_group() {
+    late(0, 130, 700);
+    one_group("still", seeds() / 5);
+    late(3, 130, 700);
+    one_group("late", seeds());
+    late(3, 60, 200);
+    one_group("often", seeds() / 2);
+    late(3, 400, 1500);
+    one_group("long", seeds() / 2);
+}
+
+#[test]
+fn chaos_node() {
+    late(0, 130, 700);
+    node("still", seeds() / 5);
+    late(3, 130, 700);
+    node("late", seeds());
+    late(3, 60, 200);
+    node("often", seeds() / 2);
+    late(3, 400, 1500);
+    node("long", seeds() / 2);
+}
+
+#[test]
+fn chaos_sharded() {
+    late(0, 130, 700);
+    sharded("still", seeds() / 5);
+    late(3, 130, 700);
+    sharded("late", seeds());
+    late(3, 60, 200);
+    sharded("often", seeds() / 2);
+}
+
+#[test]
+fn chaos_members() {
+    late(0, 130, 700);
+    members("still", Cluster::OneGroup, seeds() / 5);
+    members("still", Cluster::Node, seeds() / 5);
+    late(5, 130, 500);
+    members("late", Cluster::OneGroup, seeds());
+    members("late", Cluster::Node, seeds());
+}
