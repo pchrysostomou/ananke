@@ -673,8 +673,8 @@ impl Snapshots {
     /// What a sweep of `range` deletes, given every name in the engine directory and
     /// the (index, take) pairs to keep. Those are the version that `range`'s own snapshot
     /// record names and, while that record is a take's, the ones from the take that the sweep
-    /// runs behind (D-217). They are also the versions that the range's streams read and that a
-    /// wait of its will read (D-043, D-110).
+    /// runs behind, or from an install after that take (D-217). They are also the versions that
+    /// the range's streams read and that a wait of its will read (D-043, D-110).
     ///
     /// A range sweeps its own versions and nothing else. Today's sweep deletes every
     /// unpinned version directory (snapshot.rs:193-228), which on a node is every

@@ -861,6 +861,10 @@ pub struct Task<E: Environment> {
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
     overlapped: BTreeMap<(RangeId, ServerId), Overlapped>,
+    /// The index of this task's last install into each range whose replica was there. A sweep
+    /// behind an older take reads it.
+    // D-217
+    installed: BTreeMap<RangeId, Index>,
     /// The host's placeholders (SHARD.md §5, Q22): the ranges this node holds no
     /// replica of and has had messages for, whose streams this task assembles and
     /// installs into a replica of its own creating.
@@ -966,6 +970,7 @@ impl<E: Environment> Task<E> {
             sending: BTreeMap::new(),
             receiving: BTreeMap::new(),
             overlapped: BTreeMap::new(),
+            installed: BTreeMap::new(),
             placeholders,
             as_placeholder: BTreeSet::new(),
             anchor,
@@ -1939,6 +1944,8 @@ impl<E: Environment> Task<E> {
         if let Some(inside) = inside {
             inside.until_switched();
         }
+        // D-217: what this install replaced is from before it.
+        self.installed.insert(range, install.at.last_index);
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -2382,6 +2389,11 @@ impl<E: Environment> Task<E> {
     /// or a compaction point has replaced the take's record, `ended` goes too. No stream finds it
     /// half emptied: this sweep was queued before the core was told of the take.
     ///
+    /// **An install after `ended` counts in its place**, once a later take has written its own
+    /// record. The versions stay from the install on, and `ended` goes. It can have a table
+    /// missing: an earlier sweep that read the install's record may have emptied it while its
+    /// take wrote it.
+    ///
     /// A record that cannot be read names no version, neither the newest one nor one in
     /// flight. So nothing goes, and the next take's sweep finds what this one left.
     // D-217: the directories first, then the record; and nothing from the take that ended on.
@@ -2419,14 +2431,20 @@ impl<E: Environment> Task<E> {
                     .variants
                     .contains(NodeVariant::SweepReadsTheRecordFirst)
             {
-                // By the index and by the number, which starts again at an install.
-                let (indices, takes) = (ended.0..=record.last_index, ended.1..=record.take);
+                // The takes in the order in which they were made: by the index, and by the
+                // number where two have one index. An install starts the numbers again, and it
+                // is above every take before it.
+                let first = match self.installed.get(&range) {
+                    Some(&at) if ended.0 < at => (at, 0),
+                    _ => ended,
+                };
+                let takes = first..=(record.last_index, record.take);
                 keep.extend(
                     names
                         .iter()
                         .filter_map(|name| crate::snapshot::parse_version(name))
                         .map(|(_, index, take)| (index, take))
-                        .filter(|(index, take)| indices.contains(index) && takes.contains(take)),
+                        .filter(|version| takes.contains(version)),
                 );
             }
         }
@@ -4531,6 +4549,148 @@ mod tests {
         assert_eq!(run(45, 0), [false], "an install at 45");
         assert_eq!(run(45, 1), [false], "a compaction point at 45");
         assert_eq!(run(40, 1), [true], "a compaction point at the take's index");
+    }
+
+    /// What the clean-up behind the range's take at 40 leaves of the version `name`, which an
+    /// earlier replica of the range left on the node, and of the take's own.
+    // D-217
+    fn left_beside_a_take(name: &'static str) -> Vec<bool> {
+        let (left, _) = on_a_node_with_a_disk(move |env| async move {
+            let (mut task, store) = task_with_versions(&env, NodeVariants::correct()).await;
+            let dir = Path::new("/n1").join(name);
+            let held = described(R2, "k0", "k2", 1);
+            checkpoint_of(&env, R2, 20, Some(&held), &dir).await;
+            ananke_raft::format::write_checkpoint_record(&env, &dir)
+                .await
+                .expect("the version's format record");
+            crate::server::take_made(
+                env.clone(),
+                store.clone(),
+                task.sock.clone(),
+                task.descriptors.clone(),
+                task.snaps.clone(),
+                (R2, 40),
+            )
+            .await;
+            let versions = [name, "snap-r2-40-1"];
+            assert_eq!(whole(&store, &versions).await, [true; 2]);
+            let job = task.snaps.pop().await.expect("a clean-up is asked for");
+            task.job(job).await;
+            whole(&store, &versions).await
+        });
+        left
+    }
+
+    /// A version at a higher index than the record's goes with the next clean-up (D-217).
+    /// Otherwise it would stay until the takes of the replica that is there pass it.
+    // D-217
+    #[test]
+    fn a_version_at_a_higher_index_than_the_records_goes() {
+        assert_eq!(left_beside_a_take("snap-r2-60-1"), [false, true]);
+    }
+
+    /// So does one at the record's index with a higher number than the record's (D-217).
+    // D-217
+    #[test]
+    fn a_version_with_a_higher_number_than_the_records_goes() {
+        assert_eq!(left_beside_a_take("snap-r2-40-9"), [false, true]);
+    }
+
+    /// An install between a take and its clean-up counts in the take's place (D-217). Two takes
+    /// at 40 end, and the range installs a snapshot at 45 before their clean-ups run. The
+    /// numbers start again there. A take at 50 ends, and the next one, at 60, has written its
+    /// record and nothing more. Its number is that of the second take at 40.
+    ///
+    /// The clean-ups behind the two at 40 empty both all the same. An earlier clean-up, which
+    /// read the install's record, could have emptied such a version while its take wrote it.
+    /// They leave the one at 50, the newest whole one, and so does the clean-up behind its own
+    /// take.
+    // D-217
+    #[test]
+    fn a_clean_up_behind_a_take_from_before_an_install_keeps_what_came_after_the_install() {
+        const OF_THE_TAKES: [&str; 3] = ["snap-r2-40-1", "snap-r2-40-2", "snap-r2-50-1"];
+        let (left, _) = on_a_node_with_a_disk(move |env| async move {
+            let (mut task, store) = task_with_versions(&env, NodeVariants::correct()).await;
+            let (sock, table, snaps) = (
+                task.sock.clone(),
+                task.descriptors.clone(),
+                task.snaps.clone(),
+            );
+            let take = |index| {
+                crate::server::take_made(
+                    env.clone(),
+                    store.clone(),
+                    sock.clone(),
+                    table.clone(),
+                    snaps.clone(),
+                    (R2, index),
+                )
+            };
+            take(40).await;
+            take(40).await;
+
+            let source = PathBuf::from("/n1/staging-r2-s3");
+            let held = described(R2, "k0", "k2", 1);
+            checkpoint_of(&env, R2, 45, Some(&held), &source).await;
+            let install = Install {
+                range: R2,
+                from: FOLLOWER,
+                at: Identity {
+                    term: 2,
+                    last_index: 45,
+                    last_term: 2,
+                },
+                source,
+                spans: vec![
+                    KeyPrefix::group(R2.get()).span(),
+                    held.start.clone()..held.end.clone(),
+                ],
+                repair_in_switch: true,
+                reopens_engine: false,
+                adopted: false,
+            };
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(Box::new(install));
+            let repair = Repair {
+                term: 2,
+                vote: None,
+                tail: Vec::new(),
+                quarantined: false,
+                incarnation: 7,
+            };
+            task.finish(R2, FOLLOWER, repair, env.decision()).await;
+            assert_eq!(store.applied(), 45, "the install switched");
+
+            take(50).await;
+            let begun = ananke_raft::store::SnapshotRecord {
+                last_index: 60,
+                last_term: 2,
+                config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+                dir: String::from("/n1/snap-r2-60-2"),
+                taken: true,
+                take: 2,
+            };
+            store.record_snapshot(&begun).await.expect("a record");
+            let mut left = vec![whole(&store, &OF_THE_TAKES).await];
+            for _ in OF_THE_TAKES {
+                let job = task
+                    .snaps
+                    .pop()
+                    .await
+                    .expect("one for each take that ended");
+                task.job(job).await;
+                left.push(whole(&store, &OF_THE_TAKES).await);
+            }
+            left
+        });
+        assert_eq!(
+            left,
+            [
+                [true, true, true],
+                [false, false, true],
+                [false, false, true],
+                [false, false, true]
+            ]
+        );
     }
 
     /// A clean-up that a crash cuts leaves a whole version for the next search (D-217). A take
