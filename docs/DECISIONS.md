@@ -35373,9 +35373,9 @@ before the hand-over stays right, since nobody else led when it was asked.
   ([51599328703](https://github.com/pchrysostomou/ananke/actions/runs/51599328703)). An append
   of an earlier term does not wait now, and none of the 50 gives it up
   ([51601835617](https://github.com/pchrysostomou/ananke/actions/runs/51601835617)). Most figures
-  of this entry are from before that change. Those that it could move were taken again, and none did. The
-  digests of 6,500 runs are the same, hash for hash, and so are the tables of the late leader and of the
-  shapes ([51615479202](https://github.com/pchrysostomou/ananke/actions/runs/51615479202)).
+  of this entry are from before that change. Those that it could move were taken again. The digests of
+  6,500 runs are the same, hash for hash, and so are the tables of the late leader and of the shapes
+  ([51615479202](https://github.com/pchrysostomou/ananke/actions/runs/51615479202)).
 - **What an answer to an earlier office says of the store.** #374 named the promise, the read, the sign
   of life, the match and the hint. A server puts its store's incarnation and its own clock on every
   answer too. The leader compared the incarnation with the last one, and forgot the follower's progress
@@ -35518,15 +35518,13 @@ case. So the leader's answers have the lot that they had. On the node the rule c
 the pause is about as long as check quorum's window. A slow write stops the loop of the one-group server
 alone. On both it cost the leader the same offices by the lot and by the rule.
 
-**A loop that is late again and again** pays more than for one stop. The review measured that while every
-append waited. It ran the cores in continuous time with a tick that takes any time up to 14 ms to step.
-In 25,000 schedules of each loop they committed 153,782 times by the rule and 196,418 times by the lot in
-the one-group loop, and 184,692 and 202,818 times in the node's. The leaders gave up 10 and 12 % more
-offices. No group stood still
-([51601835617](https://github.com/pchrysostomou/ananke/actions/runs/51601835617)). In 500 runs of
-the node sweep whose servers stood still again and again, for up to 400 ms, the leaders gave up 28,075
-offices by the rule and 25,075 by the lot. With stops of up to 130 ms it was 29,412 and 29,382 on 1,000
-runs ([51599328703](https://github.com/pchrysostomou/ananke/actions/runs/51599328703)).
+**A loop that is late again and again** pays more than for one stop. The review measured that. It ran the
+cores in continuous time with a tick that takes any time up to 14 ms to step. In 25,000 schedules of each
+loop they committed 154,804 times by the rule and 196,418 times by the lot in the one-group loop, and
+185,462 and 202,818 times in the node's. The leaders gave up 10 and 12 % more offices. No group stood
+still. In 500 runs of the node sweep whose servers stood still again and again, for up to 400 ms, the
+leaders gave up 28,062 offices by the rule and 25,075 by the lot. With stops of up to 130 ms it was 29,409
+and 29,382 on 1,000 runs ([51619078903](https://github.com/pchrysostomou/ananke/actions/runs/51619078903)).
 
 **An answer that a leader takes nothing from.** The next one comes with the next heartbeat, 20 ms later.
 
@@ -35681,14 +35679,16 @@ no core on it. Three tests run each loop, the first of each pair the one-group s
 The review searched for a broken promise in its own way. It ran the cores and the `Ticker` in continuous
 time, with clocks at the bound on drift, stops at any point of the loop, slow disks, lost and late
 messages, and starts. 100,000 schedules of each loop break no promise and have no stale lease, with this rule
-([51601835617](https://github.com/pchrysostomou/ananke/actions/runs/51601835617)) and with every append
+([51619078903](https://github.com/pchrysostomou/ananke/actions/runs/51619078903)) and with every append
 waiting ([51599988715](https://github.com/pchrysostomou/ananke/actions/runs/51599988715)). It also had
 the servers of the raft, node, sharded and membership sweeps stand still at random, for up to 60, 130 or 400
-ms, and gave them slow disks. That was while every append waited. 59,500 runs break no promise. The loop as
+ms, and gave them slow disks. While every append waited, 59,500 runs broke no promise. The loop as
 it was breaks one on 4,419 of them, 3,333 of those among 25,000 runs of the sharded sweep
 ([51599328703](https://github.com/pchrysostomou/ananke/actions/runs/51599328703),
 [51602627803](https://github.com/pchrysostomou/ananke/actions/runs/51602627803),
-[51606477867](https://github.com/pchrysostomou/ananke/actions/runs/51606477867)).
+[51606477867](https://github.com/pchrysostomou/ananke/actions/runs/51606477867)). With the rule as it is
+now, 15,500 runs break none. The loop as it was ran 7,500 of these too, and breaks one on 835
+([51619078903](https://github.com/pchrysostomou/ananke/actions/runs/51619078903)).
 
 **The simulator**, in `sim/lease.rs`, on one group and on the node. Each shape builds its situation on
 every seed, and runs the correct system and the variant beside each other. At 1,000 seeds
@@ -35776,7 +35776,8 @@ Beside rules 5 and 6 the same tests fail, and for the row of `TimeoutNow` also
 ([51463512269](https://github.com/pchrysostomou/ananke/actions/runs/51463512269)).
 The row of the split was not tried again. And each line of rules 5 and 6 taken out
 ([51458703025](https://github.com/pchrysostomou/ananke/actions/runs/51458703025), and after the review
-[51614269376](https://github.com/pchrysostomou/ananke/actions/runs/51614269376)):
+[51614269376](https://github.com/pchrysostomou/ananke/actions/runs/51614269376) and
+[51618381247](https://github.com/pchrysostomou/ananke/actions/runs/51618381247)):
 
 | Taken out | What fails |
 |---|---|
@@ -35832,7 +35833,7 @@ And two more, each with a test that the last review asked for
 branch is red for five of its own unit tests alone, which hold these rules and fail without them. And the
 traces of 6,500 runs of all scenarios, 669,815,907 records, are the same, hash for hash
 ([51403438351](https://github.com/pchrysostomou/ananke/actions/runs/51403438351),
-[51469167569](https://github.com/pchrysostomou/ananke/actions/runs/51469167569)).
+[51620643668](https://github.com/pchrysostomou/ananke/actions/runs/51620643668)).
 
 **What moves.** A run is the old one up to the first of these: a read that a leader gets after it has
 handed over, which a round serves now; a vote or pre-vote that a server refuses just after its start;
@@ -35879,10 +35880,10 @@ the eleven find that too,
 ([51460407660](https://github.com/pchrysostomou/ananke/actions/runs/51460407660)). Rule 6 moves no pin.
 So 19 tests fail on this branch by itself, seven, nine and three. Each of them pins a seed. Nothing else fails
 in its gate at 20 seeds, which was run to its end past them
-([51593254705](https://github.com/pchrysostomou/ananke/actions/runs/51593254705)). With one rule alone in the
+([51620705145](https://github.com/pchrysostomou/ananke/actions/runs/51620705145)). With one rule alone in the
 system, rule 1 fails nine of them, rule 3 fifteen, six of which are the same, and the others none. The
 nineteenth is seed 189, which takes rules 3 and 5 together
-([51593584067](https://github.com/pchrysostomou/ananke/actions/runs/51593584067)). They are repaired in the
+([51618381247](https://github.com/pchrysostomou/ananke/actions/runs/51618381247)). They are repaired in the
 one audit of the batch that this decision lands in.
 
 At 1,000 seeds every sweep of the correct system passes
