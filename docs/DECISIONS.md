@@ -35781,10 +35781,10 @@ The row of the split was not tried again. And each line of rules 5 and 6 taken o
 
 | Taken out | What fails |
 |---|---|
-| no append waits | three unit tests of `ticker.rs`, `a_node_that_stood_still_steps_its_ticks_before_an_append`, and the shape `late_voter` |
-| the last tick that was due stays; no other does | two unit tests of `ticker.rs`, and `a_node_that_stood_still_steps_its_ticks_before_an_append`; three of `ticker.rs` |
-| the one-group server's loop says that it took an append; it reads its clock after that | the shape `late_voter` on one group |
-| the node's loop does; it reads its clock after that; an append in any place of a round counts | `a_node_that_stood_still_steps_its_ticks_before_an_append`, and for the first two also the shape `late_voter` on the node |
+| no append waits | three unit tests of `ticker.rs`, `a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append`, `a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append`, the two tests of the node beside these, and the shape `late_voter` |
+| the last tick that was due stays; no other does | two unit tests of `ticker.rs`; three of them; with each `a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append` and `a_late_node_steps_the_ticks_that_were_due_when_it_took_an_append` |
+| the one-group server's loop says that it took an append; it reads its clock after that | the shape `late_voter` on one group, and for the first also `a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append` and `a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append` |
+| the node's loop does; it reads its clock after that; an append in any place of a round counts | `a_node_that_stood_still_steps_its_ticks_before_an_append`, and for the first two also `a_late_node_steps_the_ticks_that_were_due_when_it_took_an_append` and the shape `late_voter` on the node |
 | nothing but an append waits; on the node, only a round with one | `a_leader_that_was_slow_to_write_takes_the_answers_that_waited`; `a_node_that_stood_still_takes_the_answers_that_waited` |
 | an append of the core's own term waits; one of a later term does | `an_append_waits_unless_the_core_is_in_a_later_term` of `ticker.rs`, `a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append`, `a_node_that_stood_still_steps_its_ticks_before_an_append`; with these `a_late_node_steps_the_ticks_that_were_due_when_it_took_an_append` for the first and `a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append` for the second |
 | one of an earlier term does not, on the one-group server; on the node | `a_leader_that_was_slow_to_write_takes_the_answers_that_waited`; `a_node_that_stood_still_takes_the_answers_that_waited` |
