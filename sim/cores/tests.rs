@@ -548,8 +548,9 @@ fn brought_in_on_a_reseeded_store() -> Group {
 /// The joint entry waits for the word, and not only for the commit of the fence. A leader that
 /// is elected later knows of no fence. If the arriving server still gave it the mark, it would
 /// put one behind it with the new voters in force, and need the voter that stays. So a loss
-/// that a leader heard of before its joint entry costs nothing after it: whoever leads, whether
-/// server 2 is away or server 1 is, and where server 2 loses its store in its turn.
+/// that a leader heard of before its joint entry costs nothing after it, as long as the leader
+/// does not take the server out and bring it in again: whoever leads, whether server 2 is away
+/// or server 1 is, and where server 2 loses its store in its turn.
 #[test]
 fn a_later_leader_needs_no_fence_for_a_server_that_was_brought_in() {
     let mut group = brought_in_on_a_reseeded_store();
@@ -942,5 +943,48 @@ fn a_crash_before_a_batch_undoes_the_step() {
         "{traced:?}"
     );
     assert!(group.comes_back(&[1, 2, 3]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// What each run is asked of a joint entry ([`Group::look_at_a_joint_entry`]), by hand, since the
+/// correct leader makes no hasty one. Server 4 has given leader 1 the mark. An entry that brings
+/// it in is hasty while its fence is open, hasty still when the fence is committed and server 4
+/// has not been told, and none once it has been.
+// D-212
+#[test]
+fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(4);
+    let joint = TraceEvent::RaftConfig {
+        server: 1,
+        range: 0,
+        index: 0,
+        old: vec![1, 2, 3],
+        new: vec![1, 2, 4],
+        joint: true,
+        learners: Vec::new(),
+    };
+    let hasty = |group: &mut Group| {
+        group.look_at_a_joint_entry(1, &joint);
+        group.hasty.take()
+    };
+    assert_eq!(hasty(&mut group), None, "leader 1 has heard of no loss");
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle(&[1, 4]);
+    let why = hasty(&mut group).expect("the fence is open");
+    assert!(
+        why.ends_with("and its fence at 4 is not committed"),
+        "{why}"
+    );
+    group.settle(&[1, 2, 3]);
+    assert_eq!(group.core(1).commit(), 4, "{}", group.show());
+    let why = hasty(&mut group).expect("server 4 was not told");
+    assert!(
+        why.ends_with("server 4 has not been told that its loss is settled"),
+        "{why}"
+    );
+    group.beat(1, &[1, 2, 3, 4]);
+    assert!(group.core(4).settled(), "{}", group.show());
+    assert_eq!(hasty(&mut group), None);
     group.verdict().unwrap();
 }

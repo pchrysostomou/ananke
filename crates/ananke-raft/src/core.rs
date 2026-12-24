@@ -808,9 +808,10 @@ struct Change {
 /// than the minimum election timeout ends the catch-up. The first round's target is
 /// the no-op the leader appended when it accepted the change, and a later round's
 /// the leader's last index when that round started (D-196). An answer with the re-seeded
-/// mark takes back what the catch-up came to, and the first one without it starts the
-/// catch-up over, behind a new no-op (D-212). So the joint entry waits until a loss that
-/// the leader has heard of is settled, and the learner has been told so.
+/// mark takes back what the catch-up came to. The first success without it, once the fence
+/// is committed, starts the catch-up over, behind a new no-op (D-212). So the joint entry
+/// waits until a loss that the leader has heard of is settled, and the learner has been
+/// told so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
@@ -823,8 +824,9 @@ struct Learner {
     from_index: Index,
     /// The index an answer must acknowledge to end the round: the change's no-op
     /// for the first round, the leader's last index when it started for a later one
-    /// (D-196). None while no round is under way: the learner's store was lost, and no
-    /// answer without the re-seeded mark has come since (D-212).
+    /// (D-196). None while no round is under way: the learner answered with the re-seeded
+    /// mark, or from another store after it had caught up, and no success without the mark
+    /// has come since with the fence committed (D-212).
     target: Option<Index>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
