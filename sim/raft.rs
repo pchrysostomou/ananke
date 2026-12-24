@@ -78,7 +78,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::moirae::Export;
+use ananke_env::moirae::{Decoder, Export};
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
     ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MismatchAt, Network,
@@ -102,6 +102,9 @@ use bytes::Bytes;
 use moirae_sched::Policy;
 
 use crate::lin::{self, History};
+
+pub mod judged;
+pub use judged::Judged;
 
 /// How many servers.
 pub const SERVERS: u64 = 3;
@@ -231,14 +234,23 @@ pub fn spread_addr(n: u64) -> SocketAddr {
     SocketAddr::from(([10, 0, 4, u8::try_from(n).expect("small")], 7000))
 }
 
-/// The server bound to `addr`, if it is a server's.
+/// The server bound to `addr`, if it is a server's: [`server_addr`] read backwards.
+///
+/// The address alone says it, so it holds for as many servers as the run has. It counted to
+/// [`SERVERS`] before D-166, and what reached node 4 or 5 of a run of five nodes was read by
+/// no check. No client, operator or driver binds an address of this form.
+// D-166
 #[must_use]
 pub fn server_of(addr: SocketAddr) -> Option<u64> {
-    (1..=SERVERS).find(|&id| server_addr(id) == addr)
+    let SocketAddr::V4(v4) = addr else {
+        return None;
+    };
+    let id = u64::from(v4.ip().octets()[3]);
+    (id > 0 && server_addr(id) == addr).then_some(id)
 }
 
 /// A node id (1-based, like the trace) for server `id`: servers are added first.
-fn node_of_server(id: u64) -> NodeId {
+pub(crate) fn node_of_server(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
@@ -406,7 +418,7 @@ impl Cluster {
     }
 
     /// Spawns server `id` on its node, as a start or as a restart.
-    fn spawn(
+    pub(crate) fn spawn(
         self,
         sim: &Sim,
         id: u64,
@@ -431,6 +443,16 @@ impl Cluster {
                     .await;
                 });
             }
+        }
+    }
+
+    /// What shows the packets of this cluster in an exported trace: the group's own frames and
+    /// client packets, or the node's batch frames and ranged packets.
+    // D-166: a node's packets showed as malformed.
+    pub fn decoder(self) -> &'static Decoder {
+        match self {
+            Self::OneGroup => &message::studio,
+            Self::Node => &ananke_shard::frame::studio,
         }
     }
 
@@ -2576,6 +2598,12 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftVote { server, .. }
         | TraceEvent::RaftRead { server, .. }
         | TraceEvent::RangeDescriptorRead { server, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { server, .. }
+        | TraceEvent::RangeCollectionRefused { server, .. }
+        // D-166: and the hold that its own collection takes of a replica.
+        | TraceEvent::RangeCollectionHeld { server, .. }
+        | TraceEvent::RangeCollectionReleased { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
@@ -2586,6 +2614,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotResumed { server, .. }
         | TraceEvent::RaftAdopted { server, .. }
         | TraceEvent::RaftProgressReset { server, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { server, .. }
+        | TraceEvent::RaftReseedSettled { server, .. }
         | TraceEvent::RaftSnapshotDeleted { server, .. }
         | TraceEvent::RaftSnapshotReused { server, .. }
         | TraceEvent::RaftSnapshotStreams { server, .. }
@@ -2593,7 +2624,11 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotOverlapped { server, .. }
         | TraceEvent::RaftSnapshotRestream { server, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
-        | TraceEvent::RaftSnapshotGaveUp { server, .. } => Some(*server),
+        | TraceEvent::RaftSnapshotGaveUp { server, .. }
+        // D-216: what stands in the part of the span that an install gave up.
+        | TraceEvent::RaftSnapshotLeft { server, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { server, .. } => Some(*server),
         _ => None,
     }
 }
@@ -2756,8 +2791,8 @@ impl Report {
     /// run's is [`Report::schedule`], which is [`Schedule::none`] — the faults were
     /// not drawn by [`Schedule::draw`] — and the fields of this scenario's own arms
     /// (`trials_led_by_slowest`, `aimed_streams`), which are zero. No check reads
-    /// any of them: the schedule is read for the clock drift alone, which a run with
-    /// no skew and no drift has none of.
+    /// any of them: the schedule is read for the servers' clocks alone, and those are the
+    /// run's, for every server that the trace names (D-166).
     ///
     /// The run's end was the one exception until D-102: the liveness
     /// readings took it from the schedule, and [`Schedule::none`]'s total is zero, so
@@ -2790,11 +2825,27 @@ impl Report {
                 _ => None,
             })
             .collect();
+        // D-166: the run may have more servers than this scenario's own, and its header has
+        // the clock of each. The header of a trace written by hand knows no node.
+        // The rate holds for the whole run, and it is all that the checks read. The offset is
+        // right in every scenario but `lease::earlier_office`, where a clock starts again
+        // (D-215): there it is the one from before.
+        let servers = records
+            .iter()
+            .filter_map(|record| replica_of(&record.event))
+            .fold(SERVERS, u64::max);
+        let (skews, drifts) = (1..=servers)
+            .map(|id| header.clock_of(node_of_server(id)).unwrap_or((0, 0)))
+            .unzip();
         Self {
             seed,
             variants,
             policy,
-            schedule: Schedule::none(),
+            schedule: Schedule {
+                drifts,
+                skews,
+                ..Schedule::none()
+            },
             records,
             run: header,
             last_heal,
@@ -2846,8 +2897,15 @@ impl Report {
     // PROPOSED(D-052): a scenario's moirae JSONL is written when it is asked for.
     #[must_use]
     pub fn jsonl(&self) -> String {
+        // [`Report::cluster`] says `OneGroup` of the node runs that another scenario drove, so
+        // the trace says which decoder it needs.
+        let cluster = if self.traces_descriptors() {
+            Cluster::Node
+        } else {
+            Cluster::OneGroup
+        };
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(cluster.decoder()))
             .expect("the raft trace exports to moirae v2")
     }
 
@@ -3316,8 +3374,8 @@ fn median(sorted: &[Duration]) -> Option<Duration> {
 /// something else: a node's store (`RaftRefused`, `RaftAdopted`,
 /// `RaftServerFailed`), the network, a client or the simulator itself.
 ///
-/// The twenty-six `Raft*` kinds about a replica: the twenty-three D-069 gave
-/// a `range` and the three it adds carrying one. A kind a later stage adds
+/// The `Raft*` kinds about a replica: the twenty-three D-069 gave a `range`, the
+/// three it adds carrying one, and those added since. A kind a later stage adds
 /// joins this list; the moirae export's exhaustive `convert` is what says one
 /// exists.
 #[must_use]
@@ -3334,6 +3392,12 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftRead { range, .. }
         | TraceEvent::RangeDescriptorRead { range, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { range, .. }
+        | TraceEvent::RangeCollectionRefused { range, .. }
+        // D-166: and the hold that its own collection takes of a replica.
+        | TraceEvent::RangeCollectionHeld { range, .. }
+        | TraceEvent::RangeCollectionReleased { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
@@ -3344,6 +3408,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftReseeded { range, .. }
         | TraceEvent::RaftSnapshotResumed { range, .. }
         | TraceEvent::RaftProgressReset { range, .. }
+        // D-212: a re-seeded follower counts behind a fence.
+        | TraceEvent::RaftFenced { range, .. }
+        | TraceEvent::RaftReseedSettled { range, .. }
         | TraceEvent::RaftSnapshotDeleted { range, .. }
         | TraceEvent::RaftSnapshotReused { range, .. }
         | TraceEvent::RaftSnapshotStreams { range, .. }
@@ -3352,6 +3419,10 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotRestream { range, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
         | TraceEvent::RaftSnapshotGaveUp { range, .. }
+        // D-216: what stands in the part of the span that an install gave up.
+        | TraceEvent::RaftSnapshotLeft { range, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { range, .. }
         | TraceEvent::RaftMatchStarted { range, .. }
         | TraceEvent::RaftLearnerRound { range, .. }
         | TraceEvent::RaftChangeAccepted { range, .. } => Some(*range),
@@ -3396,7 +3467,9 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   the index come from one engine version, so a record saying otherwise says the
 ///   read was served from a state older than the index it claims.
 /// - a [`TraceEvent::RangeDescriptorRead`] also requires the serving engine version's
-///   applied index to reach the confirmed read index, for both lease and read-index reads.
+///   applied index to reach the confirmed read index, for both lease and read-index reads,
+///   and so does a [`TraceEvent::RangeCollectionAnswered`], the same read served to a
+///   collector (D-166).
 ///
 /// # Errors
 ///
@@ -3481,6 +3554,13 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 }
             },
             TraceEvent::RangeDescriptorRead {
+                server,
+                range,
+                index,
+                applied,
+                ..
+            }
+            | TraceEvent::RangeCollectionAnswered {
                 server,
                 range,
                 index,
@@ -3793,9 +3873,9 @@ struct Electorate {
     live: bool,
     /// The voters that could neither be elected nor help elect.
     impaired: BTreeSet<u64>,
-    /// Whether it is not live though a majority of its voters is able on each side
-    /// ([`Report::dead_ends`]).
-    dead_end: bool,
+    /// Whether its able servers state different voters, so that their logs were compared.
+    // D-166: a report says what the rule had to judge.
+    disputed: bool,
 }
 
 /// What one replica's log looks like as the trace tells it, and whether the
@@ -4156,36 +4236,37 @@ impl Report {
     /// server's word for the range. It asks what an election asks. The range is live, in the
     /// state its trace ends in, exactly where some able server has, on each side of its own
     /// configuration, a majority of voters that are able and whose logs are no more up to date
-    /// than its own, and is itself a voter of that configuration or still leads one of that
-    /// majority. The second is the leader of a change that leaves it out. It has appended the
-    /// configuration the change ends in and not yet committed it.
+    /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. A voter it
-    ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
-    ///   the log and never at who is a member. The same voters then acknowledge its entries. A
-    ///   leader it finds outside its own configuration sends that entry to the voter it still
-    ///   leads, and with the entry that voter wins. The first exception is a right half that needs
-    ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
-    ///   ends it: an install put that voter's replica of the parent past the split, or it has
-    ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
-    ///   the right half could then install it there, and nobody is elected. The range is called
-    ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
-    ///   #220's shape in the meta convergence bound alone (D-113, D-142). The second is a voter
-    ///   that has no address of another one while range 0 has no leader to give it (#320). The
-    ///   rule reads no routes, so it counts the two as able to elect each other. No sweep on
-    ///   main reaches that: every node there has every address in its configuration.
-    /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
-    ///   that is down or removed does not answer, a quarantined one refuses, one with a more
-    ///   up-to-date log refuses, and a server that is no voter of its own configuration never
-    ///   asks. A sitting leader without such a majority commits only by what a quarantined
-    ///   replica acknowledges, which does not count, as before (D-035). With no leader no log
-    ///   changes, and so no configuration, and the range stays as it is.
+    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    ///   server it finds. If that server may stand, its timer fires, and each of those voters
+    ///   grants, since a vote looks at the log and never at who is a member. The same voters
+    ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
+    ///   knows two entries to be committed: the one of that configuration, and one of the last
+    ///   term in its log. Then one of those voters holds both. Of all of them the one with the
+    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
+    ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
+    ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
+    ///   Only a leader of the right half could then install it there, and nobody is elected. The
+    ///   range is called live all the same, as it was before.
+    ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
+    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
+    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
+    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
+    ///   every address in its configuration.
+    /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
+    ///   vote that was given before: a replica that is down or removed does not answer, a
+    ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
+    ///   without such a majority commits only by what a quarantined replica acknowledges, or by
+    ///   what a voter acknowledged before it went down or took an entry of a newer term.
+    ///   Neither counts, as before (D-035). The second can still end a change, and then the
+    ///   servers that are up can be a majority of its voters. With no leader no log changes,
+    ///   and so no configuration, and the range stays as it is.
     ///
-    /// **So it excuses a range that a change has left at a dead end** (#349), with a majority of
-    /// voters able on each side. The server whose log is ahead of every other is one that its
-    /// own configuration leaves out. It never asks (D-033), and nobody wins without its vote.
-    /// That takes neither a crash nor a loss. [`Report::dead_ends`] names those ranges, and the
-    /// sweeps print how many there are.
+    /// **So a change that stopped half way excuses nothing by itself** (#349, D-213). Where a
+    /// majority is able on each side of the configuration of the able server whose log is the
+    /// most up to date, the rule finds that server, and the range is asked for its writes.
     ///
     /// The range's latest `RaftConfig`, whoever traced it, would fail both ways. A server
     /// that lags restates an older configuration at its restart, after everyone else. And a
@@ -4198,27 +4279,12 @@ impl Report {
     // per-replica refusal events name, and not every range in the run.
     // D-186: the majority is the configuration in force's, as an election counts it.
     // D-187: a placement is a range's on a node.
+    // D-213: a server that its configuration leaves out can be elected.
     #[must_use]
     pub fn ranges_with_a_majority_up(&self) -> BTreeSet<u64> {
         self.electorates()
             .into_iter()
             .filter(|(_, electorate)| electorate.live)
-            .map(|(range, _)| range)
-            .collect()
-    }
-
-    /// The ranges [`Report::ranges_with_a_majority_up`] excuses though a majority of voters is
-    /// able on each side, by the configuration of the able server whose log is the most up to
-    /// date. That rule counts each of those voters as one that grants that server its vote, so
-    /// it can only be one that its own configuration leaves out and that leads no more: it
-    /// never asks (D-033). Whether that should change is open (#349). Until it is settled the
-    /// sweeps print how many ranges end so, since no check asks them anything.
-    // D-186: the majority is the configuration in force's, as an election counts it.
-    #[must_use]
-    pub fn dead_ends(&self) -> BTreeSet<u64> {
-        self.electorates()
-            .into_iter()
-            .filter(|(_, electorate)| electorate.dead_end)
             .map(|(range, _)| range)
             .collect()
     }
@@ -4240,8 +4306,7 @@ impl Report {
     }
 
     /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
-    /// which argues it), the voters it found unable ([`Report::impaired_voters`]) and whether
-    /// the range is at a dead end ([`Report::dead_ends`]).
+    /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
     fn electorates(&self) -> BTreeMap<u64, Electorate> {
         let ranges = self.ranges();
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -4255,8 +4320,6 @@ impl Report {
         let mut on_a_reseed: BTreeSet<u64> = BTreeSet::new();
         // D-186: each replica's own configuration in force.
         let mut in_force: BTreeMap<(u64, u64), Voters> = BTreeMap::new();
-        // D-186: each replica's term, and whether it leads in it.
-        let mut terms: BTreeMap<(u64, u64), (u64, bool)> = BTreeMap::new();
         let mut voters: BTreeMap<u64, (u64, Vec<u64>)> = BTreeMap::new();
         let mut state = |range: u64, generation: u64, named: &[u64]| {
             let latest = voters.entry(range).or_insert((generation, named.to_vec()));
@@ -4291,20 +4354,6 @@ impl Report {
                         new: joint.then(|| new.iter().copied().collect()),
                     };
                     in_force.insert((*range, *server), stated);
-                }
-                TraceEvent::RaftTerm {
-                    server,
-                    range,
-                    term,
-                    role,
-                    ..
-                } => {
-                    terms.insert((*range, *server), (*term, *role == "leader"));
-                }
-                // A process that ends leads nothing. The next one states its terms again.
-                TraceEvent::NodeCrashed { node } => {
-                    let crashed = u64::from(node.get());
-                    terms.retain(|&(_, server), _| server != crashed);
                 }
                 // D-113: the node's refusal, for the replicas no per-replica
                 // refusal can name (#178).
@@ -4351,7 +4400,6 @@ impl Report {
                         down.remove(&replica);
                         quarantined.remove(&replica);
                         in_force.remove(&replica);
-                        terms.remove(&replica);
                         removed.insert(replica);
                     }
                 }
@@ -4424,17 +4472,9 @@ impl Report {
             .into_iter()
             .map(|(range, servers)| {
                 let end = |server: u64| ends.get(&(range, server)).copied().unwrap_or_default();
-                let term = |server: u64| terms.get(&(range, server)).copied().unwrap_or_default();
+                // D-213: a server that its own configuration leaves out is asked like a voter.
                 let serves = |(server, voters): &(u64, Voters)| {
-                    let grants = |voter: u64| able(range, voter) && end(voter) <= end(*server);
-                    let (of, leads) = term(*server);
-                    let all = voters.all();
-                    // A voter in a later term takes nothing from this leader.
-                    let still_leads = leads
-                        && all
-                            .iter()
-                            .any(|&voter| grants(voter) && term(voter).0 <= of);
-                    (all.contains(server) || still_leads) && voters.majority(grants)
+                    voters.majority(|voter| able(range, voter) && end(voter) <= end(*server))
                 };
                 // The server that serves the range or could, or where there is none the one
                 // whose log is the most up to date.
@@ -4442,15 +4482,13 @@ impl Report {
                     .iter()
                     .max_by_key(|standing| (serves(standing), end(standing.0)));
                 let live = first.is_some_and(serves);
-                let dead_end = !live
-                    && first.is_some_and(|(_, voters)| voters.majority(|voter| able(range, voter)));
                 let mut impaired =
                     first.map_or_else(|| unstated(range).all(), |(_, voters)| voters.all());
                 impaired.retain(|&voter| !able(range, voter));
                 let electorate = Electorate {
                     live,
                     impaired,
-                    dead_end,
+                    disputed: disputed.contains(&range),
                 };
                 (range, electorate)
             })
@@ -4864,12 +4902,29 @@ impl Report {
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
-        self.check_with(ananke_shard::invariants::all, Self::liveness)
+        self.check_with(ananke_shard::invariants::all, Self::liveness)?;
+        self.no_vote_after_a_loss()
+    }
+
+    /// D-035's promise, over the whole run ([`invariants::no_vote_after_a_loss`]): a server
+    /// that lost its store grants no vote and no pre-vote again, and leads nothing. It is
+    /// asked after every other check, here and in the sharded sweep's verdict, so a run
+    /// that breaks one of those names that one.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the first such vote or leader.
+    // D-212
+    pub fn no_vote_after_a_loss(&self) -> Result<(), String> {
+        let seed = self.seed;
+        invariants::no_vote_after_a_loss(crate::traced(&self.records))
+            .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
     /// [`Report::check`] for a run whose ranges are made by splits, its write bound asked
     /// per range the run ended with ([`Report::liveness_by_final_range`]) and check 15 asked
-    /// among the range layer's (Q32); every other check is the same, in the same order.
+    /// among the range layer's (Q32); every other check is the same, in the same order, but
+    /// the last one: [`Report::no_vote_after_a_loss`] is the caller's to ask, after its own.
     ///
     /// # Errors
     ///
@@ -4949,15 +5004,11 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
+        // D-212: the commit check asks which store holds an entry.
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
-        if let Err(violation) =
-            invariants::commit_majority(crate::traced(&self.records), SERVERS as usize)
-        {
-            return fail(violation);
-        }
-        // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 24, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
@@ -5862,6 +5913,11 @@ impl Report {
     /// the switch's decision, and nothing reaches a node once it is cut off; a split's is
     /// its floor's. A raise after the creation is still a raise, from that term.
     ///
+    /// On a node that has left the range and comes back, an install starts the replica in the
+    /// term of the one before it, where that is above the stream's (SHARD.md §7, D-211). The
+    /// term cannot be read from the stream then, and the window is read as before: from the
+    /// last term of the replica before, which is the one the new replica starts in.
+    ///
     /// Without it the decided reading compared two replicas. Shard seed 2147 on the plain
     /// schedule: node 3's refusal at 5.487 s left its range 30 a placeholder with no core;
     /// the install of a term-5 stream, delivered before the isolation from 6.088 s to
@@ -6033,7 +6089,8 @@ impl Report {
     /// the term of the replica's restatement after the creation at `created` in
     /// `records`, when that restatement is the term the install's stream carried.
     ///
-    /// The switch writes the replica's whole state, its term the stream's, durably and
+    /// The switch writes the replica's whole state, its term the stream's or the later one
+    /// that its node kept of the replica before it (D-211), durably and
     /// before anything is awaited, and traces `RangeCreated { cause: snapshot }` there.
     /// The term itself is first traced at the replica's restatement, when its core
     /// starts: `RaftRecovered` and then `RaftTerm` with role `follower` and no receipt
@@ -6099,7 +6156,8 @@ impl Report {
     /// traced, which is later: a chunk delivered between the two cannot be the one the
     /// switch installed; #184's review, N1). Last means delivered last.
     /// That chunk's term is the stream's identity's, which the switch writes as the
-    /// replica's term (`Identity`, the repair's `term`). Keyed by (server, range, when
+    /// replica's term (`Identity`, the repair's `term`), unless its node kept a later one
+    /// (D-211). Keyed by (server, range, when
     /// the creation was traced). A creation no delivered chunk matches is absent, and
     /// the pre-vote fold then takes nothing from it (`Report::installed_term`).
     ///
@@ -6188,15 +6246,21 @@ impl Report {
     /// term or later, the last vote it granted, its range's `RangeCreated`, or its
     /// start. Only a replica that may campaign owes an election (D-174): a voter, on
     /// either side while it is joint, of its own configuration in force, which its node
-    /// states in `RaftConfig`. A replica that becomes a voter is measured from there. A
-    /// removed replica owes none from its `RangeRemoved` until the node holds the range
-    /// again. A re-seeded server is exempt: it never campaigns on that store, by
-    /// design (RAFT.md §3, D-035). So is a placeholder, from its `RangeReplicaCreated`
-    /// to its range's `RangeCreated` on that node: it has no core and runs no timer
-    /// (SHARD.md §8, D-109). So is a replica whose core the node holds for a
-    /// live install, from the install's decision to the restatement its switch traces
-    /// (PROPOSED D-091) or, where the hold ends with no switch, to its release, which
-    /// resets its clock (PROPOSED D-134). The first gap [`Report::replay_timers`] finds
+    /// states in `RaftConfig`; and a server that this configuration leaves out, for as
+    /// long as its records do not say that it knows that entry to be committed (D-213).
+    /// A replica that starts to owe one is measured from there. A removed replica owes
+    /// none from its `RangeRemoved` until the node holds the range again. A re-seeded
+    /// server is exempt: it never campaigns on that store, by design (RAFT.md §3,
+    /// D-035). So is a placeholder, from its `RangeReplicaCreated` to its range's
+    /// `RangeCreated` on that node: it has no core and runs no timer (SHARD.md §8,
+    /// D-109). So is a replica whose core the node holds for a live install, from the
+    /// install's decision to the restatement its switch traces (PROPOSED D-091) or,
+    /// where the hold ends with no switch, to its release, which resets its clock
+    /// (PROPOSED D-134). So is a replica whose core the node holds to delete it, from its
+    /// `RangeCollectionHeld`: the deletion ends it, and where the node lets it go with
+    /// nothing deleted, its `RangeCollectionReleased` ends the hold and resets its clock.
+    /// A hold of that kind that neither of the two ends is a gap itself, once it has
+    /// lasted longer than the bound (D-166). The first gap [`Report::replay_timers`] finds
     /// under every reset arm, in a range whose unimpaired replicas form a majority
     /// (SHARD.md §8), is the violation.
     ///
@@ -6215,8 +6279,15 @@ impl Report {
     // D-047: every trace record carries its decision time and its durability time.
     fn timers_fire_by(&self, time: RecordTime) -> Result<(), String> {
         let live = self.ranges_with_a_majority_up();
+        self.timers_fire_in(&live, time).map(|_| ())
+    }
+
+    /// [`Report::timers_fire_by`] of the ranges in `live`, and the replicas it asked for no
+    /// election ([`Report::timer_skips`]).
+    // D-166: a report says what the check had to judge.
+    fn timers_fire_in(&self, live: &BTreeSet<u64>, time: RecordTime) -> Result<TimerSkips, String> {
         let mut first = None;
-        self.replay_timers(
+        let replay = self.replay_timers(
             TimerResets::ALL,
             time,
             |gap| {
@@ -6228,7 +6299,7 @@ impl Report {
             },
             None,
         );
-        first.map_or(Ok(()), |gap| Err(gap.violation()))
+        first.map_or(Ok(replay.skips), |gap| Err(gap.violation()))
     }
 
     /// The timer check's bound for `server`: [`TIMER_TIMEOUTS`] maximum election
@@ -6307,12 +6378,45 @@ impl Report {
             )
     }
 
+    /// Whether anything ends the hold of a collection that the record at `index` opens: the
+    /// deletion, or the release where nothing was deleted. A crash does not. It cuts the hold,
+    /// and the trace does not say what the node would have done. Another hold of the same replica
+    /// does not either. A held core cannot be held again, so the node had let the core go before
+    /// that and had not said so.
+    ///
+    /// An install's hold is not asked this. It has no record before its switch or its release,
+    /// so one that comes to neither exempts nothing. One whose switch is traced and whose core
+    /// is never given back does exempt its replica, until the node crashes or the run ends
+    /// (PROPOSED D-091, D-134).
+    // D-166
+    fn collection_ends(records: &[TraceRecord], index: usize, range: u64, server: u64) -> bool {
+        let ended = records[index + 1..].iter().find_map(|r| match &r.event {
+            TraceEvent::RangeRemoved { range: g, .. } => {
+                let on = r.node.map(|node| u64::from(node.get()));
+                ((*g, on) == (range, Some(server))).then_some(true)
+            }
+            TraceEvent::RangeCollectionReleased {
+                server: s,
+                range: g,
+            } => ((*g, *s) == (range, server)).then_some(true),
+            TraceEvent::RangeCollectionHeld {
+                server: s,
+                range: g,
+            } => ((*g, *s) == (range, server)).then_some(false),
+            TraceEvent::NodeCrashed { node } => (u64::from(node.get()) == server).then_some(false),
+            _ => None,
+        });
+        ended == Some(true)
+    }
+
     /// The timer check's replay, with the reset arms `resets` names switched on,
-    /// handing `gap` every stretch in which a running follower went past its bound:
+    /// handing `gap` every stretch in which a running follower went past its bound,
+    /// and every hold of a collection that went past it and that nothing ends (D-166):
     /// once per stretch, at the first record past the bound, in record order. The
     /// replay's state goes on past a reported gap exactly as if nothing had been
     /// reported, so a gap closes only when the server is reset, campaigns, leads,
-    /// is re-seeded or crashes. `gap` returning `Break` stops the replay.
+    /// is re-seeded or crashes. The gap of a hold closes at the replica's next hold or at a
+    /// crash of its node, and at nothing else. `gap` returning `Break` stops the replay.
     ///
     /// [`Report::timers_fire`] is this replay under [`TimerResets::ALL`], stopped at
     /// the first gap; the pinned seeds' predicates are the same replay with an arm
@@ -6352,25 +6456,27 @@ impl Report {
         let mut up: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut leaders: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut reseeded: BTreeSet<(u64, u64)> = BTreeSet::new();
-        // The replicas this replay took out of `up` for a live install's hold, and
-        // nothing else. It is a subset of the replicas not in `up`, and it is what
-        // tells the arm's close from every other way a replica is down: a crashed
-        // replica is re-admitted by its restart's `RaftTerm` and by nothing earlier,
-        // which is unchanged here.
+        // The replicas this replay took out of `up` for a live install's hold or a
+        // collection's, and nothing else. It is a subset of the replicas not in `up`, and
+        // it is what tells the arm's close from every other way a replica is down: a
+        // crashed replica is re-admitted by its restart's `RaftTerm` and by nothing
+        // earlier, which is unchanged here.
         // PROPOSED(D-091): the node's live install holds one range, and the replay
         // does not measure a replica whose core is held.
+        // D-166: nor one whose core the node holds to delete it.
         let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // The replicas in the hold of a collection that nothing ends, each since when. Their
+        // nodes hold them for good, so what is asked of them is the length of the hold, whatever
+        // reaches the replica meanwhile, and whether or not it owes an election. A crash ends
+        // that, as it ends every hold, and so does the next hold of the replica.
+        // D-166
+        let mut endless: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
         // The placeholders, from each `RangeReplicaCreated` to its replica's
         // `RangeCreated` (SHARD.md §8): a placeholder has no core and so no election
         // timer, and the check skips it. A crash forgets every placeholder on the node,
         // as the node does.
         // D-109: the timer check skips a placeholder.
         let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
-        // The replicas that are no voter of their own configuration in force: a learner,
-        // or a server a change has removed. The core asks itself the same at every expiry
-        // of its timer, and a non-voter's timer only starts again (D-033).
-        // D-174: only a replica that may campaign owes an election.
-        let mut non_voters: BTreeSet<(u64, u64)> = BTreeSet::new();
         // The replicas whose state their node deleted, until the node holds the range
         // again. A crash does not end it, since the deletion is durable, and neither does
         // a term or a configuration traced late.
@@ -6424,6 +6530,32 @@ impl Report {
                     clocks.reset((range, server), at);
                 }
                 continue;
+            }
+            // D-213: what the replica knows to be committed. A crash forgets the commit index,
+            // and a start or an install states the applied one. An apply says nothing more: the
+            // commit before it is traced.
+            match &record.event {
+                TraceEvent::RaftCommit {
+                    server,
+                    range,
+                    index,
+                    ..
+                }
+                | TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    applied: index,
+                    ..
+                } => clocks.restate((*range, *server), at, |own| {
+                    own.known = own.known.max(*index);
+                }),
+                TraceEvent::NodeCrashed { node } => {
+                    let server = u64::from(node.get());
+                    for (_, own) in clocks.standing.iter_mut().filter(|(r, _)| r.1 == server) {
+                        own.known = 0;
+                    }
+                }
+                _ => {}
             }
             match &record.event {
                 TraceEvent::RaftReseeded { server, range } => {
@@ -6489,7 +6621,12 @@ impl Report {
                 // group born at a split, or installed onto a node that held none,
                 // starts counting from there.
                 // PROPOSED(D-071): the timer check is per (range, server).
-                TraceEvent::RangeCreated { range, voters, .. } => {
+                TraceEvent::RangeCreated {
+                    range,
+                    voters,
+                    floor_index,
+                    ..
+                } => {
                     if let Some(server) = record.node.map(|node| u64::from(node.get())) {
                         let replica = (*range, server);
                         // D-109: a placeholder ends at its replica's creation.
@@ -6498,41 +6635,37 @@ impl Report {
                         // replica starts under. An install states its configuration right
                         // after it, but a split's right half states none, so for that one
                         // the creation is the only word on it until its first change or
-                        // its node's next start.
+                        // its node's next start. What a creation starts from is committed.
                         removed.remove(&replica);
-                        if voters.contains(&server) {
-                            non_voters.remove(&replica);
-                        } else {
-                            non_voters.insert(replica);
-                        }
+                        let own = Standing {
+                            votes: voters.contains(&server),
+                            config: *floor_index,
+                            known: *floor_index,
+                        };
+                        clocks.standing.insert(replica, own);
                         clocks.reset(replica, at);
                     }
                 }
                 // The configuration in force on this replica changed or was stated again:
                 // a configuration entry appended, one taken back by a truncation, a start
                 // or an install. A voter on either side of a joint configuration may
-                // campaign, and nobody else. A replica that becomes a voter is measured
-                // from there, since what its timer did before owed nobody an election. One
-                // that was a voter already keeps its clock, so a configuration stated
-                // twice moves no deadline.
+                // campaign, and so may a server left out that does not know that entry to be
+                // committed (D-213). A replica that may from here on is measured from here,
+                // since what its timer did before owed nobody an election. One that might
+                // already keeps its clock, so a configuration stated twice moves no deadline.
                 // D-174: only a replica that may campaign owes an election.
                 TraceEvent::RaftConfig {
                     server,
                     range,
+                    index,
                     old,
                     new,
                     joint,
                     ..
-                } => {
-                    let replica = (*range, *server);
-                    if votes_in_force(*server, old, *joint, new) {
-                        if non_voters.remove(&replica) {
-                            clocks.reset(replica, at);
-                        }
-                    } else {
-                        non_voters.insert(replica);
-                    }
-                }
+                } => clocks.restate((*range, *server), at, |own| {
+                    own.votes = votes_in_force(*server, old, *joint, new);
+                    own.config = *index;
+                }),
                 // A start names every replica its node holds once it has restated them
                 // (SHARD.md §8), so one named here exists, whatever the trace said of it
                 // last. A crash between the switch that made a replica again and its
@@ -6725,6 +6858,37 @@ impl Report {
                     up.remove(&(*range, *server));
                     held.insert((*range, *server));
                 }
+                // D-166: **the open fence of a collection's hold.** A node that is about to
+                // delete its own replica holds the core first, as an install does
+                // (`local_core`, `crates/ananke-shard/src/server.rs`), and a core that takes
+                // no tick has no election timer to fire. The deletion waits for the disk, so
+                // the hold is as long as the disk makes it. The node traces where it takes
+                // the hold, as it takes it, so the exemption opens there under either
+                // reading of the records. Mostly the replica's `RangeRemoved` ends it, above.
+                // A hold that nothing ends would exempt its replica for the rest of the run, so
+                // that one is asked how long it lasts. It lasts no longer than to the next hold
+                // of the replica, which is asked by itself.
+                TraceEvent::RangeCollectionHeld { server, range } if resets.collection_hold => {
+                    let replica = (*range, *server);
+                    if up.remove(&replica) {
+                        held.insert(replica);
+                    }
+                    if Self::collection_ends(&self.records, index, *range, *server) {
+                        endless.remove(&replica);
+                    } else {
+                        endless.insert(replica, at);
+                    }
+                }
+                // D-166: **and its close where nothing was deleted.** The core goes on, so the
+                // replica is back in the running set and its clock starts here, as at the
+                // release of an install's hold.
+                TraceEvent::RangeCollectionReleased { server, range }
+                    if resets.collection_hold && held.contains(&(*range, *server)) =>
+                {
+                    held.remove(&(*range, *server));
+                    up.insert((*range, *server));
+                    clocks.reset((*range, *server), at);
+                }
                 TraceEvent::RaftTerm {
                     server,
                     range,
@@ -6780,30 +6944,32 @@ impl Report {
                     // replica is down for the ordinary reason now, and its restart's
                     // `RaftTerm` is what re-admits it.
                     held.retain(|&(_, s)| s != server);
+                    endless.retain(|&(_, s), _| s != server);
                     // D-109: and so do its placeholders, which held nothing.
                     placeholders.retain(|&(_, s)| s != server);
                 }
                 _ => {}
             }
             let mut flagged = BTreeSet::new();
-            for &(range, server) in &up {
-                if leaders.contains(&(range, server))
-                    || reseeded.contains(&(range, server))
-                    || placeholders.contains(&(range, server))
-                    || removed.contains(&(range, server))
+            for &(range, server) in up.iter().chain(endless.keys()) {
+                // D-166: since when a hold that nothing ends has lasted.
+                let hold = endless.get(&(range, server)).copied();
+                if hold.is_none()
+                    && (leaders.contains(&(range, server))
+                        || reseeded.contains(&(range, server))
+                        || placeholders.contains(&(range, server))
+                        || removed.contains(&(range, server)))
                 {
                     continue;
                 }
                 // D-174: asked last, so that what is counted is the replicas this skip
                 // alone answers for.
-                if non_voters.contains(&(range, server)) {
+                if hold.is_none() && clocks.silent((range, server)) {
                     replay.skips.non_voters.insert((range, server));
                     continue;
                 }
-                let since = clocks
-                    .last_reset
-                    .get(&(range, server))
-                    .copied()
+                let since = hold
+                    .or_else(|| clocks.last_reset.get(&(range, server)).copied())
                     .unwrap_or(at);
                 if at.duration_since(since) > bound_for(server)
                     && reported.get(&(range, server)) != Some(&since)
@@ -6828,6 +6994,7 @@ impl Report {
                             .get(&(range, server))
                             .copied()
                             .unwrap_or(0),
+                        held: hold.is_some(),
                     };
                     if gap(found).is_break() {
                         return replay;
@@ -6843,7 +7010,7 @@ impl Report {
                     reseeded: reseeded.contains(&(range, server)),
                     may_campaign: !(placeholders.contains(&(range, server))
                         || removed.contains(&(range, server))
-                        || non_voters.contains(&(range, server))),
+                        || clocks.silent((range, server))),
                     since: clocks.last_reset.get(&(range, server)).copied(),
                     since_record: clocks.last_reset_record.get(&(range, server)).copied(),
                     flagged: flagged.contains(&(range, server)),
@@ -6876,8 +7043,10 @@ struct TimerReplay {
 // D-174: only a replica that may campaign owes an election.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimerSkips {
-    /// Running followers, on no re-seeded store, that were at some record no voter of
-    /// their own configuration in force: learners, and servers a change removed.
+    /// Running followers, on no re-seeded store, that were at some record left out by their
+    /// own configuration in force and knew it to be committed: learners, and servers a change
+    /// removed.
+    // D-213
     pub non_voters: BTreeSet<(u64, u64)>,
     /// Replicas whose state their node deleted.
     pub removed: BTreeSet<(u64, u64)>,
@@ -6964,6 +7133,12 @@ pub struct TimerResets {
     /// that release too, where it had no close but the replica's next `RaftTerm`.
     // PROPOSED(D-134): the timer check exempts a hold however it ends.
     pub released_hold: bool,
+    /// The hold that a node takes to delete its own replica: the replica leaves the replay's
+    /// running set at its `RangeCollectionHeld`, and its `RangeCollectionReleased` puts it
+    /// back, its clock reset, where nothing was deleted. A hold that nothing ends is a gap
+    /// once it is past the bound.
+    // D-166
+    pub collection_hold: bool,
 }
 
 impl TimerResets {
@@ -6974,6 +7149,14 @@ impl TimerResets {
         adoption: true,
         live_install: true,
         released_hold: true,
+        collection_hold: true,
+    };
+    /// Every arm but the last: the check as it stood before D-166 gave a collection's hold
+    /// its records, which measured a core held for a deletion as one that runs.
+    // D-166
+    pub const WITHOUT_COLLECTION_HOLD: Self = Self {
+        collection_hold: false,
+        ..Self::ALL
     };
     /// Neither arm: the check as it stood on 1373601, which read only
     /// AppendEntries as a leader's contact.
@@ -6983,6 +7166,7 @@ impl TimerResets {
         adoption: false,
         live_install: false,
         released_hold: false,
+        collection_hold: false,
     };
     /// Every arm but D-039's: the check as it stood on f54b468.
     pub const WITHOUT_RESTATEMENT: Self = Self {
@@ -6991,6 +7175,7 @@ impl TimerResets {
         adoption: false,
         live_install: false,
         released_hold: false,
+        collection_hold: false,
     };
     /// Every arm but D-063's: the check as it stood on 1a1cad2, which read the
     /// install's restatement as the leader's contact but measured the adoption
@@ -7002,6 +7187,7 @@ impl TimerResets {
         adoption: false,
         live_install: false,
         released_hold: false,
+        collection_hold: false,
     };
     /// Every arm but PROPOSED D-091's, and so but D-134's, its sequel: the check
     /// exactly as it stood on 1d17dcc, which measured a replica against its bound
@@ -7014,6 +7200,7 @@ impl TimerResets {
         adoption: true,
         live_install: false,
         released_hold: false,
+        collection_hold: false,
     };
     /// Every arm but PROPOSED D-134's: the check exactly as it stood on 0d67f99,
     /// which exempted a live install's hold only where it ended in a switch, and
@@ -7025,11 +7212,14 @@ impl TimerResets {
         adoption: true,
         live_install: true,
         released_hold: false,
+        collection_hold: false,
     };
 }
 
 /// One stretch in which a running follower, neither leading nor re-seeded, went
-/// past its timer bound in the timer check's replay ([`Report::timer_gaps`]).
+/// past its timer bound in the timer check's replay ([`Report::timer_gaps`]), or in which
+/// a node held a replica's core to delete it for longer than that, and nothing ended the
+/// hold (D-166).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerGap {
     /// The server.
@@ -7038,7 +7228,7 @@ pub struct TimerGap {
     /// replica's, not the node's (SHARD.md §8).
     // PROPOSED(D-071): the timer check is per (range, server).
     pub range: u64,
-    /// Its clock's last reset under the replay's arms.
+    /// Its clock's last reset under the replay's arms, or the beginning of the hold.
     pub since: Instant,
     /// The first record past its bound: where the check would have reported it.
     pub at: Instant,
@@ -7062,6 +7252,9 @@ pub struct TimerGap {
     // PROPOSED(D-091): the node's live install holds one range, and the replay does
     // not measure a replica whose core is held.
     pub live_installs: usize,
+    /// Whether it is the hold of a collection that nothing ends, and no core that ran.
+    // D-166
+    pub held: bool,
 }
 
 impl TimerGap {
@@ -7070,6 +7263,13 @@ impl TimerGap {
     // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
     // names.
     pub fn violation(&self) -> String {
+        // D-166
+        if self.held {
+            return format!(
+                "timers: server {} has held the core of its replica of range {} since {:?} to delete it, and had neither deleted the replica nor let the core go by {:?}",
+                self.server, self.range, self.since, self.at
+            );
+        }
         format!(
             "timers: server {}'s replica of range {} heard from no leader of its term and granted no vote since {:?} and had not campaigned by {:?}",
             self.server, self.range, self.since, self.at
@@ -7091,11 +7291,61 @@ struct TimerClocks {
     // PROPOSED(D-091): the node's live install holds one range, and the replay does
     // not measure a replica whose core is held.
     live_installs: BTreeMap<(u64, u64), usize>,
+    /// What decides whether each replica may campaign.
+    // D-174, D-213
+    standing: BTreeMap<(u64, u64), Standing>,
     /// The index of the record being replayed.
     replaying: usize,
 }
 
+/// What decides whether a replica may campaign, as its own records tell it. A replica is a
+/// voter as long as none of them says otherwise.
+///
+/// The core asks a server that its configuration leaves out one thing more: whether it knows
+/// an entry of the last term in its log to be committed (D-213). Where it does not, the server
+/// campaigns too, and this check asks no election of it. The check may ask less than the core
+/// does, and never more.
+// D-174: only a replica that may campaign owes an election.
+// D-213: a server that its configuration leaves out stands until it knows that it is out.
+#[derive(Clone, Copy, Debug)]
+struct Standing {
+    /// Whether its configuration in force has it as a voter, on either side.
+    votes: bool,
+    /// The index of that configuration's entry.
+    config: u64,
+    /// The highest index it knows to be committed.
+    known: u64,
+}
+
+impl Default for Standing {
+    fn default() -> Self {
+        Self {
+            votes: true,
+            config: 0,
+            known: 0,
+        }
+    }
+}
+
 impl TimerClocks {
+    /// Whether the replica may owe no election: its configuration leaves it out, and it knows
+    /// that entry to be committed.
+    fn silent(&self, replica: (u64, u64)) -> bool {
+        self.standing
+            .get(&replica)
+            .is_some_and(|own| !own.votes && own.config <= own.known)
+    }
+
+    /// Changes what decides whether the replica may campaign. One that may from here on, and
+    /// might not before, is measured from here.
+    fn restate(&mut self, replica: (u64, u64), at: Instant, change: impl FnOnce(&mut Standing)) {
+        let silent = self.silent(replica);
+        change(self.standing.entry(replica).or_default());
+        if silent && !self.silent(replica) {
+            self.reset(replica, at);
+        }
+    }
+
     fn reset(&mut self, replica: (u64, u64), at: Instant) {
         self.last_reset.insert(replica, at);
         self.last_reset_record.insert(replica, self.replaying);
@@ -7118,8 +7368,9 @@ pub struct TimerState {
     pub leader: bool,
     /// On a re-seeded store, so its timer is not checked.
     pub reseeded: bool,
-    /// Holding a replica that is a voter of its own configuration in force. A placeholder,
-    /// a removed replica and a non-voter are not checked.
+    /// Holding a replica that is a voter of its own configuration in force, or that does not
+    /// know the entry that leaves it out to be committed (D-213). A placeholder and a removed
+    /// replica are not checked.
     // D-174: only a replica that may campaign owes an election.
     pub may_campaign: bool,
     /// Its clock's last reset.
@@ -7197,10 +7448,11 @@ impl Report {
         gaps
     }
 
-    /// The replicas the timer check skips because they may hold no election: non-voters
-    /// of their own configuration in force, and replicas their node removed. The sweeps
-    /// print how many. Both counts are of a correct system's events, so neither is
-    /// asserted. The check is asked of a uniform run alone, so any other skips nobody.
+    /// The replicas the timer check skips because they may hold no election: those that
+    /// know that their configuration in force leaves them out, and those their node
+    /// removed. The sweeps print how many. Both counts are of a correct system's events,
+    /// so neither is asserted. The check is asked of a uniform run alone, so any other
+    /// skips nobody.
     ///
     /// Every other replica votes from its creation on, so a trace with no record that
     /// says otherwise is not replayed a second time for the count.
@@ -7252,8 +7504,11 @@ impl Report {
     ///   prefix of that sequence; the status differs only if the two prefixes do,
     ///   and some status record is before `X` under one reading and after it under
     ///   the other. Whether it may campaign is status too (D-174), and is said by its
-    ///   `RaftConfig`s and by its node's `RangeCreated`, `RangeReplicaCreated`,
-    ///   `RangeRemoved` and `RangesRestated` of the range.
+    ///   `RaftConfig`s, by the `RaftCommit`s that tell it of them (D-213) and by its
+    ///   node's `RangeCreated`, `RangeReplicaCreated`, `RangeRemoved` and
+    ///   `RangesRestated` of the range. Whether the node holds its core is said by its
+    ///   `RaftSnapshot`s and `RaftSnapshotReleased`s and, for a collection, by its
+    ///   `RangeCollectionHeld`s and `RangeCollectionReleased`s (D-166).
     /// - [`TimerRemoval::ResetMovedBack`]: `S'` is later than `gap.since`. The
     ///   record behind `S'` is replayed before `X` by decision time; had it been
     ///   before `X` in the trace's order the replay by durability time would have
@@ -7344,6 +7599,13 @@ impl Report {
                         range: g,
                         ..
                     } => (*g, *s) == (range, server),
+                    // D-213: and so is what it commits, where that is what keeps it from
+                    // campaigning.
+                    TraceEvent::RaftCommit {
+                        server: s,
+                        range: g,
+                        ..
+                    } => !decided.may_campaign && (*g, *s) == (range, server),
                     // D-174: and whether its node holds a replica of the range at all.
                     TraceEvent::RangeCreated { range: g, .. }
                     | TraceEvent::RangeReplicaCreated { range: g }
@@ -7372,6 +7634,15 @@ impl Report {
                     // out at its decision time and puts it back at its durability
                     // time, so it says its status the way a completed install does.
                     TraceEvent::RaftSnapshotReleased {
+                        server: s,
+                        range: g,
+                    }
+                    // D-166: and a collection's hold with one record at each end.
+                    | TraceEvent::RangeCollectionHeld {
+                        server: s,
+                        range: g,
+                    }
+                    | TraceEvent::RangeCollectionReleased {
                         server: s,
                         range: g,
                     } => (*g, *s) == (range, server),
@@ -8009,6 +8280,9 @@ impl Report {
             })
             .collect();
         let takes = self.snapshot_takes();
+        // Whoever was sent anything: the run may have more servers than this scenario's own.
+        // D-166
+        let followers: BTreeSet<u64> = messages.iter().map(|m| m.to).collect();
         let mut retakes = Vec::new();
         for (n, take) in takes.iter().enumerate() {
             let earlier: Vec<&SnapshotTake> = takes[..n]
@@ -8038,7 +8312,7 @@ impl Report {
                         ..
                     } if last_index == take.index)
             };
-            for follower in (1..=SERVERS).filter(|&f| f != take.server) {
+            for &follower in followers.iter().filter(|&&f| f != take.server) {
                 let Some(after) = messages
                     .iter()
                     .find(|m| m.record > take.record && chunk(m, follower))
@@ -10569,10 +10843,8 @@ pub fn run_on(
     range_variants: RangeVariants,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::with_panic_decoder(
-        config_on(cluster, seed, &schedule),
-        &ananke_raft::message::studio,
-    );
+    let (variants, node_variants, range_variants) = crate::audit::sets(variants, node_variants, range_variants);
+    let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
@@ -10612,7 +10884,7 @@ pub fn run_on(
     // D-097
     let mut watch = Watch {
         shard: ananke_shard::invariants::Checker::new(cluster == Cluster::Node),
-        ..Watch::default()
+        ..Watch::of(variants)
     };
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
@@ -11250,7 +11522,7 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, of them 15 only in a
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 23, of them 15 only in a
     /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
     /// Inactive on one group.
     // D-097
@@ -11259,27 +11531,28 @@ pub(crate) struct Watch {
     checked: usize,
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`, which say what the commit check asks
+    /// ([`crate::judging`]). The range layer's checks do not fold.
+    // D-212
+    pub(crate) fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
             stops: true,
-            checker: invariants::Checker::new(SERVERS as usize),
+            checker: crate::judging(invariants::Checker::new(SERVERS as usize), variants),
             shard: ananke_shard::invariants::Checker::new(false),
             checked: 0,
         }
     }
-}
 
-impl Watch {
-    /// A watch whose range layer's checks fold, as the node's traces need, check 15 among
-    /// them: the sharded sweep's.
+    /// [`Self::of`] with the range layer's checks folding, as the node's traces need, check 15
+    /// among them: the sharded sweep's.
     // D-168
-    pub(crate) fn for_moves() -> Self {
+    pub(crate) fn for_moves(variants: Variants) -> Self {
         Self {
             shard: ananke_shard::invariants::Checker::for_moves(),
-            ..Self::default()
+            ..Self::of(variants)
         }
     }
 
@@ -11763,6 +12036,26 @@ mod tests {
         sim.env(node).decision()
     }
 
+    /// [`server_of`] reads [`server_addr`] backwards for every server that a run can have, and
+    /// takes no address of a client, an operator or a driver for a server's.
+    // D-166
+    #[test]
+    fn an_address_names_its_server_however_many_there_are() {
+        for id in 1..=u64::from(u8::MAX) {
+            assert_eq!(server_of(server_addr(id)), Some(id));
+        }
+        for n in [1, 4, u64::from(u8::MAX)] {
+            for addr in [client_addr(n), admin_addr(n), burst_addr(n), spread_addr(n)] {
+                assert_eq!(server_of(addr), None, "{addr}");
+            }
+        }
+        let mut elsewhere = server_addr(4);
+        elsewhere.set_port(7001);
+        assert_eq!(server_of(elsewhere), None);
+        assert_eq!(server_of(SocketAddr::from(([10, 0, 0, 0], 7000))), None);
+        assert_eq!(server_of(SocketAddr::from(([0_u8; 16], 7000))), None);
+    }
+
     /// A report around `records` and `isolations`, three servers whose clocks run
     /// true, so each server's timer bound is 400 ms.
     /// The cross-range hold fold, on records built by hand: it counts a wait across
@@ -12085,6 +12378,70 @@ mod tests {
                 "{why}"
             );
         }
+        // What tells the server that it is out is its status too. It learns of the commit at
+        // 399 ms, and the record of that is traced after the flag (D-213).
+        let mut left_out = config_in(SINGLE_GROUP, 1, &[2, 3], &[]);
+        if let TraceEvent::RaftConfig { index, .. } = &mut left_out {
+            *index = 7;
+        }
+        let commits = TraceEvent::RaftCommit {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            index: 7,
+        };
+        let run = report(
+            vec![
+                record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
+                record(ms(100), ms(100), Some(1), left_out),
+                record(
+                    ms(401),
+                    ms(401),
+                    None,
+                    TraceEvent::TimeAdvanced { to: ms(401) },
+                ),
+                record(ms(402), ms(399), Some(1), commits),
+            ],
+            Vec::new(),
+        );
+        let gap = removed_gap(&run);
+        assert_eq!((gap.server, gap.since, gap.record), (1, ms(0), 2));
+        assert_eq!(
+            run.timer_removal(&gap),
+            Ok(vec![TimerRemoval::StatusMoved { record: 3 }])
+        );
+        // Where something else took the check off the server, a commit is no reason. This one
+        // committed and then won, and both records are traced after the flag.
+        let commits = TraceEvent::RaftCommit {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            index: 7,
+        };
+        let leads = TraceEvent::RaftLeader {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            last_index: 7,
+        };
+        let run = report(
+            vec![
+                record(ms(0), ms(0), Some(1), term(1, 1, "candidate", None)),
+                record(
+                    ms(401),
+                    ms(401),
+                    None,
+                    TraceEvent::TimeAdvanced { to: ms(401) },
+                ),
+                record(ms(402), ms(398), Some(1), commits),
+                record(ms(402), ms(399), Some(1), leads),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            run.timer_removal(&removed_gap(&run)),
+            Ok(vec![TimerRemoval::StatusMoved { record: 3 }])
+        );
         // And the statement that ends a removal, the other way round: the node says at 300
         // ms that it holds the replica, and the flag record, traced at 601 ms, was decided
         // at 200 ms, when the replica was still removed.
@@ -12100,6 +12457,7 @@ mod tests {
                     TraceEvent::RangesRestated {
                         ranges: vec![SINGLE_GROUP],
                         run: 1,
+                        departed: Vec::new(),
                     },
                 ),
                 record(
@@ -12121,6 +12479,42 @@ mod tests {
         assert_eq!(
             report.timer_removal(&gap),
             Ok(vec![TimerRemoval::StatusMoved { record: 3 }])
+        );
+    }
+
+    /// The end of a collection's hold moves a status as well (D-166). Server 1's replica is
+    /// held from 100 ms to 300 ms, when its node lets it go. The flag record, traced at 701 ms,
+    /// is past the bound from there. It was decided at 200 ms, while the replica was held.
+    // D-166
+    #[test]
+    fn a_timer_catch_removed_by_the_hold_of_a_collection_at_the_flags_decision() {
+        let (server, range) = (1, SINGLE_GROUP);
+        let let_go = TraceEvent::RangeCollectionReleased { server, range };
+        let committed = TraceEvent::RaftCommit {
+            server: 2,
+            range,
+            term: 1,
+            index: 1,
+        };
+        let report = report(
+            vec![
+                record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
+                record(
+                    ms(100),
+                    ms(100),
+                    Some(1),
+                    TraceEvent::RangeCollectionHeld { server, range },
+                ),
+                record(ms(300), ms(300), Some(1), let_go),
+                record(ms(701), ms(200), Some(2), committed),
+            ],
+            Vec::new(),
+        );
+        let gap = removed_gap(&report);
+        assert_eq!((gap.server, gap.since, gap.record), (1, ms(300), 3));
+        assert_eq!(
+            report.timer_removal(&gap),
+            Ok(vec![TimerRemoval::StatusMoved { record: 2 }])
         );
     }
 
@@ -12788,6 +13182,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a snapshot the server took is not a completed install and excuses nothing",
         );
@@ -12823,6 +13218,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 1,
                 live_installs: 0,
+                held: false,
             }],
         );
 
@@ -12841,6 +13237,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a restated server is running again and measured again",
         );
@@ -12888,6 +13285,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 1,
                 live_installs: 0,
+                held: false,
             }],
             "the check as it stood on 1a1cad2 flags the window",
         );
@@ -12996,6 +13394,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 1,
+                held: false,
             }],
             "the check as it stood on 1d17dcc flags the stretch the hold runs through",
         );
@@ -13016,6 +13415,7 @@ mod tests {
                 restatements: 0,
                 adoptions: 0,
                 live_installs: 0,
+                held: false,
             }],
             "a restated replica is running again and measured again, from its restatement",
         );
@@ -13326,6 +13726,489 @@ mod tests {
         );
     }
 
+    /// A node that holds its replica to delete it stops the core's ticks, so no election is due
+    /// from the hold on (D-166). Here the replica heard a leader last at 0 ms, its node holds it
+    /// at 300 ms, and its bound is 400 ms. The deletion that ends the hold leaves nothing to
+    /// measure. A crash ends it too: the core that the next start makes is measured from there.
+    /// Where the node lets the hold go with nothing deleted, the core has its bound from the
+    /// release: one that campaigns in it is correct, and one that never does is caught.
+    // D-166
+    #[test]
+    fn a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends() {
+        let replica = (1, SINGLE_GROUP);
+        let (server, range) = replica;
+        let on = |millis: u64, event: TraceEvent| record(ms(millis), ms(millis), Some(1), event);
+        let held = [
+            on(0, term(1, 1, "follower", None)),
+            on(300, TraceEvent::RangeCollectionHeld { server, range }),
+            silence(ms(450)),
+        ];
+        let gaps = |resets: TimerResets, rest: &[TraceRecord]| -> Vec<(Instant, Instant)> {
+            report([&held[..], rest].concat(), Vec::new())
+                .timer_gaps(resets)
+                .iter()
+                .map(|gap| {
+                    assert_eq!((gap.server, gap.range), replica);
+                    (gap.since, gap.at)
+                })
+                .collect()
+        };
+        let released = on(520, TraceEvent::RangeCollectionReleased { server, range });
+        let removed = on(520, range_removed(SINGLE_GROUP));
+        let crashed = [
+            record(
+                ms(520),
+                ms(520),
+                None,
+                TraceEvent::NodeCrashed {
+                    node: ananke_env::NodeId::new(1),
+                },
+            ),
+            silence(ms(1000)),
+            on(1100, term(1, 1, "follower", None)),
+        ];
+
+        assert_eq!(gaps(TimerResets::ALL, &[]), Vec::new());
+        assert_eq!(
+            gaps(TimerResets::WITHOUT_COLLECTION_HOLD, &[]),
+            [(ms(0), ms(450))],
+            "the check before it knew of the hold measures the held core"
+        );
+        assert_eq!(
+            gaps(TimerResets::ALL, &[removed, silence(ms(2000))]),
+            Vec::new()
+        );
+
+        let campaigns = on(900, term(1, 1, "pre-candidate", None));
+        let quiet = silence(ms(970));
+        assert_eq!(
+            gaps(
+                TimerResets::ALL,
+                &[released.clone(), campaigns, quiet.clone()]
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            gaps(TimerResets::ALL, &[released, quiet]),
+            [(ms(520), ms(970))],
+            "let go, it owes an election by its bound from the release"
+        );
+
+        let started = [&crashed[..], &[silence(ms(1490))]].concat();
+        assert_eq!(gaps(TimerResets::ALL, &started), Vec::new());
+        let silent = [&crashed[..], &[silence(ms(1510))]].concat();
+        assert_eq!(gaps(TimerResets::ALL, &silent), [(ms(1100), ms(1510))]);
+    }
+
+    /// The exemption of a held core is that one replica's and begins at the hold (D-166). A
+    /// silence that passed the bound before it is a gap. So is one of the node's replica of
+    /// another range, and of another node's replica of the same range. A release of a replica
+    /// that no hold took changes nothing: it gives a silent core no new bound.
+    // D-166
+    #[test]
+    fn the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it() {
+        const OTHER_RANGE: u64 = SINGLE_GROUP + 1;
+        let on = |millis: u64, node: u64, event: TraceEvent| {
+            record(ms(millis), ms(millis), Some(node), event)
+        };
+        let held = |server, range| TraceEvent::RangeCollectionHeld { server, range };
+        let gaps = |records: Vec<TraceRecord>| -> Vec<(u64, u64, Instant, Instant)> {
+            report(records, Vec::new())
+                .timer_gaps(TimerResets::ALL)
+                .iter()
+                .map(|gap| (gap.server, gap.range, gap.since, gap.at))
+                .collect()
+        };
+        let followers = [
+            on(0, 1, term_of(1, SINGLE_GROUP, 1, "follower")),
+            on(0, 1, term_of(1, OTHER_RANGE, 1, "follower")),
+            on(0, 2, term_of(2, SINGLE_GROUP, 1, "follower")),
+        ];
+
+        let mut late = followers[..1].to_vec();
+        late.push(silence(ms(410)));
+        late.push(on(420, 1, held(1, SINGLE_GROUP)));
+        late.push(on(800, 1, range_removed(SINGLE_GROUP)));
+        late.push(silence(ms(2000)));
+        assert_eq!(gaps(late), [(1, SINGLE_GROUP, ms(0), ms(410))]);
+
+        let mut beside = followers.to_vec();
+        beside.push(on(300, 1, held(1, SINGLE_GROUP)));
+        beside.push(silence(ms(410)));
+        assert_eq!(
+            gaps(beside),
+            [
+                (2, SINGLE_GROUP, ms(0), ms(410)),
+                (1, OTHER_RANGE, ms(0), ms(410)),
+            ]
+        );
+
+        let mut never_held = followers[..1].to_vec();
+        never_held.push(on(
+            300,
+            1,
+            TraceEvent::RangeCollectionReleased {
+                server: 1,
+                range: SINGLE_GROUP,
+            },
+        ));
+        never_held.push(silence(ms(410)));
+        assert_eq!(gaps(never_held), [(1, SINGLE_GROUP, ms(0), ms(410))]);
+    }
+
+    /// What exempts a held core is a hold that ends: at the deletion, however late, or at the
+    /// release. One that nothing ends is a gap once it has lasted longer than the bound. Here the
+    /// hold begins at 300 ms and the bound is 400 ms. The end of another replica's hold does not
+    /// end it. An append of the leader does not put the gap off, since a held core takes none,
+    /// and that the replica is a learner does not excuse it. A crash cuts the hold and does not
+    /// end it: one that was within the bound then is no gap, and one that was past it is,
+    /// whatever becomes of the next hold. A crash of another node does neither.
+    // D-166
+    #[test]
+    fn a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound() {
+        const OTHER_RANGE: u64 = SINGLE_GROUP + 1;
+        let on = |millis: u64, node: u64, event: TraceEvent| {
+            record(ms(millis), ms(millis), Some(node), event)
+        };
+        let quiet = |millis: u64| silence(ms(millis));
+        let hold = |millis: u64| {
+            let (server, range) = (1, SINGLE_GROUP);
+            on(millis, 1, TraceEvent::RangeCollectionHeld { server, range })
+        };
+        let let_go = |server, range| TraceEvent::RangeCollectionReleased { server, range };
+        let gaps = |rest: Vec<TraceRecord>| -> Vec<TimerGap> {
+            let mut records = vec![on(0, 1, term(1, 1, "follower", None))];
+            records.extend(rest);
+            report(records, Vec::new()).timer_gaps(TimerResets::ALL)
+        };
+        let times = |rest: Vec<TraceRecord>| -> Vec<(Instant, Instant, bool)> {
+            let found = gaps(rest);
+            found
+                .iter()
+                .map(|gap| (gap.since, gap.at, gap.held))
+                .collect()
+        };
+        let endless = [(ms(300), ms(710), true)];
+
+        assert_eq!(times(vec![hold(300), quiet(700)]), []);
+        assert_eq!(times(vec![hold(300), quiet(710), quiet(2000)]), endless);
+        assert_eq!(times(vec![quiet(410)]), [(ms(0), ms(410), false)]);
+        assert_eq!(
+            gaps(vec![hold(300), quiet(710)])[0].violation(),
+            format!(
+                "timers: server 1 has held the core of its replica of range {SINGLE_GROUP} since \
+                 Instant(300ms) to delete it, and had neither deleted the replica nor let the \
+                 core go by Instant(710ms)"
+            )
+        );
+
+        for end in [range_removed(SINGLE_GROUP), let_go(1, SINGLE_GROUP)] {
+            let ended = vec![hold(300), quiet(710), on(900, 1, end), quiet(950)];
+            assert_eq!(times(ended), []);
+        }
+        for (node, end) in [
+            (1, range_removed(OTHER_RANGE)),
+            (2, range_removed(SINGLE_GROUP)),
+            (1, let_go(1, OTHER_RANGE)),
+            (2, let_go(2, SINGLE_GROUP)),
+        ] {
+            let another = vec![hold(300), on(500, node, end), quiet(710)];
+            assert_eq!(times(another), endless);
+        }
+
+        let id = ananke_env::MessageId::new(1);
+        let (from, to) = (server_addr(2), server_addr(1));
+        let append = Frame {
+            from: ServerId(2),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 0,
+                settled: false,
+            },
+        };
+        let sent = TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload: append.encode(),
+        };
+        let delivered = TraceEvent::MessageDelivered {
+            id,
+            from,
+            to,
+            len: 1,
+            dup: false,
+        };
+        assert_eq!(
+            times(vec![
+                hold(300),
+                on(595, 2, sent),
+                on(600, 1, delivered),
+                quiet(710)
+            ]),
+            endless
+        );
+        // It knows that entry to be committed, so it owes no election (D-213).
+        let learner = [
+            on(
+                0,
+                1,
+                TraceEvent::RaftConfig {
+                    server: 1,
+                    range: SINGLE_GROUP,
+                    index: 1,
+                    old: vec![2, 3],
+                    new: Vec::new(),
+                    joint: false,
+                    learners: vec![1],
+                },
+            ),
+            on(
+                0,
+                1,
+                TraceEvent::RaftCommit {
+                    server: 1,
+                    range: SINGLE_GROUP,
+                    term: 1,
+                    index: 1,
+                },
+            ),
+        ];
+        assert_eq!(times([&learner[..], &[quiet(710)]].concat()), []);
+        assert_eq!(
+            times([&learner[..], &[hold(300), quiet(710)]].concat()),
+            endless
+        );
+
+        let crash = |millis: u64, node: u32| {
+            let node = ananke_env::NodeId::new(node);
+            record(
+                ms(millis),
+                ms(millis),
+                None,
+                TraceEvent::NodeCrashed { node },
+            )
+        };
+        let next = || {
+            vec![
+                on(1100, 1, term(1, 1, "follower", None)),
+                hold(1200),
+                on(1210, 1, range_removed(SINGLE_GROUP)),
+                quiet(2000),
+            ]
+        };
+        let within = [vec![hold(300), quiet(700), crash(700, 1)], next()].concat();
+        assert_eq!(times(within), []);
+        let past = [vec![hold(300), quiet(710), crash(710, 1)], next()].concat();
+        assert_eq!(times(past), endless);
+        let mut beside = vec![hold(300), crash(350, 2), quiet(710)];
+        assert_eq!(times(beside.clone()), endless);
+        beside.push(on(800, 1, range_removed(SINGLE_GROUP)));
+        assert_eq!(times(beside), []);
+    }
+
+    /// A hold that nothing ends is a gap whatever its replica was before. One that leads, one that
+    /// was re-seeded and one whose term the trace has not told owe no election. A hold of theirs is
+    /// asked for its length all the same. The bound goes by the clock of the node that holds, and
+    /// the other nodes run true here: it is 320 ms where that clock runs a quarter fast, and 500 ms
+    /// where it runs a fifth slow.
+    ///
+    /// The next hold of the replica cuts such a hold, as a crash does. The first hold is a gap if
+    /// it was past the bound by then, although the next one ends. If it was not, only the next
+    /// one is asked, from where it began. A hold of another replica cuts nothing.
+    // D-166
+    #[test]
+    fn a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold() {
+        const OTHER_RANGE: u64 = SINGLE_GROUP + 1;
+        let on = |millis: u64, node: u64, event: TraceEvent| {
+            record(ms(millis), ms(millis), Some(node), event)
+        };
+        let quiet = |millis: u64| silence(ms(millis));
+        let hold = |millis: u64, server: u64, range: u64| {
+            let held = TraceEvent::RangeCollectionHeld { server, range };
+            on(millis, server, held)
+        };
+        let mine = |millis: u64| hold(millis, 1, SINGLE_GROUP);
+        let let_go = |server, range| TraceEvent::RangeCollectionReleased { server, range };
+        let starts = |role| on(0, 1, term(1, 1, role, None));
+        let by_clock = |ppm: i64, records: Vec<TraceRecord>| -> Vec<(Instant, Instant, bool)> {
+            let mut report = report(records, Vec::new());
+            report.schedule.drifts.fill(0);
+            report.schedule.drifts[0] = ppm;
+            let found = report.timer_gaps(TimerResets::ALL);
+            found
+                .iter()
+                .map(|gap| (gap.since, gap.at, gap.held))
+                .collect()
+        };
+        let times = |records: Vec<TraceRecord>| by_clock(0, records);
+        let endless = [(ms(300), ms(710), true)];
+
+        for (ppm, bound) in [(250_000, 320), (0, 400), (-200_000, 500)] {
+            let after = |millis: u64| {
+                let records = vec![starts("follower"), mine(300), quiet(300 + millis)];
+                by_clock(ppm, records)
+            };
+            assert_eq!(after(bound), [], "{ppm} ppm");
+            let past = [(ms(300), ms(301 + bound), true)];
+            assert_eq!(after(bound + 1), past, "{ppm} ppm");
+        }
+
+        let reseeded = TraceEvent::RaftReseeded {
+            server: 1,
+            range: SINGLE_GROUP,
+        };
+        for (what, before) in [
+            ("it leads", vec![starts("leader")]),
+            (
+                "it was re-seeded",
+                vec![starts("follower"), on(0, 1, reseeded)],
+            ),
+            ("the trace has no term of it", Vec::new()),
+        ] {
+            let runs = [before.clone(), vec![quiet(710)]].concat();
+            assert_eq!(times(runs), [], "{what}, and its core runs");
+            let held = [before, vec![mine(300), quiet(710)]].concat();
+            assert_eq!(times(held), endless, "{what}");
+        }
+
+        for end in [range_removed(SINGLE_GROUP), let_go(1, SINGLE_GROUP)] {
+            let past = vec![
+                starts("follower"),
+                mine(300),
+                quiet(710),
+                mine(50_000),
+                on(50_010, 1, end.clone()),
+                quiet(50_020),
+            ];
+            assert_eq!(times(past), endless, "the next hold ends at {end:?}");
+            let within = vec![
+                starts("follower"),
+                mine(300),
+                mine(600),
+                on(610, 1, end.clone()),
+                quiet(990),
+            ];
+            assert_eq!(times(within), [], "the next hold ends at {end:?}");
+        }
+        let neither = vec![
+            starts("follower"),
+            mine(300),
+            mine(600),
+            quiet(1000),
+            quiet(1001),
+        ];
+        assert_eq!(times(neither), [(ms(600), ms(1001), true)]);
+        for (server, range) in [(1, OTHER_RANGE), (2, SINGLE_GROUP)] {
+            let another = vec![
+                starts("follower"),
+                mine(300),
+                hold(400, server, range),
+                on(500, server, let_go(server, range)),
+                quiet(710),
+                on(800, 1, range_removed(SINGLE_GROUP)),
+                quiet(1300),
+            ];
+            let what = format!("a hold of server {server}'s replica of range {range}");
+            assert_eq!(times(another), [], "{what}");
+        }
+    }
+
+    /// The timer check reads every server that the run has, and not this scenario's three
+    /// (D-166). In a run of five nodes node 5's replica follows node 4's. An append from there
+    /// resets its clock, so a stretch past the bound since its start is no gap, and one past
+    /// the bound since the append is. The bound is by node 5's own clock, which the run's
+    /// header has: a fifth slow, it takes 500 ms and not 400 ms.
+    // D-166
+    #[test]
+    fn a_follower_on_node_5_is_measured_from_what_node_4_sends_it() {
+        let id = ananke_env::MessageId::new(1);
+        let (from, to) = (server_addr(4), server_addr(5));
+        let append = Frame {
+            from: ServerId(4),
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                commit: 0,
+                sent: 0,
+                settled: false,
+            },
+        };
+        let mut records = vec![
+            record(ms(0), ms(0), Some(4), term(4, 1, "leader", None)),
+            record(ms(0), ms(0), Some(5), term(5, 1, "follower", None)),
+            record(
+                ms(295),
+                ms(295),
+                Some(4),
+                TraceEvent::MessageSent {
+                    id,
+                    from,
+                    to,
+                    payload: append.encode(),
+                },
+            ),
+            record(
+                ms(300),
+                ms(300),
+                Some(5),
+                TraceEvent::MessageDelivered {
+                    id,
+                    from,
+                    to,
+                    len: 1,
+                    dup: false,
+                },
+            ),
+            silence(ms(650)),
+        ];
+        let over = |drift: i64, records: Vec<TraceRecord>| {
+            let mut sim = Sim::new(SimConfig::new(0));
+            for drift in [0, 0, 0, 0, drift] {
+                sim.add_node_with_clock(0, drift);
+            }
+            let ended = records.last().expect("the trace has records").at;
+            Report::over_a_run(Run {
+                seed: 0,
+                variants: Variants::default(),
+                policy: Policy::Uniform,
+                header: sim.run_header(),
+                records,
+                last_heal: ended,
+                ended,
+                isolations: Vec::new(),
+                history: History::default(),
+                clients: ClientStats::default(),
+                ranges: vec![SINGLE_GROUP],
+                key_range: range_of_key,
+                stopped: None,
+            })
+        };
+        let gaps = |report: &Report| -> Vec<(u64, Instant, Instant)> {
+            report
+                .timer_gaps(TimerResets::ALL)
+                .iter()
+                .map(|gap| (gap.server, gap.since, gap.at))
+                .collect()
+        };
+        assert_eq!(
+            gaps(&over(0, records.clone())),
+            Vec::new(),
+            "650 ms after its start and 350 ms after node 4's append"
+        );
+        records.push(silence(ms(710)));
+        assert_eq!(gaps(&over(0, records.clone())), [(5, ms(300), ms(710))]);
+        assert_eq!(gaps(&over(-200_000, records.clone())), Vec::new());
+        records.push(silence(ms(810)));
+        assert_eq!(gaps(&over(-200_000, records)), [(5, ms(300), ms(810))]);
+    }
+
     /// A change decided at the very instant an isolation began and traced after it is
     /// before the window by decision time and inside it by durability time, so it is
     /// a straddle: the boundaries the two readings draw (D-051).
@@ -13409,6 +14292,7 @@ mod tests {
             generation: 1,
             incarnation: 2,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         }
     }
 
@@ -13475,9 +14359,130 @@ mod tests {
         assert_eq!(report.timers_fire_by(RecordTime::Decided), Ok(()));
     }
 
+    /// A server that its configuration leaves out owes an election until it knows that entry
+    /// to be committed (SHARD.md §8, D-213). Every case is server 1's, whose bound is 400 ms:
+    /// at 100 ms an entry at index 7 leaves it out.
+    // D-213: a server that its configuration leaves out stands until it knows that it is out.
+    #[test]
+    fn a_left_out_server_owes_an_election_until_it_knows_it_is_out() {
+        let on_1 = |at, event| record(ms(at), ms(at), Some(1), event);
+        let follows = |at| on_1(at, term_of(1, SINGLE_GROUP, 1, "follower"));
+        let time = |at| {
+            record(
+                ms(at),
+                ms(at),
+                None,
+                TraceEvent::TimeAdvanced { to: ms(at) },
+            )
+        };
+        let left_out = |at, entry| {
+            let mut event = config_in(SINGLE_GROUP, 1, &[2, 3], &[]);
+            if let TraceEvent::RaftConfig { index, .. } = &mut event {
+                *index = entry;
+            }
+            on_1(at, event)
+        };
+        let commits = |at, index| {
+            let (server, range, term) = (1, SINGLE_GROUP, 1);
+            let event = TraceEvent::RaftCommit {
+                server,
+                range,
+                term,
+                index,
+            };
+            on_1(at, event)
+        };
+        let starts = |at, applied| {
+            let event = TraceEvent::RaftRecovered {
+                server: 1,
+                range: SINGLE_GROUP,
+                term: 1,
+                applied,
+                last_index: 7,
+                incarnation: 1,
+                state: ananke_env::RecoveredAs::Neither,
+            };
+            on_1(at, event)
+        };
+        let since = |rest: &[TraceRecord]| {
+            let mut records = vec![follows(0), left_out(100, 7)];
+            records.extend_from_slice(rest);
+            report(records, Vec::new())
+                .timer_gaps(TimerResets::ALL)
+                .iter()
+                .map(|gap| gap.since)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(since(&[time(401)]), [ms(0)], "it knows of no commit");
+        assert_eq!(
+            since(&[commits(200, 6), time(401)]),
+            [ms(0)],
+            "it knows of the entry before"
+        );
+        assert_eq!(
+            since(&[commits(200, 7), time(401), time(1_000)]),
+            Vec::new(),
+            "it knows that it is out"
+        );
+        // A crash forgets the commit index and keeps the applied one.
+        let crash = || {
+            let node = NodeId::new(1);
+            on_1(300, TraceEvent::NodeCrashed { node })
+        };
+        assert_eq!(
+            since(&[
+                commits(200, 7),
+                crash(),
+                left_out(350, 7),
+                starts(350, 6),
+                follows(350),
+                time(751),
+            ]),
+            [ms(350)],
+            "a start that has not applied the entry"
+        );
+        assert_eq!(
+            since(&[
+                commits(200, 7),
+                crash(),
+                left_out(350, 7),
+                starts(350, 7),
+                follows(350),
+                time(751),
+            ]),
+            Vec::new(),
+            "a start that has"
+        );
+        // What a replica is created from is committed.
+        let mut created = range_created(SINGLE_GROUP, 1);
+        if let TraceEvent::RangeCreated {
+            voters,
+            floor_index,
+            ..
+        } = &mut created
+        {
+            *voters = vec![2, 3];
+            *floor_index = 7;
+        }
+        let learner = report(vec![on_1(0, created), follows(0), time(401)], Vec::new());
+        assert_eq!(
+            learner.timer_gaps(TimerResets::ALL),
+            Vec::new(),
+            "a creation that leaves it out"
+        );
+        // One that knew it was out, and that takes a later entry that leaves it out too, is
+        // measured from there.
+        assert_eq!(
+            since(&[commits(200, 7), left_out(500, 9), time(900), time(901)]),
+            [ms(500)],
+            "a later entry that it does not know to be committed"
+        );
+    }
+
     /// Only a replica that may campaign owes an election: a voter of its own configuration
     /// in force, on either side of it while it is joint (SHARD.md §8). Every case is server
-    /// 1's, whose bound is 400 ms.
+    /// 1's, whose bound is 400 ms, and every configuration is the one its range began with,
+    /// which is committed.
     // D-174: only a replica that may campaign owes an election.
     #[test]
     fn only_a_voter_in_either_half_of_its_configuration_owes_an_election() {
@@ -13614,7 +14619,14 @@ mod tests {
                 ),
                 states(800),
                 follows(800),
-                on_1(800, TraceEvent::RangesRestated { ranges, run: 2 }),
+                on_1(
+                    800,
+                    TraceEvent::RangesRestated {
+                        ranges,
+                        run: 2,
+                        departed: Vec::new(),
+                    },
+                ),
                 time(1_300),
             ])
         };
@@ -14503,6 +15515,7 @@ mod tests {
             generation: 2,
             incarnation: 7,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         };
         let mut held = vec![(4, created(SINGLE_GROUP))];
         held.extend(a_rise_a_zero_and_a_rise(7));
@@ -15002,23 +16015,26 @@ mod tests {
     ///
     /// 1. After a 500 ms **isolation**, seed 5: no split asked at all. The plainest
     ///    reading of "injects nothing", but not a shape the sweep can produce.
-    /// 2. After a **`Split` not done**, seed 0: the sweep's own shape, and the only one it
+    /// 2. After a **`Split` not done**, seed 20: the sweep's own shape, and the only one it
     ///    reaches the branch with, since [`Schedule::draw_on_the_node`] inserts
     ///    `Fault::Split` at `at` and this arm at `after >= at + 1` on every seed. Part 1
     ///    cannot tell a `last_heal` keyed on the split *asked* from one keyed on the split
-    ///    *done*; this part can (#196's review, B3). Seed 0's split goes unanswered within
+    ///    *done*; this part can (#196's review, B3). Seed 20's split goes unanswered within
     ///    the admin's round, an ordinary outcome of a split asked (361 of 1 941 at D-100's
     ///    thousand).
     /// 3. After a **`Split` done**, seed 5: the arm fires.
     ///
-    /// Seed 5 is pinned for part 3 because its split is done and seed 0 for part 2 because
+    /// Seed 5 is pinned for part 3 because its split is done and seed 20 for part 2 because
     /// its is not. Should a change redraw either the other way, that part's first assertion
-    /// says so and another seed is to be pinned.
+    /// says so and another seed is to be pinned. Part 2 stood on seed 0 until D-209 and D-210:
+    /// with either of them the split of that run is done. Seed 20 is the first whose split is
+    /// not, and 19 of seeds 0..300 are so.
     // D-120: the no-split branch is the arm's settle alone, by design.
+    // D-221: part 2 on seed 20.
     #[test]
     fn a_split_from_restarted_with_no_split_done_is_its_settle_alone() {
         const SEED: u64 = 5;
-        const UNANSWERED: u64 = 0;
+        const UNANSWERED: u64 = 20;
         let origin = Instant::default();
         let warmup = Duration::from_millis(1200);
         let quiet = election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200);
@@ -15234,28 +16250,81 @@ mod tests {
         );
     }
 
+    /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
+    /// from an engine version at `applied`.
+    // D-166
+    fn answered_a_collector(range: u64, lease: bool, applied: u64) -> TraceEvent {
+        TraceEvent::RangeCollectionAnswered {
+            server: 4,
+            range,
+            asker: 2,
+            seq: 18,
+            index: 9,
+            lease,
+            applied,
+            generation: Some(3),
+            voters: vec![1, 4, 5],
+        }
+    }
+
+    /// Whoever asked: an operator's descriptor read and a collector's are one read, and the
+    /// engine version either was served from has reached the index the read was confirmed at.
     #[test]
     fn the_payload_oracle_checks_the_serving_index_of_a_descriptor_read() {
         let range = crate::ranges::FIRST_RANGE;
         for lease in [true, false] {
-            let check = |applied| {
-                let read = TraceEvent::RangeDescriptorRead {
-                    server: 4,
-                    range,
-                    index: 9,
-                    applied,
-                    lease,
-                    generation: Some(3),
-                    voters: vec![1, 4, 5],
-                };
-                payload_is_well_formed(&[record(ms(1), ms(1), Some(4), read)], &[range])
+            let operators = |applied| TraceEvent::RangeDescriptorRead {
+                server: 4,
+                range,
+                index: 9,
+                applied,
+                lease,
+                generation: Some(3),
+                voters: vec![1, 4, 5],
             };
-            check(9).expect("the engine reached the confirmed index");
-            assert_eq!(
-                check(8).unwrap_err(),
-                format!(
-                    "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
-                )
+            let collectors = |applied| answered_a_collector(range, lease, applied);
+            for read in [&operators as &dyn Fn(u64) -> TraceEvent, &collectors] {
+                let check = |applied| {
+                    let read = record(ms(1), ms(1), Some(4), read(applied));
+                    payload_is_well_formed(&[read], &[range])
+                };
+                check(9).expect("the engine reached the confirmed index");
+                assert_eq!(
+                    check(8).unwrap_err(),
+                    format!(
+                        "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
+                    )
+                );
+            }
+        }
+    }
+
+    /// What a leader answers a collector and what it refuses one are records of its own
+    /// replica, so the two lists that read a record's replica hold both. So are the two ends
+    /// of the hold that a collection takes. [`Restating::saw`] reads the record's node beside
+    /// the first list, so no count shows a kind missing there.
+    // D-166
+    #[test]
+    fn a_collections_records_are_of_the_replica_that_answered_or_was_held() {
+        let range = crate::ranges::FIRST_RANGE;
+        let refused = TraceEvent::RangeCollectionRefused {
+            server: 4,
+            range,
+            asker: 2,
+            cause: ananke_env::CollectionRefusal::Voided,
+        };
+        let held = TraceEvent::RangeCollectionHeld { server: 4, range };
+        let let_go = TraceEvent::RangeCollectionReleased { server: 4, range };
+        for event in [answered_a_collector(range, false, 9), refused, held, let_go] {
+            assert_eq!(replica_of(&event), Some(4), "{event:?}");
+            assert_eq!(range_of(&event), Some(range), "{event:?}");
+            let named_nowhere = payload_is_well_formed(
+                &[record(ms(1), ms(1), Some(4), event.clone())],
+                &[range + 1],
+            );
+            assert!(
+                named_nowhere.is_err_and(|why| why.contains(&format!("carries range {range}"))),
+                "{event:?}: a range the run does not host is a stamp from nowhere"
             );
         }
     }
@@ -15532,13 +16601,29 @@ mod tests {
     }
 
     /// The core of `server` as a start finds it: in `term`, with `log`, in a group whose
-    /// bootstrap made it of servers 1 to 3.
+    /// bootstrap made it of servers 1 to 3. The promise that a start keeps has run out
+    /// (D-215), since these tests ask who can be elected and not when.
     // D-186
     fn core_on(server: u64, term: u64, log: Vec<Entry>, quarantined: bool) -> Raft {
+        core_with(Variant::Correct, server, term, log, quarantined)
+    }
+
+    /// [`core_on`] with `variant` compiled in.
+    // D-213
+    fn core_with(
+        variant: Variant,
+        server: u64,
+        term: u64,
+        log: Vec<Entry>,
+        quarantined: bool,
+    ) -> Raft {
         Raft::restore_compacted(
             ServerId(server),
             Configuration::of(&[1, 2, 3].map(ServerId)),
-            RaftConfig::default(),
+            RaftConfig {
+                variants: variant.into(),
+                ..RaftConfig::default()
+            },
             server,
             term,
             None,
@@ -15548,6 +16633,7 @@ mod tests {
             log,
             quarantined,
         )
+        .promised_nothing()
     }
 
     /// The records that leave a replica of `range` where `core` is: its log, its
@@ -15665,7 +16751,7 @@ mod tests {
                  and whether it is lost: {servers:?}"
             );
         }
-        assert_eq!(live.len(), 1_856, "live, of 4,096 states");
+        assert_eq!(live.len(), 1_952, "live, of 4,096 states");
     }
 
     /// Whether `core` is in the middle of a change.
@@ -15695,11 +16781,12 @@ mod tests {
     /// The rule against the core where a leader's own configuration leaves it out. Server 1
     /// leads its range's move from {1, 2, 3} to {2, 3, 4} with server 3 lost. It has
     /// committed the joint entry and appended the final one, which no other server has yet.
-    /// Its log is then ahead of every other, so nobody is elected without its vote, and it
-    /// may not campaign (D-033). But while it leads it hands the entry on, and one voter that
-    /// takes it is enough. So the range is live until server 1 crashes, or until both of the
-    /// voters left are in a later term.
-    // D-186
+    /// Its log is then ahead of every other, so nobody is elected without its vote. While it
+    /// leads it hands the entry on. Once it does not, it campaigns, wins and hands the entry
+    /// on then (D-213), so the range is live either way. A core that never campaigns outside
+    /// its configuration leaves the range with nobody, and the rule still calls it live: the
+    /// checks about time ask it for the writes it cannot complete.
+    // D-186, D-213
     #[test]
     fn a_leader_its_new_configuration_leaves_out_still_hands_it_on() {
         let log = vec![
@@ -15718,48 +16805,64 @@ mod tests {
         assert!(moving(&cores[&2]) && moving(&cores[&4]));
 
         let term = cores[&1].term();
-        for (why, later, crashed, live) in [
-            ("server 1 leads", vec![], false, true),
-            ("server 4 is in a later term", vec![4], false, true),
-            ("both voters are in a later term", vec![2, 4], false, false),
-            ("server 1 has crashed", vec![], true, false),
+        // `silent` is whether a core that never campaigns outside its configuration, as before
+        // D-213, leaves the range with nobody.
+        for (why, later, crashed, silent) in [
+            ("server 1 leads", vec![], false, false),
+            ("server 4 is in a later term", vec![4], false, false),
+            ("both voters are in a later term", vec![2, 4], false, true),
+            ("server 1 has crashed", vec![], true, true),
         ] {
-            let (mut cores, mut inbox) = (cores.clone(), inbox.clone());
-            for server in later {
-                let log = cores[&server].log().to_vec();
-                cores.insert(server, core_on(server, term + 1, log, false));
+            for variant in [Variant::Correct, Variant::LeftOutNeverStands] {
+                let (mut cores, mut inbox) = (cores.clone(), inbox.clone());
+                // Server 1's core is made again where the variant matters: once it leads no
+                // more it is what a start finds.
+                let again = |server: u64, term: u64| {
+                    let log = cores[&server].log().to_vec();
+                    core_with(variant, server, term, log, false)
+                };
+                let ahead: Vec<_> = later.iter().map(|&s| (s, again(s, term + 1))).collect();
+                let fallen = again(1, term);
+                cores.extend(ahead);
+                let mut events = vec![(3, replica_refused(3, SINGLE_GROUP))];
+                for core in cores.values() {
+                    events.extend(stated_by(core, SINGLE_GROUP));
+                }
+                if crashed {
+                    let node = NodeId::new(1);
+                    events.push((1, TraceEvent::NodeCrashed { node }));
+                    inbox.clear();
+                }
+                if silent {
+                    // Its office ends at a crash, or at the first answer of a later term.
+                    cores.insert(1, fallen);
+                }
+                assert_eq!(
+                    electorate_of(&events),
+                    (BTreeSet::from([3]), true),
+                    "the rule, where {why}"
+                );
+                assert_eq!(
+                    served(cores, inbox),
+                    variant == Variant::Correct || !silent,
+                    "the cores under {variant:?}, where {why}"
+                );
             }
-            let mut events = vec![(3, replica_refused(3, SINGLE_GROUP))];
-            for core in cores.values() {
-                events.extend(stated_by(core, SINGLE_GROUP));
-            }
-            if crashed {
-                let node = NodeId::new(1);
-                events.push((1, TraceEvent::NodeCrashed { node }));
-                let log = cores[&1].log().to_vec();
-                cores.insert(1, core_on(1, term, log, false));
-                inbox.clear();
-            }
-            assert_eq!(
-                electorate_of(&events),
-                (BTreeSet::from([3]), live),
-                "the rule, where {why}"
-            );
-            assert_eq!(served(cores, inbox), live, "the cores, where {why}");
         }
     }
 
-    /// The dead end of #349, on the cores and in the rule. Server 3 leads its range's move
+    /// The shape of #349, on the cores and in the rule. Server 3 leads its range's move
     /// from {1, 3, 4} to {1, 5, 6}. Server 4's answers are late, and server 3 commits the joint
     /// entry without them and appends the final one. The first late answer has it send that
     /// entry to server 4. Every other copy is lost, and then server 3 hears from nobody for an
     /// election timeout and leaves office. The two servers whose logs are ahead are now no
-    /// voters of their own configuration and never ask (D-033). The others need the vote of
-    /// one of them for the old side. No server crashed and no store was lost, yet nobody can be
-    /// elected again. The rule excuses the range, and counts it.
-    // D-186
+    /// voters of their own configuration, and the others need the vote of one of them for the
+    /// old side. No server crashed and no store was lost. One of the two stands, wins and hands
+    /// the last configuration on (D-213), and the rule asks the range for its writes. With the
+    /// core as built before D-213 nobody can be elected again, and the rule asks all the same.
+    // D-186, D-213
     #[test]
-    fn a_change_can_leave_every_voter_up_and_nobody_to_elect() {
+    fn a_change_that_stops_with_every_voter_up_is_finished_by_a_server_it_leaves_out() {
         let log = vec![
             entry(1, 1, Payload::Noop),
             entry(1, 2, Payload::Config(joint([1, 3, 4], [1, 5, 6]))),
@@ -15782,39 +16885,42 @@ mod tests {
         }
         assert!(!moving(&cores[&4]) && [1, 5, 6].iter().all(|server| moving(&cores[server])));
 
-        // Whether the rule calls the range live, and whether it counts it as a dead end.
+        // Whether the rule calls the range live.
         let judged = |cores: &BTreeMap<u64, Raft>, lost: &[u64]| {
             let stated = |core| stated_by(core, SINGLE_GROUP);
             let mut events: Vec<_> = cores.values().flat_map(stated).collect();
             for &server in lost {
                 events.push((server, replica_refused(server, SINGLE_GROUP)));
             }
-            let run = report(traced_by(events), Vec::new());
-            let one = BTreeSet::from([SINGLE_GROUP]);
-            (
-                run.ranges_with_a_majority_up() == one,
-                run.dead_ends() == one,
-            )
+            electorate_of(&events).1
         };
-        assert_eq!(judged(&cores, &[]), (true, false), "server 3 leads");
+        assert!(judged(&cores, &[]), "server 3 leads");
         assert!(served(cores.clone(), VecDeque::new()), "server 3 leads");
 
         while cores[&3].role() == Role::Leader {
             step(&mut cores, &mut inbox, 3, Input::Tick);
             inbox.clear();
         }
-        assert_eq!(judged(&cores, &[]), (false, true), "nobody leads");
-        assert!(!served(cores.clone(), VecDeque::new()), "nobody leads");
-        assert_eq!(
-            judged(&cores, &[5, 6]),
-            (false, false),
-            "the new side has lost its majority, and that is no dead end of the core's"
+        assert!(judged(&cores, &[]), "nobody leads");
+        assert!(served(cores.clone(), VecDeque::new()), "nobody leads");
+        let silent = |(&server, core): (&u64, &Raft)| {
+            let log = core.log().to_vec();
+            let variant = Variant::LeftOutNeverStands;
+            (server, core_with(variant, server, core.term(), log, false))
+        };
+        assert!(
+            !served(cores.iter().map(silent).collect(), VecDeque::new()),
+            "nobody leads, and nobody stands outside its configuration"
+        );
+        assert!(
+            !judged(&cores, &[5, 6]),
+            "the new side has lost its majority"
         );
 
         let log = cores[&3].log().to_vec();
         cores.insert(5, core_on(5, cores[&5].term(), log, false));
         let why = "server 5 has the final entry, and with server 1 two of the new three";
-        assert_eq!(judged(&cores, &[]), (true, false), "{why}");
+        assert!(judged(&cores, &[]), "{why}");
         assert!(served(cores, VecDeque::new()), "{why}");
     }
 
