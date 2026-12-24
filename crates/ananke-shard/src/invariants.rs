@@ -4877,6 +4877,10 @@ mod tests {
                 assert!(why.contains(&format!("at index {at}")), "{why}");
             }
         }
+        // The last install of range 2 counts, and not one before it that brought the keys of 6.
+        let twice = vec![vec![wide()], read_back(8), vec![wide()], read_back(12)];
+        let why = verdict([twice, vec![split(3, 2)]].concat()).expect_err("the second took them");
+        assert!(why.contains("at index 12"), "{why}");
         let none = [
             vec![vec![wide()], split(3, 2), read_back(8)],
             vec![vec![wide()], read_back(8), split(3, 2)],

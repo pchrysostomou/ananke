@@ -51,6 +51,10 @@ enum Left {
     Take,
     /// A follower's compaction record.
     Record,
+    /// The entries after [`HELD`] through this one, and a compaction record right behind them.
+    /// The node hears its leader again 50 ms after the entries, so that the record is stepped
+    /// into the replica that the switch built before anything else is.
+    RecordBehind(Index),
 }
 
 /// How a run ended.
@@ -218,7 +222,7 @@ fn met(
         Some(restarted) if live == leaders && restarted == leaders => End::AsTheLeader,
         Some(_) => End::Otherwise,
     };
-    summed(&trace, end)
+    summed(&trace, range.id, end)
 }
 
 /// The run of [`met`] up to the crash: what the leader and server 1 hold at the end of it.
@@ -247,7 +251,7 @@ async fn meeting(
 
     // Server 1 has applied up to `HELD`, and its core holds what the job carries.
     let through = match left {
-        Left::Through(through) => through,
+        Left::Through(through) | Left::RecordBehind(through) => through,
         Left::Take | Left::Record => HELD,
     };
     let local = Queue::new();
@@ -298,9 +302,9 @@ async fn meeting(
     // The core of server 1 asks for the job.
     let inbox = Inbox::new(1 << 20);
     let (asked, given) = (host.jobs.clone(), Queue::new());
-    let one = |work| ApplyJob { range: id, work };
+    let one = move |work| ApplyJob { range: id, work };
     match left {
-        Left::Through(through) => {
+        Left::Through(through) | Left::RecordBehind(through) => {
             let admitted = inbox.admit(append(env, id, through, Vec::new(), through));
             assert!(admitted.is_admitted());
         }
@@ -330,8 +334,12 @@ async fn meeting(
                 at: identity,
             }));
             env.clock().sleep(after).await;
+            let mut behind = matches!(left, Left::RecordBehind(_)).then(|| one(ApplyWork::Record));
             while let Some(job) = next {
                 given.push(job);
+                if let Some(record) = behind.take() {
+                    given.push(record);
+                }
                 next = asked.pop().await;
             }
         }
@@ -341,6 +349,12 @@ async fn meeting(
         let (env, store) = (env.clone(), store.clone());
         let (inbox, local) = (inbox.clone(), local.clone());
         async move {
+            if matches!(left, Left::RecordBehind(_)) {
+                while store.applied() < through {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                env.clock().sleep(Duration::from_millis(50)).await;
+            }
             for _ in 0..100 {
                 env.clock().sleep(Duration::from_millis(10)).await;
                 if store.applied() >= LAST {
@@ -386,17 +400,23 @@ fn append(
     }
 }
 
-/// The waits in `trace` that are not what they say. One takes time, and is decided where it began
-/// (D-047). A job that waited goes on once the replica that the switch built is there, which is at
+/// The waits in `trace` that are not what they say. Each is server 1's, of `range`. One takes time,
+/// and is decided where it began (D-047). A job that waited goes on once the replica that the switch built is there, which is at
 /// `built` in the trace. A switch that waited goes on before the engine numbers it, at `numbered`.
 /// An install that finds the store at the snapshot after its wait numbers none.
 fn misplaced(
     trace: &[TraceRecord],
+    range: RangeId,
     numbered: Option<usize>,
     built: Option<usize>,
 ) -> Vec<TraceRecord> {
     let wrong = trace.iter().enumerate().filter(|(at, record)| {
-        let TraceEvent::RaftSwitchWaited { install, .. } = record.event else {
+        let TraceEvent::RaftSwitchWaited {
+            server,
+            range: of,
+            install,
+        } = record.event
+        else {
             return false;
         };
         let in_its_place = if install {
@@ -404,20 +424,20 @@ fn misplaced(
         } else {
             built.is_some_and(|built| *at > built && record.decided < trace[built].at)
         };
-        !in_its_place || record.decided >= record.at
+        (server, of) != (1, range.get()) || !in_its_place || record.decided >= record.at
     });
     wrong.map(|(_, record)| record.clone()).collect()
 }
 
-/// What `trace` says of server 1's run, which ended as `end`.
-fn summed(trace: &[TraceRecord], end: End) -> Met {
+/// What `trace` says of server 1's run with its replica of `range`, which ended as `end`.
+fn summed(trace: &[TraceRecord], range: RangeId, end: End) -> Met {
     let first =
         |want: &dyn Fn(&TraceEvent) -> bool| trace.iter().position(|record| want(&record.event));
     let numbered = first(
         &|event| matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install"),
     );
     let built = first(&|event| matches!(event, TraceEvent::RaftRecovered { server: 1, .. }));
-    let misplaced = misplaced(trace, numbered, built);
+    let misplaced = misplaced(trace, range, numbered, built);
     // Where nothing was switched nothing was applied inside.
     let (numbered, built) = (numbered.unwrap_or(0), built.unwrap_or(0));
     let applies: Vec<(usize, Index)> = trace
@@ -633,6 +653,20 @@ fn a_take_or_a_record_that_meets_an_install_is_of_what_was_installed() {
     }
 }
 
+/// A compaction record right behind entries, where an install of their range meets them. The
+/// record is written at the last of the entries, once the switch's replica is in place. Through 12
+/// that is past the snapshot, so that replica compacts past what it knows to be applied, and its
+/// watermark goes with the compaction (D-126). It would name entry 12 in its next apply otherwise,
+/// which it no longer holds.
+#[test]
+fn a_record_behind_an_entry_past_the_snapshot_takes_the_watermark_along() {
+    for through in [SNAPSHOT, 12] {
+        let left = Left::RecordBehind(through);
+        let seen = everywhere(&user_range(), user_log, left, NodeVariants::correct());
+        assert!(seen.waited.0 > 0 && seen.waited.1 > 0, "{seen:?}");
+    }
+}
+
 /// What a collection that met a job came to.
 struct Collected {
     /// The keys of X that the engine holds at the end, or `None` where the collection was given
@@ -645,8 +679,14 @@ struct Collected {
 }
 
 /// Server 1 collects its replica of X, and `work` reaches the `apply` task `after` the collection
-/// was asked for.
-fn collecting(work: ApplyWork, after: Duration, variants: NodeVariants) -> Collected {
+/// was asked for. With `another`, the host has another store of X from when the collected one has
+/// gone, as it has once a new replica of X is made there.
+fn collecting(
+    work: ApplyWork,
+    after: Duration,
+    variants: NodeVariants,
+    another: bool,
+) -> Collected {
     let mut sim = Sim::new(slow_disk());
     let node = sim.add_node();
     let (keys, took) = ran(&mut sim, node, move |env| async move {
@@ -678,6 +718,17 @@ fn collecting(work: ApplyWork, after: Duration, variants: NodeVariants) -> Colle
         let mut snapshot = snapshot_task(&env, &host, &local);
         env.clone()
             .spawn("snapshot", async move { snapshot.run().await });
+        if another {
+            let beside = KeyPrefix::group(X.get() + 1);
+            let (other, _) = store.open_sibling(beside).await.expect("a store");
+            let (env, stores) = (env.clone(), host.stores.clone());
+            env.clone().spawn("another replica", async move {
+                while lock(&stores).contains_key(&X) {
+                    env.clock().sleep(Duration::from_micros(100)).await;
+                }
+                lock(&stores).insert(X, Arc::new(other));
+            });
+        }
         let (asked, given) = (host.jobs.clone(), Queue::new());
         let idle = Arc::new(Mutex::new(false));
         env.clone().spawn("apply", {
@@ -721,7 +772,10 @@ fn collecting(work: ApplyWork, after: Duration, variants: NodeVariants) -> Colle
             .await
             .expect("the raft task ends");
         let took = *lock(&took);
-        if lock(&node.host().stores).contains_key(&X) {
+        let stays = lock(&node.host().stores)
+            .get(&X)
+            .is_some_and(|here| Arc::ptr_eq(here, &store));
+        if stays {
             return (None, took);
         }
         let version = store.engine().snapshot();
@@ -751,7 +805,7 @@ fn collecting(work: ApplyWork, after: Duration, variants: NodeVariants) -> Colle
 /// A collection's removal is a switch of the same kind. A job of the range that is in flight when
 /// the collection begins keeps the range: the collection is given up, and the collector asks
 /// again. One that comes at any point after that waits for the removal, finds that the node has
-/// left the range, and writes nothing.
+/// left the range, and writes nothing. So does one that finds another replica of the range there.
 ///
 /// The node gives its `apply` task no such job: the range's core is held from before the
 /// collection is asked for, and had none left. Under the variant what one writes between the
@@ -772,13 +826,17 @@ fn a_job_that_meets_a_collection_of_its_range_leaves_nothing_there() {
         ("a take", ApplyWork::Take),
         ("a record", ApplyWork::Record),
     ] {
-        let alone = collecting(work.clone(), LATE, NodeVariants::correct());
+        let alone = collecting(work.clone(), LATE, NodeVariants::correct(), false);
         assert_eq!(alone.keys, Some(0), "a removal that meets no job");
-        for variants in [NodeVariants::correct(), INSIDE] {
+        for (variants, another) in [
+            (NodeVariants::correct(), false),
+            (INSIDE, false),
+            (NodeVariants::correct(), true),
+        ] {
             let points = (0..).map(|point| STEP * point);
             let runs: Vec<Collected> = points
                 .take_while(|after| *after <= alone.took + STEP * 4)
-                .map(|after| collecting(work.clone(), after, variants))
+                .map(|after| collecting(work.clone(), after, variants, another))
                 .collect();
             let count = |of: &dyn Fn(&Collected) -> bool| runs.iter().filter(|run| of(run)).count();
             let kept = count(&|run| run.keys.is_none());
@@ -786,9 +844,14 @@ fn a_job_that_meets_a_collection_of_its_range_leaves_nothing_there() {
             let waited = count(&|run| run.waited);
             println!(
                 "{name}, {variants}, a removal of {:?}: of {} runs {kept} kept the range, {left} \
-                 left keys of it, and the job waited in {waited}",
+                 left keys of it, and the job waited in {waited}{}",
                 alone.took,
-                runs.len()
+                runs.len(),
+                if another {
+                    ", with another replica there"
+                } else {
+                    ""
+                }
             );
             let inside = variants == INSIDE;
             assert_eq!(
