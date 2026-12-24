@@ -33,7 +33,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft;
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lin, seeds, sweep, variant_violation, verdict, write_trace,
+    VariantOutcome, assert_decided, lin, raft_as_found, seeds, sweep, variant_violation, verdict,
+    write_trace,
 };
 
 /// What one seed of the sweep hands back: its verdict and its coverage.
@@ -110,9 +111,6 @@ struct Seen {
     released: Released,
     /// The replicas the timer check asked no election of, since they may hold none (D-174).
     timer_skips: raft::TimerSkips,
-    /// The ranges the majority rule excused with a majority of voters able on each side
-    /// (D-186, #349).
-    dead_ends: usize,
     /// Whether this seed drew `Fault::MetaReorder` (PROPOSED D-135).
     reorder_drawn: bool,
     /// What each reorder arm that found a range came to (PROPOSED D-135).
@@ -387,7 +385,6 @@ fn seen_of(seed: u64) -> Seen {
         placeholders: count(|e| matches!(e, TraceEvent::RangeReplicaCreated { .. })),
         released: released_of(&report),
         timer_skips: checked.timer_skips(),
-        dead_ends: checked.dead_ends().len(),
         shapes: report.shapes(),
         drawn: [
             report
@@ -735,16 +732,6 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         seen.iter().filter(|s| non_voters(s) > 0).count(),
         seen.iter().map(removed).sum::<usize>(),
         seen.iter().filter(|s| removed(s) > 0).count(),
-    );
-    // D-186: how many ranges the majority rule excused at the dead end of #349, which takes
-    // neither a crash nor a loss. A sweep that moves no range has none. Printed, not asserted:
-    // whether the core may end so is open, and until it is settled no check asks those ranges
-    // anything.
-    println!(
-        "shard: the majority rule excused {} ranges with a majority of voters able on each side, \
-         on {} seeds (D-186, #349)",
-        seen.iter().map(|s| s.dead_ends).sum::<usize>(),
-        seen.iter().filter(|s| s.dead_ends > 0).count(),
     );
 
     // D-131: each shape, seeds that drew it and seeds that reached its window, each
@@ -2295,8 +2282,9 @@ fn pinned_to_the_end(
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
 /// it off their situations; each asserts its mechanism on its seed as found and its situation
-/// absent from the correct node's run ([`moved_by_d195`]).
-// D-195
+/// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed in the
+/// cores is off as well: such a run takes its cores from [`raft_as_found`].
+// D-195, D-213, D-219
 fn as_found(node: NodeVariants) -> NodeVariants {
     node.with(NodeVariant::UnheldLocalDropped)
 }
@@ -2320,7 +2308,7 @@ fn pinned_of_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_of(seed, cores, as_found(node), range)
+    pinned_of(seed, raft_as_found(cores), as_found(node), range)
 }
 
 /// [`pinned_to_the_end`] as its seed was found ([`as_found`]).
@@ -2331,7 +2319,7 @@ fn pinned_to_the_end_as_found(
     node: NodeVariants,
     range: RangeVariants,
 ) -> shard::Report {
-    pinned_to_the_end(seed, cores, as_found(node), range)
+    pinned_to_the_end(seed, raft_as_found(cores), as_found(node), range)
 }
 
 /// [`shard::run`], the sweep's schedule, as its seed was found ([`as_found`]).
@@ -2340,7 +2328,19 @@ fn run_as_found(seed: u64) -> shard::Report {
     shard::run_with(
         seed,
         shard::Schedule::draw(seed),
-        Variants::default(),
+        raft_as_found(Variants::default()),
+        as_found(NodeVariants::correct()),
+        RangeVariants::correct(),
+    )
+}
+
+/// [`shaped_of`] the correct node, as its seed was found ([`as_found`]).
+// D-195
+fn shaped_as_found(seed: u64) -> shard::Report {
+    shard::run_with(
+        seed,
+        shard::Schedule::shaped(seed),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         RangeVariants::correct(),
     )
@@ -4661,7 +4661,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     let report = shard::run_with(
         992,
         shard::Schedule::shaped(992),
-        Variants::default(),
+        raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         refill,
     );
@@ -4718,7 +4718,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_of(992, as_found(NodeVariants::correct()));
+    let correct = shaped_as_found(992);
     correct.check().unwrap();
     // D-195: on the correct node's run of the same schedule that asker is not asked of.
     let now = shaped_of(992, NodeVariants::correct());
@@ -4804,7 +4804,7 @@ fn seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly() {
 // D-195: the shaped schedule as found; the situation absent from both of the correct node's.
 #[test]
 fn seed_1248_a_retry_answered_done_is_read_on_the_askers_clock() {
-    let report = shaped_of(1248, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(1248);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "an asker answered done before its split's first apply in the records' time",
@@ -5033,7 +5033,7 @@ fn seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_ap
     const WRITER: u64 = (95 << 32) | (1 << 16) | BURST;
     const READER: u64 = (95 << 32) | (2 << 16) | BURST;
     let (node, range, index) = (2, 21, 98);
-    let report = shaped_of(SEED, as_found(NodeVariants::correct()));
+    let report = shaped_as_found(SEED);
     absent_from_the_sweep_and_as_it_stands(
         &report,
         "the writer's put applied by the node that proposed it, which crashed with the writer unanswered",
