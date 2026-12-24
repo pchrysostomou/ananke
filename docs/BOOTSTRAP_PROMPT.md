@@ -101,7 +101,25 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).** The
+**2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
+node that lost its store gets a configured range back by its log, and that range's
+right half can reach it first. The split's apply then made the right half a second
+time, or removed its keys. It now looks there first for the right half, or for a
+range that it has split into since, and leaves what it finds. An install into a
+placeholder asks the overlap rule once more right before its switch, and the two
+wait for each other. Check 8 takes a voter that applied a split beside a part of
+its right half for an installed voter, and the exception of #220 takes it for one
+that cannot vote. The node and the sharded sweep print how often a split finds
+something there. In 1,000 seeds of each it never did, and none of 4,100 whole
+traces moved. The 20 pins that run as D-195 found them turn
+`SplitIgnoresHeldRightHalf` on with `ranges_as_found`. The other 26 pins of
+`sim/tests/node.rs` and `sim/tests/shard.rs` run with the rule. Two holes on such
+a node stay open. The parent's replay writes its old values over the right half's
+newer ones (#248, window 2). And an earlier split of the parent, or a change of its
+voters below the split, gives the parent a descriptor over the right half's keys. A
+later snapshot of the parent then removes them.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
 election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
@@ -114,8 +132,7 @@ had stated when a crash cut it. No sweep on main that asks these checks changes 
 range's voters or removes a replica yet, so there they answer as they did, and
 check 8's waits are the same. The sharded sweep will have non-voters once it draws
 moves, and removals with #312. Check 21 still fails a start that states a replica
-whose creation a crash cut, and has to be settled first. So has #320: the majority
-rule counts two voters that have no address of each other as a majority.
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.

@@ -481,8 +481,11 @@ pub enum NodeVariant {
     /// keys; where the apply carried the store past the snapshot's index, the switch takes
     /// it back there. A split in flight when the switch reads the table does the same from
     /// the other side. Check 8's install clause sees the switch's spans (seed 13283 of the
-    /// sharded sweep, #225; PROPOSED D-133).
+    /// sharded sweep, #225; PROPOSED D-133). It takes out the hold of the range that splits
+    /// and no other: the hold of the right half is D-214's and goes with
+    /// [`RangeVariant::SplitIgnoresHeldRightHalf`](crate::range_variant::RangeVariant::SplitIgnoresHeldRightHalf).
     // PROPOSED(D-133)
+    // D-214
     SplitAppliesInsideTheSwitch,
     /// The tree before D-126: what a job the replaced core queued before a live
     /// install's hold applies after the switch is forgotten twice over. The restatements,
@@ -996,6 +999,16 @@ impl fmt::Display for NodeVariants {
         }
         Ok(())
     }
+}
+
+/// Temporary, never committed: `variants` with those of the parts that this process has off.
+#[must_use]
+pub fn forced_node(variants: NodeVariants) -> NodeVariants {
+    let forced: &[(u64, NodeVariant)] = &[
+    ];
+    forced.iter().fold(variants, |set, (part, variant)| {
+        if ananke_raft::forced::off(*part) { set.with(*variant) } else { set }
+    })
 }
 
 #[cfg(test)]
