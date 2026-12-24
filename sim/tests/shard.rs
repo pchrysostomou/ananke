@@ -1169,15 +1169,34 @@ fn a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_
     );
 }
 
+/// The write bound's words where no write of any key completed after the heal, and where the first
+/// came later than the bound from the heal.
+// D-113
+const NO_WRITE_COMPLETED: &str = "no client write completed";
+const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
+
+/// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
+/// completes after the heal, and on the second the first one completes 2.15 s after it.
+// D-221
+const UNWRITTEN_PINNED: u64 = 868;
+const LATE_PINNED: u64 = 257;
+
 /// §10's second catch of `ClientIgnoresMismatch`, "the liveness bound a client that never
 /// converges": the write bound read on the uniform seeds, each run taken to its end since check
 /// 17 would otherwise stop it first. A client that resends to the range it knew gets nothing
 /// through while its cache is stale. On 12 of 500 uniform seeds no write of any key completed
 /// after the heal, and on 6 more the first completion anywhere came later than the bound from
 /// the heal, which the arm from each range's first call passes and only the reading from the heal
-/// says (D-113 §5). Each is under D-061's 5 %, so each is asserted over the thousand and
-/// printed below it.
+/// says (D-113 §5).
+///
+/// **Both are rarer now** (D-221). The first thousand seeds have 1 with no write and 5 late, and
+/// seeds 0 to 2999 have 5 and 10 of 1,500 uniform ones. D-195 is what made them rarer. With its
+/// answers and all that came after taken out, the first thousand have 17 and 6, and with the answers
+/// back they have 3 and 1. At these rates a thousand seeds miss the first arm about one time in
+/// five, and both about one time in 150. So one seed is pinned for each arm at every tier
+/// ([`UNWRITTEN_PINNED`], [`LATE_PINNED`]), and over the thousand the two are asserted together.
 // D-113: §10's second catch, and the reading from the heal on a variant.
+// D-221: a pin for each arm, and the two together over the thousand.
 #[test]
 fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep() {
     let run = if seeds() >= 1000 {
@@ -1185,7 +1204,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     } else {
         share()
     };
-    let found = sweep(run, |seed| {
+    let bound = |seed| {
         let report = shard::run_to_the_end(
             seed,
             Variants::default(),
@@ -1199,12 +1218,27 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
                 .then(|| report.checked.liveness_by_final_range().err())
                 .flatten(),
         )
-    });
+    };
+    // D-221: each arm on its pin, at every tier.
+    for (seed, words) in [
+        (UNWRITTEN_PINNED, NO_WRITE_COMPLETED),
+        (LATE_PINNED, LATER_THAN_THE_BOUND),
+    ] {
+        let (_, why) = bound(seed);
+        assert!(
+            why.as_ref()
+                .is_some_and(|why| why.starts_with("liveness: ") && why.contains(words)),
+            "seed {seed} no longer trips the write bound by \"{words}\": {why:?}; re-audit the pin \
+             (CLAUDE.md)"
+        );
+        println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
+    }
+    let found = sweep(run, bound);
     let uniform = found.iter().filter(|f| f.0).count();
     let caught: Vec<&String> = found.iter().filter_map(|f| f.1.as_ref()).collect();
     let by = |words: &str| caught.iter().filter(|why| why.contains(words)).count();
-    let nothing = by("no client write completed");
-    let late = by("after the last heal to complete a client write");
+    let nothing = by(NO_WRITE_COMPLETED);
+    let late = by(LATER_THAN_THE_BOUND);
     println!(
         "shard: ClientIgnoresMismatch, each run to its end: the write bound on {}/{uniform} uniform \
          seeds of {run}, {nothing} with no write completed after the heal and {late} with the first \
@@ -1217,12 +1251,8 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     );
     if seeds() >= 1000 {
         assert!(
-            nothing > 0,
-            "no client that ignores a mismatch left the cluster unwritten over the thousand"
-        );
-        assert!(
-            late > 0,
-            "no client that ignores a mismatch tripped the reading from the heal over the thousand"
+            nothing + late > 0,
+            "no client that ignores a mismatch tripped the write bound over the thousand"
         );
     }
 }
