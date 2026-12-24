@@ -279,11 +279,14 @@ asserts its mechanism.
   the new right half's keys. The span is now read at the switch, and the applied index
   is checked again there. A split applied after the install was numbered could still
   remove those keys (seed 13283, past the nightly's range); D-133
-  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) now holds a range's switch and
-  its split's apply against each other. The routes D-133 §5 names stay open, and
-  [#225](https://github.com/pchrysostomou/ananke/issues/225) records them. A commit of
-  #239 says "Closes #225", so the merge closes that issue, and it must then be reopened
-  (or its open routes moved to an issue of their own).
+  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) held a range's switch and
+  its split's apply against each other.
+- **A delete that outlived the snapshot** (seed 2047 of the node sweep,
+  [#225](https://github.com/pchrysostomou/ananke/issues/225), D-220). Any other entry of the
+  range could still run between an install's numbering and its switch. A new check compared
+  what an install left with what its take had held, and one key was missing. A delete that the
+  snapshot covered had been applied in between, and its later number put it on top of the
+  snapshot. The node now holds a range for every job of it, so none runs inside its install.
 - **A leader that could never confirm a read** (seeds 128 and 643, D-129). With two of
   a range's three voters quarantined, the leader kept committing but could never confirm
   a read, and its outstanding reads grew without bound. By the owner's ruling, a leader
