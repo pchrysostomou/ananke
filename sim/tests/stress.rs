@@ -215,7 +215,7 @@ fn stress_splits() {
 fn stress_membership() {
     let failed = tell("membership", 0, 500, |seed| {
         let report = membership::run_on_node(
-            membership::Cluster::Node,
+            ananke_sim::raft::Cluster::Node,
             seed,
             ananke_raft::core::Variants::default(),
             ananke_shard::variant::NodeVariants::correct(),
