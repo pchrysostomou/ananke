@@ -28,6 +28,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -301,18 +302,31 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some((server, reason)) = failed {
         return Err(format!("seed {seed}: server {server} stopped: {reason}"));
     }
-    let mut checker = ananke_raft::invariants::Checker::for_membership(
-        usize::try_from(NODES).expect("small"),
-        fixture::config(LEADER).raft.election_ticks.0,
-    );
-    checker.extend(crate::traced(records));
-    checker
+    raft_checks(records)
         .verdict()
         .map_err(|violation| format!("seed {seed}: {violation}"))?;
     ananke_shard::invariants::all_for_moves(records)
         .map_err(|why| format!("seed {seed}: {why}"))?;
     raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
         .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
+/// `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_membership(
+        usize::try_from(NODES).expect("small"),
+        fixture::config(LEADER).raft.election_ticks.0,
+    );
+    checker.extend(crate::traced(records));
+    checker
+}
+
+/// How often check 13 had an incoming voter to judge in a run of this module.
+// D-216
+#[must_use]
+pub fn incoming(records: &[TraceRecord]) -> IncomingJudged {
+    raft_checks(records).incoming_judged()
 }
 
 /// The term and the previous index of the append a placeholder rejects, if `message` is a
