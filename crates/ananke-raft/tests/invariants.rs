@@ -119,6 +119,7 @@ fn removed(range: u64) -> TraceEvent {
         generation: 1,
         incarnation: 2,
         cause: RangeRemovedCause::Collected,
+        kept: None,
     }
 }
 
