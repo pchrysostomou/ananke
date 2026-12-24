@@ -775,15 +775,21 @@ fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
             .unwrap_err()
             .starts_with("incoming voters:")
     );
+    // The new voter holds an entry of the later term, so only the round is of the wrong term.
     let new_term = [
         initial.as_slice(),
-        &[good.clone(), (1, leader(1, A, 4)), change.clone()],
+        &[
+            good.clone(),
+            (1, leader(1, A, 4)),
+            (4, append(4, A, 8, 4, 6)),
+            change.clone(),
+        ],
     ]
     .concat();
     assert!(
         incoming_verdict(&new_term)
             .unwrap_err()
-            .starts_with("incoming voters:")
+            .ends_with("without a completed catch-up round")
     );
     let extra = [initial.as_slice(), &[good, (1, joint(1, A, &[1, 2, 4, 5]))]].concat();
     assert!(incoming_verdict(&extra).unwrap_err().contains("added 5"));
@@ -900,6 +906,29 @@ fn a_round_counts_for_the_change_that_its_leader_accepted_last() {
                 accepts(&accepted(A, &[1, 2, 4], 2)),
                 entry(7),
                 (1, round.clone()),
+            ],
+        ),
+        (
+            "the leader accepted the same change in an earlier term too",
+            None,
+            vec![
+                (1, leader(1, A, 2)),
+                accepts(&accepted(A, &[1, 2, 4], 2)),
+                (1, leader(1, A, 3)),
+                accepts(&takes),
+                entry(7),
+                (1, round.clone()),
+            ],
+        ),
+        (
+            "the round ended while the server led no term",
+            Some(without),
+            vec![
+                accepts(&takes),
+                entry(7),
+                (1, role(1, A, 3, "follower")),
+                (1, round.clone()),
+                (1, leader(1, A, 3)),
             ],
         ),
         (
@@ -1142,6 +1171,11 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             vec![term(1), older(7), term(3)],
         ),
         (
+            "its start said the later term and nothing after it, and then that term cut its log",
+            true,
+            vec![term(2), entry(7), crashed(4), recovered(4, A, 3), cut(7)],
+        ),
+        (
             "a crash cut the later term and its cut from the trace",
             true,
             [
@@ -1245,6 +1279,11 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             vec![term(2), installed(7, 2), term(3)],
         ),
         (
+            "a snapshot below the target left the rest of its log",
+            true,
+            vec![term(2), entry(7), installed(6, 2)],
+        ),
+        (
             "the snapshot that took its log to the target ends in another leader's entry",
             false,
             vec![term(2), installed(7, 1)],
@@ -1279,6 +1318,15 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             [
                 vec![term(2), entry(7), removed(A), born(0)],
                 restated(3).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "it was removed after its answer, and a crash cut its next creation from the trace",
+            true,
+            [
+                vec![term(2), entry(7), removed(A), crashed(4)],
+                restated(2).to_vec(),
             ]
             .concat(),
         ),
