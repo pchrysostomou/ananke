@@ -14,7 +14,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 scripts/check-direct-io.sh
 cargo doc --workspace --no-deps --all-features
-cargo test --profile sweep --workspace --all-features --all-targets
+cargo test --no-fail-fast --profile sweep --workspace --all-features --all-targets
 scripts/check-nightly-shards.sh --profile sweep
-cargo test --profile sweep --workspace --all-features --doc
+cargo test --no-fail-fast --profile sweep --workspace --all-features --doc
 echo "gate: green"

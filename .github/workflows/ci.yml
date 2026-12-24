@@ -119,7 +119,7 @@ jobs:
           scripts/nightly.sh --ci "$SHARD"
           if [[ "$SHARD" == rest ]]; then
             scripts/check-nightly-shards.sh
-            cargo test --workspace --all-features --doc
+            cargo test --no-fail-fast --workspace --all-features --doc
           fi
           echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"
 

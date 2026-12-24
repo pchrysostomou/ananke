@@ -22,7 +22,7 @@
 # otherwise run its test nowhere on a green night.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test_command=(cargo test --profile sweep)
+test_command=(cargo test --no-fail-fast --profile sweep)
 workspace=(--workspace --all-features --all-targets)
 harness=(--exact)
 if [[ ${1:-} == --ci ]]; then
@@ -30,7 +30,7 @@ if [[ ${1:-} == --ci ]]; then
     group_column=5
     shift
     if [[ ${1:-} == rest ]]; then
-        test_command=(cargo test)
+        test_command=(cargo test --no-fail-fast)
     fi
 else
     tier=nightly
