@@ -1021,6 +1021,8 @@ impl Raft {
         log: Vec<Entry>,
         quarantined: bool,
     ) -> Self {
+        let mut config = config;
+        config.variants = crate::forced::raft(config.variants);
         debug_assert!(
             log.first().is_none_or(|e| e.index == snap_index + 1),
             "the log is the tail past the snapshot"
