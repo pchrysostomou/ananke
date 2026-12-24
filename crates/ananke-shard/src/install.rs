@@ -4468,6 +4468,76 @@ pub(crate) mod tests {
         }
     }
 
+    /// The engine does one install or deletion at a time and refuses another meanwhile. A replica
+    /// whose deletion it refuses stays whole, with its mark beside it. The task says that nothing
+    /// was deleted, so the core goes on, and the next try deletes it. Where the switch of the
+    /// deletion itself fails, nobody knows which state the disk holds, and the engine does no more
+    /// work (D-054). Then the task answers with the error, which stops the node.
+    // D-166
+    #[test]
+    fn a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Engine {
+            DeletesElsewhere,
+            CannotSwitch,
+        }
+        for engine in [Engine::DeletesElsewhere, Engine::CannotSwitch] {
+            let ((), trace) = on_a_node_with_a_disk(move |env| async move {
+                let (mut task, _follower, proof, held) = out_at_four(&env, (5, None)).await;
+                let store = lock(&task.stores)[&R2].clone();
+                let elsewhere = || store.engine().delete_range(key("x0")..key("x9"));
+                let answer = |task: &Task<ananke_env::sim::SimEnv>| {
+                    let told = task.local.remove_first(|local| {
+                        matches!(local, crate::server::Local::CollectionFinished { range, .. } if *range == R2)
+                    });
+                    let Some(crate::server::Local::CollectionFinished { result, .. }) = told else {
+                        panic!("{engine:?}: no answer, so the core stays held");
+                    };
+                    result
+                };
+                let whole = |task: &Task<ananke_env::sim::SimEnv>| {
+                    lock(&task.stores).contains_key(&R2)
+                        && lock(&task.descriptors).get(&R2) == Some(&held)
+                };
+                match engine {
+                    Engine::DeletesElsewhere => {
+                        let other = elsewhere();
+                        task.job(SnapJob::Collect(proof.clone())).await;
+                        let answered = env.clock().now();
+                        let deleted = answer(&task).expect("the engine stays up");
+                        assert!(!deleted, "the engine refused it");
+                        other.await.expect("the other deletion");
+                        assert!(env.clock().now() > answered, "the other one ran on");
+                        assert!(whole(&task) && task.marks.of(R2).is_some());
+                        let stored = store.engine().get(&store.prefix().descriptor_key()).await;
+                        assert_eq!(stored.expect("a read"), Some(held.encode()));
+                        task.job(SnapJob::Collect(proof)).await;
+                        assert!(answer(&task).expect("the engine stays up"));
+                        assert!(!whole(&task));
+                    }
+                    Engine::CannotSwitch => {
+                        // One first, so that the next writes no manifest before its own.
+                        elsewhere().await.expect("a deletion");
+                        // A directory where the switch makes its file.
+                        let in_the_way = Path::new("/n1/CURRENT.tmp");
+                        let made = env.fs().create_dir_all(in_the_way).await;
+                        made.expect("a directory");
+                        task.job(SnapJob::Collect(proof)).await;
+                        assert!(answer(&task).is_err(), "the node has to stop");
+                        assert!(store.engine().quiesced() && whole(&task));
+                    }
+                }
+            });
+            if engine == Engine::DeletesElsewhere {
+                let removed = trace
+                    .iter()
+                    .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
+                    .count();
+                assert_eq!(removed, 1, "the next try alone deletes it");
+            }
+        }
+    }
+
     /// What a collection asks before it writes the mark it asks again after that: a file and its
     /// directory take the disk's time to become durable. A replica that heard its leader
     /// meanwhile stays, and so does one whose span another range's replica came to stand in. The

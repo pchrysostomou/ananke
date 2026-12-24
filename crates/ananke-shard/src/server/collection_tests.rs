@@ -1348,7 +1348,7 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
 /// The host traces where it holds its replica's core to delete it, and where it lets the core
 /// go on with nothing deleted. A core that takes no tick owes no election, so the timer check
 /// reads both. A proof it does not act on, since the leader was heard after it, holds nothing.
-/// A deletion has a record of its own.
+/// A deletion has a record of its own. One that failed stops the node, and has none.
 #[test]
 fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
     let ((), trace) = on_a_node(|env| async move {
@@ -1374,6 +1374,17 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
         assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        let failed = Local::CollectionFinished {
+            range: X,
+            result: Err(std::io::Error::other("the switch failed")),
+        };
+        assert!(matches!(
+            host.local_core(&failed, &core),
+            CoreWork::Failed(_)
+        ));
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
         assert!(matches!(
             host.local_core(&finished(true), &core),
             CoreWork::Remove
@@ -1393,7 +1404,7 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
             _ => None,
         })
         .collect();
-    assert_eq!(holds, ["held", "let go", "held"]);
+    assert_eq!(holds, ["held", "let go", "held", "held"]);
 }
 
 /// Once its replica is collected, server 1 answers for X as a node that never held it. A
