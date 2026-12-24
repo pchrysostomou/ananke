@@ -53,8 +53,13 @@ machines runs inside a deterministic simulator, which injects the faults under a
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A and B are done (tag `phase-3-stage-b`). Stage C (descriptors, routing, the meta range and split) is nearly done |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 20 in the Raft core, 56 in the node and 14 in the range layer, plus 4 in the WAL and 12 in the engine |
+<<<<<<< HEAD
+| **Known-buggy variants** | 20 in the Raft core, 59 in the node and 25 in the range layer, plus 4 in the WAL and 12 in the engine |
+| **Checks read off the trace** | 21 of the 23 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 13 to 23, the tiling check (19) among them since S7. The two merge checks (11 and 12) come with Stage E |
+=======
+| **Known-buggy variants** | 20 in the Raft core, 59 in the node and 26 in the range layer, plus 4 in the WAL and 12 in the engine |
 | **Checks read off the trace** | 15 of the 22 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 16 to 20, the tiling check (19) among them since S7. The move and merge checks (11 to 15, 21, 22) come with Stages D and E |
+>>>>>>> phase-3-stage-d-collection-crash
 
 ---
 
@@ -236,7 +241,7 @@ flowchart LR
 | `ananke-raft` | **Done and tagged.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | Tagged `v0.3.0`; **never published**, so `cargo add ananke-raft` finds nothing |
 | `ananke-shard` | **Phase 3, in progress (Stage C).** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits. Merge, moves and the rebalancer are Stages D and E | Not released |
 | `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | `publish = false` |
-| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
+| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `collection`, `move`, `returning`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
 | `ananke` | A placeholder reserving the name | 0.1.0 and 0.2.0 on crates.io |
 | `ananke-txn`, `ananke-sql` | Planned for Phases 4 and 5. No code yet | None |
 
