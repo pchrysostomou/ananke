@@ -39405,7 +39405,9 @@ A server's *first store* is the one that could vote. A *later store* is one that
    two new servers that both said it, each would keep the leader waiting for the other.
 2. **The fence.** A leader gets the mark in an answer of its own term, from a voter or a learner for
    which it has no fence in this term. It appends a no-op at the end of its log and sends it to the
-   others at once. Only then does it count anything of the answer.
+   others at once. Only then does it count anything of the answer. An answer to an append of an
+   earlier term has the mark too, and the leader takes nothing from it, the mark included (D-215,
+   rule 6). So nothing of it needs a fence, and the next answer has the mark again.
 3. **The count.** Until the leader's commit index reaches the fence, the follower is in no majority
    of that leader, for a commit or for check quorum. It helps no other follower's fence. Where the
    follower is a learner, an answer with the mark ends no catch-up round, and it takes back what the
