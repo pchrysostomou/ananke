@@ -10676,6 +10676,45 @@ mod tests {
         );
     }
 
+    /// The other way round: an answer to an update leaves the refill's target alone. Server 2 says
+    /// that server 3 leads range 1. The next update of the errand goes to server 3, and the refill
+    /// goes on in its own order.
+    ///
+    /// Counted for the refill too, the answer would take range 1's leader for range 0's.
+    // D-209
+    #[test]
+    fn an_answer_to_an_update_leaves_the_refills_target_alone() {
+        let script = vec![
+            (0, Does::Refill),
+            (10, update(5)),
+            (20, not_leader(META_RANGE, 3, Some(3))),
+        ];
+        assert_eq!(
+            meta_task(&[], 220, script).0,
+            [
+                (1, 1, 2),
+                (11, 1, 3),
+                (101, 2, 2),
+                (111, 3, 3),
+                (201, 3, 2),
+                (211, 2, 3)
+            ]
+        );
+    }
+
+    /// The network makes a second copy of an acknowledgement, and it comes while the next update
+    /// is outstanding. It says that server 1 leads still, so the first tick after it stays there.
+    // D-209
+    #[test]
+    fn a_late_answer_to_an_update_is_heard_for_the_next_one() {
+        let done = || Does::Answer(META_RANGE, 2, Reply::Outcome(Outcome::Done));
+        let script = vec![(0, update(5)), (10, done()), (20, update(6)), (30, done())];
+        assert_eq!(
+            meta_task(&[], 240, script).0,
+            [(1, 1, 2), (21, 1, 3), (121, 1, 3), (221, 2, 3)]
+        );
+    }
+
     /// An outcome ends the request that it answers and no other. The network makes a second copy
     /// of the first refill's grant, and it comes while the second refill is outstanding. The
     /// second refill is still asked for. The copy counts as an answer that says who leads, so the
