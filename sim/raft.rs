@@ -16007,23 +16007,26 @@ mod tests {
     ///
     /// 1. After a 500 ms **isolation**, seed 5: no split asked at all. The plainest
     ///    reading of "injects nothing", but not a shape the sweep can produce.
-    /// 2. After a **`Split` not done**, seed 0: the sweep's own shape, and the only one it
+    /// 2. After a **`Split` not done**, seed 20: the sweep's own shape, and the only one it
     ///    reaches the branch with, since [`Schedule::draw_on_the_node`] inserts
     ///    `Fault::Split` at `at` and this arm at `after >= at + 1` on every seed. Part 1
     ///    cannot tell a `last_heal` keyed on the split *asked* from one keyed on the split
-    ///    *done*; this part can (#196's review, B3). Seed 0's split goes unanswered within
+    ///    *done*; this part can (#196's review, B3). Seed 20's split goes unanswered within
     ///    the admin's round, an ordinary outcome of a split asked (361 of 1 941 at D-100's
     ///    thousand).
     /// 3. After a **`Split` done**, seed 5: the arm fires.
     ///
-    /// Seed 5 is pinned for part 3 because its split is done and seed 0 for part 2 because
+    /// Seed 5 is pinned for part 3 because its split is done and seed 20 for part 2 because
     /// its is not. Should a change redraw either the other way, that part's first assertion
-    /// says so and another seed is to be pinned.
+    /// says so and another seed is to be pinned. Part 2 stood on seed 0 until D-209 and D-210:
+    /// with either of them the split of that run is done. Seed 20 is the first whose split is
+    /// not, and 19 of seeds 0..300 are so.
     // D-120: the no-split branch is the arm's settle alone, by design.
+    // D-221: part 2 on seed 20.
     #[test]
     fn a_split_from_restarted_with_no_split_done_is_its_settle_alone() {
         const SEED: u64 = 5;
-        const UNANSWERED: u64 = 0;
+        const UNANSWERED: u64 = 20;
         let origin = Instant::default();
         let warmup = Duration::from_millis(1200);
         let quiet = election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200);
