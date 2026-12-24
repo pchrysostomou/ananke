@@ -365,7 +365,7 @@ impl Beside {
     ///
     /// On a voter of P the split makes R. Where R is there, that is a second time, and the
     /// created-twice clause names it. What comes next goes by the log that R had there
-    /// ([`Self::given_up`]). If it had none, the node refuses every entry that R commits from
+    /// (`given_up`). If it had none, the node refuses every entry that R commits from
     /// there on. If it had one, the store that the split made does not open, and R goes on in the
     /// one that the install made. Where P splits twice, the first split does the same with its own
     /// right half, and leaves the overlap that [`Beside::check`] asserts. If the node takes both
