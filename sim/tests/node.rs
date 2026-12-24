@@ -8153,129 +8153,177 @@ fn seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_hal
         .unwrap_or_else(|violation| panic!("the correct node fails seed 189: {violation}"));
 }
 
-/// Seed 3478 under `SharedSnapshotDir`: **an install puts down an older snapshot's table, and
-/// check 24 alone sees it** (#364, D-216).
-///
-/// 1. Node 2 leads range 2 and streams its snapshot at 30 to node 3. Node 3 crashes with the
-///    stream's table in its staging directory.
-/// 2. Later node 2 leads the range again and takes its snapshot at 36 five times, each time into
-///    the one directory that the variant gives the index. The clean-up after the fourth take
-///    empties that directory while the fifth is writing there, and takes its table away.
-/// 3. The stream that opens then has a manifest and no table. Node 3 writes it into the same
-///    staging directory, beside the table that the first stream left there. That table has the
-///    name which the manifest gives.
-/// 4. The install puts that table down. Node 3 holds the two keys the range had at 30, where it
-///    has none at 36.
-///
-/// The files are no part of the trace ([run
-/// 51406225793](https://github.com/pchrysostomou/ananke/actions/runs/51406225793) printed them).
-/// The test asserts what is: the takes and their one directory, the stream that the crash cut, and
-/// an install that holds what the take at 30 held. With the one record out of the trace that says
-/// what node 3 holds, the run passes every check.
-///
-/// The seed was found before D-217, which changes what a clean-up of old versions empties and when
-/// it reads the record. So the pin runs the node as it was then ([`node_as_found`]). Such a run
-/// takes its cores from [`raft_as_found`] and its range set from [`ranges_as_found`].
+/// An install that put down an older snapshot's table (#364, D-216), read off a run's trace.
+// D-221
+#[derive(Debug)]
+struct OlderTable {
+    /// The node that installed, the range, and the index of the snapshot it was streamed.
+    install: (u64, u64, u64),
+    /// The record in which the node says what it holds.
+    installed: usize,
+    /// The directories of the leader's takes at that index before the stream.
+    takes: Vec<String>,
+    /// The index of the older snapshot, whose keys the node holds.
+    older: u64,
+}
+
+/// The first install that check 24 names, if it put down an older snapshot's table: a crash of
+/// the node cut an earlier stream of the range to it, and the node holds what the snapshot of that
+/// stream held, where the snapshot it was streamed holds something else.
 // D-216
-// D-217: run as found.
-#[test]
-fn seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it() {
-    const SEED: u64 = 3478;
-    // Not [`buggy_as_found`]: the seed was found with D-195's answers on.
-    let mut report = raft::run_on_the_node(
-        SEED,
-        raft_as_found(Variant::SharedSnapshotDir),
-        node_as_found(NodeVariants::correct()),
-        ranges_as_found(RangeVariants::correct()),
-    );
-    // The index of the snapshot of range 2 that a record says `node` read back, the user keys it
-    // held, and their digest.
-    let read_back = |record: &TraceRecord, node: u64| match record.event {
+// D-221
+fn older_table(report: &raft::Report) -> Option<OlderTable> {
+    let words = invariants::folded(&report.records)
+        .verdict_of(Fold::InstalledState)
+        .err()?;
+    let number = |after: &str| -> Option<u64> {
+        let (_, rest) = words.split_once(after)?;
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    let (node, range) = (number("node ")?, number("installed range ")?);
+    let index = number("snapshot at index ")?;
+    // What a record says `server` read back of a snapshot of the range: the index, the user keys
+    // and their digest.
+    let read_back = |record: &TraceRecord, server: u64| match record.event {
         TraceEvent::RaftSnapshotState {
-            server,
-            range: 2,
+            server: s,
+            range: g,
             last_index,
             user_keys,
             user_digest,
             ..
-        } if server == node => Some((last_index, user_keys, user_digest)),
+        } if (s, g) == (server, range) => Some((last_index, user_keys, user_digest)),
         _ => None,
     };
-    let last_read_back = |node: u64, before: usize| {
+    let last_read_back = |server: u64, before: usize| {
         let mut earlier = report.records[..before].iter().rev();
-        earlier.find_map(|record| read_back(record, node))
+        earlier.find_map(|record| read_back(record, server))
     };
-    let last = |before: usize, is: &dyn Fn(&TraceEvent) -> bool| {
-        report.records[..before]
-            .iter()
-            .rposition(|record| is(&record.event))
-            .expect("the record is in the trace")
-    };
-    let opens = |event: &TraceEvent| {
-        matches!(
-            event,
+    // The last stream of the range to the node that opened before a record, and who sent it.
+    let stream = |before: usize| {
+        let mut earlier = report.records[..before].iter().enumerate().rev();
+        earlier.find_map(|(at, record)| match record.event {
             TraceEvent::RaftSnapshotStreams {
-                server: 2,
-                range: 2,
-                to: 3,
+                server,
+                range: g,
+                to,
                 ..
-            }
-        )
+            } if (g, to) == (range, node) => Some((at, server)),
+            _ => None,
+        })
     };
-    let crashes =
-        |event: &TraceEvent| matches!(event, TraceEvent::NodeCrashed { node } if node.get() == 3);
-
-    // The install, the stream that fed it, its node's crash before that, and the stream which
-    // that crash cut.
-    let installed = report
-        .records
-        .iter()
-        .position(|record| read_back(record, 3).is_some_and(|(index, ..)| index == 36))
-        .expect("node 3 installs range 2's snapshot at 36");
-    let opened = last(installed, &opens);
-    let crashed = last(opened, &crashes);
-    let cut = last(crashed, &opens);
-    let takes: Vec<_> = report
-        .snapshot_takes()
-        .into_iter()
-        .filter(|take| (take.server, take.range, take.index) == (2, 2, 36) && take.record < opened)
+    let holds = |record: &TraceRecord| read_back(record, node).filter(|held| held.0 == index);
+    let installed = report.records.iter().position(|r| holds(r).is_some())?;
+    let (_, keys, digest) = holds(&report.records[installed])?;
+    let (opened, leader) = stream(installed)?;
+    let crashed = report.records[..opened].iter().rposition(|record| {
+        matches!(record.event, TraceEvent::NodeCrashed { node: n } if u64::from(n.get()) == node)
+    })?;
+    let (cut, sender) = stream(crashed)?;
+    let (older, older_keys, older_digest) = last_read_back(sender, cut)?;
+    let (streamed, streamed_keys, streamed_digest) = last_read_back(leader, opened)?;
+    let takes = report.snapshot_takes().into_iter();
+    let takes: Vec<String> = takes
+        .filter(|take| (take.server, take.range, take.index) == (leader, range, index))
+        .filter(|take| take.record < opened)
+        .map(|take| format!("{:?}", take.dir))
         .collect();
+    let holds_the_older = (older_keys, older_digest) == (keys, digest) && older < index;
+    let not_the_streamed = streamed == index && (streamed_keys, streamed_digest) != (keys, digest);
+    (holds_the_older && not_the_streamed).then_some(OlderTable {
+        install: (node, range, index),
+        installed,
+        takes,
+        older,
+    })
+}
+
+/// Seed 1684 under `SharedSnapshotDir`: **an install puts down an older snapshot's table, and
+/// check 24 names it** (#364, D-216).
+///
+/// 1. Node 2 leads range 3 and streams its snapshot at 209 to node 3. Node 3 crashes at 22.745 s
+///    with the stream's table in its staging directory.
+/// 2. Node 2 takes the range's snapshot at 227 twice, both times into the one directory that the
+///    variant gives the index. The clean-up after the first take empties that directory at
+///    23.456 s, while the second is writing there, and takes its table away.
+/// 3. The stream that opens at 23.494 s then has a manifest and no table. Node 3 writes it into
+///    the same staging directory, beside the table that the first stream left there. That table
+///    has the name which the manifest gives.
+/// 4. The install puts that table down. Node 3 holds the two keys the range had at 209, where it
+///    has three at 227.
+///
+/// The files are no part of the trace ([run
+/// 51643391573](https://github.com/pchrysostomou/ananke/actions/runs/51643391573) printed them).
+/// The test asserts what is: the takes and their one directory, the stream that the crash cut, and
+/// an install that holds what the take at 209 held. With the one record out of the trace that says
+/// what node 3 holds, the run fails on the read bound alone, which is this variant's load and says
+/// nothing of what a replica holds.
+///
+/// **D-217 does not keep the directory whole here.** Its clean-up leaves what lies between the take
+/// that has ended and the one that the record names. Under the variant both count on, 127 and 128
+/// here, and the directory's own number stays 0. So the clean-up takes it for an old version.
+///
+/// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
+/// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
+/// which moved the seed, and no variant takes the question out. On the node as it stands check 24
+/// compares installs on that seed and names none, which is asserted.
+// D-216
+// D-221: from seed 3478, on the node as it stands.
+#[test]
+fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
+    const SEED: u64 = 1684;
+    let mut report = buggy(SEED, Variant::SharedSnapshotDir);
+    let shape = older_table(&report)
+        .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
+    assert_eq!(
+        (shape.install, shape.older),
+        ((3, 3, 227), 209),
+        "seed {SEED}: {shape:?}"
+    );
     assert!(
-        takes.len() == 5 && takes.iter().all(|take| take.dir == takes[0].dir),
-        "seed {SEED}: the takes at 36 before the stream: {takes:?}"
-    );
-    let (index, keys, digest) = last_read_back(2, cut).expect("a take before the first stream");
-    assert_eq!(
-        (index, keys),
-        (30, 2),
-        "seed {SEED}: the stream that was cut"
-    );
-    assert_eq!(last_read_back(2, opened), Some((36, 0, 0)), "seed {SEED}");
-    assert_eq!(
-        read_back(&report.records[installed], 3),
-        Some((36, keys, digest)),
-        "seed {SEED}: node 3 holds something else than the snapshot at 30 held"
+        shape.takes.len() == 2 && shape.takes[0] == shape.takes[1],
+        "seed {SEED}: the takes at 227 before the stream: {shape:?}"
     );
 
-    // Check 24 names it, and no other check of the run does.
+    // Check 24 names the run.
     let why = report.check().expect_err("the install is wrong");
     assert_eq!(mechanism(&why), "installed state", "seed {SEED}: {why}");
     assert!(
-        why.contains("node 3 installed range 2's snapshot at index 36 of term 12 and holds 2 user"),
+        why.contains(
+            "node 3 installed range 3's snapshot at index 227 of term 13 and holds 2 user"
+        ),
         "{why}"
     );
     println!("seed {SEED}: {why}");
-    report.records.remove(installed);
+
+    // Without the record in which node 3 says what it holds, the read bound speaks, as the
+    // variant's load: the clients' writes complete, and the correct node passes the seed. Without
+    // the records of that too, the run passes every check.
+    report.records.remove(shape.installed);
+    let load = report.check().expect_err("node 2 fails on the read bound");
+    assert!(
+        read_bound_is_the_variants_load(&report, &load),
+        "another check sees seed {SEED}: {load}"
+    );
+    report
+        .records
+        .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
     report
         .check()
         .unwrap_or_else(|violation| panic!("another check sees seed {SEED}: {violation}"));
 
-    // The pair: the correct node on the seed, with installs of its own.
-    let correct_run = correct(SEED);
-    correct_run
-        .check()
-        .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
-    assert!(!invariants::installs_compared(&correct_run.records).is_empty());
+    // The correct node installs on the seed as well.
+    assert!(!invariants::installs_compared(&correct(SEED).records).is_empty());
+
+    // The seed that was the pin: installs to compare, and none that check 24 names.
+    let moved = buggy(3478, Variant::SharedSnapshotDir);
+    assert!(!invariants::installs_compared(&moved.records).is_empty());
+    invariants::folded(&moved.records)
+        .verdict_of(Fold::InstalledState)
+        .unwrap_or_else(|violation| panic!("seed 3478 has such an install again: {violation}"));
 }
 
 /// Seed 32 of the correct node (seed 105 until the Stage C integration): **a half is read

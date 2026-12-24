@@ -37790,7 +37790,8 @@ the runs of variants that something else catches later, and move their pins.
   table goes. The stream to node 3 then carries no table. A crash had cut node 3's stream of the
   snapshot at 30, and that stream's table still lies in its staging directory under the same name.
   So the install at 36 puts down the two keys of 30, where the range has none. No other check fails
-  the run. This is the pin.
+  the run. This was the pin. D-166's question to the range's leader moved the seed, and seed 1684 is
+  the pin now, with the same cause (D-221).
 - *Seed 2047 is not.* Node 3 holds range 5 from 18.437 s on, for an install at 197. Its old core had
   handed the `apply` task entry 194, which deletes `k7`, and that applies at 18.495 s. The install has
   its number by then, and it switches at 18.549 s. The delete's number is higher, so the delete
@@ -37982,7 +37983,8 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
   `an_install_with_no_take_in_the_trace_is_counted_and_not_judged`,
   `a_take_read_beside_an_install_is_no_witness`,
   `an_install_that_moved_on_or_was_cut_is_counted_and_not_judged` and
-  `check_24_is_asked_at_a_runs_end_and_stops_no_run` have the lines.
+  `check_24_is_asked_at_a_runs_end_and_stops_no_run` have the lines. The last one also holds that every
+  other fold passes a trace with such an install, so check 24 alone sees it there.
 - `check_24_fails_exactly_where_an_install_or_a_take_holds_other_than_the_first_take` goes through
   every history of up to three takes and installs of one range at two indexes, with every read and
   every state of the replica. Of 81,650 histories 9,564 fail, and the counts agree on the others.
@@ -37994,8 +37996,10 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
   (`server/switch_tests.rs`) is the schedule above through the node's own `apply` and `snapshot`
   tasks. The correct node passes and the older range's key is counted. A job of the range itself waits
   there. Under `JobsRunInsideTheSwitch` it runs, and the check names its key.
-- `seed_3478_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_alone_sees_it`
-  (`sim/tests/node.rs`) is the pin. It asserts the older table and that every other fold passes.
+- `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it`
+  (`sim/tests/node.rs`) is the pin, on the node as it stands (D-221). It asserts the older table, and
+  that without this install the run fails on the read bound alone. That is the variant's load, and it
+  says nothing of what a replica holds.
 
 **Each line taken out**, one at a time, beside controls that passed. Every plant was caught. The
 tables give the tests by their first words. Five begin with `a_new_voter_`. In three of them check
@@ -38315,7 +38319,7 @@ what it asks of such a key now.
 
 Replay with `cargo test -p ananke-raft --test invariants`,
 `cargo test -p ananke-shard --lib -- invariants::` and `cargo test -p ananke-sim --test node --
-seed_3478_ a_node_that_a_move_put`.
+seed_1684_ a_node_that_a_move_put`.
 
 ---
 
@@ -38334,7 +38338,7 @@ between:
 
 If the table goes, and the take writes the rest after that, the version reads complete with a table
 missing. A leader streams it. The follower's engine refuses such a snapshot, or takes an older table
-that a cut stream left under the same name (D-216, seed 3478). The one-group server lists first, and
+that a cut stream left under the same name (D-216, seed 1684). The one-group server lists first, and
 the doc of its `sweep_versions` says why.
 
 No run has lost anything by it. At 1,000 seeds of the node sweep and of the sharded one, a clean-up
@@ -38531,7 +38535,9 @@ The second is one of a variant alone. `SharedSnapshotDir` gives every version th
 record of a take has that number. So a clean-up of the node before this entry emptied every version
 that no stream and no wait read, the one that the record names among them. The first form of rule 2
 asked for the number on its own and did the same. Now those behind the ended take's index stay, up
-to the record's. With the first form
+to the record's. The version at that index itself still goes. So where the range's next take has the
+same index, a clean-up can still take the table from under it, and D-216's pinned run does so on the
+node as it stands (seed 1684, D-221). With the first form
 `seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone` failed in
 place of the second test. It passes again: its run changes at 13.23 s and does not reach the pin's
 situation on the node as it stands
@@ -38556,7 +38562,7 @@ The node was searched for a list or a record that is older than what it decides 
   ([51432323256](https://github.com/pchrysostomou/ananke/actions/runs/51432323256)).
 - **A node that crashed inside a stream keeps its staging directory**, and the next stream from that
   sender writes over it without emptying it. Every file of a whole version is written over, but a
-  file that was longer keeps its old end, and one that the new stream lacks stays. Seed 3478 of
+  file that was longer keeps its old end, and one that the new stream lacks stays. Seed 1684 of
   D-216 needs it.
 
 The last two are not repaired here. They are points 1 and 2 of [#373](https://github.com/pchrysostomou/ananke/issues/373).
