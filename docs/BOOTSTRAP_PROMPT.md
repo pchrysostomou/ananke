@@ -159,14 +159,18 @@ one place where the batch's other parts add theirs. The pins that moved are
 repaired by the batch's one audit.
 
 **2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
-Check 13 reads the log that a new voter had under its leader, so a cut under a
-later term no longer fails it. Check 21 goes by the incarnation: a start with the
-one its node removed is a deletion that did not last, and a start with another one
-is a new replica. A start must state every replica its node has, which is check
-23's to ask (D-211), and an install must hold what its take held, which is check
-24. Every sweep of the correct server prints how often these had something to judge.
+Check 13 asks what a new voter's log took from its leader since the leader accepted
+the change. A cut under a later term, or the replica's removal, no longer fails it,
+and an answer from before the change no longer passes it. What a store took that is
+gone since counts until the leader has heard a later one, or last that there is none.
+Check 21 goes by the incarnation: a start with the one its node removed is a deletion
+that did not last, and a start with another one is a new replica. A start must state
+every replica its node has, which is check 23's to ask (D-211), and an install must
+hold what its take held, which is check 24. Every test that runs the correct node over
+seeds, and has it pass these checks, prints how often they had something to judge.
 The node's clean-up of old snapshot versions now lists the directories before it
-reads the record, and it empties only what is older than the take it runs behind.
+reads the record, and it empties only what is older than the take it runs behind, or
+than an install after that take.
 That moves some of the sweeps' schedules. A pin found before it runs as it was
 found with `node_as_found`, and the pins that moved are repaired by the batch's
 one audit. An entry of an old core could still apply under an install's switch
@@ -280,7 +284,7 @@ snapshot from node 4, and the hold's write stays unanswered. The Raft checks
 are compared over the move's runs as the range layer's are, in pieces against
 whole. Check 13 can fail a correct run in which a leader that was replaced ends
 its round late. No run here reaches that. It has to be settled before moves join
-the sharded sweep.
+the sharded sweep (D-216 settles it).
 
 **2026-12-23, Stage D, the replication factor through a move (D-168).**
 `sim/move.rs` holds its first directed move, shape (a). A stayer crashes the

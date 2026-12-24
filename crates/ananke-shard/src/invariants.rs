@@ -3795,6 +3795,22 @@ mod tests {
         }
     }
 
+    /// The traces that `records` make with `other` put in, one for each place it can have. It
+    /// happens when the record after it does, or with the last one.
+    // D-216
+    fn with_another(records: &[TraceRecord], other: &TraceRecord) -> Vec<Vec<TraceRecord>> {
+        let put_in = |place: usize| {
+            let mut other = other.clone();
+            let beside = records.get(place).or(records.last());
+            other.at = beside.map_or(other.at, |record| record.at);
+            other.decided = other.at;
+            let mut records = records.to_vec();
+            records.insert(place, other);
+            records
+        };
+        (0..=records.len()).map(put_in).collect()
+    }
+
     #[test]
     fn membership_acceptance_requires_an_apply_on_this_leader_in_its_term() {
         let leader = |server, range, term, last_index| {

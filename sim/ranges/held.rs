@@ -94,6 +94,17 @@ impl Case {
         self == Self::Twice || !self.votes()
     }
 
+    /// The voters that the run takes on, one with each of its changes: node 4 in P, node 4 in R,
+    /// the node in the range that it is to hold, and the node in P.
+    // D-216
+    fn taken_on(self) -> usize {
+        match self {
+            Self::Voter | Self::Restarted | Self::Twice => 0,
+            Self::Part => 2,
+            Self::NonVoter | Self::NonVoterPart => 3,
+        }
+    }
+
     /// The keys, written after the split, of the range that the node holds.
     #[must_use]
     pub fn keys(self) -> &'static [&'static str] {
@@ -297,7 +308,8 @@ impl Beside {
         let folds = invariants::folded_for_moves(&self.records);
         let early = self.case.described_early();
         let mut wrong = Vec::new();
-        match (sound(self.seed, &self.records), self.overlap_before()) {
+        let sound = sound(self.seed, &self.records, self.case.taken_on());
+        match (sound, self.overlap_before()) {
             (Ok(()), None) if !early => {}
             (Err(why), Some(overlap)) if early && why.ends_with(&overlap) => {}
             other => wrong.push(format!(
@@ -353,7 +365,7 @@ impl Beside {
     ///
     /// On a voter of P the split makes R. Where R is there, that is a second time, and the
     /// created-twice clause names it. What comes next goes by the log that R had there
-    /// ([`Self::given_up`]). If it had none, the node refuses every entry that R commits from
+    /// (`given_up`). If it had none, the node refuses every entry that R commits from
     /// there on. If it had one, the store that the split made does not open, and R goes on in the
     /// one that the install made. Where P splits twice, the first split does the same with its own
     /// right half, and leaves the overlap that [`Beside::check`] asserts. If the node takes both

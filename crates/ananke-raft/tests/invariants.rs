@@ -13,6 +13,8 @@
 //! The two groups are [`A`] and [`B`]: [`SINGLE_GROUP`], the group today's server
 //! keeps its state under, and the next range id.
 
+use std::collections::BTreeSet;
+
 use ananke_env::{ApplyEffect, RangeCause, RangeRemovedCause, RecoveredAs, TraceEvent};
 use ananke_raft::invariants::{self, Traced};
 use ananke_raft::node::SINGLE_GROUP;
@@ -1121,6 +1123,16 @@ fn learner_round(range: u64, learner: u64, ticks: u64, caught_up: bool) -> Trace
     }
 }
 
+/// The leader that traces it takes on a change to `voters` in `term`.
+fn accepted(range: u64, voters: &[u64], term: u64) -> TraceEvent {
+    TraceEvent::RaftChangeAccepted {
+        range,
+        voters: voters.to_vec(),
+        applied: 0,
+        term,
+    }
+}
+
 fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
     checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
@@ -1132,7 +1144,11 @@ fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
 
 #[test]
 fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
-    let initial = [(1, leader(1, A, 3)), (4, append(4, A, 7, 3, 5))];
+    let initial = [
+        (1, leader(1, A, 3)),
+        (1, accepted(A, &[1, 2, 4], 3)),
+        (4, append(4, A, 7, 3, 5)),
+    ];
     let good = (1, learner_round(A, 4, 9, true));
     let change = (1, joint(1, A, &[1, 2, 4]));
     for bad in [
@@ -1168,15 +1184,21 @@ fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
             .unwrap_err()
             .starts_with("incoming voters:")
     );
+    // The new voter holds an entry of the later term, so only the round is of the wrong term.
     let new_term = [
         initial.as_slice(),
-        &[good.clone(), (1, leader(1, A, 4)), change.clone()],
+        &[
+            good.clone(),
+            (1, leader(1, A, 4)),
+            (4, append(4, A, 8, 4, 6)),
+            change.clone(),
+        ],
     ]
     .concat();
     assert!(
         incoming_verdict(&new_term)
             .unwrap_err()
-            .starts_with("incoming voters:")
+            .ends_with("without a completed catch-up round")
     );
     let extra = [initial.as_slice(), &[good, (1, joint(1, A, &[1, 2, 4, 5]))]].concat();
     assert!(incoming_verdict(&extra).unwrap_err().contains("added 5"));
@@ -1184,20 +1206,25 @@ fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
 
 #[test]
 fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
-    let initial = [(1, leader(1, A, 3)), (1, learner_round(A, 4, 1, true))];
+    let initial = [
+        (1, leader(1, A, 3)),
+        (1, accepted(A, &[1, 2, 4], 3)),
+        (1, learner_round(A, 4, 1, true)),
+    ];
     let change = (1, joint(1, A, &[1, 2, 4]));
-    for (node, range, index, passes) in [
-        (4, A, 7, true),
-        (4, A, 8, true),
-        (4, A, 6, false),
-        (5, A, 7, false),
-        (4, B, 7, false),
+    for (node, range, index, last_term, passes) in [
+        (4, A, 7, 3, true),
+        (4, A, 8, 3, true),
+        (4, A, 6, 3, false),
+        (4, A, 7, 2, false),
+        (5, A, 7, 3, false),
+        (4, B, 7, 3, false),
     ] {
         let floor = TraceEvent::RaftSnapshot {
             server: node,
             range,
             last_index: index,
-            last_term: 3,
+            last_term,
             taken: false,
         };
         let all = [initial.as_slice(), &[(node, floor), change.clone()]].concat();
@@ -1244,7 +1271,121 @@ fn an_incoming_voters_round_is_confirmed_by_its_live_log_or_snapshot_floor() {
     .unwrap();
 }
 
-// Check 13 compares the log the learner had under the leader (D-216).
+/// A round is evidence for the change that its leader has under way, and for no other (D-216).
+/// Leader 1 leads term 3 of range A throughout, and learner 4 holds its entry at the target.
+// D-216
+#[test]
+fn a_round_counts_for_the_change_that_its_leader_accepted_last() {
+    let takes = accepted(A, &[1, 2, 4], 3);
+    let round = learner_round(A, 4, 1, true);
+    let entry = |index| (4, append(4, A, index, 3, index));
+    let verdict = |middle: &[(u64, TraceEvent)]| {
+        let mut events = vec![(1, leader(1, A, 3))];
+        events.extend_from_slice(middle);
+        events.push((1, joint(1, A, &[1, 2, 4])));
+        incoming_verdict(&events)
+    };
+    let accepts = |event: &TraceEvent| (1, event.clone());
+    let without = "without a completed catch-up round";
+    let before = "before the learner's log reached its round target 7";
+    for (what, fails, middle) in [
+        (
+            "the leader accepted no change",
+            Some(without),
+            vec![entry(7), (1, round.clone())],
+        ),
+        (
+            "another server accepted it",
+            Some(without),
+            vec![(2, takes.clone()), entry(7), (1, round.clone())],
+        ),
+        (
+            "the leader accepted it in another range",
+            Some(without),
+            vec![
+                accepts(&accepted(B, &[1, 2, 4], 3)),
+                entry(7),
+                (1, round.clone()),
+            ],
+        ),
+        (
+            "the leader accepted it in a term that it no longer leads",
+            Some(without),
+            vec![
+                accepts(&accepted(A, &[1, 2, 4], 2)),
+                entry(7),
+                (1, round.clone()),
+            ],
+        ),
+        (
+            "the leader accepted the same change in an earlier term too",
+            None,
+            vec![
+                (1, leader(1, A, 2)),
+                accepts(&accepted(A, &[1, 2, 4], 2)),
+                (1, leader(1, A, 3)),
+                accepts(&takes),
+                entry(7),
+                (1, round.clone()),
+            ],
+        ),
+        (
+            "the round ended while the server led no term",
+            Some(without),
+            vec![
+                accepts(&takes),
+                entry(7),
+                (1, role(1, A, 3, "follower")),
+                (1, round.clone()),
+                (1, leader(1, A, 3)),
+            ],
+        ),
+        (
+            "the round ended before the change was accepted",
+            Some(without),
+            vec![entry(7), (1, round.clone()), accepts(&takes)],
+        ),
+        (
+            "the round ended in another change of the term",
+            Some(without),
+            vec![
+                accepts(&accepted(A, &[1, 4, 5], 3)),
+                entry(7),
+                (1, round.clone()),
+                accepts(&takes),
+                entry(8),
+            ],
+        ),
+        (
+            "the learner took the entry in another change of the term",
+            Some(before),
+            vec![
+                accepts(&accepted(A, &[1, 4, 5], 3)),
+                entry(7),
+                accepts(&takes),
+                (1, round.clone()),
+            ],
+        ),
+        (
+            "the same request came again, which changes nothing",
+            None,
+            vec![
+                accepts(&takes),
+                entry(7),
+                (1, round.clone()),
+                accepts(&takes),
+            ],
+        ),
+    ] {
+        let verdict = verdict(&middle);
+        match fails {
+            None => assert_eq!(verdict, Ok(()), "{what}"),
+            Some(why) => assert!(verdict.is_err_and(|said| said.ends_with(why)), "{what}"),
+        }
+    }
+}
+
+// Check 13 compares what the learner took into its log from the leader (D-216).
 
 fn recovered(server: u64, range: u64, term: u64) -> TraceEvent {
     TraceEvent::RaftRecovered {
@@ -1264,14 +1405,97 @@ fn crashed(node: u32) -> TraceEvent {
     }
 }
 
+/// `event`, a creation's or a recovery's, at this incarnation and not at the 2 that the helpers
+/// give every replica.
+fn at_incarnation(which: u64, mut event: TraceEvent) -> TraceEvent {
+    if let TraceEvent::RangeCreated { incarnation, .. }
+    | TraceEvent::RaftRecovered { incarnation, .. } = &mut event
+    {
+        *incarnation = which;
+    }
+    event
+}
+
+fn installed(server: u64, range: u64, last_index: u64, last_term: u64) -> TraceEvent {
+    TraceEvent::RaftSnapshot {
+        server,
+        range,
+        last_index,
+        last_term,
+        taken: false,
+    }
+}
+
+/// `server` leads, and an answer tells it that `follower` runs on another store than the one it
+/// heard last.
+fn heard(server: u64, range: u64, follower: u64, incarnation: u64) -> TraceEvent {
+    TraceEvent::RaftProgressReset {
+        server,
+        range,
+        follower,
+        incarnation,
+    }
+}
+
+/// What other replicas than learner 4's of range A trace: node 3's of A, with what happens to
+/// the whole of node 3, and node 4's own of range B. And two changes that are not the leader's:
+/// its own of range B, and a later leader's of A. And three words of another store that are not
+/// the leader's of learner 4 in A.
+fn of_other_replicas() -> Vec<(u64, TraceEvent)> {
+    let mut events = vec![
+        (3, crashed(3)),
+        (3, refused(3)),
+        (1, accepted(B, &[1, 2, 4], 2)),
+        (3, accepted(A, &[1, 2, 4], 3)),
+        (1, heard(1, A, 3, 9)),
+        (1, heard(1, B, 4, 9)),
+        (3, heard(3, A, 4, 9)),
+    ];
+    for (node, range) in [(3, A), (4, B)] {
+        events.push((node, append(node, range, 20, 2, 0xb8)));
+        events.push((node, truncate(node, range, 1)));
+        events.push((node, installed(node, range, 9, 2)));
+        for term in [1, 3] {
+            events.push((node, role(node, range, term, "follower")));
+            events.push((node, at_incarnation(9, recovered(node, range, term))));
+        }
+        events.push((node, at_incarnation(9, created(range, &[1, 2, 3], 9, 2))));
+        events.push((node, removed(range)));
+    }
+    events
+}
+
 /// The verdict on leader 1's joint entry in term 2, which takes on learner 4 after a round to
-/// index 7, where node 4 traced `learner` before that round ended.
-fn joined_after(learner: &[TraceEvent]) -> Result<(), String> {
-    let mut events = vec![(1, leader(1, A, 2))];
-    events.extend(learner.iter().map(|event| (4, event.clone())));
-    events.push((1, learner_round(A, 4, 1, true)));
-    events.push((1, joint(1, A, &[1, 2, 4])));
-    incoming_verdict(&events)
+/// index 7. Node 4 traced `before` when the leader accepted the change, and `since` when the
+/// round ended. The leader's own word of another store is its record there ([`heard`]). The
+/// verdict is the same with each record of another replica put in at each place.
+fn joined(before: &[TraceEvent], since: &[TraceEvent]) -> Result<(), String> {
+    let verdict = |middle: &[(u64, TraceEvent)]| {
+        let mut events = vec![(1, leader(1, A, 2))];
+        events.extend_from_slice(middle);
+        events.push((1, learner_round(A, 4, 1, true)));
+        events.push((1, joint(1, A, &[1, 2, 4])));
+        incoming_verdict(&events)
+    };
+    let mut middle: Vec<_> = before.iter().map(|event| (4, event.clone())).collect();
+    middle.push((1, accepted(A, &[1, 2, 4], 2)));
+    middle.extend(since.iter().map(|event| {
+        let of_the_leader = matches!(event, TraceEvent::RaftProgressReset { .. });
+        (if of_the_leader { 1 } else { 4 }, event.clone())
+    }));
+    let alone = verdict(&middle);
+    for other in of_other_replicas() {
+        for place in 0..=middle.len() {
+            let mut beside = middle.clone();
+            beside.insert(place, other.clone());
+            assert_eq!(
+                verdict(&beside),
+                alone,
+                "{other:?} at {place} of {middle:?}"
+            );
+        }
+    }
+    alone
 }
 
 /// #354, seed 822 of the run that found it. Node 3 leads range A in term 1, cut off from
@@ -1283,6 +1507,7 @@ fn joined_after(learner: &[TraceEvent]) -> Result<(), String> {
 fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answer() {
     let events = [
         (3, leader(3, A, 1)),
+        (3, accepted(A, &[1, 3, 4], 1)),
         (4, role(4, A, 1, "follower")),
         (4, append(4, A, 6, 1, 0xa6)),
         (4, append(4, A, 7, 1, 0xa7)),
@@ -1300,8 +1525,8 @@ fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answe
     assert_eq!(checker.incoming_judged(), judged(1, 1));
     // With the answer first there is nothing to look back for.
     let mut first = events.to_vec();
-    let answered: Vec<_> = first.drain(6..).collect();
-    first.splice(4..4, answered);
+    let answered: Vec<_> = first.drain(7..).collect();
+    first.splice(5..5, answered);
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
     checker.extend(first.iter().map(|(node, e)| Traced::new(Some(*node), e)));
     assert_eq!(checker.incoming_voters(), Ok(()));
@@ -1313,16 +1538,24 @@ fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answe
 }
 
 /// One trace for each line of the rule, by what learner 4 did before the leader of term 2
-/// ended its round at 7.
+/// accepted the change, and what it did from there until the leader ended its round at 7.
 // D-216
 #[test]
 fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
     let term = |term| role(4, A, term, "follower");
-    let entry = |index| append(4, A, index, 1, 0xa0 + index);
+    let entry = |index| append(4, A, index, 2, 0xa0 + index);
+    let older = |index| append(4, A, index, 1, 0xb0 + index);
     let cut = |from| truncate(4, A, from);
-    let born = |floor| created(A, &[1, 2, 3], floor, 1);
+    let born = |floor| created(A, &[1, 2, 3], floor, 2);
     let restated = |at| [recovered(4, A, at), term(at)];
-    let before = "before the learner's log reached its round target 7";
+    let installed = |last_index, last_term| installed(4, A, last_index, last_term);
+    let judged = |what: &str, passes: bool, verdict: Result<(), String>| {
+        let short = "before the learner's log reached its round target 7";
+        match verdict {
+            Ok(()) => assert!(passes, "{what}: passed"),
+            Err(why) => assert!(!passes && why.ends_with(short), "{what}: {why}"),
+        }
+    };
     for (what, passes, learner) in [
         (
             "it went on to a later term, whose leader cut its log",
@@ -1350,9 +1583,24 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             vec![term(1), entry(7)],
         ),
         (
+            "its log reaches the target with entries of another leader",
+            false,
+            vec![term(2), older(7)],
+        ),
+        (
+            "it is at an earlier term, and its log reaches the target with that term's entries",
+            false,
+            vec![term(1), older(7)],
+        ),
+        (
             "it went from an earlier term to a later one, and never answered this leader",
             false,
-            vec![term(1), entry(7), term(3)],
+            vec![term(1), older(7), term(3)],
+        ),
+        (
+            "its start said the later term and nothing after it, and then that term cut its log",
+            true,
+            vec![term(2), entry(7), crashed(4), recovered(4, A, 3), cut(7)],
         ),
         (
             "a crash cut the later term and its cut from the trace",
@@ -1423,7 +1671,88 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             "the lost store reached the target in an earlier term",
             false,
             [
-                vec![term(1), entry(7), crashed(4), refused(4), born(0)],
+                vec![term(1), older(7), crashed(4), refused(4), born(0)],
+                restated(2).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "its node refused its store at a start with no crash before it",
+            true,
+            [
+                vec![term(2), entry(7), refused(4), born(0)],
+                restated(2).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "a second crash cut the restatement, and the start after it refused the store",
+            true,
+            [
+                vec![term(2), entry(7), crashed(4), cut(7), crashed(4)],
+                vec![refused(4), born(0)],
+                restated(3).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "only its log under a later term reached the target, and then its store was refused",
+            false,
+            vec![term(2), entry(6), term(3), entry(7), crashed(4), refused(4)],
+        ),
+        (
+            "a snapshot took its log to the target, and it went on to a later term",
+            true,
+            vec![term(2), installed(7, 2), term(3)],
+        ),
+        (
+            "a snapshot below the target left the rest of its log",
+            true,
+            vec![term(2), entry(7), installed(6, 2)],
+        ),
+        (
+            "the snapshot that took its log to the target ends in another leader's entry",
+            false,
+            vec![term(2), installed(7, 1)],
+        ),
+        (
+            "a snapshot made its store at the target",
+            true,
+            [vec![born(7)], restated(2).to_vec()].concat(),
+        ),
+        (
+            "it took entries after the target",
+            true,
+            vec![term(2), entry(7), entry(8)],
+        ),
+        (
+            "it was cut behind the target",
+            true,
+            vec![term(2), entry(7), entry(8), cut(8)],
+        ),
+        (
+            "it was removed after its answer and made again past the target, in a later term",
+            true,
+            [
+                vec![term(2), entry(7), removed(A), born(9)],
+                restated(3).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "it was removed after its answer and made again short of the target",
+            true,
+            [
+                vec![term(2), entry(7), removed(A), born(0)],
+                restated(3).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "it was removed after its answer, and a crash cut its next creation from the trace",
+            true,
+            [
+                vec![term(2), entry(7), removed(A), crashed(4)],
                 restated(2).to_vec(),
             ]
             .concat(),
@@ -1437,68 +1766,658 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             ]
             .concat(),
         ),
+        (
+            "only its log under a later term reached the target, and then it was removed",
+            false,
+            vec![term(2), entry(6), term(3), entry(7), removed(A)],
+        ),
+        (
+            "a crash cut the removal from the trace",
+            true,
+            [
+                vec![term(2), entry(7), crashed(4), born(0)],
+                restated(3).to_vec(),
+            ]
+            .concat(),
+        ),
+        (
+            "crashes cut the removal and the creation after it, and it is at the same term again",
+            true,
+            vec![
+                at_incarnation(1, born(0)),
+                term(2),
+                entry(7),
+                crashed(4),
+                cut(7),
+                at_incarnation(2, recovered(4, A, 2)),
+                term(2),
+            ],
+        ),
+        (
+            "crashes cut both, and a start had stated the first of the two replicas",
+            true,
+            vec![
+                at_incarnation(1, recovered(4, A, 2)),
+                term(2),
+                entry(7),
+                crashed(4),
+                cut(7),
+                at_incarnation(2, recovered(4, A, 2)),
+                term(2),
+            ],
+        ),
+        (
+            "it lost the target at a crash under the leader's term, and went on to a later one",
+            false,
+            [
+                vec![term(2), entry(7), crashed(4), cut(7)],
+                restated(2).to_vec(),
+                vec![term(3)],
+            ]
+            .concat(),
+        ),
+        (
+            "its store is the same one after a crash, and has lost the target",
+            false,
+            vec![
+                at_incarnation(1, born(0)),
+                term(2),
+                entry(7),
+                crashed(4),
+                cut(7),
+                at_incarnation(1, recovered(4, A, 2)),
+                term(2),
+            ],
+        ),
     ] {
-        match joined_after(&learner) {
-            Ok(()) => assert!(passes, "{what}: passed"),
-            Err(why) => assert!(!passes && why.ends_with(before), "{what}: {why}"),
-        }
+        judged(what, passes, joined(&[], &learner));
+    }
+    // What it did before the leader accepted the change, and what it did since.
+    let lost = [crashed(4), refused(4), born(0)];
+    for (what, passes, before, since) in [
+        (
+            "it was removed before the change, and the store that is there holds nothing (D-196)",
+            false,
+            [
+                vec![term(2), entry(7), removed(A), born(0)],
+                restated(2).to_vec(),
+            ]
+            .concat(),
+            vec![],
+        ),
+        (
+            "its store was refused before the change",
+            false,
+            [vec![term(2), entry(7)], lost.to_vec(), restated(2).to_vec()].concat(),
+            vec![],
+        ),
+        (
+            "it was removed since, and had taken nothing in since the change began",
+            false,
+            vec![term(2), entry(7)],
+            [vec![removed(A), born(0)], restated(2).to_vec()].concat(),
+        ),
+        (
+            "the target is an entry from before the change",
+            false,
+            vec![term(2), entry(7)],
+            vec![],
+        ),
+        (
+            "it had gone on to a later term before the change",
+            false,
+            vec![term(2), entry(7), term(3)],
+            vec![],
+        ),
+        (
+            "it was down as the change began, and what it held then was another store's",
+            false,
+            vec![term(2), entry(7), crashed(4)],
+            [vec![born(0)], restated(2).to_vec()].concat(),
+        ),
+        (
+            "the replayed log keeps the floor of a store that was lost",
+            false,
+            vec![term(2), installed(7, 2), crashed(4), refused(4)],
+            vec![cut(1), at_incarnation(3, recovered(4, A, 2)), term(2)],
+        ),
+        (
+            "it held the leader's log below the target, and took the rest since",
+            true,
+            vec![term(2), entry(6)],
+            vec![entry(7)],
+        ),
+        (
+            "it started again since, and its disk holds the target",
+            true,
+            vec![term(2), entry(7), crashed(4)],
+            [vec![cut(8), entry(7)], restated(2).to_vec()].concat(),
+        ),
+        (
+            "another store took the target since",
+            true,
+            [
+                vec![term(2), entry(6), removed(A), born(0)],
+                restated(2).to_vec(),
+            ]
+            .concat(),
+            vec![entry(7)],
+        ),
+    ] {
+        judged(what, passes, joined(&before, &since));
     }
 }
 
-/// A step of the learner in the enumeration below.
-#[derive(Clone, Copy, Debug)]
-enum Step {
-    /// It goes on to this term.
-    Term(u64),
-    /// Its log grows, or is cut, to this many entries.
-    Log(u64),
-    /// It crashes and restates this term and this many entries: what its disk held, which a
-    /// crash can leave ahead of the trace.
-    Restart(u64, u64),
-    /// Its node's store is refused, and an empty one takes its place.
-    Refused,
-}
-
-/// Every step the learner can take from this term, with this many entries.
-fn steps(term: u64, entries: u64) -> Vec<Step> {
-    let mut steps: Vec<Step> = (term + 1..=3).map(Step::Term).collect();
-    steps.extend((0..=2).filter(|n| *n != entries).map(Step::Log));
-    steps.extend((term..=3).flat_map(|term| (0..=2).map(move |n| Step::Restart(term, n))));
-    steps.push(Step::Refused);
-    steps
-}
-
-/// What node 4 traces of `step`, with this many entries before it.
-fn step_traced(step: Step, entries: u64) -> Vec<TraceEvent> {
-    let grown = |from: u64, to: u64| (from + 1..=to).map(|index| append(4, A, index, 1, index));
-    let start = |term: u64, entries: u64| {
-        let mut start = vec![truncate(4, A, entries + 1)];
-        start.extend(grown(0, entries));
-        start.extend([recovered(4, A, term), role(4, A, term, "follower")]);
-        start
+/// What a store held counts until the leader hears a later one. Learner 4 has up to three
+/// stores, one after the other, at the incarnations 1 to 3, and it answers with 0 while it has
+/// none. Such an answer can come late, and it takes nothing from a store that the leader hears
+/// after it. Each trace is what the stores did since the leader of term 2 accepted the change,
+/// with what the leader heard of them, until it ended its round at 7.
+// D-216
+#[test]
+fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
+    let store = |which| {
+        vec![
+            at_incarnation(which, created(A, &[1, 2, 3], 0, 0)),
+            role(4, A, 2, "follower"),
+        ]
     };
-    match step {
-        Step::Term(later) => vec![role(4, A, later, "follower")],
-        Step::Log(to) if to > entries => grown(entries, to).collect(),
-        Step::Log(to) => vec![truncate(4, A, to + 1)],
-        Step::Restart(term, entries) => [vec![crashed(4)], start(term, entries)].concat(),
-        Step::Refused => {
-            let lost = vec![crashed(4), refused(4), created(A, &[1, 2, 3], 0, 0)];
-            [lost, start(1, 0)].concat()
+    let to = |index| vec![append(4, A, index, 2, 0xa0 + index)];
+    let lost = || vec![refused(4)];
+    let hears = |which| vec![heard(1, A, 4, which)];
+    // A crash cuts the end of a store from the trace, and the next start states this one, empty.
+    let stated = |which| {
+        vec![
+            crashed(4),
+            truncate(4, A, 1),
+            at_incarnation(which, recovered(4, A, 2)),
+            role(4, A, 2, "follower"),
+        ]
+    };
+    let gone_on = || vec![role(4, A, 3, "follower"), truncate(4, A, 7)];
+    for (what, passes, since) in [
+        (
+            "the store that held the target is lost, and the leader has not heard of it",
+            true,
+            vec![store(1), to(7), lost(), store(2)],
+        ),
+        (
+            "the leader has heard the next store, which is empty",
+            false,
+            vec![store(1), to(7), lost(), store(2), hears(2)],
+        ),
+        (
+            "the leader has heard that there is no store",
+            false,
+            vec![store(1), to(7), lost(), hears(0)],
+        ),
+        (
+            "it has heard so last, and there is another store by now, which is empty",
+            false,
+            vec![store(1), to(7), lost(), hears(0), store(2)],
+        ),
+        (
+            "another store by now, which took the target",
+            true,
+            vec![store(1), to(7), lost(), hears(0), store(2), to(7)],
+        ),
+        (
+            "the answer that there is no store comes late, behind that of the store that is there",
+            true,
+            vec![store(1), to(7), hears(0)],
+        ),
+        (
+            "it comes late, and the node of the store is down",
+            true,
+            vec![store(1), to(7), vec![crashed(4)], hears(0)],
+        ),
+        (
+            "it comes late, and the store that the leader hears after it is lost by then",
+            true,
+            vec![store(1), to(7), lost(), hears(0), hears(1)],
+        ),
+        (
+            "it comes between the answers of two stores, and the later one was empty",
+            false,
+            vec![
+                store(1),
+                to(7),
+                lost(),
+                store(2),
+                hears(2),
+                hears(0),
+                hears(1),
+            ],
+        ),
+        (
+            "the next store's answer comes behind it, and that store is empty",
+            false,
+            vec![store(1), to(7), lost(), hears(0), store(2), hears(2)],
+        ),
+        (
+            "the next store held the target when the leader heard it",
+            true,
+            vec![store(1), to(7), lost(), store(2), to(7), hears(2)],
+        ),
+        (
+            "the next store took the target after that",
+            true,
+            vec![store(1), to(7), lost(), store(2), hears(2), to(7)],
+        ),
+        (
+            "the next store took the target after that, and went on to a later term",
+            true,
+            vec![
+                store(1),
+                to(7),
+                lost(),
+                store(2),
+                hears(2),
+                to(7),
+                gone_on(),
+            ],
+        ),
+        (
+            "an answer of the first store comes behind the next one's",
+            false,
+            vec![store(1), to(7), lost(), store(2), hears(2), hears(1)],
+        ),
+        (
+            "the store that the leader has heard held the target, and is lost since",
+            true,
+            vec![
+                store(1),
+                lost(),
+                store(2),
+                to(7),
+                lost(),
+                store(3),
+                hears(2),
+            ],
+        ),
+        (
+            "the store that the leader has heard is lost since, and only the one before it held \
+             the target",
+            false,
+            vec![
+                store(1),
+                to(7),
+                lost(),
+                store(2),
+                lost(),
+                store(3),
+                hears(2),
+            ],
+        ),
+        (
+            "an answer of the first store says nothing against the second",
+            true,
+            vec![
+                store(1),
+                lost(),
+                store(2),
+                to(7),
+                lost(),
+                store(3),
+                hears(1),
+            ],
+        ),
+        (
+            "an answer of the first store comes while the node of the second is down",
+            true,
+            vec![
+                store(1),
+                lost(),
+                store(2),
+                to(7),
+                vec![crashed(4)],
+                hears(1),
+            ],
+        ),
+        (
+            "the node refused another store before it had named it, and the first one's answer \
+             comes late",
+            true,
+            vec![store(1), to(7), lost(), lost(), store(2), hears(1)],
+        ),
+        (
+            "a crash cut the loss of the first store from the trace, and the leader has heard the \
+             next one",
+            false,
+            vec![store(1), to(7), stated(2), hears(2)],
+        ),
+        (
+            "a crash cut the loss of the first store from the trace, and its answer comes late",
+            true,
+            vec![store(1), to(7), stated(2), hears(1)],
+        ),
+    ] {
+        let short = "before the learner's log reached its round target 7";
+        match joined(&[], &since.concat()) {
+            Ok(()) => assert!(passes, "{what}: passed"),
+            Err(why) => assert!(!passes && why.ends_with(short), "{what}: {why}"),
+        }
+    }
+
+    // The leader's record of a learner begins anew with each change. What it heard before that,
+    // with no change under way or during an earlier one, says nothing of the stores since.
+    let since = [store(1), to(7), lost()].concat();
+    assert_eq!(joined(&hears(0), &since), Ok(()));
+    let mut events = vec![
+        (1, leader(1, A, 2)),
+        (1, accepted(A, &[1, 3, 4], 2)),
+        (1, heard(1, A, 4, 0)),
+        (1, accepted(A, &[1, 2, 4], 2)),
+    ];
+    events.extend(since.into_iter().map(|event| (4, event)));
+    events.push((1, learner_round(A, 4, 1, true)));
+    events.push((1, joint(1, A, &[1, 2, 4])));
+    assert_eq!(incoming_verdict(&events), Ok(()));
+
+    // Another leader's word, and the word of another range, say nothing of what this leader has
+    // heard. Each has a change under way there: server 3 in term 3, and this leader in range B.
+    let held = [store(1), to(7), lost(), store(2)].concat();
+    for (other, range, term) in [(3, A, 3), (1, B, 2)] {
+        for word in [0, 2] {
+            let mut events = vec![
+                (1, leader(1, A, 2)),
+                (1, accepted(A, &[1, 2, 4], 2)),
+                (other, accepted(range, &[1, 2, 4], term)),
+            ];
+            events.extend(held.iter().map(|event| (4, event.clone())));
+            events.push((other, heard(other, range, 4, word)));
+            events.push((1, learner_round(A, 4, 1, true)));
+            events.push((1, joint(1, A, &[1, 2, 4])));
+            assert_eq!(
+                incoming_verdict(&events),
+                Ok(()),
+                "server {other}, range {range}, word {word}"
+            );
         }
     }
 }
 
-/// Check 13 compares the target with the log the learner had under the leader, on every
-/// history of up to four steps. The leader leads term 2 and its round's target is index 2.
-/// The learner starts in term 1 or 2 with an empty log. Each step takes it to a later term,
-/// moves its log, restarts it with any term and log its disk can hold, or loses its store.
+/// A log in the enumeration below: the term of each entry, from index 1 on.
+type Entries = Vec<u64>;
+
+/// A step in the enumeration below.
+#[derive(Clone, Debug)]
+enum Step {
+    /// The leader accepts the change.
+    Accepted,
+    /// The learner goes on to this term.
+    Term(u64),
+    /// Its log grows, or is cut, to these entries.
+    Log(Entries),
+    /// It crashes and restates this term and these entries: what its disk held, which a crash
+    /// can leave ahead of the trace.
+    Restart(u64, Entries),
+    /// Its store ends.
+    Ends(End),
+    /// Another store takes its place, at this term, made by a snapshot of these entries.
+    Made(u64, Entries, Word),
+    /// The leader hears this store, which is not the one that it heard last. With 0 it hears
+    /// that the server has no store.
+    Heard(u64),
+}
+
+/// How a store ends, and what the trace says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The node removes the replica.
+    Removed,
+    /// The node removes it, and a crash cuts that from the trace.
+    RemovedUnsaid,
+    /// The node refuses its store, at the start after a crash.
+    Refused,
+    /// The node refuses it at a start with no crash before: a server that installs a snapshot
+    /// starts again without one.
+    RefusedLive,
+}
+
+/// What speaks first of a store that takes another one's place.
+#[derive(Clone, Copy, Debug)]
+enum Word {
+    /// Its creation.
+    Creation,
+    /// The next start, since a crash cut its creation from the trace.
+    NextStart,
+    /// The start that refused the last store.
+    SameStart,
+}
+
+/// Learner 4 as it is and not as its trace says, with what the leader of term 2 can have heard
+/// from it.
+#[derive(Clone)]
+struct Learner {
+    /// Which store it has: 1 is the first.
+    store: u64,
+    /// How many entries that store's snapshot stands for.
+    floor: usize,
+    term: u64,
+    log: Entries,
+    /// How many of the entries at the front of the log the store took before the change was
+    /// accepted, and has not stated since.
+    old: usize,
+    /// The longest snapshot that made one of its stores. Snapshots hold what the group has
+    /// committed, so no two of them differ.
+    made: Entries,
+    /// How the store ended, if it did.
+    ended: Option<End>,
+    accepted: bool,
+    /// The stores that are at a later term now, or gone, and held the leader's entry at the
+    /// target to their last moment under the leader. They took it since the change was accepted,
+    /// and the leader has heard no later store.
+    answered: BTreeSet<u64>,
+    /// The store that the leader has heard last, or 0.
+    heard: u64,
+    /// The leader has heard last that there is no store, and has accepted no change since.
+    no_store: bool,
+}
+
+impl Learner {
+    /// Whether the store that is there holds the leader's entry at index 2, took it since the
+    /// change was accepted, and is at no later term than the leader's.
+    fn holds(&self) -> bool {
+        self.ended.is_none() && self.term <= 2 && self.old < 2 && self.log.get(1) == Some(&2)
+    }
+
+    /// Whether the leader can have heard, from a store of it, that the store holds its entry at
+    /// index 2, and has heard no later store. If it has heard last that there is none, only the
+    /// store that is there counts, as far as the trace can say.
+    fn has_answered(&self) -> bool {
+        let there = matches!(self.ended, None | Some(End::RemovedUnsaid));
+        let counts = |store: &u64| !self.no_store || there && *store == self.store;
+        self.holds() || self.answered.iter().any(counts)
+    }
+
+    /// Every longer or shorter log that the store can come to have at `term`, up to 2 entries.
+    /// A leader sends entries of its own term and older ones, and terms never fall along a log.
+    fn logs(&self, term: u64) -> Vec<Entries> {
+        let cut = (self.floor..self.log.len()).map(|n| self.log[..n].to_vec());
+        let mut logs: Vec<Entries> = cut.collect();
+        for of in term.saturating_sub(1).max(1)..=term {
+            if self.log.last().is_none_or(|last| *last <= of) {
+                for n in self.log.len() + 1..=2 {
+                    let mut grown = self.log.clone();
+                    grown.resize(n, of);
+                    logs.push(grown);
+                }
+            }
+        }
+        logs
+    }
+
+    /// Every step it can take, with terms up to 3 and logs of up to 2 entries. An answer of a
+    /// store can reach the leader at any time after the store was made. So can an answer from
+    /// before the first store, when the server had none.
+    fn steps(&self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if !self.accepted {
+            steps.push(Step::Accepted);
+        }
+        let others = (0..=self.store).filter(|store| *store != self.heard);
+        steps.extend(others.map(Step::Heard));
+        let Some(ended) = self.ended else {
+            steps.extend((self.term + 1..=3).map(Step::Term));
+            steps.extend(self.logs(self.term).into_iter().map(Step::Log));
+            for at in self.term..=3 {
+                steps.push(Step::Restart(at, self.log.clone()));
+                let other = self.logs(at).into_iter();
+                steps.extend(other.map(|log| Step::Restart(at, log)));
+            }
+            let ends = [
+                End::Removed,
+                End::RemovedUnsaid,
+                End::Refused,
+                End::RefusedLive,
+            ];
+            steps.extend(ends.map(Step::Ends));
+            return steps;
+        };
+        let refused = matches!(ended, End::Refused | End::RefusedLive);
+        for at in 1..=3_u64 {
+            let mut made = vec![vec![]];
+            for of in 1..=at.min(2) {
+                made.extend([vec![of], vec![of, of]]);
+            }
+            if at > 1 {
+                made.push(vec![1, 2]);
+            }
+            made.retain(|log| log.iter().zip(&self.made).all(|(of, had)| of == had));
+            for log in made {
+                steps.push(Step::Made(at, log.clone(), Word::Creation));
+                // An install has made the store, so it has a snapshot.
+                if !log.is_empty() {
+                    steps.push(Step::Made(at, log.clone(), Word::NextStart));
+                }
+                if refused {
+                    steps.push(Step::Made(at, log, Word::SameStart));
+                }
+            }
+        }
+        steps
+    }
+
+    /// What node 4 traces of its replica at a start.
+    fn start(&self) -> Vec<TraceEvent> {
+        let mut start = vec![truncate(4, A, self.log.len() as u64 + 1)];
+        if self.floor > 0 {
+            let last = self.log[self.floor - 1];
+            start.push(installed(4, A, self.floor as u64, last));
+        }
+        start.extend(self.appends(self.floor));
+        start.extend(self.stated());
+        start
+    }
+
+    /// The appends of the entries after the first `from`.
+    fn appends(&self, from: usize) -> Vec<TraceEvent> {
+        let after = self.log.iter().zip(1..).skip(from);
+        let append = |(of, index): (&u64, u64)| append(4, A, index, *of, 10 * index + of);
+        after.map(append).collect()
+    }
+
+    fn stated(&self) -> [TraceEvent; 2] {
+        let recovered = at_incarnation(self.store, recovered(4, A, self.term));
+        [recovered, role(4, A, self.term, "follower")]
+    }
+
+    /// Takes `step`, and answers with what node 4 traces of it.
+    fn take(&mut self, step: Step) -> Vec<TraceEvent> {
+        let held = self.holds();
+        match step {
+            Step::Accepted => {
+                self.accepted = true;
+                self.no_store = false;
+                self.answered.clear();
+                self.old = self.log.len();
+                vec![]
+            }
+            Step::Heard(store) => {
+                self.heard = store;
+                self.no_store = store == 0;
+                self.answered.retain(|of| *of >= store);
+                vec![]
+            }
+            Step::Term(later) => {
+                self.term = later;
+                self.answered
+                    .extend((held && later > 2).then_some(self.store));
+                vec![role(4, A, later, "follower")]
+            }
+            Step::Log(log) => {
+                let had = std::mem::replace(&mut self.log, log);
+                self.old = self.old.min(self.log.len());
+                if self.log.len() > had.len() {
+                    return self.appends(had.len());
+                }
+                vec![truncate(4, A, self.log.len() as u64 + 1)]
+            }
+            Step::Restart(at, log) => {
+                self.answered.extend((held && at > 2).then_some(self.store));
+                (self.term, self.log, self.old) = (at, log, 0);
+                [vec![crashed(4)], self.start()].concat()
+            }
+            Step::Ends(end) => {
+                self.answered.extend(held.then_some(self.store));
+                self.ended = Some(end);
+                match end {
+                    End::Removed => vec![removed(A)],
+                    End::RemovedUnsaid => vec![crashed(4)],
+                    End::Refused => vec![crashed(4), refused(4)],
+                    End::RefusedLive => vec![refused(4)],
+                }
+            }
+            Step::Made(at, log, word) => {
+                let made = std::mem::take(&mut self.made);
+                *self = Self {
+                    made: if log.len() > made.len() {
+                        log.clone()
+                    } else {
+                        made
+                    },
+                    store: self.store + 1,
+                    floor: log.len(),
+                    term: at,
+                    log,
+                    old: 0,
+                    ended: None,
+                    answered: std::mem::take(&mut self.answered),
+                    ..*self
+                };
+                match word {
+                    Word::Creation => {
+                        let last = self.log.last().copied().unwrap_or(0);
+                        let created = created(A, &[1, 2, 3], self.log.len() as u64, last);
+                        let mut traced = vec![at_incarnation(self.store, created)];
+                        traced.extend(self.stated());
+                        traced
+                    }
+                    Word::NextStart => [vec![crashed(4)], self.start()].concat(),
+                    Word::SameStart => self.start(),
+                }
+            }
+        }
+    }
+}
+
+/// Check 13 agrees with what the leader can have heard, on every short history of a learner.
+/// The leader leads term 2 throughout, and it ends its round, whose target is index 2, at the
+/// history's end. The learner starts in term 1 or 2 with an empty log, as a split's right half
+/// does: its creation is all that says which store it is. A step takes it to a later term, moves
+/// its log, or restarts it with any term and log its disk can hold. Or its store ends, removed
+/// or refused, and the next step puts another one in its place, at any term and from any
+/// snapshot. The trace says what happened, or a crash has cut it. The leader accepts the change
+/// before the first step or after any of them. It has heard the first store before all of this,
+/// and it can hear each other one, one again that is gone, and at any time that there is none.
 ///
-/// The rule is asked of the history itself, each store as the terms and logs it went
-/// through, and the fold of the events. Beside it stand the two claims the rule is made of.
-/// A learner whose log held the target in the leader's term, and was not cut there after
-/// that, passes whatever happened since: it may have answered. A learner whose log never
-/// held the target at the leader's term or an earlier one fails.
+/// The rule is asked of the history itself, and the fold of the events. The leader's entry at
+/// the target is one of its own term. The learner passes if a store of it held that entry at the
+/// last moment at which it was at no later term than the leader's, and had taken it, or stated it
+/// at a start, since the leader accepted the change, and the leader has heard no later store.
+/// If it has heard last that there is none, that store has to be the one that is there. Every
+/// other learner fails. So does each one whose leader has accepted no change.
 // D-216
 #[test]
 fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
@@ -1516,68 +2435,84 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
         ),
         (1, joint(1, A, &[1, 2, 4])),
     ];
-    // The learner's stores, each as the (term, entries) it went through, and the events.
     let mut open: Vec<_> = [1, 2]
         .map(|term| {
-            let first = vec![
+            let learner = Learner {
+                store: 1,
+                floor: 0,
+                term,
+                log: vec![],
+                old: 0,
+                made: vec![],
+                ended: None,
+                accepted: false,
+                answered: BTreeSet::new(),
+                heard: 1,
+                no_store: false,
+            };
+            let events = vec![
                 (1, leader(1, A, 2)),
-                (4, recovered(4, A, term)),
+                (4, at_incarnation(1, created(A, &[1, 2, 3], 0, 0))),
                 (4, role(4, A, term, "follower")),
             ];
-            (vec![vec![(term, 0)]], first, 0)
+            (learner, events, Vec::new(), (false, false))
         })
         .into();
-    let (mut histories, mut failed) = (0, 0);
-    let (mut cut_after, mut grown_after) = (0, 0);
-    while let Some((stores, events, taken)) = open.pop() {
-        let &(term, entries) = stores.last().and_then(|store| store.last()).unwrap();
-        let in_the_leaders_term = |store: &[(u64, u64)]| {
-            let at = store.iter().rposition(|(term, _)| *term == 2)?;
-            Some((at + 1 < store.len(), store[at].1 >= 2))
-        };
-        let left_with_it = stores.iter().enumerate().any(|(nth, store)| {
-            in_the_leaders_term(store)
-                .is_some_and(|(went_on, held)| held && (went_on || nth + 1 < stores.len()))
-        });
-        let passes = (term <= 2 && entries >= 2) || left_with_it;
-
+    let (mut histories, mut failed, mut cut_after, mut grown_after) = (0, 0, 0, 0);
+    let (mut before_alone, mut heard_since) = (0, 0);
+    while let Some((learner, events, taken, (had, known))) = open.pop() {
+        let passes = learner.accepted && learner.has_answered();
         let verdict = incoming_verdict(&[events.as_slice(), round.as_slice()].concat());
-        assert_eq!(verdict.is_ok(), passes, "{stores:?}: {verdict:?}");
-        let answered = stores
-            .iter()
-            .any(|store| in_the_leaders_term(store).is_some_and(|(_, held)| held));
-        let ever = stores
-            .iter()
-            .flatten()
-            .any(|(term, n)| *term <= 2 && *n >= 2);
-        assert!(!answered || passes, "{stores:?}");
-        assert!(ever || !passes, "{stores:?}");
+        assert_eq!(verdict.is_ok(), passes, "{taken:?}: {verdict:?}");
 
+        let long = learner.ended.is_none() && learner.log.len() >= 2;
         histories += 1;
         failed += usize::from(!passes);
-        // Where the log the learner has now would have answered otherwise.
-        cut_after += usize::from(passes && entries < 2);
-        grown_after += usize::from(!passes && entries >= 2);
-        if taken == 4 {
+        // Where the log that the learner has now would have answered otherwise.
+        cut_after += usize::from(passes && !long);
+        grown_after += usize::from(!passes && long);
+        // Where the target was reached only before the change (D-196).
+        before_alone += usize::from(!passes && had);
+        // Where it was reached since, and the leader knows that the store is gone.
+        heard_since += usize::from(!passes && known);
+        let first = learner.accepted && matches!(taken.first(), Some(Step::Accepted));
+        if taken.len() == if first { 5 } else { 4 } {
             continue;
         }
-        for step in steps(term, entries) {
-            let mut stores = stores.clone();
-            let store = stores.last_mut().unwrap();
-            match step {
-                Step::Term(later) => store.push((later, entries)),
-                Step::Log(to) => store.push((term, to)),
-                Step::Restart(term, entries) => store.push((term, entries)),
-                Step::Refused => stores.push(vec![(1, 0)]),
+        for step in learner.steps() {
+            let mut learner = learner.clone();
+            let accepts = matches!(step, Step::Accepted);
+            // A history whose leader accepts nothing has nothing more to say.
+            if taken.len() == 3 && !learner.accepted && !accepts {
+                continue;
             }
-            let traced = step_traced(step, entries);
+            let answered = learner.has_answered();
+            let had = had || accepts && answered;
             let mut events = events.clone();
-            events.extend(traced.into_iter().map(|event| (4, event)));
-            open.push((stores, events, taken + 1));
+            if accepts {
+                events.push((1, accepted(A, &[1, 2, 4], 2)));
+            }
+            let hears = matches!(step, Step::Heard(_));
+            if let Step::Heard(store) = step {
+                events.push((1, heard(1, A, 4, store)));
+            }
+            let taken = [taken.as_slice(), std::slice::from_ref(&step)].concat();
+            events.extend(learner.take(step).into_iter().map(|event| (4, event)));
+            let known = known || learner.accepted && hears && answered && !learner.has_answered();
+            open.push((learner, events, taken, (had, known)));
         }
     }
-    assert_eq!((histories, failed), (22_174, 16_341));
-    assert_eq!((cut_after, grown_after), (2_094, 2_767));
+    assert_eq!(
+        (
+            histories,
+            failed,
+            cut_after,
+            grown_after,
+            before_alone,
+            heard_since
+        ),
+        (292_884, 247_998, 14_751, 84_161, 4_288, 1_230)
+    );
 }
 
 // --- A server that lost its store votes no more ---

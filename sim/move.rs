@@ -626,7 +626,17 @@ impl ReceiverRestart {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records).map(|_| ())
+        self.checked().map(|_| ())
+    }
+
+    /// [`Self::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-216
+    pub fn checked(&self) -> Result<IncomingJudged, String> {
+        checked(self.seed, &self.records)
     }
 
     /// The ranges that node 4's start after the crash stated replicas of.

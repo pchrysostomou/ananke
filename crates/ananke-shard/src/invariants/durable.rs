@@ -11,7 +11,8 @@ use super::Descriptors;
 type Replica = (u64, u64);
 
 /// Check 21. A removal stays in force across crashes, and the incarnation says of which
-/// replica. An install draws a new one (Q26), and a start states the one on its disk.
+/// replica. Every creation of a replica draws a new one (Q26), an install into a replica that is
+/// there keeps the one it has (D-042), and a start states the one on its disk.
 ///
 /// A start that states an incarnation its node removed has the removed replica back: the
 /// deletion did not last. A start that states another one has a new replica, whether or not

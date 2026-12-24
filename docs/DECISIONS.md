@@ -37506,27 +37506,110 @@ it, node 3 leads term 1, node 1 leads term 2, and node 4 is the learner:
 3. The answer reaches node 3, which still leads term 1. Node 3 ends the round at 14 and appends its
    joint entry.
 
-Every server is right, and the check failed. Now:
+Every server is right, and the check failed. So the check now asks for what a joint entry rests
+on, and for no more.
 
-- While the learner is at the leader's term or at an earlier one, its log is read as it is.
-- Once the learner is at a later term, the log read is the one it had when it left the leader's
-  term. A cut under the later term says nothing against the leader. An entry that came under the
-  later term says nothing for it.
-- A refusal of the node's store leaves the term too. Where two stores of a node left the same
-  term, the longer log counts, since the leader may have heard either.
-- A crash can take the later term and its cut out of the trace once both are on the disk. The
-  restart then states the shorter log first and the term after it. So how far the log reached at
-  the crash is kept until the restart has stated a term.
+**What a joint entry rests on.** A leader of term T accepts a change, and in the same step it
+appends a no-op of its term. The first round of a server that the change adds runs to that no-op,
+and a later round to an entry behind it (D-196). The leader names the server once an answer has
+ended a short round. That answer is a success in term T, and it says that the server's log holds
+the leader's log through the round's target. So a store of the server
 
-**This is stricter than the ruling.** The ruling asked whether the log had reached the target "at
-some moment while the learner was at no later term than the leader's". A learner that cuts its log
-under the leader's own term would pass that. No leader cuts what it has matched, so such a cut is
-a fault, and the check saw it before. A learner would pass too that held the target at an earlier
-term and then went to a later one without the leader's, though that leader cannot have heard it.
-Of the 22,174 histories below, 6,508 hold the target at such a moment and fail here.
+- was at term T when it answered;
+- held the leader's entry at the target. That entry is of term T, since it lies at the no-op or
+  behind it. Or the store stood on a snapshot that ends there or later, in an entry of term T;
+- and had taken that entry, or that snapshot, after the leader accepted the change. There was no
+  such entry before.
 
-The check speaks of the learner's log and not of its replica. It does not read `RangeRemoved`, and
-neither did it before.
+The leader knows no more than that, until it hears from another store of the server. The trace shows
+all of it. A server traces an entry once it is durable, and that is before its answer goes. So the
+check asks for a short round of the change that the leader has under way, and for a store of the new
+voter that took the leader's log through the round's target since that change was accepted, while it
+was at no later term. An entry is the leader's if it is of the leader's term, since nobody else
+makes one.
+
+**What counts for nothing.**
+
+- What a store took before the change. This is the schedule of D-196. Leader L removes node 3 and
+  adds it back. A success of the first store is still on its way, node 3 has another store by then,
+  and that one is empty. If the round ran to L's last index, as it did before D-196, the late
+  answer would end it, and L's joint entry would name an empty server. The check names that entry,
+  whether or not the trace says that the first store went.
+- Entries of another leader. An old log can reach past the target and hold nothing of L there.
+- What came under a later term. L did not send it.
+- A round of another change that L made in the same term.
+
+**What takes nothing back:** all that L has not heard of. The server can go on to a later term,
+whose leader cuts the log, as on seed 822. Its node can refuse the store, or remove the replica and
+make another one. So a store that goes on, or ends, leaves behind how far it had taken L's log.
+Where several stores took it since the change began, the longest log counts, since L may have heard
+any of them.
+
+**What L has heard does.** An answer can come from another store than the one that L heard last. L
+then forgets the server's progress, and traces `RaftProgressReset`, which names the store that
+answered (D-042). The stores before that one are gone, and what they had taken counts no more. What
+the store itself had taken counts, even if it is lost too and L has not heard so. The core before
+D-212 forgets the progress and keeps the round. So it can name a server that it knows to be empty.
+The check fails that run, as the check before this entry did. The third form of this change passed
+it, and its last review found that, with two schedules of the cores
+([51616702068](https://github.com/pchrysostomou/ananke/actions/runs/51616702068),
+[51617307954](https://github.com/pchrysostomou/ananke/actions/runs/51617307954)).
+
+**An answer can say that there is no store.** A server without one answers with the number 0
+(RAFT.md §1). That does not say when it had none, and the answer can come late, after the first one
+of the store that the server has made since. So it takes nothing from a store that L hears after it.
+While it is the last that L has heard, no store that has ended counts. The store that is there
+does, since its own answer can have come before the late one. The first form of this rule read the 0
+as the word of a later store. It failed 7 of the 200,000 walks named below, and L was right in each
+([51620383643](https://github.com/pchrysostomou/ananke/actions/runs/51620383643)).
+
+What L heard before it accepted the change says nothing. Its record of a learner begins anew with
+each change.
+
+The first answer that L gets of a server leaves no `RaftProgressReset`. If that one is the new
+store's, and an answer of the lost one comes behind it, the record names the lost one. What that
+store had taken counts then, although L has heard the new one.
+
+A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
+removal and the creation after it. So how far the log reached at the crash is kept until the next
+start has said which store the node has, and at which term. A start states the store's whole log
+again. A recovery at another incarnation than the last one named speaks of another store (Q26).
+
+**A cut under the leader's own term counts.** Here the check asks for more than the answer says. No
+leader cuts what it has matched, so such a cut is a fault, and the check saw it before. The ruling
+asked whether the log had reached the target "at some moment while the learner was at no later term
+than the leader's", and a learner that cuts its log under the leader's own term would pass that.
+
+**The second form of this change let too much go.** It counted how far any store had taken its log
+in the leader's term, at any time of the run. Then the schedule of D-196 passed: the first store had
+reached the old target before the change began. The check before this entry failed that run. A
+proposal of the review counted a store that has ended only if it ended after the change began. That
+names the schedule too. But it passes a store that went a moment later, though the answer is from
+before the change as well, and it passes a log that reaches the target with another leader's
+entries.
+
+**A learner can be removed after it has answered.** Its answer is still on the way to leader A.
+A later leader B has the replica removed, and B's next change puts another one on the same node.
+Then the answer arrives. A has heard nothing of B, and it appends its joint entry on a true answer.
+The learner's log is another one by then, at B's term. The first form of this change failed that
+run, and this one passes it. A node removes a replica (D-166) only after ten maximum election
+timeouts with no word from a leader (Q27), and a leader that hears no majority steps down within
+one. So such a run needs a leader that stands still for as long, and the simulator suspends no
+node. The walks of D-211 run real cores whose servers leave and come back,
+and the reviews of this change had leaders stand still there while an answer was on its way. Of
+40,000 such walks the first form failed 17, and the check before this entry one
+([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)). This form fails
+none of 200,000, with leaders that stand still in half of them. On the core before D-196 it fails 55
+of 200,000. There a server came back with its first store, and had held the old target since before
+the change. Those joint entries did no harm, but nothing in the trace says that the answer was not
+an old one ([51623519033](https://github.com/pchrysostomou/ananke/actions/runs/51623519033)).
+
+**D-212 repairs the leader there, but for one case.** With it the leader takes back the catch-up of a
+server that lost its store, where its round had ended or its answer has the re-seeded mark. It starts
+another round behind a no-op that it appends then. That target too is an entry of the leader's term
+from after the acceptance, so the check reads the same. Where the round is still open and the next
+store gives no mark, a late answer of the lost store still ends it. The check fails that run, and it is
+right to: D-212 says what is open ("A round that is still open").
 
 ### 2. Check 21 reads the incarnation (#359)
 
@@ -37537,8 +37620,8 @@ install is durable. Node 3 crashes before it traces the `RangeCreated`. The next
 new replica and states it, rightly. Rule 4 of D-174 says "Check 21 fails that start today", and
 rule 4 of D-187 says the same. Both leave it to be settled here.
 
-A replica's incarnation is new at every install (Q26). `RangeRemoved` and `RaftRecovered` both
-carry it. So now:
+A replica's incarnation is drawn at its creation (Q26), and an install into a replica that is there
+keeps it (D-042). `RangeRemoved` and `RaftRecovered` both carry it. So now:
 
 - A `RaftRecovered` that states an incarnation its node removed is a violation. The deletion did
   not last.
@@ -37581,7 +37664,7 @@ correct server prints it.
 **The variant.** `RestartDropsRightHalves` drops, at a restart, every replica that no configuration
 names. So it would drop one that a move put there. But it did so on node 1 alone, and a move's
 receiver is node 4. It now does so on any node that is no bootstrap node too, which the ruling took
-for given. The new scenario moves range 2 off node 1 and onto node 4, restarts node 4, and reads
+for given. The new scenario moves range 2 off node 3 and onto node 4, restarts node 4, and reads
 its start. The correct node states the range. The variant fails this clause on every seed, and no
 other check. No sweep runs the variant with such a node, so no run that was there changes.
 
@@ -37609,10 +37692,11 @@ and it is traced before the removal's manifest is written.
 
 ### 4. An install holds what its take held (check 24, #364)
 
-The node reads back what a take put into its checkpoint, and what an install left on its disk
-(`RaftSnapshotState`, D-083). Only `sim/install.rs` and `sim/reseed.rs` compared the two. The node
-sweep, the sharded sweep and the other scenarios did not. With `SharedSnapshotDir` some installs
-put down records that their take did not hold, and no check said so.
+The node reads its engine once a take has ended and once an install has switched, and traces what
+the replica holds there (`RaftSnapshotState`, D-083). Only `sim/install.rs` and `sim/reseed.rs`
+compared the two. The node sweep, the sharded sweep and the other scenarios did not. With
+`SharedSnapshotDir` some installs put down records that their take did not hold, and no check said
+so.
 
 Check 24 is one fold, asked wherever the range layer's checks are asked. Number 23 is D-211's.
 
@@ -37642,10 +37726,17 @@ have changed. Three lines keep a correct server from failing:
 
 An install whose replica stands below the snapshot's index is a violation too.
 
+**A checkpoint that lost something shows only in an install of it.** No take reads its checkpoint's
+directory back, so what a take traces is what the replica held, whatever the checkpoint has. Under
+`TakeSkipsTheUserKeys` a checkpoint has no user key. The take reads back as a correct one does, and
+check 24 names the install, which holds none
+([51436569367](https://github.com/pchrysostomou/ananke/actions/runs/51436569367)).
+
 **An install with no take in the trace** has nothing to be compared with. The node that took the
 snapshot can crash before it reads the take back. Such an install passes, and it is counted. So is
-each one that had moved on, and each one that a crash or the run's end cut. Every sweep prints
-these counts beside the number compared.
+each one that had moved on, and each one that a crash or the run's end cut. Every test that runs
+the correct node over seeds and has it pass the check prints these counts beside the number
+compared.
 
 The number of user keys and their digest are compared. The number of log keys is not. A take leaves
 the log behind on purpose, so that number says something of the install alone, and `sim/install.rs`
@@ -37679,13 +37770,20 @@ the runs of variants that something else catches later, and move their pins.
 Nothing on a server, on the wire or on a disk. No event and no field is new. Check 21, the start's
 clause and check 24 take 0.5 s over 200 runs of the node sweep. The runs themselves take 59 s and all
 their checks 13 s
-([51413149722](https://github.com/pchrysostomou/ananke/actions/runs/51413149722)). A sweep of the
-correct server folds the three a second time, to print what they had to judge.
+([51413149722](https://github.com/pchrysostomou/ananke/actions/runs/51413149722)). A test
+that sweeps the correct node folds the three a second time, to print what they had to judge.
 
 ### Not chosen
 
 - **Check 13 without the terms: a log that ever reached the target counts.** It is the ruling's
-  first form, and it lets go what section 1 names.
+  first form, and it lets go what section 1 names. So do the entry's second form and the proposal
+  of its review, both of which section 1 describes.
+- **Dropping every store that has ended once the leader hears another one**, for check 13. The last
+  review proposed it. The answer can be of a store that is lost too by then. The leader has not heard
+  of that, and its joint entry is right.
+  `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` runs this on the cores.
+- **An answer that there is no store as the word of a later one**, for check 13. It fails a leader
+  that is right (section 1).
 - **A `SpanInstalled` after a removal as the sign of a new replica**, for check 21. Section 2 says
   why.
 - **A record of its own at a removal's switch**, for the start's clause. It can only be traced before
@@ -37702,8 +37800,8 @@ correct server folds the three a second time, to print what they had to judge.
 
 ### SHARD.md
 
-It is the owner's text, edited under the delegation. Seven places of §8 and one of §9 change, and
-the counts of the checks elsewhere. Where the old text has 23, D-211 had put it.
+It is the owner's text, edited under the delegation. Seven places of §8 change, one of §9, one of
+§10, three of §11 and two of §12. Where the old text has 23, D-211 had put it.
 
 - *Which crate holds which check.* It was: "Checks 1 to 4 live in `ananke-raft`, over a generic
   group key, and checks 7 to 23 in `ananke-shard` (Q40)." It is: "… and checks 7 to 24 in
@@ -37713,9 +37811,12 @@ the counts of the checks elsewhere. Where the old text has 23, D-211 had put it.
 - *Check 8*, before "Incremental: an interval map per node.", gains: "That a start states every
   replica its node has is check 23's to ask (D-211, D-216)."
 - *Check 13.* "Fold `RaftLearnerRound`, the leader's `RaftConfig` and check 2's replayed logs"
-  names "each learner's terms" too. Before "A violation otherwise." it gains: "The log is the one `d`
-  had under that leader: as it stands while `d` is at the leader's term or an earlier one, and
-  otherwise as it was when `d` left the leader's term (D-216)."
+  is: "Fold `RaftChangeAccepted`, `RaftLearnerRound`, the leader's `RaftProgressReset` and
+  `RaftConfig`, and what each learner takes into its log, by its terms". The round is one that the
+  leader ended "since it accepted the change". "and `d`'s replayed log, entries or floor, reaches
+  that round's `to_index`" is: "and since then a store of `d` took the leader's log through that
+  round's `to_index`, while `d` was at no later term". Six sentences are new behind it, from "An
+  entry is the leader's" to "takes it back too (D-216)."
 - *Check 21.* It was: "A restatement or a `RaftRecovered` of range X on node `n` after `n`'s
   `RangeRemoved` of X, with no `RangeCreated` of X on `n` between, is a violation: the deletion did
   not survive the crash." It is: "After `n`'s `RangeRemoved` of X, a `RaftRecovered` of X on `n` at
@@ -37728,27 +37829,90 @@ the counts of the checks elsewhere. Where the old text has 23, D-211 had put it.
   "Checks 7 to 16, 18, 19, 21, 23 and 24 are about what was durable".
 - *§9, what is asserted.* It was: "Checks 7 to 23 are the earlier and cheaper catch of every variant
   in §10". It is: "Checks 7 to 24 are the earlier and cheaper catch of every variant in §10".
-- *The other counts*, in §10, §11 and §12, go from 23 to 24.
+- *The other lists of the checks.* Five said "checks 7 to 23" and say "checks 7 to 24": §10's
+  `sim/balance.rs`, §11's list of what `ananke-shard` holds, its checker keyed by range and its
+  trace of a large run, and `sim/balance.rs` in Stage E's exit criteria (§12). There "checks 1 to 4
+  and 6 to 23" is "checks 1 to 4 and 6 to 24", and in Stage D's "checks 1 to 4, 6 to 10, 13 to 21
+  and 23" is "checks 1 to 4, 6 to 10, 13 to 21, 23 and 24". The answers to Q39 and Q40 say "checks
+  7-22" and stay, since they are the record of what was ruled.
 
 ### Checked
 
-Each check has traces written by hand for each line of its rule, and one test that goes through every
-short history and compares the fold with what the history says.
+Each check has traces written by hand, at least one for each line of its rule, and the tables below
+take the lines out one at a time. Each trace of a line is judged again with a record of another
+replica put in: every such record in turn, at every place. They are those of the same range on
+another node, with what happens to the whole of that node, and those of another range on the same
+node. For check 13 they are also the acceptance of a change in another range, and one by another
+leader. The verdict must stay, and so must the counts, but for what that record adds to them. And each
+check has one test that goes through every short history and compares the fold with what the history
+says.
+
+The first form of these tests did not ask whose record it was. A review planted ten defects that
+passed them all, eight of that kind: another node's crash counted as the learner's, say, or a
+creation on another node ended a removal. The other two left the snapshot's floor out of how far a
+log reaches, and let a refusal read the log of now. The records put in are for the eight, and two of
+the new traces of check 13 for the others.
+
+One test of check 21 had gone, and the first form of this entry did not say so. It was
+`a_removed_replica_cannot_recover_or_restate_without_its_own_new_creation`. Its helpers gave every
+replica one incarnation, and the new rule goes by the incarnation. Its start after a removal is now
+in `a_start_with_…`, its descriptor in `a_descriptor_…`, and its own creation in `a_repeated_…`. Its
+creations on another node and of another range, which end no removal, are among the records put in.
 
 **Check 13** (`crates/ananke-raft/tests/invariants.rs`).
 
 - `a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answer` is the schedule
   of section 1.
-- `check_13_reads_the_log_the_learner_had_in_the_leaders_term` has the lines of the rule, in 15
-  traces.
+- `check_13_reads_the_log_the_learner_had_in_the_leaders_term` has the lines on the learner's log: 36
+  traces of what it did once the leader had accepted the change, and 10 that begin before that.
+- `a_round_counts_for_the_change_that_its_leader_accepted_last` has the lines on the round and its
+  change, in 10 traces.
+- `check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one` has the lines on what the
+  leader has heard, in 21 traces of up to three stores. In eight of them it hears that there is none.
+  In two more it heard that before the change. In four the word is another leader's, or about
+  another range.
 - `check_13_agrees_with_the_learners_own_history_on_every_short_one` takes a learner through every
-  history of up to four steps. A step is a later term, another length of the log, a restart with any
-  term and log that the disk can hold, or a lost store. Of 22,174 histories 16,341 fail. 2,094 pass
-  whose log is short at the joint entry, and 2,767 fail whose log is not. The old check had both
-  wrong.
+  short history. It has up to four steps, and the leader's acceptance of the change is one of them.
+  Where that comes first, four more follow. A step is a later term, a log that grows or is cut, or a
+  restart with any term and log that the disk can hold. Or the learner's store ends, removed or
+  refused, and the next step puts another one in its place, at any term and from any snapshot. The
+  trace says so, or a crash has cut it. Or the leader hears one of the learner's stores, another
+  than the one it heard last, or that there is none. The entries have terms, so a log can also reach
+  the target with those of another leader. Of 292,884 histories 247,998 fail. 14,751 pass whose log
+  is short at the joint entry, or gone, and 84,161 fail whose log is long enough. The check before
+  this entry went by the log at the joint entry, so it had both wrong. 4,288 fail where the learner
+  had reached the target before the change and not since. 1,230 fail where it had reached it since,
+  and the leader has heard a later store, or last that there is none.
+- `check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change`
+  (`tests/membership.rs`) runs the schedule of D-196 on real cores. A setting of the core that only
+  tests use, `round_before_the_noop`, gives a round the target it had before D-196. The leader then
+  names an empty server, and the check fails the run. Without the setting the leader waits, and it
+  passes.
+- `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` and
+  `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` (the same file) are the
+  two schedules of the last review, on the core before D-212 (`ReseededCountsAtOnce`). In the first
+  two servers join, and one loses its store after its round. The correct core takes that round back.
+  In the second one server joins, and the lost store's answer comes last. There the correct core
+  names the server too. `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` has a
+  server that loses two stores, and its leader hears the second one after that is lost.
+- `a_new_voter_that_has_said_that_it_has_no_store_fails_check_13` and
+  `a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13` have the same core and
+  a server that answers with the number 0. In the first it has lost the store that ended the round.
+  In the second it had none yet, and the store that ends the round is lost before the joint entry.
+- `a_voter_that_went_on_is_judged_by_the_log_it_had_under_the_leader_that_names_it`
+  (`sim/ranges/deposed.rs`) has on the correct node what no sweep comes to. A leader is cut off, the
+  others elect the next one, and both take the same server on. Every message takes 1 ms, and the next
+  leader's first append reaches the server between its answer to the old leader and the moment that
+  leader hears it. On each of 20 seeds the old leader names the server while it is at the next
+  leader's term, and the check compares the log that it had before.
+- The walks of section 1, on real cores whose servers leave and come back, 40,000 of them with
+  leaders that stand still and 40,000 without: none fails. Of the 490,134 voters that they take on,
+  75 were at a later term by then, and 130 had lost their replica after it held the target
+  ([51623541648](https://github.com/pchrysostomou/ananke/actions/runs/51623541648)).
 - The 20,000 runs of the review that found #354, with a deposed leader on real cores: none fails.
-  43,277 logs were compared, and 452 of them were read as they were before a later term. With the
-  old check the same 15 seeds fail as in the review
+  43,277 logs were compared, and 452 of them were read as they were before a later term
+  ([51623564354](https://github.com/pchrysostomou/ananke/actions/runs/51623564354)). With the old
+  check the same 15 seeds fail as in the review
   ([51398556721](https://github.com/pchrysostomou/ananke/actions/runs/51398556721)).
 - `JointBeforeCaughtUp` and `PlaceholderAcknowledges` are caught on every one of 1,000 seeds of their
   directed runs, as before
@@ -37791,33 +37955,102 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
   (`sim/tests/node.rs`) is the pin. It asserts the older table and that every other fold passes.
 
 **Each line taken out**, one at a time, beside controls that passed. Every plant was caught. The
-tables give the tests by their first words. The runs, for check 13:
-[51394747557](https://github.com/pchrysostomou/ananke/actions/runs/51394747557),
-[51396708344](https://github.com/pchrysostomou/ananke/actions/runs/51396708344).
-For check 21:
+tables give the tests by their first words. Five begin with `a_new_voter_`. In three of them check
+13 fails the run, and the first two of these are the last review's. In two it passes. The runs for
+check 13:
+[51623612955](https://github.com/pchrysostomou/ananke/actions/runs/51623612955),
+[51623638074](https://github.com/pchrysostomou/ananke/actions/runs/51623638074) and
+[51624990965](https://github.com/pchrysostomou/ananke/actions/runs/51624990965). The last one
+has the line that keeps an answer before the change from counting. No test in the first caught it,
+so the test on what the leader has heard has a trace more.
+Its last four rows are from
+[51611473272](https://github.com/pchrysostomou/ananke/actions/runs/51611473272).
+For whose records count in the other three:
+[51460540189](https://github.com/pchrysostomou/ananke/actions/runs/51460540189).
+The other lines of check 21:
 [51400438983](https://github.com/pchrysostomou/ananke/actions/runs/51400438983).
-For the start's clause:
+Those of the start's clause:
 [51401990406](https://github.com/pchrysostomou/ananke/actions/runs/51401990406),
 [51411566089](https://github.com/pchrysostomou/ananke/actions/runs/51411566089).
-For check 24:
+Those of check 24:
 [51411682273](https://github.com/pchrysostomou/ananke/actions/runs/51411682273), which was
 stopped after its first five cases, and
 [51416267892](https://github.com/pchrysostomou/ananke/actions/runs/51416267892) with the rest.
+The older runs had the tests without the records put in, and the tests have only gained by them.
 
 | Check 13 | Tests that failed |
 |---|---|
-| the log is read as it is, whatever the learner's term | `check_13_reads_…`, `check_13_agrees_…` |
-| the log it left the term with is not read | the same two, and `a_cut_under_…` |
-| a later term leaves no log behind | the same three |
-| the log as it is is never read | `check_13_reads_…`, `check_13_agrees_…`, and 3 more |
-| the log at a crash is not kept | `check_13_reads_…`, `check_13_agrees_…` |
-| of two crashes with no term between, the last one counts | `check_13_reads_…` |
-| a refused store leaves no log behind | `check_13_reads_…`, `check_13_agrees_…` |
-| of two stores, the last one counts | the same two |
-| a creation keeps the term | `check_13_reads_…` |
-| a log that any earlier term left counts | `check_13_reads_…`, `check_13_agrees_…` |
-| the logs compared are not counted | `a_cut_under_…` |
-| those of a learner at a later term are not counted | `a_cut_under_…` |
+| an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| it does not forget the first of them | `check_13_agrees_…` |
+| it does not forget the log at a crash | `check_13_reads_…`, `check_13_agrees_…` |
+| it does not forget that the leader heard of no store | `check_13_counts_…` |
+| it forgets every term, or the earlier ones too, or in every range | `check_13_reads_…`, `check_13_counts_…` |
+| the same request again forgets, or is another change | `a_round_counts_…` |
+| a request of another term, or for other voters, is the same one | `a_round_counts_…` |
+| a new change keeps the rounds of the last one | `a_round_counts_…` |
+| a round counts with no change | `a_round_counts_…`, `check_13_agrees_…` |
+| a round counts while its server does not lead the change's term | `a_round_counts_…` |
+| a change of another term counts, or one that a plain configuration has ended, or a long round | `each_incoming_…` |
+| the target is not compared | `check_13_reads_…`, `check_13_agrees_…`, `an_incoming_…` |
+| a log that goes past the target fails | `check_13_reads_…`, `an_incoming_…` |
+| an entry of any term counts, or a snapshot that ends in one | `check_13_reads_…`, `check_13_agrees_…` |
+| a snapshot does not count | `check_13_reads_…`, `check_13_agrees_…`, `an_incoming_…` |
+| what came under a later term counts | `check_13_reads_…`, `check_13_agrees_…` |
+| what a start states is measured by the term from before the crash | `check_13_agrees_…` |
+| a creation's snapshot does not count | `check_13_reads_…`, `check_13_agrees_…` |
+| one that ends in an entry of any term does | `check_13_agrees_…` |
+| a cut at a later term counts | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, `a_cut_under_…` |
+| a cut at the leader's own term does not | `check_13_reads_…`, `check_13_agrees_…`, `an_incoming_…` |
+| a snapshot below the log's end ends the log there | `check_13_reads_…` |
+| a crash leaves nothing | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| of two crashes the second one counts | `check_13_reads_…`, `check_13_agrees_…` |
+| what a start states of a term that the store has left counts | `check_13_reads_…`, `check_13_agrees_…` |
+| the log at a crash is dropped at the start, or kept for the term of now too | `check_13_reads_…`, `check_13_agrees_…` |
+| every recovery is another store's | `check_13_reads_…`, `check_13_agrees_…` |
+| none is | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| a recovery is another store's where no incarnation was named before | `check_13_reads_…` |
+| a recovery's incarnation is not kept | `check_13_reads_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a recovery's term is not kept | `check_13_reads_…` |
+| a store's end leaves nothing | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| it leaves the log of now and not the one at the crash, or it keeps the term | `check_13_reads_…`, `check_13_agrees_…` |
+| of two stores the last one counts | `check_13_agrees_…` |
+| how far a log reached leaves out the store that is there | the seven of `tests/invariants.rs`, and `check_13_names_…` |
+| it leaves out the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it leaves out the stores that ended | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a refusal ends nothing | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a removal ends nothing | `check_13_reads_…`, `check_13_agrees_…` |
+| a creation does not | `check_13_agrees_…` |
+| a creation names no incarnation | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| no word of another store is heard | `check_13_counts_…`, `check_13_agrees_…`, the three of `a_new_voter_…` that fail |
+| the word of any leader is, or the word about any server | `check_13_reads_…`, `check_13_counts_…` |
+| the word about any range is, or a word takes every term back | `check_13_counts_…` |
+| a word takes back every store that ended, or the one that answered too | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| the word of the store that is there takes nothing back | `check_13_counts_…`, `check_13_agrees_…`, the first two of `a_new_voter_…` |
+| a word takes back all but the first store | the first two of `a_new_voter_…` |
+| it takes back the first alone, or the store that is there, or the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it takes back the later stores, and not the earlier ones | `check_13_counts_…`, `check_13_agrees_…`, the first two of `a_new_voter_…`, the two of `a_new_voter_…` that pass |
+| of two stores with one incarnation the last one has answered | `check_13_counts_…` |
+| a store that ends has no incarnation | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a store that a start ends has the next one's | `check_13_counts_…`, `check_13_agrees_…` |
+| it has none | `check_13_counts_…` |
+| an answer that there is no store says nothing | `check_13_counts_…`, `check_13_agrees_…`, `a_new_voter_that_has_said_…` |
+| it is the word of a later store, or it stands when the leader has heard a store again, or it takes back the store that ended last for good | `check_13_counts_…`, `check_13_agrees_…`, `a_new_voter_whose_answer_…` |
+| it takes back the store that is there, or the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it stands for every leader | `check_13_counts_…` |
+| the entry of another node is the learner's | `check_13_names_…`, `check_13_reads_…`, `check_13_counts_…`, the three of `a_new_voter_…` that fail |
+| the entry of another range is | `check_13_reads_…`, `check_13_counts_…` |
+| the snapshot, cut, term, recovery, removal or creation of another node is, or of another range (12 plants) | `check_13_reads_…`, `check_13_counts_…` |
+| the crash or the refusal of another node is | `check_13_reads_…`, `check_13_counts_…` |
+| the logs compared are not counted | `check_13_names_…`, `a_cut_under_…` |
+| those of a learner at a later term are not, or every one is | `a_cut_under_…` |
+| `round_before_the_noop` does nothing | `check_13_names_…` |
+| it is always on | `check_13_names_…`, the five of `a_new_voter_…` and 9 tests of the core |
+| a line or a step of the enumeration (55 plants) | `check_13_agrees_…` |
+| **in the simulator:** the runs of D-180 ask check 13 nothing, or owe one voter more | the eight tests that count the voters |
+| those runs do not ask for the count | `a_runs_verdict_asks_for_every_voter_…` |
+| the logs compared are not counted | the eight, `a_voter_that_went_on_…` and 2 more |
+| those of a learner at a later term are not | `a_voter_that_went_on_…` |
 
 | Check 21 | Tests that failed |
 |---|---|
@@ -37833,6 +38066,11 @@ stopped after its first five cases, and
 | a descriptor of a change is asked too | `a_descriptor_…` |
 | the node of the removal is not compared | `a_start_with_…`, `judged_counts_…` |
 | its range is not compared | `a_start_with_…` |
+| a removal on any node leaves this one without a replica | the three that have the lines |
+| so does an incarnation that any node removed | the same three |
+| a creation on another node, or of another range, ends that | `a_descriptor_…` |
+| a recovery on another node, or of another range, ends it | `a_descriptor_…` |
+| a creation anywhere that repeats a removed incarnation takes it back | `a_start_with_…` |
 | removals, or recoveries, are not counted | `judged_counts_…` |
 
 | The start's clause, in the fold that it had here | Tests that failed |
@@ -37843,6 +38081,7 @@ stopped after its first five cases, and
 | a lost store takes none away | the same two |
 | a crash takes them away | the three of the first line |
 | the node is not compared | `a_start_that_…` |
+| another node's creation, removal, refusal or crash counts, or a removal of another range | `a_start_that_…` |
 | no replica is ever missing | the three of the first line |
 | only a start that names nothing is asked | `a_start_that_…` |
 | a start, or a replica, is not counted | `judged_counts_…` |
@@ -37869,11 +38108,18 @@ stopped after its first five cases, and
 | a later entry explains no difference | `an_install_that_moved_on_…`, `check_24_fails_…` |
 | the snapshot's own entry explains one, or any replica's | `an_install_that_moved_on_…` |
 | a crash does not end a difference | `an_install_that_moved_on_…`, `check_24_fails_…` |
-| any node's crash ends it | `an_install_that_moved_on_…` |
+| any node's crash ends it | `an_install_that_moved_on_…`, `an_install_that_holds_…`, `a_take_read_beside_…` |
 | an install that moved on is a violation | `an_install_that_moved_on_…`, `check_24_fails_…` |
 | a take whose replica moved on speaks for the snapshot, or one beside an install | `a_take_read_beside_…`, `check_24_fails_…` |
 | two takes are not compared | `an_install_that_holds_…`, `check_24_fails_…` |
 | an install below its snapshot passes | `an_install_that_holds_…`, `check_24_fails_…` |
+| an install on another node, or of another range, spoils a take | all but the two of check 24's name |
+| a read on another node, or of another range, ends an install under way | the same four |
+| another node's crash ends it, or a take not read back yet | the same four |
+| a removal on another node, or of another range, ends it | `a_take_read_beside_…`, `an_install_that_moved_on_…` |
+| a take is read back on any node | `an_install_with_no_take_…`, `a_take_read_beside_…` |
+| another node's start hides a take | all but `check_24_is_asked_…` |
+| any node's start ends every start | `an_install_with_no_take_…` |
 | a take of any term counts, or of any range | `an_install_with_no_take_…` |
 | a take of any index counts | `an_install_with_no_take_…`, `check_24_fails_…` |
 | the digest is not compared | `an_install_that_holds_…`, `a_take_read_beside_…`, `check_24_is_asked_…`, `check_24_fails_…` |
@@ -37886,7 +38132,7 @@ stopped after its first five cases, and
 
 **The correct server** passes all four at 1,000 seeds of every sweep and scenario that asks them, on
 the tree with D-217
-([51434724084](https://github.com/pchrysostomou/ananke/actions/runs/51434724084)).
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
 That run's two failures are the pins that D-217 moves. Three scenarios run fewer at every tier: 200
 for the re-seed shape and for the joiner's re-seed, and 32 for the install scenario. They ran 1,000
 too, with the caps lifted
@@ -37907,11 +38153,47 @@ What each check had to judge in 1,000 seeds:
 | the install scenario | none | 8,731 and 20,237 | 0 |
 | the joiner's re-seed | 1,000 and 0 | 12,731 and 22,863 | 0 |
 
-Of the takes 214 more were not read back in time, 50 of them in the node sweep. Check 13 compared the
-logs of 230 voters in the one-group membership sweep and of 8,290 on the node. None of them had gone
-on to a later term, so in these sweeps the new line of check 13 has nothing to judge. The 20,000 runs
-above have it. Check 21 had nothing to judge anywhere, since no node on the tree of these runs removes
-a replica. The sweeps print all of this.
+Of the takes 214 more were not read back in time, 50 of them in the node sweep. Check 21 had nothing
+to judge anywhere, since no node on the tree of these runs removes a replica.
+
+**Every test that runs the correct node over seeds, and has it pass these checks, prints this**, so
+that a check with nothing to look at shows. The first form of this change printed it in the eleven
+above, and this entry called them every sweep. Twenty-three more tests ran the correct node and said
+nothing. They print it now. Several run fewer seeds at every tier. In the same run they had, the
+third row from a run of its own
+([51465882455](https://github.com/pchrysostomou/ananke/actions/runs/51465882455)):
+
+| The correct node in | seeds | starts after a crash, and the replicas they had to name | installs compared, and the takes read back |
+|---|---|---|---|
+| the sharded quorum scenario | 1,000 | 1,000 and 2,000 | none |
+| the node sweep with its folds asked one by one | 100 | 400 and 2,685 | 1,506 and 4,320 |
+| membership on the node, the same | 100 | none | 801 and 449 |
+| node 5 cut off from range 0 (D-180) | 1,000 | 1,000 and 1,000 | 4,003 and 11,673 |
+| the same with the leader's address configured | 100 | 100 and 100 | 400 and 1,170 |
+| a voter lost while range 0 has no leader | 1,000 | 2,000 and 2,000 | 5,200 and 8,498 |
+| streams that a node has no route to answer | 1,000 | 1,000 and 0 | 7,048 and 18,016 |
+| a re-seed after a split, in two tests | 200 each | 200 and 400 | 432 and 1,594 |
+| a leader that can confirm no read | 200 | 400 and 800 | 818 and 4,469 |
+| a refused follower whose stream stalls | 20 | 40 and 80 | 35 and 418 |
+| a split after a re-seed | 20 | 40 and 200 | 42 and 225 |
+| a split that the log brings back after a re-seed | 200 | 200 and 400 | 432 and 1,644 |
+| split (i) with its range split again | 1,000 | none | 4,052 and 34,280 |
+| a follower cut off from its first start | 1,000 | none | 1,000 and 17,897 |
+| the late copy of a write that a split refused | 1,000 | none | none and 1,001 |
+| a client across a split, in seven tests | 1,000 each | none | 1 and 5 in one of them |
+
+Every install was compared but nine of the second row, 5 with no take and 4 cut. So the seven tests
+of a client have next to nothing for any of the checks, and now that shows. One more sweep runs the
+correct node, expects its runs to fail and says nothing
+(`clients_cut_off_past_the_bound_after_the_heal_…` in `sim/tests/shard.rs`).
+
+Check 13 compared the logs of 230 voters in the one-group membership sweep, of 8,290 on the node,
+and of 12,400 in the four tests of D-180 (the fourth to the seventh row). Those four printed the
+count, and a check that compares nobody would have passed them all the same. Each of their runs now
+asserts that every voter it took on was compared: four, two, or six on each seed. In the two move
+scenarios every run asserts that it compared one. No voter of the sweeps had gone on to a later term.
+The directed run above has one on every seed and asserts it, and the walks and the 20,000 runs have
+more.
 
 **No run changed.** The other half of this change, D-217, moves schedules, and a variant keeps the
 node as it was before it. With that variant on in every node, the traces of 4,100 runs of the node's
@@ -37921,7 +38203,7 @@ scenarios are those of the tree before the two entries, record for record (D-217
 [51436569367](https://github.com/pchrysostomou/ananke/actions/runs/51436569367) with the variant),
 but for these:
 
-- The new tests, and in each correct sweep the line that says what the checks had to judge.
+- The new tests, and the lines that say what the checks had to judge.
 - The new folds, in the lines that list every fold.
 - The line numbers of `sim/lib.rs` in the messages of the panics that a test expects.
 - Five variants that a new check fails too. `ApplyWaitsForEveryRange` fails the checks of its run on
@@ -37929,6 +38211,13 @@ but for these:
   under `SnapshotOverlapsReplica` on 6 of 100 of the sharded sweep and on all 100 of split (i). The
   start's clause trips under `RestartDropsRightHalves` on 44 of 100, the same as the right half's
   clause. And check 24 now names what `TakeSkipsTheUserKeys` did, where `sim/install.rs` named it.
+
+Both runs are from before the review of this entry. The suite prints after it
+([51461059047](https://github.com/pchrysostomou/ananke/actions/runs/51461059047)) every line that it
+printed before it ([51434724084](https://github.com/pchrysostomou/ananke/actions/runs/51434724084)),
+and 28 lines of counts more. The later repair of check 13 and of the clean-up adds the lines of its
+new tests and changes some of `SharedSnapshotDir`'s (D-217), and none of the correct server's
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
 
 **The two new rows** of `scripts/nightly-shards.txt` are weighed by the table's recipe, on two machines
 ([51412848229](https://github.com/pchrysostomou/ananke/actions/runs/51412848229)). The move took
@@ -37950,6 +38239,19 @@ these. The pins that moved are D-217's.
   change of the server and an entry of its own (D-133, section 7).
 - The tables of an install and the contents of its descriptor are not compared, and the one-group
   server traces no state, so its installs are not asked.
+- The walks of D-211 do not ask check 13, and they are its best test once servers leave and come
+  back. If the batch asks it there, a walk's crash must trace `NodeCrashed`, and its restart what a
+  start states. Without them the check takes a restarted leader for one that still leads: 48 of
+  40,000 correct walks failed for that alone
+  ([51450176163](https://github.com/pchrysostomou/ananke/actions/runs/51450176163)), and none with
+  them ([51450991406](https://github.com/pchrysostomou/ananke/actions/runs/51450991406)).
+- Check 2's replayed log keeps the floor of a lost store. A start states the entries that its store
+  holds, and a snapshot only if the store has one. So after a refusal the index of the lost snapshot
+  stands until a creation or another snapshot sets a new one. Check 13 does not read that log any
+  more, and one of its traces has the case. It is older than this entry.
+- No leader takes a change back within its term here (D-196). If one can later, that has to end the
+  change for check 13 too. Otherwise the same request after it would count as the change under way,
+  with the rounds and the logs of the one that was taken back.
 
 **Corrected on 2026-12-24 for D-211**, before this entry reached main. The clause of section 3 was a
 fifth clause of check 8 with a fold of its own, asked at a run's end. The entry said so in sections 3
@@ -37991,7 +38293,8 @@ met a take in progress 3 times in 86,522, and each time the take had written no 
 
 1. The clean-up lists the directories first and reads the record after.
 2. While the record is a take's, every version stays from the take whose end asked for this clean-up
-   to the one that the record names.
+   to the one that the record names. If the range installed a snapshot in between, they stay from
+   the install on.
 3. What a stream reads and what a wait will read stays, as before. So does the version that the
    record names, whatever wrote the record.
 4. The rest goes. Where the record or the listing cannot be read, nothing goes.
@@ -37999,13 +38302,19 @@ met a take in progress 3 times in 86,522, and each time the take had written no 
 ### Why
 
 - **The listing can only be too old, and that is safe.** A directory is there only once its record
-  is written. So when the listing has it, the record that is read after names that take or a later
-  one. A directory that appears after the listing is left alone.
+  is written. So when the listing has it, the record that is read after names that take or what came
+  after it: a later take, an install or a compaction point. A directory that appears after the
+  listing is left alone.
 - **What goes is older than a whole version**, since the take that asked for the clean-up has ended.
   A search looks at the newest version of an index first. So it never comes to one that a crash left
-  half emptied. Versions are compared by their index and by their take's number. The index alone
-  would let an older take at the same index stay. The number alone would let a version from before
-  an install stay, since the numbers start again there.
+  half emptied. Versions are compared in the order of their takes: by the index, and by the take's
+  number where two have one index.
+- **An install starts the numbers again.** It is above every take before it, so the order holds
+  across it. But what the install replaced goes, and the version of the take that asked for the
+  clean-up goes with it. It can have a table missing, because an earlier clean-up that read the
+  install's record may have emptied it while its take wrote it. Every install into a replica that is
+  there is a job of the `snapshot` task, so the task knows where the last one stands. A restart
+  forgets that, and with it every clean-up that was still to run.
 - **What a stream reads and what a wait will read cannot be missed.** Both are the `snapshot` task's
   own, and a clean-up is one job of that task. No stream opens and no wait begins while it runs.
   They are read after the record, in one step, and it would do as well anywhere in the clean-up.
@@ -38027,8 +38336,9 @@ In 1,000 runs of the node sweep that was so in 67. The range's next stream opene
 67.5 ms after the clean-up began, where it was 30.9 ms before, and one or two more takes ended until
 then
 ([51429232833](https://github.com/pchrysostomou/ananke/actions/runs/51429232833)).
-With the second line it opens as it did before, in every one of the 65 runs whose record changes
-between the two reads
+With the second line it opens as it did before this entry. In 65 runs the record changes between the
+two reads. In 63 of them the stream opens at the same moment as before, in the other two within
+0.7 ms of it, and in each as many takes end until then
 ([51434109704](https://github.com/pchrysostomou/ananke/actions/runs/51434109704)).
 
 The node before this entry did the same where the second take began before the clean-up: 72 of its
@@ -38036,18 +38346,22 @@ The node before this entry did the same where the second take began before the c
 clean-up could leave that version without its table, and the next search took it for a whole one,
 since a clean-up removes the table before `CURRENT` and the format record.
 
-An install or a compaction point can replace the record of the take that ended. The core's snapshot
-is that one from then on, so the take's version goes at once, as before.
+An install or a compaction point can replace the record of the take that ended. The take's version
+then goes at once, as before. If a crash cuts that clean-up, the node starts again from the new
+record and asks for no version below it.
 
 One take can still be emptied while it writes. An install can replace the record of a take that is
-in flight, and a clean-up that lists that take's directory then finds the install's index alone in
-the record. Nothing reads that take: a stream is opened at the index its core asks for, and the
-install's is above it.
+in flight, and a clean-up that lists that take's directory then finds the install's record alone. No
+stream reads what is left. The core can still ask for that take's index once it has heard of the
+take. But the clean-up behind the take is queued before the core hears of it, and it empties the
+version: the record is the install's by then or a later take's, and versions stay from the install
+on. A stream that opens there finds no version and asks for one more take.
 
 ### Cost
 
-No read is added. One version more can lie on the disk, from the end of a take to the end of the
-next one, if that one has begun by then.
+No read is added. More versions can lie on the disk for a while: those from the take that ended to
+the one that the record names. In the test below that ends three takes at once, the first clean-up
+leaves all three and the last one leaves one. The node before this entry left one from the first on.
 
 Some runs have another trace than before. A clean-up leaves a version that it emptied before. Or a
 flush ends between its two reads, and the read of the record, which comes later now, waits for the
@@ -38059,6 +38373,9 @@ disk once more, or in one run once less. Of 4,100 runs of the node's scenarios 1
 Of the 135 of the two sweeps, 91 change for the version and 44 for the wait
 ([51436545865](https://github.com/pchrysostomou/ananke/actions/runs/51436545865),
 [51437386938](https://github.com/pchrysostomou/ananke/actions/runs/51437386938)).
+Rule 2 compared the index and the number each on its own then. In the order of the takes, and from an
+install on, none of the 4,100 runs is another one
+([51609124319](https://github.com/pchrysostomou/ananke/actions/runs/51609124319)).
 
 ### Not chosen
 
@@ -38066,6 +38383,12 @@ Of the 135 of the two sweeps, 91 change for the version and 44 for the wait
 - **The version of the take that ended, and no later one.** Where three takes end or begin before
   the first of their clean-ups runs, that clean-up empties the second one, which is whole, while the
   third may not be.
+- **The index and the number each on its own**, as this entry had it at first. Two takes at 40 end,
+  the range installs a snapshot at 45, and a take at 50 ends, whose number is 1 again. The next one
+  has written its record, number 2 at 60. The clean-up behind the second take at 40 then emptied the
+  version at 50, which is whole, and kept the one at 40, which may not be.
+- **The order of the takes alone, across an install too.** It keeps every version from before the
+  install that is not older than the take that asked, and one of them can have a table missing.
 - **Nothing from the take that ended on, with no upper end.** The order of the two reads would not
   matter then. But a version that an earlier replica of the range left on the node, at a higher
   index, would stay until the new replica's takes pass it.
@@ -38091,6 +38414,13 @@ one of another range. The takes are the real ones of the `apply` task.
 - `a_clean_up_that_runs_late_empties_only_what_is_older_than_its_take` ends three takes before the
   first of their clean-ups runs. Each clean-up empties what is older than its own take. The first
   one of the variant empties two whole versions.
+- `a_clean_up_behind_a_take_from_before_an_install_keeps_what_came_after_the_install` has the
+  schedule under Not chosen, with a real install. The clean-ups behind the two takes at 40 empty
+  those two and leave the one at 50. So does the one behind the take at 50.
+- `a_version_at_a_higher_index_than_the_records_goes` and
+  `a_version_with_a_higher_number_than_the_records_goes` hold the upper end. An earlier replica of
+  the range left a version at 60, or a ninth one at 40, and the clean-up behind a take at 40 empties
+  it.
 - `a_clean_up_that_a_crash_cuts_leaves_a_whole_version_to_find` brings the node down at 72 moments
   of a clean-up, while the range's next take at the same index has written its record alone. The
   search of the restarted node finds the version of the take that ended, with its table, every time.
@@ -38104,21 +38434,26 @@ No sweep catches the variant, since no run of 1,000 seeds loses a file by it. Th
 deterministic checks.
 
 **Each line taken out**, one at a time, beside a control that passed
-([51433963716](https://github.com/pchrysostomou/ananke/actions/runs/51433963716)):
+([51611473272](https://github.com/pchrysostomou/ananke/actions/runs/51611473272)):
 
 | Taken out | Tests that failed |
 |---|---|
 | the listing before the record | `a_take_that_starts_…` |
-| the rule: the node is as it was built | all but `a_version_whose_record_…` |
-| the variant's effect | all but `a_version_whose_record_…` |
+| the rule: the node is as it was built | all but the three `a_version_…` |
+| the variant's effect | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…`, `a_clean_up_that_cannot_…` |
 | the version that the record names stays | `a_take_that_starts_…`, `…_runs_late_…`, `a_version_whose_record_…` |
-| the takes from the ended one on stay | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…` |
-| the ones after the ended one stay | `…_runs_late_…` |
-| the index is compared | `a_take_that_starts_…` |
-| the number is compared | `…_runs_late_…` |
+| the takes from the ended one on stay | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…`, `a_clean_up_behind_…` |
+| the ones after the ended one stay | `…_runs_late_…`, `a_clean_up_behind_…` |
+| they end with the one that the record names | `a_version_at_a_higher_…`, `a_version_with_a_higher_…` |
+| at the record's index the number has that end too | `a_version_with_a_higher_…` |
+| the index is compared | `a_take_that_starts_…`, `a_clean_up_behind_…`, `a_version_at_a_higher_…` |
+| the number is compared | `…_runs_late_…`, `a_version_with_a_higher_…` |
+| the task remembers an install | `a_clean_up_behind_…` |
+| an install after the ended take counts in its place | `a_clean_up_behind_…` |
+| what came after such an install stays | `a_clean_up_behind_…` |
 | they stay only while the record is a take's | `a_version_whose_record_…` |
 | the variant does without them | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…` |
-| the take names its own version | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…` |
+| the take names its own version | `a_take_that_starts_…`, `…_runs_late_…`, `…_a_crash_cuts_…`, `a_clean_up_behind_…` |
 | a record that cannot be read empties nothing | `a_clean_up_that_cannot_…` |
 | what a stream reads stays | `a_take_that_starts_…`, `a_clean_up_that_cannot_…`, `a_version_whose_record_…` |
 | what a wait will read stays | the same three |
@@ -38128,15 +38463,24 @@ deterministic checks.
 runs under Cost). The suite at 1,000 seeds prints the same lines too, but for what the checks of
 D-216 add (listed there).
 
-**What moves.** At 1,000 seeds two tests of the suite fail for it, and 1,098 pass
-([51434724084](https://github.com/pchrysostomou/ananke/actions/runs/51434724084)).
-In both runs a flush ends between the two reads. The batch audits its pins once, so neither is
-repaired here:
+**What moves.** At 1,000 seeds two tests of the suite fail for it, and 1,105 pass
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
+The batch audits its pins once, so neither is repaired here:
 
 | Test in `sim/tests/node.rs` | What it finds now |
 |---|---|
-| `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | The run of seed 32 changes at 11.94 s. The first write of range 3 returns 922 ms after the heal, inside the bound, where it was about 2.5 s. |
-| `seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone` | The run of seed 189 with the variant changes at 18.38 s. It reaches the pin's situation again on the node as it stands, so the test asks for the pin to run there. |
+| `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | The run of seed 32 changes at 11.94 s, where a flush ends between the two reads. The first write of range 3 returns 922 ms after the heal, inside the bound, where it was about 2.5 s. |
+| `seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse` | The run of seed 204 with the variant changes at 17.09 s. The pin expects `k0` and `k1` wedged at the end, and only `k0` is. The run of seed 8 does not change. |
+
+The second is one of a variant alone. `SharedSnapshotDir` gives every version the number 0, and no
+record of a take has that number. So a clean-up of the node before this entry emptied every version
+that no stream and no wait read, the one that the record names among them. The first form of rule 2
+asked for the number on its own and did the same. Now those behind the ended take's index stay, up
+to the record's. With the first form
+`seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone` failed in
+place of the second test. It passes again: its run changes at 13.23 s and does not reach the pin's
+situation on the node as it stands
+([51612718760](https://github.com/pchrysostomou/ananke/actions/runs/51612718760)).
 
 A pin that was found before this entry runs as it was found with `node_as_found` (`sim/lib.rs`), and
 a part of the batch with a variant of the node of its own adds it to that list.
@@ -38161,6 +38505,22 @@ The node was searched for a list or a record that is older than what it decides 
   D-216 needs it.
 
 The last two are not repaired here. Each needs an issue of its own.
+
+### For the join with D-211
+
+On this tree the name of a version never comes back. A live install is above every take before it,
+and a node that lost its store opens a new engine directory. With D-211 a name can come back. A
+removed range's versions are emptied and their directories stay, so they stay in the listing. And a
+replica that returns counts its takes from its install on, where the number starts at 0 again.
+
+So a take of the new replica can write into a directory that was there before its record. A clean-up
+that lists that directory, and reads the record before the take writes its own, empties it under the
+take. The new replica must take at an index and with a number that the old one had. This was read
+from the code and not run. The batch settles it at the join.
+
+On this tree a range's first install into a node makes the replica, and no take of the range is
+before it there. With D-211 one can be, since the node can have removed a replica with a clean-up
+still in the queue. So an install that makes a replica has to be remembered there too.
 
 ---
 
@@ -39415,7 +39775,8 @@ A server's *first store* is the one that could vote. A *later store* is one that
    starts the catch-up over: the leader appends one more no-op, and the first round runs to that
    one. A learner that had caught up and then answers from another store starts over too, with the
    mark or without it. So a server whose loss its leader has heard of is brought in only once that
-   loss is settled and the server has been told so.
+   loss is settled and the server has been told so. One case is left open: see "A round that is still
+   open".
 4. **The word.** From then on this leader's appends to that follower say `settled`. A marked replica
    takes the word only from the leader of its own term. It stores it with its quarantine flag, in
    the batch that stores the term, before the answer leaves. After that its answers carry no mark,
@@ -39478,6 +39839,23 @@ say that yet. It may be late, from a store that had the word and is lost by now.
 says that it is another store, and not whether it is a later one. But the no-op is appended after
 the last mark has come, so whoever acknowledges it answers after that. It is the store that gave the
 mark or a later one, and it has been told.
+
+**A round that is still open.** The leader takes a catch-up back where it had ended, or where the
+answer has the mark. Where the round is open and the next store gives no mark, it goes on. An answer
+of the lost store that comes late then ends it, and the joint entry names a server whose log is empty.
+Check 13 fails that run (`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`),
+and no sweep comes to it. A wider rule closes it: an answer from another store than the one heard
+before takes the open round back as well, but for the first store of a server that had said it has
+none. It passes its tests, and each of its plants fails one
+([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in,
+because it moves runs of the correct system
+([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it and
+[51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In
+D-211's `collection-held-success` all 100 seeds change. The first answer that the leader hears there
+is a late one of the replica that was removed before the change, and the next one says that there is no
+store. So the leader takes back a round in which nothing was lost, and appends one more no-op. Three of
+180,000 schedules of the cores and 38 of 1,000 walks of D-211 change too. What stands above holds for
+every loss but this one.
 
 **Two ways to get the word wrong.** With five voters each has a short schedule.
 
