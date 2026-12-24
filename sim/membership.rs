@@ -30,7 +30,8 @@
 //! enum existed, so seed 7's trace is byte for byte the trace it was pinned on.
 //! [`Cluster::Node`] is SHARD.md §4's node: `ananke_shard::server::run`, **four ranges
 //! on every one of the five nodes**, each range placed as today's one group is —
-//! servers 1 to 3 its voters, servers 4 and 5 outside it with empty replicas. What
+//! servers 1 to 3 its voters, servers 4 and 5 outside it. These two hold no replica of
+//! it until its leader fills their placeholder with a snapshot (D-109). What
 //! differs between them is small and is all on the enum and the four functions below:
 //! how a server is spawned, which ranges it holds, which range a partition's leader is
 //! read of, how a request is encoded, and whether a joining server is fed by snapshot.
@@ -50,18 +51,23 @@
 //!
 //! **What this scenario keeps unreached is asserted absent, with its reason, on every
 //! seed** (CLAUDE.md): its node cluster runs at [`NODE_SNAPSHOT_THRESHOLD`], `1 << 30`,
-//! so no replica reaches the threshold, no core asks for a take, a record or a stream,
-//! and no joiner is fed one. The `snapshot` task *is* wired to
-//! `ananke_shard::server::ServerHost` (PROPOSED D-083), and the raft-arms sweep runs
-//! its node at 12 and measures the path on every seed (PROPOSED D-086); this scenario's
-//! rates and bounds were measured without it, and it keeps its own setting rather than
-//! become a different scenario unmeasured (see the constant). The half of issue #46
-//! that is *met* — a joining server fed by a snapshot in its learner phase, and the
-//! configuration key an install's repair writes — therefore stays asserted on
-//! [`Cluster::OneGroup`], unmoved and unweakened, and on the node [`Report::check`]
-//! fails any seed whose replicas reach the threshold, whose trace holds a snapshot
-//! action, or whose joiners were fed one: that is the scenario's own configuration
-//! being held to, and the day it is changed the sweep says so.
+//! so no replica reaches the threshold and no leader compacts its log. The raft-arms
+//! sweep runs its node at 12 and measures that on every seed (PROPOSED D-086); this
+//! scenario's rates and bounds were measured without it, and it keeps its own setting
+//! rather than become a different scenario unmeasured (see the constant).
+//! [`Report::check`] fails any seed on the node whose replicas reach the threshold: that
+//! is the scenario's own configuration being held to, and the day it is changed the
+//! sweep says so. A joiner is fed by a snapshot there all the same. It holds nothing of a
+//! range, so the range's leader fills its placeholder with one (D-109), and the check asks
+//! that of every joiner and every range where the grow completed. What issue #46 asks of a
+//! joiner behind a compacted prefix stays asserted on [`Cluster::OneGroup`], unmoved and
+//! unweakened.
+//!
+//! **On the node, servers 4 and 5 give their replicas up again** (D-166). A change back to
+//! {1, 2, 3} drops them, or the change that was adding them is lost with its leader. They
+//! hear no leader then, ask whether the range dropped them, and delete their replicas. So
+//! this is the sweep that asks the election timer check and the majority rule of replicas
+//! that their nodes removed ([`Report::judged`]).
 //!
 //! The checks are the sweep's (RAFT.md §2): the log invariants and rule folds,
 //! commit majority against the configuration in force, linearizability, and, on
@@ -91,7 +97,6 @@ use ananke_env::{Clock, Either, Environment, Instant, Network, NodeId, Socket, T
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
-use ananke_raft::message;
 use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_storage::EngineConfig;
@@ -104,8 +109,8 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, LIVENESS_TIMEOUTS, SLICE, TICK,
-    admin_addr, client_on, election_max, leader_of_range, server_addr,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
+    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -116,8 +121,8 @@ pub const SNAPSHOT_THRESHOLD: u64 = 12;
 // PROPOSED(D-058): the membership scenario past the snapshot threshold.
 pub const SNAPSHOT_CHUNK: usize = 4096;
 /// The **node** cluster's `snapshot_threshold`, `1 << 30`: far above what a run writes,
-/// so no replica of the node cluster reaches it and no core asks for a take, a record
-/// or a stream.
+/// so no replica of the node cluster reaches it and no leader compacts its log. A take for
+/// a joiner's placeholder asks for no threshold (D-109).
 ///
 /// Until PROPOSED D-086 this was `raft::NODE_SNAPSHOT_THRESHOLD`, shared with the
 /// raft-arms sweep, and the absence it produced had a different reason: the `snapshot`
@@ -125,8 +130,8 @@ pub const SNAPSHOT_CHUNK: usize = 4096;
 /// sweep runs its node at 12 and reaches the path on every seed. This scenario keeps
 /// `1 << 30` as **its own** setting, because PROPOSED D-084's overlap, its rates and
 /// tiers and its two per-range bounds were all measured with the path unreached, and a
-/// threshold that reached it would be a different scenario — joiners fed by streams on
-/// a node — with every figure re-measured. That is the owner's to take; D-086 records
+/// threshold that reached it would be a different scenario — leaders that compact under a
+/// change — with every figure re-measured. That is the owner's to take; D-086 records
 /// it as not taken. The absence is still asserted on every seed, with this reason.
 // PROPOSED(D-086): the threshold is this scenario's own, not the raft sweep's.
 pub const NODE_SNAPSHOT_THRESHOLD: u64 = 1 << 30;
@@ -578,8 +583,8 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// One node of [`Cluster::Node`], configured as this scenario needs it: the
 /// scenario's tick, drift bound and address book over [`crate::ranges`]'s four
 /// ranges, with **each range placed as today's one group is** — servers 1 to
-/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, their replicas
-/// created empty and caught up by a leader's entries.
+/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, which hold no replica of
+/// it until its leader fills their placeholder with a snapshot (D-109).
 ///
 /// Two parameters are **not** the one-group server's, and each is an absence this
 /// scenario asserts rather than leaves to be found (CLAUDE.md):
@@ -588,7 +593,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 ///   `1 << 30`, far above what a run writes, where the one-group server's is
 ///   [`SNAPSHOT_THRESHOLD`], 12. The node's `snapshot` task is wired (PROPOSED D-083)
 ///   and the raft-arms sweep runs its node at 12 (PROPOSED D-086); a threshold of 12
-///   here would be a scenario with joiners fed by streams, whose overlap, rates and
+///   here would be a scenario with leaders that compact, whose overlap, rates and
 ///   per-range bounds nobody has measured. [`Report::check`] asserts on every seed
 ///   that no replica reached the threshold, so the day the setting is changed the
 ///   sweep says so.
@@ -619,7 +624,7 @@ pub fn node_server_config(
             .collect(),
         ranges: crate::ranges::ranges(),
         // SHARD.md §2: the bootstrap nodes are the same list on every node; a node not
-        // among them starts its replicas with an empty configuration (D-096).
+        // among them starts with no replica of the ranges (D-096, D-109).
         bootstrap: (1..=INITIAL_VOTERS).map(ServerId).collect(),
         raft: RaftConfig {
             variants: variants.into(),
@@ -771,7 +776,7 @@ impl Report {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(self.cluster.decoder()))
             .expect("the membership trace exports to moirae v2")
     }
 
@@ -1387,18 +1392,41 @@ impl Report {
             .unwrap_or(0)
     }
 
+    /// The timer check and the majority rule, asked of this run ([`Judged`]), and what the two
+    /// had to judge. No node loses its store here, so every voter is to be able to vote. Not in
+    /// [`Report::check`], whose verdict the variant's test reads.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-166
+    pub fn judged(&self) -> Result<Judged, String> {
+        raft::Report::over_the_trace(self.seed, self.run.clone(), self.records.clone())
+            .judged(&BTreeSet::new())
+    }
+
     /// Every property the run must satisfy, or the first violation.
     ///
     /// # Errors
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
+        self.checked().map(|_| ())
+    }
+
+    /// [`Report::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the violation.
+    // D-216
+    pub fn checked(&self) -> Result<invariants::IncomingJudged, String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        let mut checker = membership_checker();
+        let mut checker = membership_checker(self.variants);
         checker.extend(crate::traced(&self.records));
         if let Err(violation) = checker.verdict() {
             return fail(violation);
@@ -1583,7 +1611,13 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        if let Err(violation) = invariants::settled_once(crate::traced(&self.records))
+            .and_then(|()| invariants::no_vote_after_a_loss(crate::traced(&self.records)))
+        {
+            return fail(violation);
+        }
+        Ok(checker.incoming_judged())
     }
 }
 
@@ -1669,19 +1703,24 @@ struct Leadership {
     waited: Duration,
 }
 
-fn membership_checker() -> invariants::Checker {
-    invariants::Checker::for_membership(
-        INITIAL_VOTERS as usize,
-        RaftConfig::default().election_ticks.0,
+/// The Raft checks of a run whose cores carry `variants` ([`crate::judging`]).
+fn membership_checker(variants: Variants) -> invariants::Checker {
+    crate::judging(
+        invariants::Checker::for_membership(
+            INITIAL_VOTERS as usize,
+            RaftConfig::default().election_ticks.0,
+        ),
+        variants,
     )
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+impl Watch {
+    /// A watch over a run whose cores carry `variants`.
+    fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
-            checker: membership_checker(),
+            checker: membership_checker(variants),
             checked: 0,
         }
     }
@@ -2150,10 +2189,7 @@ pub fn run_on_with_node(
     range: RangeVariants,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::with_panic_decoder(
-        config_on(cluster, seed, &schedule),
-        &ananke_raft::message::studio,
-    );
+    let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
@@ -2176,7 +2212,7 @@ pub fn run_on_with_node(
     let mut driver = Driver {
         cluster,
         sim,
-        watch: Watch::default(),
+        watch: Watch::of(variants),
         servers,
         clients,
         admin,
@@ -2395,15 +2431,19 @@ mod tests {
     const SEED_1969: u64 = 1969;
 
     /// The seed whose run seed 1969's shape is built from: the first from 1969 on with a range
-    /// asked reads, each answered, before its first write after the heal, and with no other
-    /// range owed a write where the shape is cut, just before that write. It was 1969 itself
-    /// until PROPOSED D-127 moved its schedule off the shape, and then 1972 until D-195 did
-    /// the same to that one. On D-195's tree seed 1969's run has such a range again, range 2,
-    /// cut 1.234 s after the heal, but range 5 returns the first write it was asked 1.257 s
-    /// after it, so there range 5 fails the clause for itself.
+    /// asked reads, each answered, before its first write after the heal, with no other range
+    /// owed a write where the shape is cut, just before that write, and with none of those reads
+    /// answered by a write asked after the cut. It was 1969 itself until PROPOSED D-127 moved its
+    /// schedule off the shape, then 1972 until D-195 did the same to that one, and then 1973
+    /// until D-166. There client 1's read of `k3`, asked 150 ms after the heal, returns what
+    /// client 2 put 113 ms later, and that put is the range's first write: cut before it, the
+    /// history has an answer that nothing in it wrote. Seed 1972 has the whole shape again. On
+    /// D-195's tree seed 1969's run has such a range again, range 2, cut 1.234 s after the heal,
+    /// but range 5 returns the first write it was asked 1.257 s after it, so there range 5 fails
+    /// the clause for itself, and it does so on D-166's.
     // PROPOSED(D-127)
-    // D-195: from seed 1972.
-    const SHAPE_SEED: u64 = 1973;
+    // D-195: from seed 1972. D-166: back to it from seed 1973.
+    const SHAPE_SEED: u64 = 1972;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2463,7 +2503,8 @@ mod tests {
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
-    /// shape. It is seed 1973's now, the first from 1969 on that carries it ([`SHAPE_SEED`]).
+    /// shape. Then it was seed 1973's until D-166, and it is seed 1972's again, the first from
+    /// 1969 on that carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2485,6 +2526,7 @@ mod tests {
     // asked for anything and answering nothing still is.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
+    // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -2659,6 +2701,269 @@ mod tests {
             writes_in_the_history(&report) > 0,
             "the proposed write is in the history, pending"
         );
+    }
+
+    fn audit_body(shape_seed: u64, mut report: Report) {
+        assert!(report.uniform(), "seed {shape_seed} is uniformly scheduled");
+        let ran = report.records.clone();
+        let heal = report.last_heal;
+        let key_range = Cluster::Node.key_range();
+        let answer = |client: u64, seq: u64| {
+            ran.iter().position(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::ClientReturn { client: c, seq: s, .. } if c == client && s == seq
+                )
+            })
+        };
+        // For each range, the index of its first write asked after the heal and the reads
+        // asked of it before that, as (client, seq): the shape is a range with at least one
+        // such read, each answered in the run. The latest such cut is taken.
+        let (range, cut, reads) = report
+            .ranges()
+            .into_iter()
+            .filter_map(|range| {
+                let mut reads = Vec::new();
+                for (i, record) in ran.iter().enumerate() {
+                    if let TraceEvent::ClientInvoke { client, seq, op } = &record.event
+                        && record.at >= heal
+                        && key_range(op.key()) == range
+                    {
+                        if op.is_write() {
+                            let answered = reads.iter().all(|&(c, s)| answer(c, s).is_some());
+                            return (!reads.is_empty() && answered).then_some((range, i, reads));
+                        }
+                        reads.push((*client, *seq));
+                    }
+                }
+                None
+            })
+            .max_by_key(|&(_, cut, _)| cut)
+            .unwrap_or_else(|| {
+                panic!(
+                    "some range of seed {shape_seed} was asked reads after the heal, each \
+                     answered, before its first write: if the schedule has moved off it, build \
+                     the shape on another seed"
+                )
+            });
+        let wedged = Some(format!(
+            "seed {shape_seed}: liveness: no client write of range {range} completed after the \
+             last heal at {heal:?}"
+        ));
+        let is_answer = |record: &TraceRecord| {
+            matches!(
+                record.event,
+                TraceEvent::ClientReturn { client, seq, .. } if reads.contains(&(client, seq))
+            )
+        };
+        let is_read = |record: &TraceRecord| {
+            matches!(
+                record.event,
+                TraceEvent::ClientInvoke { client, seq, .. } if reads.contains(&(client, seq))
+            )
+        };
+
+        // Seed 1969's shape: asked reads and no write after the heal, every read answered.
+        let mut shape = ran[..cut].to_vec();
+        shape.extend(
+            ran[cut..]
+                .iter()
+                .filter(|record| is_answer(record))
+                .cloned(),
+        );
+        assert_eq!(
+            verdict(&mut report, shape),
+            None,
+            "range {range}'s shape passes"
+        );
+        assert!(!report.write_asked_after_heal_of(range));
+        assert_eq!(report.time_to_write_after_heal_of(range), None);
+        assert_eq!(
+            report.operations_after_heal_of(range),
+            (reads.len(), reads.len()),
+            "range {range} answered every read it was asked after the heal"
+        );
+
+        // The same reads, unanswered.
+        let unanswered: Vec<TraceRecord> = ran[..cut]
+            .iter()
+            .filter(|record| !is_answer(record))
+            .cloned()
+            .collect();
+        assert_eq!(
+            verdict(&mut report, unanswered.clone()),
+            Some(format!(
+                "seed {shape_seed}: liveness: range {range} completed no operation after the last \
+                 heal at {heal:?}, of {} asked, none of them a write",
+                reads.len()
+            )),
+            "a range asked after the heal and answering nothing"
+        );
+
+        // Nothing asked of the range at all.
+        let unasked: Vec<TraceRecord> = unanswered
+            .into_iter()
+            .filter(|record| !is_read(record))
+            .collect();
+        assert_eq!(verdict(&mut report, unasked), None, "a range asked nothing");
+        assert_eq!(report.operations_after_heal_of(range), (0, 0));
+
+        // The range's first write after the heal asked, and nothing proposed of it.
+        assert_eq!(
+            verdict(&mut report, ran[..=cut].to_vec()),
+            wedged,
+            "asked, never proposed"
+        );
+        assert!(report.write_asked_after_heal_of(range));
+        let writes_in_the_history = |report: &Report| {
+            report
+                .history
+                .ops
+                .iter()
+                .filter(|op| op.op.is_write() && op.call >= heal && key_range(op.op.key()) == range)
+                .count()
+        };
+        assert_eq!(
+            writes_in_the_history(&report),
+            0,
+            "the history leaves out the write no leader proposed, which is why the clause \
+             reads the invocations"
+        );
+
+        // A write of the range asked after the heal and proposed by its leader, cut before
+        // it applied: the range's first proposal of a client write after the heal. A
+        // proposal names the send's number, which the send maps to its operation's.
+        let mut writes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let proposed = ran
+            .iter()
+            .enumerate()
+            .find_map(|(i, record)| match &record.event {
+                TraceEvent::ClientInvoke { client, seq, op }
+                    if record.at >= heal && op.is_write() && key_range(op.key()) == range =>
+                {
+                    writes.insert((*client, *seq));
+                    None
+                }
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    invoked,
+                    ..
+                } => {
+                    sends.insert((*client, *seq), *invoked);
+                    None
+                }
+                TraceEvent::RaftProposed {
+                    range: of,
+                    client,
+                    seq,
+                    ..
+                } if *of == range => {
+                    let invoked = sends.get(&(*client, *seq)).copied().unwrap_or(*seq);
+                    writes.contains(&(*client, invoked)).then_some(i)
+                }
+                _ => None,
+            })
+            .expect("the range's leader proposed a write of it after the heal");
+        assert_eq!(
+            verdict(&mut report, ran[..=proposed].to_vec()),
+            wedged,
+            "asked, proposed, never applied"
+        );
+        assert!(
+            writes_in_the_history(&report) > 0,
+            "the proposed write is in the history, pending"
+        );
+    }
+
+    type AuditSet = (String, ananke_raft::core::Variants, NodeVariants, RangeVariants);
+    fn audit_sets() -> Vec<AuditSet> {
+        use ananke_shard::range_variant::RangeVariant;
+        use ananke_shard::variant::NodeVariant;
+        type Rule = (&'static str, &'static [Variant], &'static [NodeVariant], &'static [RangeVariant]);
+        const RULES: [Rule; 10] = [
+    ("209", &[], &[], &[RangeVariant::MetaHintOutlivesItsLeader, RangeVariant::RefillTurnMovesTwice]),
+    ("210", &[], &[], &[RangeVariant::AppliedCopyDropped]),
+    ("211", &[], &[], &[RangeVariant::LeaseAnswersACollector, RangeVariant::ReturnsBelowRemoval, RangeVariant::ReturnsInTheStreamsTerm]),
+    ("214", &[], &[], &[RangeVariant::SplitIgnoresHeldRightHalf]),
+    ("212", &[Variant::ReseededCountsAtOnce], &[NodeVariant::UnfinishedReseedOpened], &[]),
+    ("213", &[Variant::LeftOutNeverStands, Variant::SilentServerKeepsItsLeader], &[], &[]),
+    ("215", &[Variant::LeaseOutlivesHandOver, Variant::HandOverMarkKept, Variant::PromiseForgottenAtStart, Variant::PromiseForgottenAtAnswer], &[], &[]),
+    ("219", &[Variant::DeposedLeaderStandsAtOnce], &[], &[]),
+    ("217", &[], &[NodeVariant::SweepReadsTheRecordFirst], &[]),
+    ("220", &[], &[NodeVariant::JobsRunInsideTheSwitch], &[]),
+];
+        let all: Vec<&str> = RULES.iter().map(|r| r.0).collect();
+        let mut sets = vec![("found".to_owned(), all.clone()), ("now".to_owned(), vec![])];
+        for rule in &all {
+            sets.push((format!("only{rule}"), all.iter().copied().filter(|r| r != rule).collect()));
+        }
+        for rule in &all {
+            sets.push((format!("but{rule}"), vec![*rule]));
+        }
+        sets.into_iter()
+            .map(|(name, out)| {
+                let mut s = (
+                    ananke_raft::core::Variants::default(),
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                );
+                for (_, cores, nodes, ranges) in RULES.iter().filter(|r| out.contains(&r.0)) {
+                    s.0 = cores.iter().fold(s.0, |s, v| s.with(*v));
+                    s.1 = nodes.iter().fold(s.1, |s, v| s.with(*v));
+                    s.2 = ranges.iter().fold(s.2, |s, v| s.with(*v));
+                }
+                (name, s.0, s.1, s.2)
+            })
+            .collect()
+    }
+
+    fn audit_says(work: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        match std::panic::catch_unwind(work) {
+            Ok(()) => "carries".to_owned(),
+            Err(why) => why
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| why.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+                .chars()
+                .take(330)
+                .collect::<String>()
+                .replace('\n', " "),
+        }
+    }
+
+    #[test]
+    fn audit_shape() {
+        let sets = audit_sets();
+        let lines = crate::sweep(sets.len() as u64 * 2, |i| {
+            let (name, cores, node, range) = &sets[usize::try_from(i / 2).unwrap()];
+            let seed = 1972 + i % 2;
+            let report = run_on_node(Cluster::Node, seed, *cores, *node, *range);
+            let heal = report.last_heal;
+            let whole = report.check().err();
+            format!(
+                "M|{seed}|{name}|heal {heal:?}|whole {whole:?}|{}",
+                audit_says(std::panic::AssertUnwindSafe(|| audit_body(seed, report)))
+            )
+        });
+        for line in lines {
+            eprintln!("{line}");
+        }
+        let lines = crate::sweep(300, |i| {
+            let seed = 1969 + i;
+            let report = run_on(Cluster::Node, seed, Variant::Correct);
+            if !report.uniform() {
+                return (seed, "not uniform".to_owned());
+            }
+            (seed, audit_says(std::panic::AssertUnwindSafe(|| audit_body(seed, report))))
+        });
+        let carries: Vec<u64> = lines.iter().filter(|l| l.1 == "carries").map(|l| l.0).collect();
+        eprintln!("MS|carried by {} of 300: {carries:?}", carries.len());
+        for (seed, why) in lines.iter().take(30) {
+            eprintln!("MS|{seed}|{why}");
+        }
     }
 
     /// `report`'s verdict with its trace replaced by `records` and its history read from
