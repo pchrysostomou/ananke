@@ -38212,10 +38212,10 @@ Of the takes 214 more were not read back in time, 50 of them in the node sweep. 
 to judge anywhere, since no node on the tree of these runs removes a replica.
 
 **Every test that runs the correct node over seeds, and has it pass these checks, prints this**, but
-for three that are named below, so that a check with nothing to look at shows. The first form of this change printed it in the eleven
-above, and this entry called them every sweep. Twenty-three more tests ran the correct node and said
-nothing. They print it now. Several run fewer seeds at every tier. In the same run they had, the
-third row from a run of its own
+for three that are named below, so that a check with nothing to look at shows. The first form of this
+change printed it in the eleven above, and this entry called them every sweep. Twenty-three more
+tests ran the correct node and said nothing. They print it now. Several run fewer seeds at every
+tier. In the same run they had, the third row from a run of its own
 ([51465882455](https://github.com/pchrysostomou/ananke/actions/runs/51465882455)):
 
 | The correct node in | seeds | starts after a crash, and the replicas they had to name | installs compared, and the takes read back |
@@ -38266,9 +38266,9 @@ They print it now. At 100 seeds, where a tenth of the tier is twenty, they had
 | that change built on purpose, on both clusters | 200 | not asked | not asked | not asked | 200 |
 | a start after the removal, and a lead handed over, on both | 600 | not asked | not asked | not asked | none |
 
-So check 13 has nobody to compare in the two tests of the last row, nor where a node lost its store
-and no voter changes: the first three shapes of the second row, and the fourth row. The move's two
-tests asserted their count before and did not print it. 1,000 seeds were not run with these prints.
+So check 13 has nobody to compare in the two tests of the last row, nor where no voter changes: in
+three of the six shapes of the second row, and in the fourth row. The move's two tests asserted their
+count before and did not print it. 1,000 seeds were not run with these prints.
 
 Three tests run the correct node over seeds and still print nothing. One expects its runs to fail
 (`clients_cut_off_past_the_bound_after_the_heal_…` in `sim/tests/shard.rs`). One compares traces and
