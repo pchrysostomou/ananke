@@ -16,11 +16,15 @@
 //! as long as the hold lasted, so that a write it reports unanswered was unanswered
 //! ([`HeldMove::hold_write`]). The verdict is [`HeldMove::check`]: every check of the range
 //! layer, check 15 among them, with check 16's clause for a run's end, and then every Raft
-//! check for a group whose voters change.
+//! check for a group whose voters change. Node 3 stays connected, so it collects the replica
+//! it lost before the run ends ([`HeldMove::outgoing_collected`]).
 //!
-//! Shapes (b), X's leader cut off with the last configuration uncommitted, and (c), a crash
-//! at the collection of node 3's replica, are not built here yet.
+//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
+//! X's leader cut off with the last configuration uncommitted, is not built here yet.
 // D-168
+// D-167: shape (c).
+
+pub mod collecting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -103,17 +107,13 @@ impl HeldMove {
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
-        invariants::all_for_moves(&self.records)
-            .and_then(|()| self.raft_checks().verdict())
-            .map_err(|violation| format!("seed {}: {violation}", self.seed))
+        every_check(self.seed, &self.records)
     }
 
     /// [`raft_checker`]'s checks, folded over the whole run.
     #[must_use]
     pub fn raft_checks(&self) -> Checker {
-        let mut raft = raft_checker();
-        raft.extend(traced(&self.records));
-        raft
+        raft_checks(&self.records)
     }
 
     /// The hold check of SHARD.md §8: how long after the stayer's crash the client's write
@@ -256,6 +256,36 @@ impl HeldMove {
         lost("the leader made none")
     }
 
+    /// How long after it left the configuration in force on X's leader node 3 collected its
+    /// replica of X (SHARD.md §7, Q27). Node 3 stays connected and hears no leader of X any
+    /// more, so its collector asks, and X's leader, which names it in nothing, answers. That
+    /// the removal follows that answer is check 14's, which [`Self::check`] asks.
+    ///
+    /// # Errors
+    ///
+    /// Node 3 did not collect X once after it left, or a node collected something else.
+    // D-166
+    pub fn outgoing_collected(&self) -> Result<Duration, String> {
+        let left = self.records[self.departure].at;
+        let removed: Vec<(Option<u64>, u64, Instant)> = self
+            .records
+            .iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RangeRemoved { range, .. } => {
+                    Some((record.node.map(id), range, record.at))
+                }
+                _ => None,
+            })
+            .collect();
+        match removed[..] {
+            [(Some(OUTGOING), FIRST_RANGE, at)] if at > left => Ok(at.duration_since(left)),
+            _ => Err(self.lost(&format!(
+                "node 3 left X at {left:?} and was to collect it once, and the removals are \
+                 {removed:?}"
+            ))),
+        }
+    }
+
     /// Where the hold lies, once its shape is read off the trace.
     fn hold(&self) -> Result<Hold, String> {
         let departure = &self.records[self.departure];
@@ -325,6 +355,21 @@ impl HeldMove {
 pub fn raft_checker() -> Checker {
     let nodes = usize::try_from(NODES).expect("small");
     Checker::for_membership(nodes, RaftConfig::default().election_ticks.0)
+}
+
+/// [`raft_checker`]'s checks, folded over the whole of `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut raft = raft_checker();
+    raft.extend(traced(records));
+    raft
+}
+
+/// The one verdict of a directed move's whole run: every check of the range layer to the run's
+/// end, check 15 among them, and then every Raft check for a group whose voters change.
+fn every_check(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    invariants::all_for_moves(records)
+        .and_then(|()| raft_checks(records).verdict())
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// Nodes 1 to 4 with `variants`, node 4 registered, and nothing led from node 3, so that
@@ -499,13 +544,9 @@ pub fn crash_stayer(seed: u64, variants: RangeVariants) -> HeldMove {
         seen += fresh.len();
     };
 
-    let node = |server: u64| {
-        let found = cluster.nodes.iter().find(|(node, _)| id(*node) == server);
-        found.expect("one of the four").clone()
-    };
-    let ((victim, victim_config), (incoming, _)) = (node(stayer), node(INCOMING));
+    let ((victim, victim_config), (incoming, _)) = (cluster.node(stayer), cluster.node(INCOMING));
     for server in 1..=NODES {
-        let (sender, _) = node(server);
+        let (sender, _) = cluster.node(server);
         cluster.sim.limit_frames(sender, incoming, FRAME_LIMIT);
     }
     cluster.sim.crash(victim);
