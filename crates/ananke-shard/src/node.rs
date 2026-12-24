@@ -2259,6 +2259,48 @@ mod tests {
         }
     }
 
+    /// The node reads its clock once for a round with an append in it, and steps every tick that
+    /// was due then but the last. A tick can take it longer than a tick is long. Its socket takes
+    /// 15 ms for a frame here, and whenever its timer fires it asks two peers for a pre-vote. The
+    /// ticks that fall due meanwhile are younger than the append and come after it. If they went
+    /// first too, a node whose ticks are slow would never come to its messages.
+    ///
+    /// The timer tells which ticks were stepped, since it always runs for ten of them. The node
+    /// stands still until 228 ms, and 21 ticks go before the heartbeat that waits. The tenth and
+    /// the twentieth fire the timer, 30 ms apart. The tenth from the last one that was due does it
+    /// again, at 310 ms.
+    // D-215: the loop reads its clock once for an append, and no tick is left out.
+    #[test]
+    fn a_late_node_steps_the_ticks_that_were_due_when_it_took_an_append() {
+        let ms = Duration::from_millis;
+        let campaigns_every_100_ms = || {
+            let config = RaftConfig {
+                election_ticks: (10, 11),
+                ..RaftConfig::default()
+            };
+            vec![(R1, core_in_term(R1, 1, config))]
+        };
+        for seed in 0..20 {
+            let run = run_with(Setup {
+                cores: campaigns_every_100_ms,
+                feed: &[(ms(220), arrival(R1, heartbeat(1)))],
+                duration: ms(360),
+                ship: ms(15),
+                still: Some((ms(8), ms(228))),
+                seed,
+                ..Setup::new(NodeVariants::correct(), &[])
+            });
+            let asks = run.trace.iter().filter_map(|record| match record.event {
+                TraceEvent::RaftTerm {
+                    role: "pre-candidate",
+                    ..
+                } => Some(record.decided.as_nanos() / 1_000_000),
+                _ => None,
+            });
+            assert_eq!(asks.collect::<Vec<_>>(), [228, 258, 310], "seed {seed}");
+        }
+    }
+
     /// A node can stand still while it leads. The answers that keep it in office wait then beside
     /// the ticks that fell due. A round waits for late ticks only if an append in it does, so a
     /// round of answers has its turn by lot. If it waited too, check quorum's window would end

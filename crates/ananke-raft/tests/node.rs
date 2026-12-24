@@ -529,6 +529,52 @@ fn a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append() {
     }
 }
 
+/// A server reads its clock once for an append, and steps every tick that was due then but the
+/// last. A tick can take it longer than a tick is long. This one is the only voter of its group,
+/// so once its election timeout is over it elects itself and writes its new term, and here its
+/// disk takes 35 ms for that. The ticks that fall due meanwhile are younger than the append and
+/// come after it. If they went first too, a server whose ticks are slow would never come to its
+/// messages.
+///
+/// Its timer tells which ticks it has stepped, since it always runs for ten of them. The first
+/// append comes at 6 ms and takes until 136 ms to write. The second one waits by then, and twelve
+/// ticks go before it. The tenth of them makes the server a leader. The tenth from the last one
+/// that was due does it again, at 220 ms.
+// D-215: the loop reads its clock once for an append, and no tick is left out.
+#[test]
+fn a_late_server_steps_the_ticks_that_were_due_when_it_took_an_append() {
+    let ms = Duration::from_millis;
+    for seed in 0..20 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let [server, peer] = [(); 2].map(|()| sim.add_node());
+        let mut config = node_config(1, &[1, 2]);
+        config.initial_voters = vec![ServerId(1)];
+        config.raft.election_ticks = (10, 11);
+        spawn_server(&sim, server, config);
+        let appends = vec![(ms(5), append(5, 0, true)), (ms(120), append(9, 0, false))];
+        spawn_script(&sim, peer, 2, appends);
+        // To write is two operations, one after the other.
+        let half = |of: Duration| of / 2;
+        sim.run_until(Instant::ZERO + ms(1));
+        sim.set_disk_delay(server, half(ms(130)), half(ms(130)));
+        sim.run_until(Instant::ZERO + ms(100));
+        sim.set_disk_delay(server, half(ms(35)), half(ms(35)));
+        sim.run_until(Instant::ZERO + ms(300));
+        let trace = sim.trace();
+        let offices = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftLeader { term, .. } => {
+                Some((term, record.decided.as_nanos() / 1_000_000))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            offices.collect::<Vec<_>>(),
+            [(6, 136), (10, 220)],
+            "seed {seed}"
+        );
+    }
+}
+
 /// A store with a table flushed, then that table removed from the disk: the next
 /// open drops it and the store is refused.
 ///
