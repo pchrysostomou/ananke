@@ -37926,7 +37926,8 @@ these. The pins that moved are D-217's.
 
 **Left.**
 
-- An entry of the old core can apply under an install's switch (#225). Check 24 fails a run where that
+- An entry of the old core could apply under an install's switch (#225), until D-220 held every job of a
+  range against its install. Check 24 fails a run where that
   changes what the install leaves, and rightly. No run of the correct server did so far. In 27,000
   runs of seeds 1,000 to 9,999, of the node sweep, the membership scenario on the node and the sharded
   sweep, 7 of 306,264 installs had such an entry in their hold, and all 7 held what their take held
@@ -40226,6 +40227,418 @@ Replay with `cargo test -p ananke-raft --test lease` and
   leader is cut off at the same instant, with a read sent to it by a client on its side, and a crash
   that lasts no longer than a process takes to start. Each new draw moves every seed, so they wait
   for a change that moves them all the same.
+
+---
+
+## D-220 — Every job of a range and that range's install exclude each other, and the host's table has the installed descriptor from the switch on (SHARD.md §4, §5, §8; #225; amends D-126, D-132 and D-133; decided under the owner's delegation)
+
+A node installs a snapshot of a range into its running engine. The engine gives the install its number
+when it is asked for it, and makes the switch tens of milliseconds later. A write between the two has a
+higher number, so it lies over what the switch brings (D-066). The install stops the range's core first.
+It does not stop the node's `apply` task, which still has the jobs that the core had left it. D-133 kept
+one kind of job out of the switch, the apply of a split, and asked as its fifth question whether every
+job should be. #225 lists what the others can do.
+
+**The schedule**, seed 2047 of the node sweep under `SharedSnapshotDir`
+([51409709266](https://github.com/pchrysostomou/ananke/actions/runs/51409709266)):
+
+1. Node 3 holds range 5 from 18.437 s on, for an install at 197.
+2. The old core had handed the `apply` task entry 194, which deletes `k7`. The task takes it at 18.492 s,
+   and it is durable at 18.495 s.
+3. The switch is at 18.549 s. The snapshot has `k7` again, from a later entry. The delete's number is
+   higher than the install's, so the delete hides that key.
+4. The read-back finds one key. The take that fed the install had held two.
+
+A client that reads `k7` there, once node 3 leads the range, does not see a write that was acknowledged.
+The variant shaped the schedule and had no other part in it. The correct node reached the same window. In
+27,000 runs of it with 306,264 installs, seven installs had an entry of the old core at or below the
+snapshot applied inside them. None of the seven left other keys than its take held.
+
+**What else it can do** (#225). A plain write puts an older value over the snapshot's. On range 0 a refill
+takes the counter of range ids back, and two splits get the same id. An entry past the snapshot was applied
+twice until D-126 kept its index. A take or a record puts a record below the snapshot into a store whose log
+begins after it, and the store does not open after a crash. An entry that has asked the applied index before
+the switch, and reaches the store after it, is refused, and the range applies nothing more on that node.
+
+**When a job asked.** For an entry the task read the applied index at the head of its loop, and for a take or
+a record at its start. A split, a change of voters and a registration then took the hold and asked again under
+it (D-133, D-160, D-159). No other job did either.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The ruling is
+[8009373164](https://github.com/pchrysostomou/ananke/issues/225#issuecomment-8009373164). The rule below is
+the ruling's. In check 8 it names less than the ruling says, and says why.
+
+### The rule
+
+1. The `apply` task holds an entry's range against its install, from before it asks whether the entry is
+   applied already until the apply has ended. This goes for every entry, and for a snapshot's take and its
+   record. After a wait the task asks the applied index again. So an entry that the install covers is not
+   applied, and one past it is applied once.
+2. The install holds the range as D-133 built it: from its last look at the store and at the table, over
+   the numbering and the switch, until the host has stepped `Switched`.
+3. A collection's removal is a switch of the same kind. It holds against every job in the same way. Where a
+   job has the range the collection is given up, and the collector asks again. A job that comes later waits,
+   finds that the range's store has gone, and writes nothing.
+4. The host's table has the installed descriptor from the switch on. An install into a placeholder did that
+   already. An install onto a replica that is there left it to the host's step of `Switched`. So a
+   placeholder that is admitted between the two now sees the range. The span that the range had before the
+   switch stays closed until that step. An install into a placeholder over a part that the range gave up
+   waits for it, since the trace has the range over that part for as long, and check 8 would name the two.
+5. Check 8's install clause also names a right half whose split is traced after the switch that removed its
+   keys, where the snapshot covers the split.
+
+A job that had to wait, for an install or for a collection, says so once it goes on, and so does an install
+onto a replica that is there: `RaftSwitchWaited { server, range, install }`. It is decided where the wait
+began and traced where it ended (D-047), so the one record says how long the wait was. An install into a
+placeholder waits in silence, and a split for its right half (D-214). `NodeVariant::JobsRunInsideTheSwitch`
+(bit 61) keeps the hold and the table as they were before this entry.
+
+### Where it differs from the ruling
+
+The ruling has check 8 name a right half R whose split is traced after the `SpanInstalled` that removed its
+keys. That is right only where the snapshot is of after the split. A snapshot from before the split has all
+of the parent's span in it, R's keys among them, and the split then finds them. So the clause waits for the
+install's read-back, which says where the snapshot ends, and names R only if its split is at or below that.
+
+### The routes of #225
+
+| route | before | now |
+|---|---|---|
+| 1. A job between the numbering and the switch writes over the installed state | closed for a split (D-133), a change of voters (D-160) and a registration (D-159) | closed for every entry, a take and a record, by rules 1 to 3 |
+| 2. An entry past the snapshot, applied between the switch and `Switched`, is applied again after it | closed by D-126, which keeps the index | nothing runs there, by rules 1 and 2 |
+| 2, second part. A placeholder admitted there sees no overlap with a range that the table had no descriptor of, and the range's next install takes its keys | open, and asserted open by a test | closed by rule 4 |
+| 3. An entry that asked the applied index before the switch reaches the store after it, and the range fails | closed for a split, a change of voters and a registration | closed by rule 1: the question is asked inside the hold |
+| 4. Check 8 does not see a right half that is traced after the switch that removed its keys | open | closed by rule 5, as far as the trace can tell |
+
+The trace cannot tell in two cases. A crash can cut the right half's `RangeCreated`, or the read-back of the
+install.
+
+### Why it is right
+
+- **No entry is lost and none is applied twice.** Let the snapshot end at `L`. An entry at or below `L` that
+  waited finds the applied index at `L` and is skipped. The snapshot has its effect. The entry at `L + 1`
+  finds `L` and is applied, on the installed state, with the descriptor that the install brought. The new
+  core hands it over again once it knows that it is committed, and the same question skips it.
+- **Nothing else writes the range.** Its core is held from the install's decision to `Switched` and persists
+  nothing (D-066, D-083). The `apply` task is the only other writer of a range's keys and of its record.
+- **The holds make no circle.** The `apply` task alone holds two ranges, a parent and then its right half
+  (D-214). The `snapshot` task holds nothing while it waits for a range, or for the span that an install gave
+  up. Once it holds one it waits for the engine and the disk, and for no job of the `apply` task: a take or a
+  record that it needs has ended. The `raft` task waits for no hold, and steps `Switched` whatever waits.
+- **An install does not wait for ever.** It asks for the range every millisecond. The `apply` task lets the
+  range go after each entry and takes it for the next one at once. So an install that comes among entries of
+  its range waits for all of them that stand together in the queue. Their number is bounded, because the core
+  that would add to them is held. If they bring the store to `L`, the install has nothing to switch and is
+  answered as installed (D-132).
+- **The table and the store agree.** Between the switch and `Switched` the engine holds the installed state.
+  What reads the table there is the overlap rule, a split's look for its right half (D-214), a collection's
+  look for what overlaps its range, the scan for ranges that are quiet, the answer to a probe, and every answer
+  that names the node's ranges: at receipt, when a read is served, at a write's apply, and for a range that the
+  node does not hold. Each gets what the engine has.
+- **The read-back is over what the switch replaced.** An install reads back the span that the range had in the
+  table until the switch, and the snapshot's where it had none, as it did before this entry. So a key that a
+  switch leaves in a part that the range gave up shows in the record of the install.
+- **The host's step is as it was.** The host still learns what the table held before, from the `snapshot`
+  task's message, and creates a replica or states a new descriptor by that as it did.
+
+### What the older rules are left with
+
+D-126 has two rules. The first is that the restatements at the switch and at `Switched` take nothing back. On
+the correct node no job runs between the numbering and `Switched` now, so they have nothing to keep, and the
+rule stays for the variant. The second, that a compaction carries the applied watermark with it, is still
+needed on the correct node. A job that the replaced core left runs after `Switched`, and a record behind an
+entry past the snapshot has the new replica compact past its watermark. Without the rule its next `Apply`
+names an entry that it no longer holds, and the node's `raft` task ends (#113). The pair of both,
+`SwitchForgetsLateApplies`, puts the late entries into the store past the hold. A split, a change of voters
+and a registration took the hold themselves (D-133, D-160, D-159). They do that under the variant alone,
+since the loop holds the range for them.
+`SplitAppliesInsideTheSwitch` takes both sides' hold out, so under it no job holds its range any more. A change
+of voters and a registration still did, but no install held the range against them there.
+
+### Cost
+
+A hold that is free is taken without an await, and no number is drawn. So a run of the correct node moves only
+where a job and an install of one range meet, where a placeholder's install meets the span that an install
+gave up, or where something reads the table between the switch and `Switched`.
+
+**How often.** Seeds 0 to 9,999 of the node sweep make 154,555 installs, and those of the sharded sweep
+105,818 ([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291),
+[51595756082](https://github.com/pchrysostomou/ananke/actions/runs/51595756082)). Every seed passes. A job waited
+for its range's install on five seeds of the sharded sweep (1321, 3453, 3875, 8691 and 9207), 117 ms on average
+and 152 ms at most. An install waited for a job on one seed of each (2080 and 1037), 1 and 2 ms. The membership
+sweep has no wait in 1,000 seeds. With the variant on, an entry ran inside the install on four of the five
+seeds, and none did harm there ([51595776393](https://github.com/pchrysostomou/ananke/actions/runs/51595776393)).
+In the run below that is built so that the two meet, a job waits 59 ms on average and 84 ms at most.
+
+**How long.** A job waits until the host has stepped `Switched`. Before that the install reads back every key
+of the range (D-083), so the wait grows with the range. The range's own core waits as long, and did before this
+entry. While a job waits, the jobs of the node's other ranges wait behind it, since one task runs them all in
+order (Q14).
+
+### Not chosen
+
+- **Setting the jobs of a held range aside while the others go on.** The jobs of one range must keep their
+  order, all of them: entries, takes, records, and the mark behind which a collection of the range starts. So
+  each held range needs a queue of its own that every later job of that range joins, and that is emptied
+  before the range's next job runs. That is a second path for every apply of the node. The waits above are too
+  few and too short to pay for it. It is the way out if they are ever felt.
+- **Emptying the range's part of the queue before the install.** The one-group server does that: it lets its
+  `apply` task finish before it adopts a snapshot. On a node the range's entries stand behind those of other
+  ranges, and the install would wait for them all. With the hold it waits for no other range's entry: only
+  for the one of its own that runs, and for those of its own that stand right behind that one.
+- **Numbering the install when it switches.** A write between the call and the switch would then go under the
+  installed state, and the delete above would do no harm. The engine promises the reverse, that a write after
+  the call is read over the install (D-054, D-068). An entry past the snapshot, which stays applied now
+  (D-126), would be lost, and a store that changes under a running apply would still fail the range.
+- **The question after the switch alone**: letting every job run, and comparing the store with the snapshot
+  afterwards. An index can be restated. A key that a late delete hid cannot be told from one that the
+  snapshot did not have.
+- **Writing the table at the numbering.** The engine can refuse the switch, and the table would then name a
+  descriptor that the store does not have.
+
+### The other texts
+
+SHARD.md is the owner's text. It is edited in four places under the same delegation, quoted verbatim: "re to
+afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero".
+
+- §4, the `apply` task. After "[...] one range's take stalls every range's applies on the node." now follows:
+  "So does a job that waits for an install of its range (§5, D-220)."
+- §5, the install. It was: "That switch and the range's split's apply exclude each other: the split applies
+  before the switch reads the table and the store, or after the switch has moved the store, and never between
+  the engine's numbering of the switch and the switch (D-133)." It is: "That switch and every job that the
+  node's `apply` task has of the range exclude each other, an entry's apply, a take and a compaction record.
+  The job ends before the switch reads the table and the store, or begins after the switch has moved the
+  store. It never runs between the engine's numbering of the switch and the switch: what it wrote there would
+  lie over the snapshot (D-133, D-220). After a wait the task asks the applied index again. So an entry that
+  the snapshot covers is not applied, and one past it is applied once. The removal of a collected replica (§7)
+  is such a switch too. From the switch on the host's descriptor is the one installed (D-220)."
+- §5, the overlap rule. It was: "P can still get a descriptor over that span after the question: from an
+  earlier split, from a change of its voters, or when the host steps an install of P's own. Then both hold the
+  span until the apply of `s`, which finds R there and leaves it (D-214, the fourth window)." It is: "P can
+  still get a descriptor over that span after the question, from an earlier split or from a change of its
+  voters. Then both hold the span until the apply of `s`, which finds R there and leaves it (D-214, the fourth
+  window). An install of P's own gives it none so late. Its descriptor is in the table from its switch on, so
+  the rule refuses R there (D-220)."
+- §8, check 8. After "[...] a descriptor says what a replica claims and a switch what it removes (D-128)." now
+  follows: "Nor do they overlap the span of a right half that a split of that range makes on the node later in
+  the trace, where the snapshot covers the split: the snapshot brought no key of that half, and the switch
+  removed those that were there (D-220)."
+
+RAFT.md §1 said of a live install: "Two things a server gets for free from ending its incarnation, the node
+has to do for the one range." It names three now. The third is: "And it keeps what the replaced replica left
+to the `apply` task **out of the switch**: an apply, a take and a record of the range end before the install
+reads the store, or wait until the new replica is in place. The engine numbers the switch when it is asked for
+it, and what such a job wrote after that would lie over the snapshot (SHARD.md §5, D-220)." The README said
+that the routes of D-133 §5 stay open. It names seed 2047 and this entry instead.
+
+### The older entries
+
+They stay as they were written. Read them with this:
+
+- D-126 §7 and §8, question 3: the window is closed, by the exclusion that the question recommended.
+- D-132 §5 and D-133 §5: the bullets that name #225's routes as open. D-133 §7, question 5, is answered: yes.
+- D-133 §4: the second directed test asserted route 2 open. It asserts it closed now, and open under the
+  variant.
+- D-160: a change of voters holds its range from the loop, as every entry does.
+- D-214, the first point of its rule: the host's table has every initialised range of the node now, and the
+  exception that it names is gone. In its fourth window an install of P's own no longer brings P's descriptor
+  late. The two other ways to that window stay: an earlier split of P, and a change of P's voters.
+
+### Checked
+
+**Through the real tasks** (`server/switch_tests.rs`). One node has the real `raft`, `apply` and `snapshot`
+tasks, on a disk whose every operation takes a millisecond or two. Its replica has applied entry 7 when an
+install at 11 holds the core. A job that the core had left reaches the `apply` task at every point of the
+install in turn, half a millisecond apart. The node then crashes and starts again, and is compared with its
+leader before and after ([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291)).
+
+| the job | runs | correct: as the leader | a job waited in | the install waited in | variant: as the leader | something else | the range failed | the store does not open |
+|---|---|---|---|---|---|---|---|---|
+| entries 8 and 9 of a user range | 246 | 246 | 167 | 20 | 99 | 141 | 6 | 0 |
+| the same of range 0, refills | 241 | 241 | 168 | 12 | 101 | 137 | 3 | 0 |
+| the same of range 1, updates of a record | 239 | 239 | 167 | 21 | 90 | 139 | 10 | 0 |
+| entries 8 to 11 | 246 | 246 | 167 | 35 | 229 | 0 | 17 | 0 |
+| entries 8 to 12 | 246 | 246 | 167 | 44 | 229 | 0 | 17 | 0 |
+| a take | 246 | 246 | 167 | 75 | 113 | 0 | 0 | 133 |
+| a record | 246 | 246 | 167 | 6 | 113 | 0 | 0 | 133 |
+
+On the correct node each entry is applied once, and none inside the switch. The trace says of each wait whose
+it was, and its record is decided where the wait began.
+
+The same for a collection, of 48 ms, with an entry, a take and a record: 101 points each. On the correct node
+the job came first once and the range stayed. It waited in 93, and nothing of the range was left in any.
+Under the variant 84 of the 101 left keys on a node that had left the range. In 101 points more each, another
+store of the range is in the node's table as soon as the collected one has gone. The job waited in 100 there
+too, and wrote nothing.
+
+**A record behind an entry past the snapshot**, on the same node. Entries 8 to 11, and 8 to 12, come with a
+record right behind them: 246 points each. A job waited in 167 of each, the install in 42 and in 50, and every
+run ends as the leader. Without D-126's rule for the watermark the node's `raft` task ends at the entries to
+12, since its next apply names an index that its core no longer holds.
+
+**On whole nodes** (`sim/ranges/queued.rs`). A node falls behind on two ranges. It is then fed the log of
+one, and of the other one message with 48 deletes, which wait behind the first range's entries. The second
+range's leader gives it up, and its snapshot has every deleted key again. The install meets the deletes in
+the queue, before them on some seeds and among them on others. Of 1,000 seeds
+([51602532118](https://github.com/pchrysostomou/ananke/actions/runs/51602532118)):
+
+| | correct | variant |
+|---|---|---|
+| the most deletes on one seed that the trace has after the switch got its number | 0 | 48 |
+| seeds that lost a key, and the most keys on one | 0 | 977, 48 |
+| seeds on which a client found a key missing, and the history is not linearizable | 0 | 248 |
+| seeds on which the store refused an entry, and the range failed on the node | 0 | 729 |
+
+The 729 are the seeds on which a delete still ran when the install ended. It took the applied index back to
+its own entry. The node then applied each delete behind it too, and refused the first entry past the
+snapshot. On the other 248 the node led the range afterwards, and a client read there. On the correct node a
+job waited 136 times, 59 ms on average and 84 ms at most, and an install waited 844 times, 94 ms on average
+and 163 ms at most. It waits for all the deletes that stand together in the queue.
+
+**Seed 2047** was found on main with D-216's checks. This entry's base does not reach the schedule: none of
+31,142 installs of 2,000 seeds of that sweep has a late entry
+([51454221673](https://github.com/pchrysostomou/ananke/actions/runs/51454221673)). So both runs were made on
+main's code. As it stands it goes as above. With every job held, entry 194 waits 89 ms for the install, and
+the read-back finds two keys, which is what the take held
+([51456139919](https://github.com/pchrysostomou/ananke/actions/runs/51456139919)).
+
+**Route 2's placeholder** (`install.rs`) is D-133's test, which asserted it open. On the correct node the
+placeholder's first install is refused as an overlap, and its second makes the range beside the other. Under
+the variant the first one makes it, and the other range's next install takes its key.
+
+**Route 4** (`install.rs`). An install of 83 ms meets the split of its range at every half millisecond. Under
+`SplitAppliesInsideTheSwitch` 125 of the 167 runs end with a right half whose key the switch removed. The
+split is traced before the switch in 89 of them, which check 8 named before, and after it in 36, which it
+did not. It names all 125 now and no other run.
+
+**What an install gave up** (`install.rs`). An install narrows range 2 from `[k0, k9)` to `[k0, k5)`, and an
+install into a placeholder of range 9 over `[k5, k9)` comes right behind the switch. The host steps `Switched`
+200 ms later. On the correct node the second install waits for the step and goes in, and check 8 names
+nothing. Without the hold of that span check 8 names the two as owners of one span. Under the variant the
+overlap rule refuses range 9. No sweep comes near it. On the tree before this hold, over 10,000 seeds of the
+sharded sweep and 4,500 of three split scenarios, 12,669 replicas were made over a span that an install had
+given up, the nearest 41.6 ms after the host's step
+([51589620289](https://github.com/pchrysostomou/ananke/actions/runs/51589620289), the review's run).
+
+**What an install read back** (`install.rs`). A write between the numbering and the switch, in the part that
+the range gives up, leaves a key there, and the read-back counts it. D-216 checks an install against its take
+by that count. A switch that replaces the installed span alone leaves such keys, and D-216's check names it on
+770 of 1,500 runs. It names none of them if the read-back covers the installed span alone
+([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's
+run on D-216's branch).
+
+**Each line taken out.** Thirty-six plants on one tree, beside green controls
+([51602507938](https://github.com/pchrysostomou/ananke/actions/runs/51602507938)).
+
+| taken out | tests that fail |
+|---|---|
+| the hold of an entry | an entry, a refill, a meta update, a record behind an entry, a collection |
+| the question after the wait: it is asked before the hold | an entry, a refill, a meta update, a record behind an entry |
+| the hold until the apply has ended: it is let go before the apply | the same four |
+| the hold of a take; of a record | a take or a record, a collection |
+| the look for the range's store after the wait; the look for that very store, and not for any of the range | a collection, each |
+| the install's hold | ten, D-133's, D-214's and route 4's among them |
+| the install's hold from the switch to `Switched` | eight, D-133's among them |
+| the hold of the span that an install gave up; its end at `Switched` | its test; that and route 2's |
+| the collection's hold | three, D-195's and D-211's among them |
+| the record of a wait; its decision at the wait's start | six, five |
+| whose wait it was: the side; the range; the server | six, five, five |
+| the free hold's silence: a wait is traced where none was | five |
+| the table at the switch: at `Switched` as before | eight, route 2's among them |
+| the same written when the engine numbers the switch | five, a refused switch's among them |
+| what the table held before, in the message to the host; the host's use of it | D-132's test of the whole span; the host's test |
+| the read-back over what the switch replaced: it covers the installed span | its test |
+| D-126's rule that a compaction carries the watermark | a record behind an entry, and the rule's unit test |
+| check 8's clause, at the right half's creation; at the install's read-back; both | its unit test; that and route 4's; the same two |
+| the snapshot's last entry in the clause; a split past it; the spans; a range's last install; the clause's end at a crash, a refusal and a removal | its unit test, each |
+| on whole nodes, the hold of the jobs; of the install | the run on whole nodes, each |
+
+One line has no test. A take holds its range until its checkpoint is written. If it lets the range go once its
+record is in the store, no test fails (the same run), and we see no harm in it. An install that switches before
+the checkpoint builds a replica that begins at the install's snapshot, past that take's index. It asks for no
+checkpoint of that index.
+
+**The control of the audit.** With the variant on in every node the whole suite at 1,000 seeds prints what
+the base's prints ([51595714453](https://github.com/pchrysostomou/ananke/actions/runs/51595714453) against
+[51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)). What differs is the count
+of the waits, in two lines and in one field of two others, and the tests that this entry adds or renames. The
+one test that asks for the correct node is left out of it.
+And 8,000 runs have the base's trace to the last of their 1,028,311,767 records: 1,000 of the node, the
+membership and the sharded sweep each, 1,000 of the split, the re-seed and the install scenario each, and
+2,000 of eleven others (the base [51595568708](https://github.com/pchrysostomou/ananke/actions/runs/51595568708)
+and [51602268820](https://github.com/pchrysostomou/ananke/actions/runs/51602268820),
+this entry [51595590800](https://github.com/pchrysostomou/ananke/actions/runs/51595590800)
+and [51602293073](https://github.com/pchrysostomou/ananke/actions/runs/51602293073)). A run whose seed was found
+before this entry turns the variant on through `node_as_found` (`sim/lib.rs`), the one place for the variants
+of the node.
+
+**What moves.** On the correct node 116 of those 8,000 runs part from the base's: 96 of the sharded sweep and
+20 of the split scenario. Each parts after a switch and before the host steps `Switched`, at the answer to a
+client that asks the node for a range that it does not hold (D-195). The node answers by its table. That names
+the range's later generation now on 27 runs, no range any more on 83, and one where it named none on 6. No job
+waits in any of the 8,000.
+
+**The correct node.** Every test passes at 1,000 seeds
+([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291)): one group, the node, the
+membership, the sharded sweep and the scenarios. The scenarios of a re-seed and of a joiner's re-seed stop at
+200 seeds there. They pass at 1,000 too
+([51595735075](https://github.com/pchrysostomou/ananke/actions/runs/51595735075)), but for the split after a
+re-seed, which takes 20 seeds at every tier. Beside the new tests and the count of the waits, eight printed
+lines differ from the base's
+([51454276279](https://github.com/pchrysostomou/ananke/actions/runs/51454276279)). Six are the sharded sweep's.
+Its 96 moved runs change a few numbers: 163,215 answers for a range that the node does not hold, where there
+were 163,296, or 110,942 reads under a lease, where there were 110,884. One is that sweep's under
+`UninitialisedReplicaVotes`. One is the node sweep's under `ApplyWaitsForEveryRange`, where a job now waits for
+an install too.
+
+**Pins.** Every simulated run of the tests at 20 seeds was compared with the base's by a hash of its trace
+([51595611564](https://github.com/pchrysostomou/ananke/actions/runs/51595611564) and
+[51595631657](https://github.com/pchrysostomou/ananke/actions/runs/51595631657)). The second run had
+`NODE_AS_FOUND` empty, so that a seed which is run as it was found met this entry's node too. No test fails
+there, and no pin is repaired. Of 5,543 runs 67 move, in 24 tests. None of them is made with
+`node_as_found`. Why, read from the traces of the tree before the review's repair, where each of the 67 has
+the same trace ([51462348763](https://github.com/pchrysostomou/ananke/actions/runs/51462348763)):
+
+| runs | why |
+|---|---|
+| 60 | the answer for a range that the node does not hold, as above |
+| 2, of `seed_522_…` | that seed makes a range by a split and once more by an install. The host states the installed descriptor at its step now. It did not, since it found the table with that descriptor already |
+| 2, under `ClientIgnoresMismatch` | the answer to a request outside the range's span names the installed neighbour's generation |
+| 2, under `ApplyWaitsForEveryRange` | a job waits for the install of its range |
+| 1, under `IdBlockResumed` | a split gives the right half its parent's own id, so the right half's store takes the parent's place on the node. The job's next entry finds that its range's store is another one, and the job ends there, as after a collection ([51465417316](https://github.com/pchrysostomou/ananke/actions/runs/51465417316)). The run fails as it did |
+
+Four of the tests are pins, and each passes:
+
+- `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second`: the two runs above;
+- `seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_the_log_view` and
+  `seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice`: the correct
+  node's run, at such an answer;
+- `seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_entries`: its run of seed 3870
+  under `SplitLeavesQuarantineBehind`, at such an answer.
+
+**The nightly's rows.** The two tests on whole nodes ran alone beside the reference test on two machines
+([51460437162](https://github.com/pchrysostomou/ananke/actions/runs/51460437162)). They weigh 1,398.5 and 114.2
+CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group 1. With them it took 115 s in
+the gate at 20 seeds on this entry's code, the least of the six groups
+([51596037570](https://github.com/pchrysostomou/ananke/actions/runs/51596037570)). The other new tests are unit
+tests of the shard crate and one of the simulator, which have no rows.
+
+### What is left
+
+- **What the trace cannot tell.** A crash can cut the `RangeCreated` of a right half whose keys the switch
+  took, or the read-back of the install that took them. Check 8 names neither. On the correct node no split
+  runs inside its range's switch, so this hides only another defect.
+- **The wait of the node's other ranges**, above, with the queues that would take it away.
+- **A wait that nothing ends.** If the `raft` task ends with an error before it steps `Switched`, whoever waits
+  for that range asks every millisecond for ever: the `apply` task with a job of it, or the `snapshot` task
+  with a placeholder over what the range gave up. The node has failed by then, so nothing is lost but a task.
+  Before this entry a split, a change of voters and a registration could wait so.
+- **#225** has no open route after this entry. It can be closed by hand once this is on `main`.
+
+Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_tests -- --nocapture`,
+`cargo test --profile sweep -p ananke-shard --all-features check_8_names_every_right_half -- --nocapture` and
+`ANANKE_SEEDS=1000 cargo test --profile sweep -p ananke-sim --test ranges deletes -- --nocapture`.
 
 ---
 

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig};
+use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Clock, Environment, Network, NodeId, RebalancePhase, Socket};
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
@@ -94,6 +94,12 @@ impl Cluster {
             .filter(|other| *other != node)
             .collect();
         self.sim.partition(&[node], &others);
+    }
+
+    /// The operator's node, for a client that a run has beside the operator's requests.
+    // D-220
+    pub(crate) fn operator(&self) -> SimEnv {
+        self.sim.env(self.operator)
     }
 
     /// Puts `count` values at `key` in the first user range, one after another.

@@ -415,7 +415,7 @@ adopts no staged store at its start, so a staging `CURRENT` is never found damag
 there and `RaftAdopted` on the node records only a node taking a fresh directory after a
 whole-node refusal.
 
-Two things a server gets for free from ending its incarnation, the node has to do for
+Three things a server gets for free from ending its incarnation, the node has to do for
 the one range. It **holds** that range from the install's decision to its switch — its
 messages and its node-local inputs queue exactly where a persisting core's already
 queue, and every other range on the node goes on stepping — because the replica being
@@ -424,7 +424,11 @@ append at indices the switch is about to compact past. And it **replaces** that 
 replica with one restored on the state the repair wrote, which takes the held work in
 the order it arrived, and carries with it the highest index handed to the `apply` task,
 since an `Apply` naming an index below the installed snapshot is one the new replica
-cannot serve (D-083, proposed).
+cannot serve (D-083, proposed). And it keeps what the replaced replica left to the `apply`
+task **out of the switch**: an apply, a take and a record of the range end before the install
+reads the store, or wait until the new replica is in place. The engine numbers the switch when
+it is asked for it, and what such a job wrote after that would lie over the snapshot
+(SHARD.md §5, D-220).
 
 A leader compacts the Raft log to its last checkpoint once every follower has matched
 it, is being streamed the snapshot, or is designated snapshot-fed (D-037). A follower is

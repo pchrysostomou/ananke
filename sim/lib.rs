@@ -53,6 +53,7 @@ pub mod reseed_cut_short;
 pub mod returning;
 pub mod shard;
 pub mod split;
+pub mod switch;
 pub mod wal;
 
 pub use parallel::{
@@ -145,16 +146,18 @@ pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
 /// here. This is the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it. A
 /// client's request for a range that the node holds no replica of has its own place, the test
 /// files' `as_found` (D-195).
-// D-212, D-217
+// D-212, D-217, D-220
 pub const NODE_AS_FOUND: &[NodeVariant] = &[
     // D-212
     NodeVariant::UnfinishedReseedOpened,
     // D-217
     NodeVariant::SweepReadsTheRecordFirst,
+    // D-220
+    NodeVariant::JobsRunInsideTheSwitch,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
-// D-212, D-217
+// D-212, D-217, D-220
 #[must_use]
 pub fn node_as_found(node: NodeVariants) -> NodeVariants {
     NODE_AS_FOUND
@@ -182,7 +185,8 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
-/// as well. The node set of such a run is the test files' own `as_found` (D-195).
+/// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
+/// (D-195).
 // D-209, D-210, D-211, D-214
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {

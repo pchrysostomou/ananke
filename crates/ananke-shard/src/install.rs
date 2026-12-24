@@ -218,10 +218,15 @@ pub enum SnapAnswer {
         /// The configuration in force at the snapshot's last index, read out of the
         /// streamed bytes (`ananke_raft::snapshot::staged_record`).
         config: Box<Configuration>,
-        /// The descriptor the switch put in place, read back from the store: what
-        /// the host's receipt check reads for this range from here on (SHARD.md §3).
-        // D-097
+        /// The descriptor the switch put in place, read back from the store. The host's table
+        /// has it since the switch, which is what the receipt check reads (SHARD.md §3).
+        // D-097, D-220
         descriptor: Option<Box<RangeDescriptor>>,
+        /// The descriptor that the host's table held of the range until the switch. `None` for a
+        /// range that it held none of. `None` too under `JobsRunInsideTheSwitch`, where the host
+        /// writes the table itself when it steps this.
+        // D-220
+        before: Option<Box<RangeDescriptor>>,
         /// The install's decision: for a range the node held, the step that took the
         /// hold (D-047). A switch that rebuilds no replica lets the hold go with the
         /// core it had, and traces that decided here.
@@ -727,12 +732,14 @@ fn switched_spans(
     vec![prefix.span(), span.start.clone()..span.end.clone()]
 }
 
-/// For each range, an install's switch and that range's split's apply exclude each other:
-/// a split applies before the switch reads what it replaces, or after the installed replica
-/// is in place, and never between (PROPOSED D-133). Shared by the `snapshot` task, which
-/// holds a range from its switch's re-check, the `apply` task, which holds the parent from a
-/// split's read of its descriptor to both halves' descriptors in the host's table, and the
-/// host, which lets go of a switched range's hold when it steps `Switched`.
+/// For each range, its install's switch and the jobs that the `apply` task runs for it
+/// exclude each other: an entry, a take or a record runs before the switch reads what it
+/// replaces, or after the installed replica is in place, and never between (D-220; for a split
+/// alone since PROPOSED D-133). Shared by the `snapshot` task, which holds a range from its
+/// switch's re-check, the `apply` task, which holds it from before it asks whether an entry is
+/// applied already until the apply has ended, and the host, which lets go of a switched
+/// range's hold when it steps `Switched`. A collection holds its range for the whole of its
+/// removal, which is a switch of the same kind (`Task::collect`).
 ///
 /// **So do the two that can make a replica in the span of a right half R** (D-214): the split
 /// that makes R, and an install into a placeholder, of R or of a range that R has split into
@@ -750,51 +757,74 @@ fn switched_spans(
 /// trace then had a node that held neither R nor a part of it, and whose split made no R.
 ///
 /// **No wait is circular.** The `apply` task is the only one that holds two ranges, the parent
-/// and then R. The `snapshot` task holds nothing while it waits for a range, and once it holds
-/// one it waits only for the engine and the disk. A collection waits for no hold: where another
-/// has its range or its span, it ends, and the collector asks again later. The host waits for no
-/// hold. The engine runs one install at a time, and an install that runs has every hold it needs.
+/// and then R. The `snapshot` task holds nothing while it waits for a range or for the span that
+/// an install gave up, and once it holds one it waits only for the engine and the disk, and for
+/// no job of the `apply` task: a take or a record that it needs is one that has ended. A
+/// collection waits for no hold: where another has its range or a key of its span, it ends, and
+/// the collector asks again later. The host waits for no hold, and it steps `Switched` whatever
+/// waits. The engine runs one install at a time, and an install that runs has every hold it needs.
 ///
-/// The node's hold stops a range's core and not the `apply` task, so an apply job queued
-/// before the hold still lands while the switch runs (`Task::finish`, the re-checks).
+/// The node's hold stops a range's core and not the `apply` task, so without this one an apply
+/// job queued before that hold lands while the switch runs (`Task::finish`, the re-checks).
 /// `Engine::install_spans` numbers an install at the call and switches tens of milliseconds
 /// later (D-107), and a split's apply landing there wrote its batch at a higher number and
 /// narrowed the host's table after the switch had read it: the switch removed the right
 /// half's keys, and where the apply carried the store past the snapshot's index the switch
 /// took it back there (seed 13283 of the sharded sweep, #225). A split in flight at the
-/// switch's reads is the same, from the other side.
+/// switch's reads is the same, from the other side. Any other job that lands there leaves what
+/// it wrote on top of the snapshot. A delete takes a key that the snapshot has again (seed 2047
+/// of the node sweep under `SharedSnapshotDir`), a write puts an older value over the
+/// snapshot's, range 0's id counter goes back, and a record below the snapshot is what the
+/// next start opens the store by.
 ///
 /// **The switch's hold ends at `Switched`, not at the switch.** The host restates the
-/// range's applied index, in the store and in the `apply` task's state, to the snapshot's
-/// when it steps `Switched` (`ServerHost::installed`), so an entry past the snapshot that
-/// the `apply` task applies between the switch and that step is applied again after it.
-/// Let go at the switch, seed 13283's split waited out the switch, was the install's, and
-/// the job's next entry, 168, applied before the host stepped `Switched` and again after it:
-/// "applied index 168 of group 44 after 166". Held to `Switched`, the job's next entry waits
-/// behind the split.
+/// range's applied index, in the store and in the `apply` task's state, when it steps
+/// `Switched` (`ServerHost::installed`). Without D-126 it took the index back to the snapshot's
+/// there, and an entry past the snapshot that the `apply` task applied between the switch and
+/// that step was applied again after it. Let go at the switch, seed 13283's split waited out
+/// the switch, was the install's, and the job's next entry, 168, applied before the host
+/// stepped `Switched` and again after it: "applied index 168 of group 44 after 166". Held to
+/// `Switched`, every entry of the job waits until the range's applied index is the installed
+/// one.
+///
+/// **The span that the range had before the switch is held as long** (`Inside::until_switched`).
+/// The table has the installed descriptor from the switch on, and the trace gets it at the host's
+/// step. Where the install narrowed the range, a replica that an install into a placeholder made
+/// in between over the part given up would overlap the range in the trace, and check 8 would
+/// name it. So `enter_to_make` waits there until `Switched`. Before D-220 the table had the
+/// whole span until then, and the overlap rule refused such an install.
 ///
 /// Each side asks again every `INSTALL_RETRY` (`server.rs`, a millisecond) while the
 /// other holds the range, as a non-voter's split waits out another install
 /// (`apply_removing_unless_installed`). Nothing awaits where the range is free, so a run in
-/// which the two never meet is the run it was. The `apply` task takes one job at a time and
-/// the `snapshot` task one switch, so a range is never held twice by one side.
-/// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the parent, and
-/// [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right half.
+/// which the two never meet is the run it was. A job that waited says so in the trace, and so
+/// does an install onto a replica that is there (`RaftSwitchWaited`). What waits in
+/// `enter_to_make` waits in silence. While a job waits, the node's other jobs wait behind it,
+/// those of its other ranges too, since one task runs them all in order (Q14). The `apply` task
+/// takes one job at a time and the `snapshot` task one switch, so a range is never held twice by
+/// one side.
+/// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the range that is
+/// installed, and [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right
+/// half. [`NodeVariant::JobsRunInsideTheSwitch`] holds a range for a split, a change of voters
+/// and a registration alone.
 // PROPOSED(D-133)
 // D-214: the right half, held by its parent's split and by an install into a placeholder.
 // D-167: and a part of it, by its collection.
+// D-220: every job of the range.
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
-/// at `Switched`, and the span of each whose replica may be made there or deleted.
+/// at `Switched`, and the span of each that no one else may make or delete a replica over: the
+/// one that its holder makes one over or deletes, or the one that a switched range had before its
+/// switch.
 #[derive(Debug, Default)]
 struct Holds {
     held: BTreeSet<RangeId>,
     until_switched: BTreeSet<RangeId>,
-    // D-214, D-167
+    // D-214, D-167, D-220
     spans: BTreeMap<RangeId, KeyRange<Bytes>>,
 }
 
@@ -833,10 +863,38 @@ impl SwitchOrSplit {
         }
     }
 
+    /// Holds `range` as [`enter`](Self::enter) does, for one of its jobs on `server` or, with
+    /// `install`, for its install. One that had to wait says so once it holds the range, in a
+    /// record decided where the wait began (D-047).
+    // D-220
+    pub(crate) async fn enter_and_say<E: Environment>(
+        self: &Arc<Self>,
+        env: &E,
+        server: ServerId,
+        range: RangeId,
+        install: bool,
+    ) -> Inside {
+        if let Some(inside) = self.try_enter(range) {
+            return inside;
+        }
+        let asked = env.decision();
+        let inside = self.enter(env, range).await;
+        env.trace_decided(
+            asked,
+            TraceEvent::RaftSwitchWaited {
+                server: server.0,
+                range: range.get(),
+                install,
+            },
+        );
+        inside
+    }
+
     /// Holds `range` as [`enter`](Self::enter) does, for one that may make a replica of it over
-    /// `span`: once no one else may make one over any key of `span` either, or delete one there.
-    /// While it waits for that it holds nothing.
-    // D-214
+    /// `span`: once no one else may make one over any key of `span` either, or delete one there,
+    /// and the host has stepped the `Switched` of every range that had a key of it before its
+    /// switch. While it waits for that it holds nothing.
+    // D-214, D-167, D-220
     pub(crate) async fn enter_to_make<E: Environment>(
         self: &Arc<Self>,
         env: &E,
@@ -857,6 +915,7 @@ impl SwitchOrSplit {
         let mut state = lock(&self.state);
         if state.until_switched.remove(&range) {
             state.held.remove(&range);
+            state.spans.remove(&range);
         }
     }
 
@@ -875,11 +934,20 @@ pub(crate) struct Inside {
 }
 
 impl Inside {
+    /// No hold at all, for a variant that takes none where the correct node takes one.
+    // D-220
+    pub(crate) fn of_none(range: RangeId) -> Self {
+        Self { owner: None, range }
+    }
+
     /// A switch made: the hold is the host's to let go of, when it steps `Switched` and
-    /// the range's applied index is restated (`SwitchOrSplit::switched`).
-    pub(crate) fn until_switched(mut self) {
+    /// the range's applied index is restated (`SwitchOrSplit::switched`). Until then no replica
+    /// is made over `had` either, the span that the range had in the table before the switch.
+    pub(crate) fn until_switched(mut self, had: Option<KeyRange<Bytes>>) {
         if let Some(owner) = self.owner.take() {
-            lock(&owner.state).until_switched.insert(self.range);
+            let mut state = lock(&owner.state);
+            state.until_switched.insert(self.range);
+            state.spans.extend(had.map(|span| (self.range, span)));
         }
     }
 }
@@ -1008,8 +1076,8 @@ pub struct Task<E: Environment> {
     #[cfg(test)]
     at_the_switch:
         std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
-    /// Shared with the `apply` task: a range's switch and its split's apply exclude each
-    /// other (PROPOSED D-133), and so do an install into a placeholder and a split whose right
+    /// Shared with the `apply` task: a range's switch and its jobs exclude each other
+    /// (PROPOSED D-133, D-220), and so do an install into a placeholder and a split whose right
     /// half shares a key with it (D-214).
     switching: Arc<SwitchOrSplit>,
     /// What a directed test spawns once the switch is numbered, at `Engine::install_spans`'s
@@ -1188,8 +1256,16 @@ impl<E: Environment> Task<E> {
     }
 
     /// The apply queue drained before this job and the Raft core remains held.
-    /// Serialize the switch with split applies and with this task's installs: of this range, and
-    /// of every range whose span shares a key with it (`SwitchOrSplit`).
+    /// Serialize the switch with the range's jobs, with split applies and with this task's
+    /// installs: of this range, and of every range whose span shares a key with it
+    /// (`SwitchOrSplit`).
+    ///
+    /// The core is held from the step that asked for this, and that step found no committed
+    /// entry unapplied, so the `apply` task has no job of the range. If it had one, the two
+    /// would exclude each other all the same (D-220). A job in flight here has the range, and
+    /// this collection is given up: the collector asks again. A job that comes later waits for
+    /// the whole removal, finds the range's store gone and writes nothing. What it wrote after
+    /// the engine had numbered the removal would stay on a node that has left the range.
     ///
     /// The range's mark is written first, and is durable before anything goes ([`Mark`]): the
     /// answer's generation, and the replica's last term and vote. Its core is held and its last
@@ -1216,6 +1292,7 @@ impl<E: Environment> Task<E> {
     // D-166, D-195
     // D-211: the mark, and all that it keeps.
     // D-167: the record at the switch, and the hold of the span.
+    // D-220: held against every job of the range.
     async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
         let candidate = &proof.candidate;
         let descriptor = &candidate.descriptor;
@@ -2053,20 +2130,29 @@ impl<E: Environment> Task<E> {
         // backwards, and the span is what the host holds now. `InstallReplacesCopiedSpan`
         // asks neither (D-132).
         //
-        // And from here to the host's `Switched` the range is held against its split's apply,
-        // which waits for it, as this waits for a split in flight: the engine numbers the
-        // switch at the call and makes it tens of milliseconds later, and a split's apply that
-        // landed between wrote its batch over the switch and narrowed the table after it was
-        // read, so the switch removed the right half's keys (seed 13283 of the sharded sweep,
-        // #225). `SplitAppliesInsideTheSwitch` holds nothing.
+        // And from here to the host's `Switched` the range is held against every job of it
+        // that the `apply` task runs, an entry, a take or a record. Each waits for this, as this
+        // waits for one that is in flight. The engine numbers the switch at the call and makes
+        // it tens of milliseconds later, and what a job wrote between lay over the switch
+        // (#225). A split narrowed the table after it was read, so the switch removed the right
+        // half's keys (seed 13283 of the sharded sweep), and a delete took a key that the
+        // snapshot had again (seed 2047 of the node sweep under `SharedSnapshotDir`).
+        // `SplitAppliesInsideTheSwitch` holds nothing. Under `JobsRunInsideTheSwitch` this side
+        // is as here, and of the jobs a split, a change of voters and a registration alone wait
+        // for it.
         // PROPOSED(D-133)
+        // D-220
         let inside = if self
             .variants
             .contains(NodeVariant::SplitAppliesInsideTheSwitch)
         {
-            None
+            Inside::of_none(range)
+        } else if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            self.switching.enter(&self.env, range).await
         } else {
-            Some(self.switching.enter(&self.env, range).await)
+            self.switching
+                .enter_and_say(&self.env, self.id, range, true)
+                .await
         };
         let copied = self
             .variants
@@ -2146,6 +2232,19 @@ impl<E: Environment> Task<E> {
                 .restart(range, from, &install, &store, installing)
                 .await;
         }
+        // The host's table has the installed descriptor from the switch on, before anything else
+        // is awaited, as an install into a placeholder puts it there. The host steps `Switched`
+        // later, once this task has read back what it installed and the `raft` task gets to it.
+        // This task goes on meanwhile, and a placeholder's install that it admitted in between
+        // found the table as it stood before the switch. Where the table had no descriptor of the
+        // range it saw no overlap, and the range's next install took the new replica's keys
+        // (route 2 of #225).
+        // D-220
+        let before = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            None
+        } else {
+            lock(&self.descriptors).insert(range, streamed.clone())
+        };
         #[cfg(test)]
         {
             let landing = lock(&self.after_the_switch).take();
@@ -2161,15 +2260,19 @@ impl<E: Environment> Task<E> {
         // replica's term and configuration in it.
         // PROPOSED(D-083): a live install moves the applied state with it.
         //
+        // On the correct node no job of the range has run since the numbering (D-220), so
+        // both stand below the snapshot and both move up to it. What follows is for a node that
+        // lets one in, as D-126 built it.
+        //
         // Up to the snapshot, and never back, as the host's restatement at `Switched`
-        // does. The engine numbered the switch at the call and the hold stops the core,
-        // not the `apply` task, so a job the replaced core queued before the hold can
-        // apply past the snapshot while `install_spans` is in flight: its batches are
-        // numbered above the switch's and survive it, the store's applied-index key
-        // among them (`Engine::install_spans`). Taken back here, both the store and the
-        // task stand at the snapshot, the restatement at `Switched` then finds nothing
-        // past it to keep, and the new replica's first `Apply` hands those entries out a
-        // second time (#113's review, F1). `SwitchForgetsLateApplies` takes it back.
+        // does. The engine numbered the switch at the call, and under
+        // `JobsRunInsideTheSwitch` a job the replaced core queued before the hold can apply
+        // past the snapshot while `install_spans` is in flight: its batches are numbered
+        // above the switch's and survive it, the store's applied-index key among them
+        // (`Engine::install_spans`). Taken back here, both the store and the task stand at
+        // the snapshot, the restatement at `Switched` then finds nothing past it to keep,
+        // and the new replica's first `Apply` hands those entries out a second time (#113's
+        // review, F1). `SwitchForgetsLateApplies` takes it back.
         //
         // That an index past the snapshot was applied after the numbering rests on the
         // re-check before the switch: it sends a store at or past the snapshot to
@@ -2187,12 +2290,11 @@ impl<E: Environment> Task<E> {
         // What no index rule here closes: a late job's entries at or below the snapshot that
         // land between the numbering and this restatement apply again over the installed
         // state, and one that passed the `apply` task's head before it and reaches the store
-        // after it is refused ("applying N after N") and fails the range. That is D-126
-        // section 7's window, D-132's for any apply, which #225 tracks. Seed 13283 of the
-        // sharded sweep, past the nightly's range, reached the late job on this route on
-        // D-126's own tree (D-126 section 6); on the Stage C integration's tree it reaches
-        // it on neither schedule, `SwitchForgetsLateApplies` leaving both runs the correct
-        // node's (D-126 section 7).
+        // after it is refused ("applying N after N") and fails the range. The hold above
+        // closes both (#225; D-220). Seed 13283 of the sharded sweep, past the nightly's
+        // range, reached the late job on this route on D-126's own tree (D-126 section 6); on
+        // the Stage C integration's tree it reaches it on neither schedule,
+        // `SwitchForgetsLateApplies` leaving both runs the correct node's (D-126 section 7).
         // PROPOSED(D-126): the snapshot task's restatement takes nothing back either.
         let below_at_the_numbering = at_the_numbering < install.at.last_index;
         let keeps_the_store = below_at_the_numbering
@@ -2226,20 +2328,22 @@ impl<E: Environment> Task<E> {
             );
         }
         // The hold is the host's from here: it lets go when it steps `Switched` and has
-        // restated the range's applied index, so a split's apply waiting on the range goes in
-        // after that, finds an entry at or below the snapshot's index the install's, and the
-        // job's next entry applies once, after the restate (PROPOSED D-133).
-        if let Some(inside) = inside {
-            inside.until_switched();
-        }
+        // restated the range's applied index. A job that waits on the range goes on after that.
+        // An entry at or below the snapshot's index is the install's, and one past it applies
+        // once, after the restate (PROPOSED D-133, D-220). An install into a placeholder waits as
+        // long where it would make a replica over a key that the range had until the switch.
+        let had = before
+            .as_ref()
+            .map(|before| before.start.clone()..before.end.clone());
+        inside.until_switched(had.clone());
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         // A replica that had no descriptor has one now, whose span is the snapshot's: its
         // next install replaces that, here and now, as a placeholder's install hosts its
-        // replica. The host's comparison at `Switched` is for a replica it holds a
-        // descriptor of; waiting for it left the plan at configuration's span for as long
-        // as the raft task took to step.
+        // replica. The host's comparison at `Switched` is for a replica that had a
+        // descriptor before the switch; waiting for it left the plan at configuration's span
+        // for as long as the raft task took to step.
         // D-128: the re-host in this task.
         if !initialised {
             self.plan
@@ -2271,12 +2375,20 @@ impl<E: Environment> Task<E> {
             .flatten()
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
             .map(Box::new);
-        // The state, over the span the replica's descriptor names or, on a replica the
-        // host holds none of yet, the snapshot's: the host puts it in place at `Switched`,
-        // after this (D-083).
+        // The state, over the span that the switch replaced: the one that the range had in the
+        // table until then, and the snapshot's where it had none (D-083). So a key that the
+        // switch left in a part that the range gave up shows here. No one else can have one there
+        // yet on the correct node, since the range and that span are held until `Switched`. Under
+        // `JobsRunInsideTheSwitch` the table still has the descriptor from before the switch.
         // D-128: the creation's read-back reads the streamed span.
-        let read = self.user_span(range).unwrap_or(span);
-        self.state_of(range, install.at, &store, read).await;
+        // D-220
+        let read = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            self.user_span(range)
+        } else {
+            had
+        };
+        self.state_of(range, install.at, &store, read.unwrap_or(span))
+            .await;
         self.env.trace_decided(
             installing,
             TraceEvent::RaftSnapshot {
@@ -2303,6 +2415,7 @@ impl<E: Environment> Task<E> {
                 at: install.at,
                 config: Box::new(config),
                 descriptor,
+                before: before.map(Box::new),
                 decided: installing,
             }));
     }
@@ -2630,6 +2743,7 @@ impl<E: Environment> Task<E> {
                 at,
                 config: Box::new(config),
                 descriptor: Some(Box::new(descriptor)),
+                before: None,
                 decided: installing,
             }));
     }
@@ -4155,7 +4269,23 @@ pub(crate) mod tests {
     }
 
     /// The follower the directed tests stream from, and the socket its answers reach.
-    const FOLLOWER: ServerId = ServerId(3);
+    pub(crate) const FOLLOWER: ServerId = ServerId(3);
+
+    /// The stream of `range` from [`FOLLOWER`] to `task` ends at `at`, and its install waits for
+    /// the `raft` task's repair. The directory its files are staged in, still empty.
+    // D-220
+    pub(crate) fn completed<E: Environment>(
+        task: &mut Task<E>,
+        range: RangeId,
+        at: Identity,
+    ) -> PathBuf {
+        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true) else {
+            panic!("the stream completes");
+        };
+        let staged = install.source.clone();
+        task.receiving.entry((range, FOLLOWER)).or_default().pending = Some(install);
+        staged
+    }
 
     /// The socket a task built by [`task_on`] answers [`FOLLOWER`] on.
     type Follower<E> = Arc<<<E as Environment>::Net as Network>::Socket>;
@@ -5910,9 +6040,10 @@ pub(crate) mod tests {
     /// configuration's `[k0, k9)` with no descriptor, as a re-seed leaves a user range, and
     /// holds R9 over `[k1, k2)` with a key. Two senders' streams of R2 both complete before
     /// either switch, so each `on_chunk` copies configuration's span. The first switches: it
-    /// is D-128's, and it replaces the snapshot's `[k0, k1)`. The host takes the descriptor
-    /// at `Switched`, and only then the second is stepped, as a `Ready` deferred by the
-    /// first's hold is, so the second replica counts as initialised.
+    /// is D-128's, and it replaces the snapshot's `[k0, k1)`. The host's table has the
+    /// descriptor from that switch on (D-220), so the second replica counts as initialised.
+    /// The host lets go of the range at `Switched`, and only then the second is stepped, as a
+    /// `Ready` deferred by the first's hold is.
     ///
     /// On the correct node the second switch replaces the descriptor the host holds, and R9
     /// keeps its key. Under `InstallReplacesCopiedSpan` it replaces its copy, the whole of
@@ -5954,16 +6085,14 @@ pub(crate) mod tests {
                 }
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
                 let after_first = store.engine().get(&key("k1x")).await.expect("a read");
-                // What the host does at `Switched`, before the deferred `Ready` is stepped.
-                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
-                    descriptor: Some(descriptor),
-                    ..
-                })) = local.remove_first(|_| true)
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. })) =
+                    local.remove_first(|_| true)
                 else {
                     panic!("the first stream switched");
                 };
-                lock(&task.descriptors).insert(R2, *descriptor);
-                // PROPOSED(D-133): and lets go of the switch's hold on R2.
+                assert_eq!(lock(&task.descriptors).get(&R2), Some(&left), "the table");
+                // What the host does at `Switched`, before the deferred `Ready` is stepped.
+                // PROPOSED(D-133): the switch's hold on R2.
                 task.switching.switched(R2);
                 task.finish(R2, ServerId(2), r2_repair(), env.decision())
                     .await;
@@ -6549,6 +6678,133 @@ pub(crate) mod tests {
         }
     }
 
+    /// Check 8's install clause beside what the node holds, wherever in the trace the split of a
+    /// range falls around that range's switch (D-220; route 4 of #225). R2 over `[k0, k9)` holds
+    /// `k7x`, and an install brings its snapshot of after its split at 9. The split's apply begins
+    /// at every point of the switch in turn, half a millisecond apart, on a disk of a millisecond
+    /// or two an operation.
+    ///
+    /// Under `SplitAppliesInsideTheSwitch` a split that reads R2's descriptor before the switch
+    /// makes R9, whose key the switch removes, unless the store has moved past the entry by then
+    /// and refuses it. The clause names every run with an R9 that has lost its key, and no other.
+    /// In some the split is traced before the switch, and in some after it, where the clause as
+    /// it was saw nothing.
+    ///
+    /// On the correct node a split that begins there finds its entry covered by the install, and
+    /// makes no R9.
+    // D-220
+    #[test]
+    fn check_8_names_every_right_half_that_a_switch_emptied_wherever_its_split_is_traced() {
+        const SPLIT: Index = 9;
+        /// Whether the node holds R9, and whether it holds R9's key.
+        type Held = (bool, bool);
+        let run = |after: Duration, variants: NodeVariants| {
+            on_a_node_with_a_disk(move |env| async move {
+                let parent = described(R2, "k0", "k9", 1);
+                let (mut task, store, _local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&parent)).await;
+                task.variants = variants;
+                let mut first = ananke_storage::WriteBatch::new();
+                first.put(KeyPrefix::group(R2.get()).descriptor_key(), parent.encode());
+                store.apply(1, first).await.expect("an apply");
+                for index in 2..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                one_key(&store, "k7x").await;
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                let left = described(R2, "k0", "k5", 2);
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let split = {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        task.switching.clone(),
+                        variants,
+                    );
+                    let (env, store, ended) = (env.clone(), store.clone(), ended.clone());
+                    async move {
+                        env.clock().sleep(after).await;
+                        let (by, at) = (crate::server::SplitBy::a_voter(), (SPLIT, &b"k5"[..]));
+                        let _ =
+                            crate::server::split_tried(&env, &store, wired, by, (R2, R9), at).await;
+                        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                *lock(&task.at_the_numbering) = Some(Box::pin(split));
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                // What the host does at `Switched`.
+                task.switching.switched(R2);
+                while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                }
+                let held = lock(&task.descriptors).contains_key(&R9);
+                let kept = store.engine().get(&key("k7x")).await.expect("a read");
+                (held, kept.is_some())
+            })
+        };
+        let late = Duration::from_millis(400);
+        let (alone, trace): (Held, _) = run(late, NodeVariants::correct());
+        assert_eq!(alone, (false, false), "an install that meets no split");
+        let at = |want: &dyn Fn(&TraceEvent) -> bool| {
+            let found = trace.iter().find(|record| want(&record.event));
+            found.expect("the install is traced").at
+        };
+        let read_back = at(&|event| matches!(event, TraceEvent::RaftSnapshot { taken: false, .. }));
+        let length = read_back.duration_since(at(&numbers_a_switch));
+        assert!(length < late, "the install takes {length:?}");
+
+        for variants in [
+            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::SplitAppliesInsideTheSwitch]),
+        ] {
+            // The runs whose R9 has no key, by whether its split is traced before the switch.
+            let mut emptied = [0, 0];
+            let points = (0..).map(|point| Duration::from_micros(500) * point);
+            for after in points.take_while(|after| *after < length) {
+                let ((held, kept), trace) = run(after, variants);
+                // The node's start, which the trace of its task alone does not have: what follows
+                // it is no restatement, so the install's read-back is read as one.
+                let started = ananke_env::sim::TraceRecord {
+                    event: TraceEvent::RangesRestated {
+                        ranges: vec![R2.get()],
+                        run: 1,
+                        departed: Vec::new(),
+                    },
+                    ..trace[0].clone()
+                };
+                let clause = install_clause(&trace, Some(started));
+                assert_eq!(
+                    clause.is_err(),
+                    held && !kept,
+                    "{variants}, a split {after:?} after the numbering: R9 is here: {held}, its \
+                     key: {kept}, check 8: {clause:?}"
+                );
+                if held && !kept {
+                    let of = |want: &dyn Fn(&TraceEvent) -> bool| {
+                        trace.iter().position(|record| want(&record.event))
+                    };
+                    let split = of(&|event| matches!(event, TraceEvent::RangeCreated { .. }));
+                    let switch = of(&|event| matches!(event, TraceEvent::SpanInstalled { .. }));
+                    emptied[usize::from(split > switch)] += 1;
+                }
+            }
+            println!("{variants}, an install of {length:?}: R9 without its key {emptied:?} times");
+            let found = emptied.map(|runs| runs > 0);
+            assert_eq!(
+                found,
+                [!variants.is_correct(); 2],
+                "{variants}: {emptied:?}"
+            );
+        }
+    }
+
     /// Whether the engine numbered a switch at `event`: it spawns the task that makes it.
     // D-214
     fn numbers_a_switch(event: &TraceEvent) -> bool {
@@ -7086,7 +7342,7 @@ pub(crate) mod tests {
                     .expect("an apply");
             }
             one_key(&store, "k7x").await;
-            task.switching.enter(&env, R9).await.until_switched();
+            task.switching.enter(&env, R9).await.until_switched(None);
             let at = Identity {
                 term: 2,
                 last_index: 30,
@@ -7282,25 +7538,36 @@ pub(crate) mod tests {
         assert_eq!(trace.iter().filter(made).count(), 0);
     }
 
-    /// Route 2 of #225, **which D-133 does not close, asserted open**: #215's related window.
-    /// `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor. Stream A, R2's pre-split
-    /// snapshot over `[k0, k9)`, switches down D-128's path, and `finish` leaves R2 out of the
-    /// host's table until the host steps `Switched(A)`. R9's placeholder's stream completes
-    /// first: its admission reads a table with no R2 in it, sees no overlap, and R9 is made over
-    /// `[k5, k9)` with `k7x`. Then the host steps `Switched(A)`, the table holds R2's wide
-    /// descriptor, and stream B, R2's post-split snapshot over `[k0, k5)`, is admitted, since its
-    /// span overlaps nothing, and replaces the wide descriptor's span: R9's key goes, and check 8's
-    /// install clause names it.
+    /// Route 2 of #225: a placeholder's install that this task admits between another range's
+    /// switch and the step in which the host takes that switch in (D-220).
     ///
-    /// No split is applied on this node, so the exclusion between a switch and a split's apply
-    /// has nothing to hold: the correct node and `SplitAppliesInsideTheSwitch` run this record for
-    /// record. Closing it needs the placeholder's admission to see R2 from the switch on, which is
-    /// a change to where the table is written or read and not D-133's. The day it is closed this
-    /// test fails, and becomes that fix's directed test.
-    // PROPOSED(D-133)
+    /// `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor. Stream A, R2's pre-split
+    /// snapshot over `[k0, k9)`, switches down D-128's path. A stream of R9's placeholder over
+    /// `[k5, k9)` completes before the host steps `Switched(A)`. Then comes stream B, R2's
+    /// post-split snapshot over `[k0, k5)`, and R9's leader streams again.
+    ///
+    /// On the correct node the host's table holds R2 from A's switch on, so R9's first stream is
+    /// refused under the overlap rule. B replaces what R2 held, and R9's second stream makes R9
+    /// beside it.
+    ///
+    /// Under `JobsRunInsideTheSwitch` the table has no R2 until `Switched(A)`. R9's first stream
+    /// sees no overlap and makes R9 with its key. Then the table holds R2 over both, B is
+    /// admitted, since its span overlaps nothing, and replaces the wide descriptor's span. R9's
+    /// key goes, and check 8's install clause names it. Nothing brings it back: R9's leader feeds
+    /// a replica that says it has it.
+    // PROPOSED(D-133): asserted open until D-220.
+    // D-220
     #[test]
-    fn a_placeholder_admitted_before_the_host_steps_switched_still_loses_its_key_to_the_next_install()
-     {
+    fn a_placeholder_admitted_before_the_host_steps_switched_sees_the_range_that_switched() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Seen {
+            /// Whether the host's table holds R2 at the end of A's install.
+            in_the_table: bool,
+            /// Whether R9 is here after its first stream, and after its second.
+            made: [bool; 2],
+            /// Whether R9's key is, after each of the same two and after B between them.
+            key: [bool; 3],
+        }
         let run = |variants: NodeVariants| {
             on_a_node(move |env| async move {
                 let wide = described(R2, "k0", "k9", 1);
@@ -7313,68 +7580,101 @@ pub(crate) mod tests {
                     last_index: index,
                     last_term: 2,
                 };
-                let Landing::Complete(install) =
-                    task.plan.on_chunk(R2, FOLLOWER, stream(30), 16, true)
-                else {
-                    panic!("stream A completes");
-                };
-                checkpoint_with(&env, R2, 30, Some(&wide), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
-                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
-                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
-                    descriptor: Some(switched_a),
-                    ..
-                })) = local.remove_first(|_| true)
-                else {
-                    panic!("stream A switched");
-                };
-                let r2_in_the_table = lock(&task.descriptors).contains_key(&R2);
-                // R9's placeholder's stream completes before the host steps `Switched(A)`.
-                let source = PathBuf::from("/n1/staging-r9-s3");
-                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &source).await;
-                let placeholder = Install {
+                let r9 = |index: Index| Install {
                     range: R9,
                     from: FOLLOWER,
-                    at: stream(40),
-                    source,
+                    at: stream(index),
+                    source: PathBuf::from("/n1/staging-r9-s3"),
                     spans: vec![KeyPrefix::group(R9.get()).span()],
                     repair_in_switch: true,
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.install_placeholder(R9, FOLLOWER, placeholder).await;
-                let made = lock(&task.stores).contains_key(&R9);
-                let after_r9 = store.engine().get(&key("k7x")).await.expect("a read");
-                // What the host does at `Switched(A)`, then stream B.
-                lock(&task.descriptors).insert(R2, *switched_a);
-                task.switching.switched(R2);
-                let Landing::Complete(install) =
-                    task.plan.on_chunk(R2, ServerId(2), stream(50), 16, true)
+                let mut made = Vec::new();
+                let mut kept = Vec::new();
+
+                let staged = completed(&mut task, R2, stream(30));
+                checkpoint_with(&env, R2, 30, Some(&wide), &["k0x"], &staged).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                    descriptor: Some(switched),
+                    ..
+                })) = local.remove_first(|_| true)
                 else {
-                    panic!("stream B completes");
+                    panic!("stream A switched");
                 };
-                checkpoint_with(&env, R2, 50, Some(&left), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, ServerId(2))).or_default().pending = Some(install);
-                task.finish(R2, ServerId(2), r2_repair(), env.decision())
-                    .await;
-                let after_b = store.engine().get(&key("k7x")).await.expect("a read");
-                (r2_in_the_table, made, after_r9.is_some(), after_b.is_some())
+                let in_the_table = lock(&task.descriptors).contains_key(&R2);
+
+                let first = r9(40);
+                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &first.source).await;
+                task.install_placeholder(R9, FOLLOWER, first).await;
+                made.push(lock(&task.stores).contains_key(&R9));
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+
+                // What the host does at `Switched(A)`, then stream B.
+                if variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+                    lock(&task.descriptors).insert(R2, *switched);
+                }
+                task.switching.switched(R2);
+                let staged = completed(&mut task, R2, stream(50));
+                checkpoint_with(&env, R2, 50, Some(&left), &["k0x"], &staged).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+                // And at `Switched(B)`, which lets go of the part that B gave up.
+                task.switching.switched(R2);
+
+                let second = r9(60);
+                checkpoint_with(&env, R9, 60, Some(&right), &["k7x"], &second.source).await;
+                task.install_placeholder(R9, FOLLOWER, second).await;
+                made.push(lock(&task.stores).contains_key(&R9));
+                kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
+                Seen {
+                    in_the_table,
+                    made: [made[0], made[1]],
+                    key: [0, 1, 2].map(|at| kept[at].is_some()),
+                }
             })
         };
+        let raft9 = KeyPrefix::group(R9.get()).span();
+        let r9_made = vec![(raft9.start, raft9.end), (key("k5"), key("k9"))];
+
         let (seen, trace) = run(NodeVariants::correct());
         assert_eq!(
             seen,
-            (false, true, true, false),
-            "R2 out of the table at A's switch, R9 made with its key, and the key gone after B"
+            Seen {
+                in_the_table: true,
+                made: [false, true],
+                key: [false, false, true],
+            }
         );
-        let raft9 = KeyPrefix::group(R9.get()).span();
         assert_eq!(
             switches(&trace),
-            vec![
-                r2_replaced("k9"),
-                vec![(raft9.start, raft9.end), (key("k5"), key("k9"))],
-                r2_replaced("k9"),
-            ],
+            [r2_replaced("k9"), r2_replaced("k9"), r9_made.clone()],
+            "A's switch, B's over what R2 held, and R9's creation beside it"
+        );
+        assert_eq!(install_clause(&trace, None), Ok(()));
+        let refusals = trace.iter().filter_map(|record| match &record.event {
+            TraceEvent::RaftSnapshotStartOver { range, reason, .. } => Some((*range, *reason)),
+            _ => None,
+        });
+        assert_eq!(
+            refusals.collect::<Vec<_>>(),
+            [(R9.get(), StartOver::Overlaps)],
+            "R9's first stream"
+        );
+
+        let (seen, trace) = run(NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]));
+        assert_eq!(
+            seen,
+            Seen {
+                in_the_table: false,
+                made: [true, true],
+                key: [true, false, false],
+            }
+        );
+        assert_eq!(
+            switches(&trace),
+            [r2_replaced("k9"), r9_made, r2_replaced("k9")],
             "A's switch, R9's creation, and B's switch over the wide descriptor"
         );
         let why = install_clause(&trace, None).expect_err("check 8's install clause fires");
@@ -7384,14 +7684,162 @@ pub(crate) mod tests {
                 && why.contains("its replica of range 9"),
             "B's switch, and not R9's creation: {why}"
         );
-        let (under, variant) = run(NodeVariants::of(&[
-            NodeVariant::SplitAppliesInsideTheSwitch,
-        ]));
-        assert_eq!(under, seen, "the exclusion changes nothing on this route");
-        assert_eq!(
-            variant, trace,
-            "the correct node and the variant run one run"
-        );
+    }
+
+    /// An install of R2 gives up part of its span, and a placeholder's install of R9 over that
+    /// part comes right behind the switch. The trace has R2 over the whole span until the host
+    /// steps `Switched`, [`LATER`] here, so an R9 made before that would overlap it in check 8. On
+    /// the correct node R9's install waits for the step, R9 is made after it, and check 8 names
+    /// nothing. Under `JobsRunInsideTheSwitch` the table has the whole span until the step, and the
+    /// overlap rule refuses R9.
+    // D-220
+    #[test]
+    fn a_placeholder_over_a_span_that_an_install_gave_up_waits_for_the_hosts_step() {
+        const LATER: Duration = Duration::from_millis(200);
+        let told = |env: &ananke_env::sim::SimEnv, of: &RangeDescriptor, applied: Index| {
+            env.trace(TraceEvent::RaftRecovered {
+                server: 1,
+                range: of.range.get(),
+                term: 2,
+                applied,
+                last_index: applied,
+                incarnation: 7,
+                state: ananke_env::RecoveredAs::Neither,
+            });
+            env.trace(TraceEvent::RangeDescriptor {
+                range: of.range.get(),
+                index: applied,
+                applied,
+                start: of.start.clone(),
+                end: of.end.clone(),
+                generation: of.generation,
+                voters: of.voters.iter().map(|voter| voter.0).collect(),
+                state: of.state,
+            });
+        };
+        let run = |variants: NodeVariants| {
+            on_a_node_with_a_disk(move |env| async move {
+                let wide = described(R2, "k0", "k9", 1);
+                told(&env, &wide, 1);
+                env.trace(TraceEvent::RangesRestated {
+                    ranges: vec![R2.get()],
+                    run: 1,
+                    departed: Vec::new(),
+                });
+                let (mut task, store, local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&wide)).await;
+                task.variants = variants;
+                let at = |index: Index| Identity {
+                    term: 2,
+                    last_index: index,
+                    last_term: 2,
+                };
+                let left = described(R2, "k0", "k5", 2);
+                let staged = completed(&mut task, R2, at(30));
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let first = Install {
+                    range: R9,
+                    from: FOLLOWER,
+                    at: at(40),
+                    source: PathBuf::from("/n1/staging-r9-s3"),
+                    spans: vec![KeyPrefix::group(R9.get()).span()],
+                    repair_in_switch: true,
+                    reopens_engine: false,
+                    adopted: false,
+                };
+                let right = described(R9, "k5", "k9", 2);
+                checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &first.source).await;
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                    descriptor: Some(switched),
+                    ..
+                })) = local.remove_first(|_| true)
+                else {
+                    panic!("R2's install switched");
+                };
+                let asked = env.clock().now();
+                env.clone().spawn("the host", {
+                    let (env, descriptors) = (env.clone(), task.descriptors.clone());
+                    let switching = task.switching.clone();
+                    async move {
+                        env.clock().sleep(LATER).await;
+                        lock(&descriptors).insert(R2, (*switched).clone());
+                        told(&env, &switched, 30);
+                        switching.switched(R2);
+                    }
+                });
+                task.install_placeholder(R9, FOLLOWER, first).await;
+                let took = env.clock().now().duration_since(asked);
+                env.clock().sleep_until(asked + LATER * 2).await;
+                let made = lock(&task.stores).contains_key(&R9);
+                let its_key = store.engine().get(&key("k7x")).await.expect("a read");
+                let free = lock(&task.switching.state).spans.is_empty()
+                    && !task.switching.holds(R2)
+                    && !task.switching.holds(R9);
+                (made, its_key.is_some(), took >= LATER, free)
+            })
+        };
+        for (variants, goes_in) in [
+            (NodeVariants::correct(), true),
+            (
+                NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+                false,
+            ),
+        ] {
+            let ((made, its_key, waited, free), trace) = run(variants);
+            let mut checker = crate::invariants::Checker::new(true);
+            checker.extend(&trace);
+            assert_eq!(checker.verdict(), Ok(()), "{variants}");
+            assert_eq!(
+                (made, its_key, waited),
+                (goes_in, goes_in, goes_in),
+                "{variants}"
+            );
+            assert!(
+                free,
+                "{variants}: nothing is held once the host has stepped"
+            );
+        }
+    }
+
+    /// What an install read back is what stands in the span that its switch replaced, and not in
+    /// the installed span alone. A write that lands between the numbering and the switch, in the
+    /// part that the range gave up, leaves a key there, and the read-back has it: that is how a
+    /// check that compares the install with its take sees it.
+    // D-220
+    #[test]
+    fn an_installs_read_back_covers_the_span_that_its_switch_replaced() {
+        for variants in [
+            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+        ] {
+            let (there, trace) = on_a_node_with_a_disk(move |env| async move {
+                let wide = described(R2, "k0", "k9", 1);
+                let (mut task, store, _local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&wide)).await;
+                task.variants = variants;
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                let left = described(R2, "k0", "k5", 2);
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let late = store.clone();
+                *lock(&task.at_the_numbering) =
+                    Some(Box::pin(async move { one_key(&late, "k7x").await }));
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let left_there = store.engine().get(&key("k7x")).await.expect("a read");
+                left_there.is_some()
+            });
+            assert!(there, "{variants}: the switch leaves a later write");
+            let read = trace.iter().filter_map(|record| match record.event {
+                TraceEvent::RaftSnapshotState { user_keys, .. } => Some(user_keys),
+                _ => None,
+            });
+            assert_eq!(read.collect::<Vec<u64>>(), [2], "{variants}");
+        }
     }
 
     /// An install onto a replica the host holds a descriptor of replaces that descriptor's
@@ -7399,14 +7847,17 @@ pub(crate) mod tests {
     /// takes its post-split snapshot over `[k0, k1)`, never having applied the split, and
     /// the key beyond the snapshot's span goes with the rest. A plant at the call site that
     /// replaced the snapshot's span alone passed every test of the tree, and left that key in
-    /// the engine with no replica on the node owning it.
+    /// the engine with no replica on the node owning it. The host's table has the snapshot's
+    /// descriptor from the switch on, and the host is told which one that took the place of
+    /// (D-220).
     // D-132
+    // D-220: the table.
     #[test]
     fn an_install_onto_a_replica_with_a_descriptor_replaces_that_descriptors_whole_span() {
         let ((past_snapshot, in_snapshot), trace) = on_a_node(|env| async move {
             let parent = described(R2, "k0", "k2", 1);
             let left = described(R2, "k0", "k1", 2);
-            let (mut task, store, _local, _follower) =
+            let (mut task, store, local, _follower) =
                 task_on(&env, R2, std::slice::from_ref(&parent)).await;
             one_key(&store, "k1x").await;
             let at = Identity {
@@ -7422,6 +7873,20 @@ pub(crate) mod tests {
             task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
             let past_snapshot = store.engine().get(&key("k1x")).await.expect("a read");
             let in_snapshot = store.engine().get(&key("k0x")).await.expect("a read");
+            assert_eq!(lock(&task.descriptors).get(&R2), Some(&left), "the table");
+            let Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                descriptor: Some(descriptor),
+                before: Some(before),
+                ..
+            })) = local.remove_first(|_| true)
+            else {
+                panic!("the install switched, onto a descriptor");
+            };
+            assert_eq!(
+                (*before, *descriptor),
+                (parent, left),
+                "what the host is told"
+            );
             (past_snapshot, in_snapshot)
         });
         assert_eq!(
@@ -7436,6 +7901,51 @@ pub(crate) mod tests {
         assert!(in_snapshot.is_some(), "the snapshot's key is installed");
     }
 
+    /// An install whose switch the engine refuses leaves the host's table as it stands (D-220).
+    /// The descriptor there is the one that the range's store holds. Here a removal somewhere
+    /// else has the engine, which makes one switch at a time. The range is let go, and the
+    /// stream starts over. The next one switches, and its descriptor is in the table then.
+    // D-220
+    #[test]
+    fn an_install_that_the_engine_refuses_leaves_the_table_as_it_stands() {
+        let (table, trace) = on_a_node(|env| async move {
+            let parent = described(R2, "k0", "k2", 1);
+            let left = described(R2, "k0", "k1", 2);
+            let (mut task, store, local, _follower) = task_on(&env, R2, &[parent]).await;
+            let mut table = Vec::new();
+            for (index, refused) in [(30, true), (31, false)] {
+                let at = Identity {
+                    term: 2,
+                    last_index: index,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                checkpoint_with(&env, R2, index, Some(&left), &["k0x"], &staged).await;
+                if refused {
+                    let store = store.clone();
+                    *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                        drop(store.engine().delete_range(key("x")..key("y")));
+                    }));
+                }
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let switched = matches!(
+                    local.remove_first(|_| true),
+                    Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. }))
+                );
+                assert_eq!((switched, task.switching.holds(R2)), (!refused, !refused));
+                table.push(lock(&task.descriptors)[&R2].generation);
+                env.clock().sleep(Duration::from_secs(1)).await;
+            }
+            table
+        });
+        assert_eq!(table, [1, 2], "after the refusal, and after the switch");
+        assert_eq!(
+            switches(&trace),
+            [vec![(key("x"), key("y"))], r2_replaced("k2")],
+            "the removal, and the second stream's switch over what the table had"
+        );
+    }
+
     /// An install onto a replica with no descriptor, through the task (D-128):
     /// node `/n1` hosts R2 at configuration's `[k0, k9)` with no descriptor of it, as a
     /// re-seed leaves a user range, and holds R9 over `[k1, k2)`, as R9's placeholder's
@@ -7443,12 +7953,14 @@ pub(crate) mod tests {
     /// overlaps nothing, so the overlap rule lets it in.
     ///
     /// On the correct node the switch replaces `[k0, k1)`: R9's key is there after it, the
-    /// plan hosts R2 at the snapshot's span from the switch, and the state read back is
-    /// traced, over the snapshot's span, though the host holds no descriptor of R2 until
-    /// `Switched`. Under the variant the switch replaces what the plan hosts and R9's key
-    /// is gone, with every descriptor as it was; check 8's install clause reads the
-    /// switch's spans off the same trace.
+    /// plan hosts R2 at the snapshot's span and the host's table has its descriptor from the
+    /// switch, and the state read back is traced, over the snapshot's span. Under
+    /// `InstallReplacesHostedSpan` the switch replaces what the plan hosts and R9's key is
+    /// gone, with every descriptor as it was; check 8's install clause reads the switch's spans
+    /// off the same trace. Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
+    /// until `Switched`, and the read-back is over the snapshot's span all the same.
     // D-128
+    // D-220: the table.
     #[test]
     fn an_install_onto_a_replica_with_no_descriptor_replaces_the_snapshots_span_alone() {
         struct Case {
@@ -7456,6 +7968,7 @@ pub(crate) mod tests {
             switched_end: &'static str,
             right_key_kept: bool,
             clause_green: bool,
+            in_the_table: bool,
         }
         let cases = [
             Case {
@@ -7463,17 +7976,26 @@ pub(crate) mod tests {
                 switched_end: "k1",
                 right_key_kept: true,
                 clause_green: true,
+                in_the_table: true,
             },
             Case {
                 variants: NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
                 switched_end: "k9",
                 right_key_kept: false,
                 clause_green: false,
+                in_the_table: true,
+            },
+            Case {
+                variants: NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+                switched_end: "k1",
+                right_key_kept: true,
+                clause_green: true,
+                in_the_table: false,
             },
         ];
         for case in cases {
             let variants = case.variants;
-            let ((right_key, left_key, hosted, switched), trace) =
+            let ((right_key, left_key, hosted, switched, table), trace) =
                 on_a_node(move |env| async move {
                     let right = described(R9, "k1", "k2", 2);
                     let left = described(R2, "k0", "k1", 2);
@@ -7512,14 +8034,19 @@ pub(crate) mod tests {
                     task.finish(R2, from, repair, env.decision()).await;
                     let switched = matches!(
                         local.remove_first(|_| true),
-                        Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. }))
+                        Some(crate::server::Local::Snapshot(SnapAnswer::Switched {
+                            before: None,
+                            ..
+                        }))
                     );
                     let hosted = task.plan.hosted_at(R2).map(<[KeyRange<Bytes>]>::to_vec);
                     let right_key = store.engine().get(&key("k1x")).await.expect("a read");
                     let left_key = store.engine().get(&key("k0x")).await.expect("a read");
-                    (right_key, left_key, hosted, switched)
+                    let table = lock(&task.descriptors).get(&R2) == Some(&left);
+                    (right_key, left_key, hosted, switched, table)
                 });
-            assert!(switched, "the install switched");
+            assert!(switched, "the install switched, onto no descriptor");
+            assert_eq!(table, case.in_the_table, "R2 in the host's table");
             assert!(left_key.is_some(), "the snapshot's key is installed");
             assert_eq!(right_key.is_some(), case.right_key_kept, "R9's key");
             assert_eq!(
@@ -7546,8 +8073,8 @@ pub(crate) mod tests {
                 ]],
                 "what the switch replaced"
             );
-            // The read-back, with no descriptor of R2 in the host's table: R2's one key, and
-            // on the variant too, since it reads the snapshot's span.
+            // The read-back: R2's one key, and on the variants too, since it reads the
+            // snapshot's span.
             let read: Vec<(u64, u64)> = trace
                 .iter()
                 .filter_map(|record| match &record.event {

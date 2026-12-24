@@ -1578,6 +1578,7 @@ pub(crate) mod fixture;
 pub mod held;
 pub mod left;
 pub mod placeholder;
+pub mod queued;
 
 #[cfg(test)]
 mod meta_task;

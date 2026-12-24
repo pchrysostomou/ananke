@@ -121,6 +121,7 @@
 // D-106: a verdict per fold, and check 18's configuration history.
 // D-107: check 7's restatement clause, and check 8.
 // D-116: check 8's created-twice clause.
+// D-220: check 8's install clause, of a split that is traced after the switch.
 // PROPOSED(D-140): check 19.
 // D-166: check 14.
 // D-168: check 15.
@@ -823,6 +824,17 @@ pub struct Excused {
 /// (`RaftStore::apply_removing`), which removes the right span with P's own keys and is
 /// no other replica's business.
 ///
+/// **A replica that the switch emptied can come later in the trace than the switch** (D-220): a
+/// right half R of the range installed. Its split was being applied when the switch was made, and
+/// is traced once its own write is durable. So the clause remembers what the range's last
+/// install on the node replaced. A `RangeCreated { cause: split }` that names the range as its
+/// parent, over one of those spans, at a split `s` that the install's snapshot covers, is a
+/// violation: the snapshot is of after `s`, so it brings no key of R, and the switch removed
+/// those that were there. The read-back says which entry the snapshot ends at, so one that is
+/// traced before it is judged there. A split past the snapshot is none, since the snapshot
+/// brings the whole of the range before it. What the trace cannot tell is a right half whose
+/// creation a crash cut from it, or an install whose read-back a crash cut.
+///
 /// **The created-twice clause**: a `RangeCreated` of R on a node whose spans already
 /// hold R — created there, or restated there since its last crash, with no
 /// `RangeRemoved` of R and no `RaftRefused` of the node between — is a violation,
@@ -912,6 +924,10 @@ pub struct OneOwnerPerKey {
     /// switch's instant.
     // PROPOSED(D-141)
     switching: BTreeMap<(u64, u64), Instant>,
+    /// Per (node, range), the range's last install on the node since the node's last start, for
+    /// the install clause.
+    // D-220
+    last_install: BTreeMap<(u64, u64), LastInstall>,
     /// Per (node, range), a switch a crash cut before its read-back: its index is the
     /// applied index the node's next restatement states the range at.
     // PROPOSED(D-141)
@@ -948,6 +964,20 @@ fn raft_group_of(key: &[u8]) -> Option<u64> {
     }
     let (group, _) = rest.split_first_chunk::<8>()?;
     Some(u64::from_be_bytes(*group))
+}
+
+/// A range's last install on a node, as far as the trace has it.
+// D-220
+#[derive(Clone, Debug, Default)]
+struct LastInstall {
+    /// The spans that the switch replaced: of keys, and of the range's Raft state, which shares
+    /// no key with a right half's span.
+    replaced: Vec<(Bytes, Bytes)>,
+    /// The last entry of the snapshot, once the read-back has said it.
+    at: Option<u64>,
+    /// The right halves that the range's splits have made on the node since the switch, each
+    /// with its span and the split's index, until the read-back.
+    made: Vec<(u64, (Bytes, Bytes), u64)>,
 }
 
 impl OneOwnerPerKey {
@@ -1039,6 +1069,8 @@ impl OneOwnerPerKey {
         self.released.insert((node, range));
         self.accounts.remove(&(node, range));
         self.switching.remove(&(node, range));
+        // D-220
+        self.last_install.remove(&(node, range));
         self.generations.remove(&(node, range));
     }
 
@@ -1277,6 +1309,34 @@ impl OneOwnerPerKey {
             });
     }
 
+    /// Asks the install clause of the right halves that `range`'s splits have made on `node`
+    /// since the range's last install there, once that install's read-back has said where its
+    /// snapshot ends.
+    // D-220
+    fn made_after_a_switch(&mut self, node: u64, range: u64) {
+        let Some(installed) = self.last_install.get_mut(&(node, range)) else {
+            return;
+        };
+        let Some(at) = installed.at else {
+            return;
+        };
+        for (right, (start, end), split) in std::mem::take(&mut installed.made) {
+            if split > at || self.install.is_some() {
+                continue;
+            }
+            let shares = |(from, to): &&(Bytes, Bytes)| *from < end && start < *to;
+            if let Some((from, to)) = installed.replaced.iter().find(shares) {
+                self.install = Some(format!(
+                    "one owner per key: an install of range {range} on node {node} replaced \
+                     [{from:?}, {to:?}) by a snapshot at index {at}, and the range's split at \
+                     {split} made its replica of range {right} over [{start:?}, {end:?}) there, \
+                     traced after the switch that removed that replica's keys (SHARD.md §5, §8; \
+                     §11, storage 5: an install replaces its own span's keys)"
+                ));
+            }
+        }
+    }
+
     /// The first right half that `node` owes as a voter of its split and does not hold, as a
     /// violation at `at`, an apply. A node that is up holds every replica it has but those a
     /// traced apply should have made, so the reason is an apply.
@@ -1349,6 +1409,12 @@ impl OneOwnerPerKey {
                     && let Some(parent) = parent
                 {
                     self.register(*parent, *floor_index, *range, voters);
+                    // D-220
+                    if let Some(installed) = self.last_install.get_mut(&(node, *parent)) {
+                        let span = (start.clone(), end.clone());
+                        installed.made.push((*range, span, *floor_index));
+                        self.made_after_a_switch(node, *parent);
+                    }
                 }
             }
             TraceEvent::RangeDescriptor {
@@ -1417,6 +1483,11 @@ impl OneOwnerPerKey {
                 let account = self.accounts.entry((node, *range)).or_default();
                 account.reach(*last_index, Some(since));
                 self.open_installed_voters(node, *range, 0..=u64::MAX);
+                // D-220
+                if let Some(installed) = self.last_install.get_mut(&(node, *range)) {
+                    installed.at = Some(*last_index);
+                    self.made_after_a_switch(node, *range);
+                }
             }
             TraceEvent::RaftApply {
                 range,
@@ -1439,6 +1510,15 @@ impl OneOwnerPerKey {
                 ..
             } => {
                 self.replaced(node, spans);
+                // D-220: a split's non-voter's step names P's Raft keys too, and is no
+                // install. No read-back follows it, so nothing is judged by it.
+                let switch = LastInstall {
+                    replaced: spans.clone(),
+                    ..LastInstall::default()
+                };
+                for range in spans.iter().filter_map(|(start, _)| raft_group_of(start)) {
+                    self.last_install.insert((node, range), switch.clone());
+                }
                 // PROPOSED(D-141): the switch of an install of each range whose Raft
                 // keys it names, read back at its `RaftSnapshot` unless a crash cuts it.
                 // D-167: a switch that puts nothing in is a deletion, which has no read-back.
@@ -1468,6 +1548,8 @@ impl OneOwnerPerKey {
                 self.held_since.retain(|(of, _), _| *of != node);
                 self.restated.remove(&node);
                 self.splitting.remove(&node);
+                // D-220
+                self.last_install.retain(|(of, _), _| *of != node);
                 // PROPOSED(D-141): a switch with no read-back yet is read off the next
                 // restatement, and so is one a restatement the crash cut had read.
                 let cut: Vec<((u64, u64), Instant)> = self
@@ -1497,6 +1579,8 @@ impl OneOwnerPerKey {
                 self.generations.retain(|(of, _), _| *of != node);
                 self.splitting.remove(&node);
                 self.stating.remove(&node);
+                // D-220
+                self.last_install.retain(|(of, _), _| *of != node);
                 // PROPOSED(D-141): installs count since the last refusal, and a refusal
                 // ends every wait.
                 self.switching.retain(|(of, _), _| *of != node);
@@ -3264,7 +3348,7 @@ pub enum Fold {
     /// Check 8's install clause ([`OneOwnerPerKey::install_verdict`]): asked after the
     /// overlap clause by [`Checker::verdict`], so a switch that overlaps and the creation
     /// the overlap clause reads after it stay the overlap clause's.
-    // D-128
+    // D-128, D-220
     InstallSpan,
     /// Check 8's created-twice clause ([`OneOwnerPerKey::created_twice_verdict`]): asked
     /// by [`Checker::verdict`] after the overlap and install clauses, last.
@@ -4771,6 +4855,103 @@ mod tests {
             ]),
             Ok(())
         );
+    }
+
+    /// Check 8's install clause, of a right half whose split the trace has after the switch that
+    /// removed its keys (D-220): route 4 of #225. Node 3 holds range 2 over `[a, z)`. An install
+    /// of range 2 replaces that span while the node applies the range's split at 9, which makes 6
+    /// over `[m, z)` there.
+    ///
+    /// The snapshot is of after the split where it ends at 9 or past it. It brought no key of 6,
+    /// so 6 has lost its keys, whether the split is traced before the install's read-back or
+    /// after it. A snapshot that ends below 9 brought them. A switch that replaced `[a, m)` alone
+    /// removed none. Another node's install is no matter of node 3's, nor is one of a range that
+    /// 6 does not come of. A replica of range 2 that came after the one that was installed owes
+    /// nothing to that install: after a crash, a removal or a refusal.
+    // D-220
+    #[test]
+    fn check_8s_install_clause_names_a_right_half_that_is_traced_after_its_switch() {
+        let wide = || switched(3, vec![raft_span(2), keys(b"a", b"z")]);
+        let split = |on, parent| split_records(on, parent, 9, 2, b"m", b"a", b"z", 1, 6);
+        let verdict = |after: Vec<Vec<TraceRecord>>| -> Result<(), String> {
+            let mut records = vec![
+                recovered(3, 2, 0),
+                stated(3, 2, 0, b"a", b"z", 1),
+                restated(3, &[2]),
+            ];
+            records.extend(after.into_iter().flatten());
+            folded_owners(&records).install_verdict()
+        };
+        let read_back = |at| vec![snapshot_installed(3, 2, at)];
+        // Not known before the read-back has said where the snapshot ends.
+        assert_eq!(verdict(vec![vec![wide()], split(3, 2)]), Ok(()));
+        for at in [9, 12] {
+            for after in [
+                vec![vec![wide()], split(3, 2), read_back(at)],
+                vec![vec![wide()], read_back(at), split(3, 2)],
+            ] {
+                let why = verdict(after).expect_err("range 6 has lost its keys");
+                assert!(why.starts_with("one owner per key:"), "{why}");
+                assert!(why.contains("an install of range 2 on node 3"), "{why}");
+                assert!(why.contains("its replica of range 6"), "{why}");
+                assert!(why.contains(&format!("at index {at}")), "{why}");
+            }
+        }
+        let none = [
+            vec![vec![wide()], split(3, 2), read_back(8)],
+            vec![vec![wide()], read_back(8), split(3, 2)],
+            vec![
+                vec![switched(3, vec![raft_span(2), keys(b"a", b"m")])],
+                split(3, 2),
+                read_back(12),
+            ],
+            vec![vec![wide()], split(1, 2), read_back(12)],
+            vec![vec![wide()], split(3, 4), read_back(12)],
+            // The first install brought the keys of 6. The last one counts, and it came once the
+            // split had narrowed range 2, whose trace is late.
+            vec![
+                vec![wide()],
+                read_back(8),
+                vec![switched(3, vec![raft_span(2), keys(b"a", b"m")])],
+                read_back(12),
+                split(3, 2),
+            ],
+        ];
+        for (at, after) in none.into_iter().enumerate() {
+            assert_eq!(verdict(after), Ok(()), "case {at}");
+        }
+        // Range 2 again from below the split, by a later replica of it.
+        let removed = record(
+            3,
+            TraceEvent::RangeRemoved {
+                range: 2,
+                generation: 2,
+                incarnation: 1,
+                cause: ananke_env::RangeRemovedCause::Collected,
+                kept: None,
+            },
+        );
+        let refused = record(
+            3,
+            TraceEvent::RaftRefused {
+                server: 3,
+                reason: "lost".to_owned(),
+            },
+        );
+        for between in [crashed(3), removed, refused] {
+            let again = vec![
+                between,
+                recovered(3, 2, 8),
+                stated(3, 2, 8, b"a", b"z", 1),
+                restated(3, &[2]),
+            ];
+            let what = format!("{:?}", again[0].event);
+            assert_eq!(
+                verdict(vec![vec![wide()], read_back(12), again, split(3, 2)]),
+                Ok(()),
+                "{what}"
+            );
+        }
     }
 
     /// The clause in the checker (D-128): it stops a run, after the overlap

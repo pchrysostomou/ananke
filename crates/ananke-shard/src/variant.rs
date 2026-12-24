@@ -485,11 +485,14 @@ pub enum NodeVariant {
     /// keys; where the apply carried the store past the snapshot's index, the switch takes
     /// it back there. A split in flight when the switch reads the table does the same from
     /// the other side. Check 8's install clause sees the switch's spans (seed 13283 of the
-    /// sharded sweep, #225; PROPOSED D-133). It takes out the hold of the range that splits
-    /// and no other: the hold of the right half is D-214's and goes with
+    /// sharded sweep, #225; PROPOSED D-133). It takes out the hold of the range that is
+    /// installed and no other: the hold of the right half is D-214's and goes with
     /// [`RangeVariant::SplitIgnoresHeldRightHalf`](crate::range_variant::RangeVariant::SplitIgnoresHeldRightHalf).
+    /// The range is held for every job of it since D-220, so under this variant no job of a
+    /// range waits for its install, and it waits for none.
     // PROPOSED(D-133)
     // D-214
+    // D-220
     SplitAppliesInsideTheSwitch,
     /// The tree before D-126: what a job the replaced core queued before a live
     /// install's hold applies after the switch is forgotten twice over. The restatements,
@@ -503,8 +506,13 @@ pub enum NodeVariant {
     /// reaches it at its tiers; seed 13283 of the sharded sweep, past the nightly's range,
     /// did on D-126's own tree, failing on #225's window on the correct node too, and on the
     /// Stage C integration's tree reaches it on neither schedule, so it is not pinned and
-    /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7).
+    /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7). Since D-220 such a job waits
+    /// for the host's `Switched`, so the restatements have nothing to forget on the correct
+    /// node, and the unit pair puts the job's entries into the store past the hold. The
+    /// watermark still has: a record behind an entry past the snapshot runs after `Switched`,
+    /// and the replica the switch built compacts past the watermark by it.
     // PROPOSED(D-126)
+    // D-220
     SwitchForgetsLateApplies,
     /// The tree before D-138: a split's apply on a replica that holds no descriptor is
     /// refused, `NotLive`, as a split of a range the node does not hold live. Such a replica
@@ -588,6 +596,31 @@ pub enum NodeVariant {
     /// crashes inside a re-seed.
     // D-212: a re-seed is whole or it is not opened.
     UnfinishedReseedOpened,
+    /// The node as it stood before D-220. Of the jobs that its `apply` task runs for a range, a
+    /// split, a change of voters and a registration alone hold the range against its install
+    /// (PROPOSED D-133, D-160, D-159), and each only after the task has asked the applied index.
+    /// Every other entry, a take and a record run inside the switch.
+    ///
+    /// The engine numbers an install when it is asked and switches tens of milliseconds later, so
+    /// what such a job writes between lies on top of the snapshot (#225). A delete takes a key
+    /// that the snapshot has again, and a write puts an older value over the snapshot's. Range
+    /// 0's id counter goes back, and ids are given out twice. A record below the snapshot, whose
+    /// log starts past it, leaves a store that does not open after a crash. An entry that asked
+    /// the applied index before the switch and reaches the store after it is refused, and the
+    /// range applies nothing more.
+    ///
+    /// The host's table of descriptors is as it was too. An install onto a range that the node
+    /// has puts its descriptor there when the host steps `Switched`, and not at the switch. A
+    /// placeholder that is admitted in between sees no overlap with a range that the table had no
+    /// descriptor of, and the next install of that range takes the new replica's keys.
+    ///
+    /// No sweep catches it: 7 of 306,264 installs in 27,000 runs had an entry inside their
+    /// switch, and none did harm. `server/switch_tests.rs` does, for each kind of job at every
+    /// point of a switch, `sim/ranges/queued.rs` does for deletes on whole nodes, and
+    /// `install.rs`'s test of a placeholder admitted before `Switched` for the table. With this
+    /// variant on, a run is the run of the node before D-220.
+    // D-220
+    JobsRunInsideTheSwitch,
 }
 
 impl NodeVariant {
@@ -654,6 +687,7 @@ impl NodeVariant {
         NodeVariant::UnanswerableStreamTakesASlot,
         NodeVariant::SweepReadsTheRecordFirst,
         NodeVariant::UnfinishedReseedOpened,
+        NodeVariant::JobsRunInsideTheSwitch,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -901,9 +935,10 @@ impl NodeVariant {
             NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
             // D-212: a re-seed that ends with no marker and is opened without one.
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
-            // D-217: a clean-up of old versions that reads the record before the listing. Three
-            // bits are left.
+            // D-217: a clean-up of old versions that reads the record before the listing.
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
+            // D-220: the jobs of a range run inside its install's switch. Two bits are left.
+            NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
         }
     }
 
@@ -972,6 +1007,7 @@ impl NodeVariant {
             NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
             NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
             NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
+            NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
         }
     }
 }
@@ -1080,6 +1116,7 @@ mod tests {
         // receive slot taken by a stream the node has no route to answer. D-217's one is a
         // clean-up of old snapshot versions that reads the record before it lists them.
         // D-212's one is Q15's seventh, a directory opened whose re-seed never finished.
+        // D-220's one is a range's jobs run inside its install's switch.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1094,7 +1131,8 @@ mod tests {
         // D-180
         // D-217
         // D-212
-        assert_eq!(NodeVariant::BUGS.len(), 61);
+        // D-220
+        assert_eq!(NodeVariant::BUGS.len(), 62);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

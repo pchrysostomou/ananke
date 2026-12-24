@@ -1063,8 +1063,10 @@ pub(crate) async fn writer<E: Environment>(
 /// at the replica's first `RaftCommit`, or at its next snapshot. A start's restatement
 /// is a `RaftSnapshot { taken: false }` too, decided as it is traced, and a start's
 /// `apply` task holds no job of an earlier life, so it adds nothing. The correct node
-/// keeps what such a job applies; this says whether a run had one (PROPOSED D-126).
+/// keeps what such a job applies; this says whether a run had one (PROPOSED D-126). There
+/// the job waits until the host has stepped `Switched`, so nothing of it lands before (D-220).
 // PROPOSED(D-126)
+// D-220
 #[must_use]
 pub fn late_applies(records: &[TraceRecord]) -> Vec<(u64, u64, u64)> {
     let mut late = Vec::new();

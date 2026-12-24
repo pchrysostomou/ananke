@@ -1029,6 +1029,26 @@ pub enum TraceEvent {
         /// The range whose hold was let go.
         range: u64,
     },
+    /// A job of a range waited on its node for the range's install or its collection, or the
+    /// install for a job, and the one that waited goes on (SHARD.md §5). The node's `apply` task
+    /// holds the range for each job of it, an entry, a take or a record. Its `snapshot` task holds
+    /// it from the install's last look at the store until the replica that the switch built is in
+    /// place, and for the whole of a collection. The two never run together. A collection waits
+    /// for no job: it is given up. An install into a placeholder that waits says nothing.
+    ///
+    /// Traced where the wait ended, and **decided where it began** (D-047), so the one record
+    /// says how long it was. Where the range was free nothing is traced, so a run in which the
+    /// two never meet has no such record.
+    // D-220
+    RaftSwitchWaited {
+        /// The server.
+        server: u64,
+        /// The range that was held.
+        range: u64,
+        /// Whether the install waited, for a job. If not, a job waited, for the install or for a
+        /// collection of the range.
+        install: bool,
+    },
     /// A snapshot stream was resumed (RAFT.md §1): the sender re-sent from the last
     /// acknowledged offset of the last file after loss, rather than from zero.
     RaftSnapshotResumed {

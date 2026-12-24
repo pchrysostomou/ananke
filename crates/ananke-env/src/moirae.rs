@@ -45,6 +45,7 @@
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
+//! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
@@ -1341,6 +1342,19 @@ fn convert(
             Some(Json::obj(vec![
                 ("server", int(*server)),
                 ("range", int(*range)),
+            ])),
+        ),
+        // D-220: a job of a range and the range's install, one of which waited.
+        TraceEvent::RaftSwitchWaited {
+            server,
+            range,
+            install,
+        } => log(
+            "ananke.raft.switch-waited",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("install", Json::Bool(*install)),
             ])),
         ),
         // D-110: the leader's half of the overlap rule.

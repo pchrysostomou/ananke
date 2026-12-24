@@ -53,7 +53,7 @@ machines runs inside a deterministic simulator, which injects the faults under a
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
 | **In progress** | Phase 3, multi-raft sharding. Stages A and B are done (tag `phase-3-stage-b`). Stage C (descriptors, routing, the meta range and split) is nearly done |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 31 in the Raft core, 61 in the node and 29 in the range layer, plus 4 in the WAL and 12 in the engine |
+| **Known-buggy variants** | 31 in the Raft core, 62 in the node and 29 in the range layer, plus 4 in the WAL and 12 in the engine |
 | **Checks read off the trace** | 22 of the 24 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 13 to 24, the tiling check (19) among them since S7. The two merge checks (11 and 12) come with Stage E |
 
 ---
@@ -279,11 +279,14 @@ asserts its mechanism.
   the new right half's keys. The span is now read at the switch, and the applied index
   is checked again there. A split applied after the install was numbered could still
   remove those keys (seed 13283, past the nightly's range); D-133
-  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) now holds a range's switch and
-  its split's apply against each other. The routes D-133 §5 names stay open, and
-  [#225](https://github.com/pchrysostomou/ananke/issues/225) records them. A commit of
-  #239 says "Closes #225", so the merge closes that issue, and it must then be reopened
-  (or its open routes moved to an issue of their own).
+  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) held a range's switch and
+  its split's apply against each other.
+- **A delete that outlived the snapshot** (seed 2047 of the node sweep,
+  [#225](https://github.com/pchrysostomou/ananke/issues/225), D-220). Any other entry of the
+  range could still run between an install's numbering and its switch. A new check compared
+  what an install left with what its take had held, and one key was missing. A delete that the
+  snapshot covered had been applied in between, and its later number put it on top of the
+  snapshot. The node now holds a range for every job of it, so none runs inside its install.
 - **A leader that could never confirm a read** (seeds 128 and 643, D-129). With two of
   a range's three voters quarantined, the leader kept committing but could never confirm
   a read, and its outstanding reads grew without bound. By the owner's ruling, a leader

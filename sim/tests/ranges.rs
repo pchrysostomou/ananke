@@ -32,6 +32,10 @@
 //! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
 //! the rule it makes the right half over it, or removes its keys. And one that comes once the
 //! right half has left the node again (`ranges::left`, D-211): it makes none.
+//!
+//! So has an install that meets the deletes of its range that still wait in its node's queue
+//! (`ranges::queued`, SHARD.md §5, D-220): the snapshot's keys stay, and without the rule a late
+//! delete takes them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +50,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
+use ananke_sim::ranges::queued;
+use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, raft_checks, ranges, seeds, sweep, tally, traced,
     verdict, write_trace,
@@ -1415,4 +1421,68 @@ fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
     each(share(), |seed| {
         left::split_after(seed, asks_no_mark)?.caught()
     });
+}
+
+/// Prints what the installs left whose nodes still had deletes of their range to apply, and
+/// returns how the two sides waited for each other.
+// D-220
+fn beside_deletes(what: &str, found: &[queued::Found]) -> SwitchWaits {
+    let mut waits = SwitchWaits::default();
+    found.iter().for_each(|f| waits.add(f.waits));
+    let runs = |of: fn(&queued::Found) -> bool| found.iter().filter(|f| of(f)).count();
+    println!(
+        "ranges: an install beside {} deletes that wait, {what}, on {} seeds: least and most a \
+         seed, {:?} of them applied once the switch had its number, {:?} keys lost and {:?} found \
+         missing by a client; {} seeds lost a key, a client found one missing on {}, and the \
+         store refused an entry on {}; a job waited for the install {}, and the install for a \
+         job {}",
+        queued::KEYS,
+        found.len(),
+        spread(found, |f| f.late as u64),
+        spread(found, |f| f.lost as u64),
+        spread(found, |f| f.unread as u64),
+        runs(|f| f.lost > 0),
+        runs(|f| f.unread > 0),
+        runs(|f| f.refused),
+        waits.jobs,
+        waits.for_jobs,
+    );
+    waits
+}
+
+/// An install that meets deletes of its range in its node's queue (`queued::queued`). The
+/// snapshot has every deleted key again. The deletes wait for the install, or it waits for them,
+/// so every key is on the node at the end and a client reads each there once the node leads. On
+/// every seed, and every tier has both waits.
+// D-220
+#[test]
+fn an_install_keeps_the_keys_whose_deletes_wait_on_its_node() {
+    let found = each(seeds(), |seed| {
+        queued::queued(seed, NodeVariants::correct())?.check()
+    });
+    let waits = beside_deletes("the correct node", &found);
+    assert!(
+        waits.jobs.times > 0 && waits.for_jobs.times > 0,
+        "one of the two sides never waited: {waits}"
+    );
+}
+
+/// The pair, `JobsRunInsideTheSwitch`, the hold before D-220. The deletes that run once the
+/// engine has numbered the switch stay on top of the snapshot's keys, and those keys are gone: on
+/// 977 of a thousand seeds. On 248 of them the node leads, and a client that reads the keys there
+/// finds them missing, which breaks linearizability and which no fold over the log sees. On the
+/// other 729 a delete still runs when the install ends, and the range fails on that node.
+// D-220
+#[test]
+fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
+    let node = NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]);
+    let found = each(share(), |seed| queued::queued(seed, node)?.caught());
+    beside_deletes("JobsRunInsideTheSwitch", &found);
+    let share_of = |of: fn(&queued::Found) -> bool| {
+        found.iter().filter(|f| of(f)).count() as f64 / found.len() as f64
+    };
+    assert!(
+        share_of(|f| f.lost > 0) > 0.5 && share_of(|f| f.unread > 0) > 0.05,
+        "too few seeds lost a key, or too few clients found one missing: {found:?}"
+    );
 }

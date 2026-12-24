@@ -14,10 +14,10 @@ use super::*;
 use crate::install::tests::{on_a_node, on_a_node_with_a_disk};
 use crate::invariants::{Fold, folded};
 
-type Sock = <<SimEnv as Environment>::Net as Network>::Socket;
+pub(super) type Sock = <<SimEnv as Environment>::Net as Network>::Socket;
 
 /// The range server 1 holds, over the user keys `k0` to `k9`.
-const X: RangeId = RangeId(2);
+pub(super) const X: RangeId = RangeId(2);
 
 /// The node every collector's read here is about, unless a test says otherwise.
 const ASKER: u64 = 3;
@@ -32,11 +32,11 @@ const ANSWERS_NAMED: RangeVariants =
 /// The node whose lease answers a collector.
 const ANSWERS_BY_LEASE: RangeVariants = RangeVariants::of(&[RangeVariant::LeaseAnswersACollector]);
 
-fn servers(ids: &[u64]) -> Vec<ServerId> {
+pub(super) fn servers(ids: &[u64]) -> Vec<ServerId> {
     ids.iter().copied().map(ServerId).collect()
 }
 
-fn plain(voters: &[u64]) -> Configuration {
+pub(super) fn plain(voters: &[u64]) -> Configuration {
     Configuration::of(&servers(voters))
 }
 
@@ -48,7 +48,7 @@ fn joint(voters: &[u64], new_voters: &[u64]) -> Configuration {
 }
 
 /// X's descriptor at `generation`, with `voters`.
-fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
+pub(super) fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
     RangeDescriptor {
         range: X,
         start: user_key(b"k0"),
@@ -60,11 +60,11 @@ fn described(generation: u64, voters: &[u64]) -> RangeDescriptor {
 }
 
 /// Where node `id` listens.
-fn at(id: u64) -> SocketAddr {
+pub(super) fn at(id: u64) -> SocketAddr {
     format!("10.0.0.{id}:7000").parse().expect("an address")
 }
 
-async fn listening(env: &SimEnv, id: u64) -> Sock {
+pub(super) async fn listening(env: &SimEnv, id: u64) -> Sock {
     env.net().bind(at(id)).await.expect("a bind")
 }
 
@@ -88,7 +88,7 @@ async fn heard(env: &SimEnv, sock: &Sock) -> Vec<RangedResponse> {
 
 /// Server 1's host, holding X at `held` with index 1 applied, and the `apply` task that shares
 /// its tables. A second passes first, so that no promise [`leading`] took holds a lease.
-async fn server_one(
+pub(super) async fn server_one(
     env: &SimEnv,
     held: &RangeDescriptor,
     local: &Queue<Local>,
@@ -104,32 +104,40 @@ async fn server_one(
     writes.put(store.prefix().descriptor_key(), held.encode());
     store.apply(1, writes).await.expect("an apply");
     env.clock().sleep(Duration::from_secs(1)).await;
+    server_over(env, 1, held, store, local).await
+}
+
+/// The host of server `id`, holding the one range that `held` describes in `store`, whose entries
+/// are of term 1, and the `apply` task that shares its tables.
+pub(super) async fn server_over(
+    env: &SimEnv,
+    id: u64,
+    held: &RangeDescriptor,
+    store: RaftStore<SimEnv>,
+    local: &Queue<Local>,
+) -> (ServerHost<SimEnv>, ServerApplier<SimEnv>) {
+    let range = held.range;
+    let applied = Applied {
+        index: store.applied(),
+        term: 1,
+        config: Configuration::of(&held.voters),
+    };
     let applier = ServerApplier {
         env: env.clone(),
-        id: ServerId(1),
-        sock: Arc::new(listening(env, 1).await),
-        stores: Arc::new(Mutex::new([(X, Arc::new(store))].into())),
+        id: ServerId(id),
+        sock: Arc::new(listening(env, id).await),
+        stores: Arc::new(Mutex::new([(range, Arc::new(store))].into())),
         replicas: Arc::new(Mutex::new(
-            [(X, Arc::new(Mutex::new(Replica::new())))].into(),
+            [(range, Arc::new(Mutex::new(Replica::new())))].into(),
         )),
         local: local.clone(),
         snaps: Queue::new(),
-        engine_dir: PathBuf::from("/n1"),
+        engine_dir: PathBuf::from(format!("/n{id}")),
         node_variants: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
         cores: Variants::default(),
-        descriptors: Arc::new(Mutex::new([(X, held.clone())].into())),
-        applied: Arc::new(Mutex::new(
-            [(
-                X,
-                Applied {
-                    index: 1,
-                    term: 1,
-                    config: Configuration::of(&held.voters),
-                },
-            )]
-            .into(),
-        )),
+        descriptors: Arc::new(Mutex::new([(range, held.clone())].into())),
+        applied: Arc::new(Mutex::new([(range, applied)].into())),
         id_block: 8,
         raft: RaftConfig::default(),
         switching: Arc::default(),
@@ -1035,11 +1043,16 @@ fn send_answers(env: &SimEnv, host: &ServerHost<SimEnv>) {
     });
 }
 
-/// Server 1 as a node whose `raft` task runs, over `host` and the one core `core`. No tick
-/// falls inside a test, so nothing is stepped but what the test sends.
-fn running(env: &SimEnv, host: ServerHost<SimEnv>, core: Raft) -> Node<SimEnv, ServerHost<SimEnv>> {
+/// Server 1 as a node whose `raft` task runs, over `host` and `core`, the core of the one range
+/// that it holds. No tick falls inside a test, so nothing is stepped but what the test sends.
+pub(super) fn running(
+    env: &SimEnv,
+    host: ServerHost<SimEnv>,
+    core: Raft,
+) -> Node<SimEnv, ServerHost<SimEnv>> {
     let mut cores = Cores::new(host.node);
-    cores.insert(X, core);
+    let range = lock(&host.stores).keys().copied().next();
+    cores.insert(range.expect("the host holds a range"), core);
     let task = TaskConfig {
         id: host.id,
         tick: Duration::from_secs(60),
@@ -1223,7 +1236,7 @@ fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_1
 
 /// The proof that server 1's own replica of X was dropped, at the generation after the one it
 /// holds. The replica last hears its leader now.
-fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
+pub(super) fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
     let last_contact = env.clock().now();
     let quiet = QuietRanges::silent_since(X, last_contact);
     host.quiet = Some(Arc::new(Mutex::new(quiet)));
@@ -1449,6 +1462,44 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
     assert_eq!(told, [(None, true)]);
 }
 
+/// The `snapshot` task of server 1, which shares the tables of `host` and its one range.
+pub(super) fn snapshot_task(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    local: &Queue<Local>,
+) -> install::Task<SimEnv> {
+    let (range, held) = lock(&host.descriptors)
+        .first_key_value()
+        .map(|(range, held)| (*range, held.clone()))
+        .expect("the host holds a range");
+    let store = lock(&host.stores)[&range].clone();
+    let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
+    plan.host(range, vec![store.prefix().span(), held.start..held.end]);
+    let mut task = install::Task::new(
+        env.clone(),
+        host.id,
+        host.sock.clone(),
+        BTreeMap::new(),
+        host.stores.clone(),
+        host.raft.clone(),
+        host.node,
+        PathBuf::from("/n1"),
+        host.descriptors.clone(),
+        host.applied.clone(),
+        plan,
+        local.clone(),
+        host.snaps.clone(),
+        host.placeholders.clone(),
+        store,
+        false,
+        host.range_variants,
+        host.switching.clone(),
+        install::Installing::default(),
+    );
+    task.quiet = host.quiet.clone();
+    task
+}
+
 /// Server 1, a node with `variants`, collects its replica of X on a slow disk. A client's get
 /// comes while the deletion runs, and once the replica is gone another, and a probe. What the
 /// client heard, by number, and what the trace says of X in order: its removal, as `(None,
@@ -1479,31 +1530,7 @@ fn asked_through_a_collection(
         send_answers(&env, &host);
 
         let store = lock(&host.stores)[&X].clone();
-        let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
-        let user_span = held.start.clone()..held.end.clone();
-        plan.host(X, vec![store.prefix().span(), user_span]);
-        let mut snapshot = install::Task::new(
-            env.clone(),
-            host.id,
-            host.sock.clone(),
-            BTreeMap::new(),
-            host.stores.clone(),
-            host.raft.clone(),
-            host.node,
-            PathBuf::from("/n1"),
-            host.descriptors.clone(),
-            host.applied.clone(),
-            plan,
-            local.clone(),
-            host.snaps.clone(),
-            host.placeholders.clone(),
-            store.clone(),
-            false,
-            host.range_variants,
-            host.switching.clone(),
-            install::Installing::default(),
-        );
-        snapshot.quiet = host.quiet.clone();
+        let mut snapshot = snapshot_task(&env, &host, &local);
         env.clone()
             .spawn("snapshot", async move { snapshot.run().await });
         env.clone().spawn("apply", {

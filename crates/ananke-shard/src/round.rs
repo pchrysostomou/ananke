@@ -729,7 +729,9 @@ impl Cores {
         // (`Node::restore`, then its replay). That core compacts past the watermark the
         // switch set to the snapshot, and its next `Apply` named the first index it had
         // compacted away. The entries are not lost — the task applied them — so the
-        // watermark moves to the prefix and nothing is handed out twice.
+        // watermark moves to the prefix and nothing is handed out twice. Since D-220 such a
+        // job waits until the host has stepped `Switched`, so its `SnapshotTaken` comes to the
+        // new replica by itself and not among the held inputs. The rest is as it was.
         //
         // Only a compaction *this step took*: a core put on the node already compacted
         // brings its watermark with it (`insert`, `installed`), and raising it here on
