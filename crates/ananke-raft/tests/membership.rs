@@ -801,11 +801,9 @@ fn a_slow_catch_up_round_starts_another_and_a_fast_one_promotes() {
 /// leader takes 3 on as a learner behind a no-op of its term, the round's target.
 /// Returns the group, with the no-op's appends in flight, the held success and
 /// `C_new`'s index.
-fn re_added_behind_a_held_success() -> (Group, Message, Index) {
-    let mut group = Group::new(
-        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
-        Variant::Correct,
-    );
+fn re_added_behind_a_held_success(config: &RaftConfig) -> (Group, Message, Index) {
+    let mut group =
+        Group::with_config(&[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])], config);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
@@ -846,6 +844,93 @@ fn re_added_behind_a_held_success() -> (Group, Message, Index) {
     (group, success, c_new)
 }
 
+/// Check 13 on [`re_added_behind_a_held_success`]'s schedule, where the held success arrives
+/// before the new store has answered. A leader whose first round runs to the entry before the
+/// no-op, as every round did before D-196, takes that success for the end of its round. Its joint
+/// entry names 3, whose store is empty. The check names the entry, whether the trace says that
+/// 3's first store went and another one came, as a node's does, or says nothing of it, as the
+/// cores alone. The correct core waits until the new store has taken the no-op, and the check
+/// passes its joint entry.
+// D-216
+#[test]
+fn check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change() {
+    for early in [false, true] {
+        let config = RaftConfig {
+            round_before_the_noop: early,
+            ..config(Variant::Correct)
+        };
+        let (mut group, success, c_new) = re_added_behind_a_held_success(&config);
+        group.step(
+            s(1),
+            Input::Message {
+                from: s(3),
+                message: success,
+                now: 0,
+            },
+        );
+        let named = group.membership(s(1)).new_voters.is_some();
+        assert_eq!(named, early, "the held success ends the early round alone");
+        assert_eq!(group.cores[&s(3)].last_index(), 0, "3 holds nothing yet");
+        if !early {
+            group.settle();
+        }
+
+        // The cores' trace, and the same one with what node 3 says of its two stores.
+        let quiet = group.events.clone();
+        let accepting = quiet
+            .iter()
+            .position(|event| {
+                matches!(event, TraceEvent::RaftAppend { server: 1, index, .. }
+                    if *index == c_new + 1)
+            })
+            .expect("the leader appended the no-op");
+        let range = config.range;
+        let mut said = quiet.clone();
+        said.splice(
+            accepting..accepting,
+            [
+                TraceEvent::RangeRemoved {
+                    range,
+                    generation: 1,
+                    incarnation: 1,
+                    cause: ananke_env::RangeRemovedCause::Collected,
+                },
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: ananke_env::RangeCause::Snapshot,
+                    parent: None,
+                    start: Bytes::new(),
+                    end: Bytes::new(),
+                    generation: 1,
+                    voters: vec![1, 2, 3],
+                    floor_index: 0,
+                    floor_term: 0,
+                    incarnation: 2,
+                },
+            ],
+        );
+        for events in [quiet, said] {
+            let mut checker = invariants::Checker::for_membership(3, config.election_ticks.0);
+            checker.extend(events.iter().map(|event| {
+                // The records that name no server are the leader's, but for node 3's two.
+                let of_node_3 = matches!(
+                    event,
+                    TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCreated { .. }
+                );
+                invariants::Traced::new(Some(if of_node_3 { 3 } else { 1 }), event)
+            }));
+            assert_eq!(checker.incoming_judged().voters, 1);
+            let verdict = checker.incoming_voters();
+            if early {
+                let why = format!("before the learner's log reached its round target {c_new}");
+                assert!(verdict.unwrap_err().ends_with(&why));
+            } else {
+                assert_eq!(verdict, Ok(()));
+            }
+        }
+    }
+}
+
 /// A success from a removed replica's old store, held on the wire while the replica
 /// is collected, re-seeded and added back, ends no catch-up round of the new store
 /// (D-196): [`re_added_behind_a_held_success`]'s schedule, with the held success
@@ -861,7 +946,7 @@ fn re_added_behind_a_held_success() -> (Group, Message, Index) {
 // D-196
 #[test]
 fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
-    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let (mut group, success, c_new) = re_added_behind_a_held_success(&config(Variant::Correct));
     let term = group.cores[&s(1)].term();
     let range = group.cores[&s(1)].config().range;
     let Message::AppendEntriesResponse {
@@ -999,7 +1084,7 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
 // D-196
 #[test]
 fn a_success_held_past_the_new_stores_first_answer_ends_no_round() {
-    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let (mut group, success, c_new) = re_added_behind_a_held_success(&config(Variant::Correct));
     let range = group.cores[&s(1)].config().range;
     let Message::AppendEntriesResponse {
         incarnation: collected,
@@ -1782,4 +1867,203 @@ fn a_server_with_no_configuration_sits_quiet() {
         outputs.is_empty(),
         "no sends, no persists, no role changes: {outputs:?}"
     );
+}
+
+/// Two servers join in one change. The first ends its round. Its node then refuses the store, and
+/// the server answers its leader from another one, which is empty. The leader hears that and
+/// forgets the server's progress. The second server ends its round, and the joint entry names both.
+#[test]
+fn probe_a_joint_entry_names_a_server_whose_new_store_its_leader_has_heard() {
+    let config = config(Variant::Correct);
+    let mut group = Group::with_config(
+        &[
+            (1, &[1, 2, 3]),
+            (2, &[1, 2, 3]),
+            (3, &[1, 2, 3]),
+            (4, &[]),
+            (5, &[]),
+        ],
+        &config,
+    );
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 3, 4, 5])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let target = group.cores[&s(1)].last_index();
+    let of_5 = |from: ServerId, to: ServerId| from == s(5) || to == s(5);
+    group.settle_where(|from, to, _| !of_5(from, to));
+    assert_eq!(group.rounds(4), vec![(0, target, true)], "4 is caught up");
+    assert!(group.membership(s(1)).new_voters.is_none(), "5 is not");
+
+    // 4 loses its store, and gets another one.
+    let refused = TraceEvent::RaftRefused {
+        server: 4,
+        reason: "probe".into(),
+    };
+    group.events.push(refused);
+    group.reseed(s(4));
+    // What the node states of the store that its re-seed built (`restate` in ananke-shard's
+    // server.rs): an empty log, at term 0, under an incarnation of its own.
+    let range = config.range;
+    group.events.extend([
+        TraceEvent::RaftTruncate {
+            server: 4,
+            range,
+            from_index: 1,
+        },
+        TraceEvent::RaftRecovered {
+            server: 4,
+            range,
+            term: 0,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: ananke_env::RecoveredAs::Refused,
+        },
+        TraceEvent::RaftTerm {
+            server: 4,
+            range,
+            term: 0,
+            role: "follower",
+            received: None,
+        },
+    ]);
+    // The leader's next heartbeat reaches it. Its answer says that it holds nothing, on another
+    // store. What the leader sends it after that is still on its way.
+    let hold = |from: ServerId, to: ServerId, m: &Message| {
+        of_5(from, to)
+            || (to == s(4)
+                && matches!(m, Message::AppendEntries { entries, .. } if !entries.is_empty()))
+    };
+    let beats = config.heartbeat_ticks;
+    group.tick(s(1), beats);
+    group.settle_where(|from, to, m| !hold(from, to, m));
+    let heard = group.events.iter().any(|event| {
+        matches!(
+            event,
+            TraceEvent::RaftProgressReset {
+                server: 1,
+                follower: 4,
+                ..
+            }
+        )
+    });
+    println!("PROBE the leader heard of the new store: {heard}");
+    assert!(heard);
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
+
+    // 5 catches up, and the leader appends its joint entry.
+    let hold_4 = |_: ServerId, to: ServerId, m: &Message| {
+        to == s(4) && matches!(m, Message::AppendEntries { entries, .. } if !entries.is_empty())
+    };
+    group.settle_where(|from, to, m| !hold_4(from, to, m));
+    println!(
+        "PROBE rounds of 4 {:?}, of 5 {:?}, the leader's voters {:?}, 4 holds {}",
+        group.rounds(4),
+        group.rounds(5),
+        group.membership(s(1)),
+        group.cores[&s(4)].last_index()
+    );
+    let named = group.events.iter().any(|event| {
+        matches!(event, TraceEvent::RaftConfig { server: 1, joint: true, new, .. }
+            if new.contains(&4))
+    });
+    assert!(named, "the joint entry names 4");
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "and 4 holds nothing yet");
+
+    let mut checker = invariants::Checker::for_membership(5, config.election_ticks.0);
+    checker.extend(
+        group
+            .events
+            .iter()
+            .map(|event| invariants::Traced::new(Some(1), event)),
+    );
+    let verdict = checker.incoming_voters();
+    println!("PROBE check 13 says {verdict:?}");
+    assert!(
+        verdict.is_err(),
+        "check 13 passes a joint entry that names a server whose leader knows that its store is empty"
+    );
+}
+
+/// One server joins. Its first store takes the change's no-op, and the answer is held. The store
+/// is lost, and the leader hears the next one, which is empty. Then the held answer arrives.
+#[test]
+fn probe_one_learner_whose_first_stores_answer_arrives_behind_the_next_ones() {
+    let config = config(Variant::Correct);
+    let mut group = Group::with_config(
+        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3]), (4, &[])],
+        &config,
+    );
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 2, 3, 4])))));
+    let target = group.cores[&s(1)].last_index();
+    let held = |from: ServerId, m: &Message| {
+        from == s(4)
+            && matches!(m, Message::AppendEntriesResponse { success: true, match_index, .. }
+                if *match_index >= target)
+    };
+    group.settle_where(|from, _, m| !held(from, m));
+    let at = group.inbox.iter().position(|(from, _, m)| held(*from, m));
+    let (_, _, success) = group.inbox.remove(at.expect("4 took the no-op"));
+    assert_eq!(group.cores[&s(4)].last_index(), target);
+    group.events.push(TraceEvent::RaftRefused {
+        server: 4,
+        reason: "probe".into(),
+    });
+    group.reseed(s(4));
+    let range = config.range;
+    group.events.extend([
+        TraceEvent::RaftTruncate {
+            server: 4,
+            range,
+            from_index: 1,
+        },
+        TraceEvent::RaftRecovered {
+            server: 4,
+            range,
+            term: 0,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: ananke_env::RecoveredAs::Refused,
+        },
+        TraceEvent::RaftTerm {
+            server: 4,
+            range,
+            term: 0,
+            role: "follower",
+            received: None,
+        },
+    ]);
+    group.inbox.clear();
+    group.tick(s(1), config.heartbeat_ticks);
+    let filled = |to: ServerId, m: &Message| {
+        to == s(4) && matches!(m, Message::AppendEntries { entries, .. } if !entries.is_empty())
+    };
+    group.settle_where(|_, to, m| !filled(to, m));
+    let resets = |group: &Group| {
+        let of_4 = |e: &&TraceEvent| matches!(e, TraceEvent::RaftProgressReset { follower: 4, .. });
+        group.events.iter().filter(of_4).count()
+    };
+    assert_eq!((resets(&group), group.rounds(4).len()), (1, 0), "heard, and no round ended");
+    group.step(
+        s(1),
+        Input::Message {
+            from: s(4),
+            message: success,
+            now: 0,
+        },
+    );
+    let named = group.membership(s(1)).new_voters.is_some();
+    let holds = group.cores[&s(4)].last_index();
+    let mut checker = invariants::Checker::for_membership(4, config.election_ticks.0);
+    let traced = |event| invariants::Traced::new(Some(1), event);
+    checker.extend(group.events.iter().map(traced));
+    let verdict = checker.incoming_voters();
+    println!("PROBE2 joint entry {named}, 4 holds {holds}, check 13 says {verdict:?}");
+    assert!(named && holds == 0 && verdict.is_err());
 }
