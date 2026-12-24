@@ -14,18 +14,20 @@ fn tell(cluster: Cluster, variants: Variants, slow: u64, cut: bool) -> usize {
     });
     let count = |is: fn(&Raced) -> bool| runs.iter().filter(|run| is(run)).count();
     let sum = |of: fn(&Raced) -> usize| runs.iter().map(of).sum::<usize>();
+    let mut standing: Vec<String> = Vec::new();
     let mut wrong: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for run in &runs {
-        if let Err(why) = run.report.check() {
+        let Some(report) = &run.report else {
+            standing.push(run.stands.clone().unwrap_or_default());
+            continue;
+        };
+        if let Err(why) = report.check() {
             let words: String = why
                 .chars()
                 .filter(|c| !c.is_ascii_digit())
                 .take(110)
                 .collect();
-            wrong
-                .entry(words)
-                .or_default()
-                .push(run.report.checked.seed);
+            wrong.entry(words).or_default().push(report.checked.seed);
         }
     }
     println!(
@@ -40,10 +42,12 @@ fn tell(cluster: Cluster, variants: Variants, slow: u64, cut: bool) -> usize {
         sum(|run| run.by_its_lease),
         sum(|run| run.answered),
         sum(|run| run.asked),
-        runs.iter()
-            .map(|run| (run.answered, run.report.checked.seed))
-            .min(),
+        runs.iter().map(|run| run.answered).min(),
     );
+    println!("RACED standing in the end: {} seeds", standing.len());
+    for how in standing.iter().take(6) {
+        println!("RACED standing: {how}");
+    }
     for (why, seeds) in &wrong {
         println!(
             "RACED WRONG {} seeds, first {:?}: {why}",
