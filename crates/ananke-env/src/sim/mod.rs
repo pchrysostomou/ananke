@@ -258,6 +258,24 @@ impl RunHeader {
         }
     }
 
+    /// How the run was scheduled (D-016).
+    // D-166: a check of a run reads its policy and its clocks from its header.
+    #[must_use]
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// The clock the run gave `node`: its offset in nanoseconds and its rate error in parts
+    /// per million. `None` for a node the run never added.
+    // D-166
+    #[must_use]
+    pub fn clock_of(&self, node: NodeId) -> Option<(i64, i64)> {
+        self.clocks
+            .iter()
+            .find(|(id, _, _)| *id == node)
+            .map(|&(_, skew_nanos, drift_ppm)| (skew_nanos, drift_ppm))
+    }
+
     /// What `node`'s clock read when global virtual time was `global`, by the skew and
     /// drift the run drew for it; `None` for a node the run never added. A harness task
     /// reads its own node's clock, and the records carry global time: this puts one of
@@ -265,10 +283,8 @@ impl RunHeader {
     // PROPOSED(D-137): D-092's asker read against the trace on one clock.
     #[must_use]
     pub fn node_time(&self, node: NodeId, global: Instant) -> Option<Instant> {
-        self.clocks
-            .iter()
-            .find(|(id, _, _)| *id == node)
-            .map(|&(_, skew_nanos, drift_ppm)| state::clock_reads(skew_nanos, drift_ppm, global))
+        self.clock_of(node)
+            .map(|(skew_nanos, drift_ppm)| state::clock_reads(skew_nanos, drift_ppm, global))
     }
 }
 
