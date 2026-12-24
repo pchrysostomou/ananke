@@ -1241,35 +1241,37 @@ fn an_answer_to_an_earlier_office_confirms_no_read() {
 }
 
 /// Nor is it a sign of life or a word about the log, and it says nothing of the store behind it:
-/// the leader is afterwards what it was before.
+/// the leader is afterwards what it was before. Server 3 has not answered for longer than a window
+/// of check quorum when the answer comes, so a sign of life would show. The store behind it can
+/// have been built anew since, which the next answer of this term tells. And a server that was
+/// re-seeded echoes 0.
 // D-215
 #[test]
 fn a_leader_is_what_it_was_after_an_answer_to_an_earlier_office() {
-    let after = |variant: Variant| {
-        let (mut group, answer) = an_answer_to_an_earlier_office(variant);
+    let stays = |variant: Variant, change: fn(&mut u64, &mut u64)| {
+        let (mut group, mut answer) = an_answer_to_an_earlier_office(variant);
+        group.pass(&[1, 2], &[], 2 * PROMISE);
         let Message::AppendEntriesResponse {
-            mut incarnation, ..
-        } = answer
+            echo, incarnation, ..
+        } = &mut answer
         else {
             panic!("an answer to an append");
         };
-        // The store may have been built anew since, which the next answer of this term tells.
-        incarnation += 1;
-        let mut told = answer.clone();
-        if let Message::AppendEntriesResponse {
-            incarnation: store, ..
-        } = &mut told
-        {
-            *store = incarnation;
-        }
+        change(echo, incarnation);
         let before = format!("{:?}", group.core(1));
         group.deliver(3, 1, answer);
-        let same = format!("{:?}", group.core(1)) == before;
-        group.deliver(3, 1, told);
-        (same, format!("{:?}", group.core(1)) == before)
+        format!("{:?}", group.core(1)) == before
     };
-    assert_eq!(after(Variant::Correct), (true, true));
-    assert_eq!(after(Variant::AnswerToAnEarlierTermCounts), (false, false));
+    let changes: [fn(&mut u64, &mut u64); 3] = [
+        |_, _| {},
+        |_, incarnation| *incarnation += 1,
+        |echo, _| *echo = 0,
+    ];
+    for (case, change) in changes.into_iter().enumerate() {
+        assert!(stays(Variant::Correct, change), "case {case}");
+        let variant = Variant::AnswerToAnEarlierTermCounts;
+        assert!(!stays(variant, change), "case {case}");
+    }
 }
 
 /// A new group. Server 1 is elected with server 2's vote, and its first append to it, the one
