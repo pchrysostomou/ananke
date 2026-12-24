@@ -1265,6 +1265,31 @@ fn a_paused_node_runs_nothing_and_finds_what_waited_when_it_resumes() {
     );
 }
 
+/// A pause can come between two steps, while a task of the node is ready to run. The task waits,
+/// and runs when the node goes on.
+// D-215
+#[test]
+fn a_pause_keeps_what_was_ready_to_run() {
+    let ran = log();
+    let mut sim = Sim::new(SimConfig::new(11));
+    let (still, other) = (sim.add_node(), sim.add_node());
+    for (name, node) in [("still", still), ("other", other)] {
+        let (env, log) = (sim.env(node), ran.clone());
+        env.clone().spawn(name, async move {
+            log.lock().unwrap().push((name, env.clock().now()));
+        });
+    }
+    sim.pause(still);
+    sim.run_until(at_ms(5));
+    assert_eq!(*ran.lock().unwrap(), [("other", at_ms(0))]);
+    sim.resume(still);
+    sim.run_until(at_ms(9));
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [("other", at_ms(0)), ("still", at_ms(5))]
+    );
+}
+
 /// A pause of a node that has nothing to run leaves the run as it is, record for record, so
 /// neither a pause nor its end draws from a stream or moves another node's schedule.
 // D-215
@@ -1394,6 +1419,23 @@ fn a_held_frame_waits_and_what_is_sent_later_passes_it() {
             TraceEvent::FramesReleased { from, to, frames }
         ]
     );
+}
+
+/// Frames that were held together come in the order in which they were due.
+// D-215
+#[test]
+fn held_frames_arrive_in_their_order() {
+    let got = log();
+    let mut config = SimConfig::new(3);
+    (config.net.delay_min, config.net.delay_max) = (ms(4), ms(4));
+    let (mut sim, a, b) = a_frame_every_millisecond(config, 6, &got);
+    sim.run_until(at_ms(3) + Duration::from_micros(500));
+    assert_eq!(sim.hold_frames(a, b), 4, "the frames of 0 to 3 ms");
+    sim.run_until(at_ms(20));
+    assert_eq!(sim.release_frames(a, b), 4);
+    sim.run_until(at_ms(30));
+    let came: Vec<u8> = got.lock().unwrap().iter().map(|&(sent, _)| sent).collect();
+    assert_eq!(came, [4, 5, 0, 1, 2, 3]);
 }
 
 /// What is held is a frame like any other. It outlives the process that sent it, and a blocked
