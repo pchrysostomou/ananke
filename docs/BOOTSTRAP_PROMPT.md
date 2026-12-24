@@ -207,8 +207,9 @@ node that was fed an old checkpoint after its removal was a voter of the old
 configuration again, and helped to elect a leader without a committed entry
 (#346). Check 23 holds each node to what it kept, and three variants leave the
 parts out. Where a split that the log brings again makes no right half for that
-reason, the exception of #220 takes the voter for one that cannot vote. Every run
-of a returning range is directed so far: the sharded sweep draws no move yet.
+reason, the exception of #220 takes the voter for one that cannot vote. Beside the
+directed runs, the node's membership sweep gives a range back where a change of its
+voters was lost and is asked again. The sharded sweep draws no move yet.
 
 **2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
 node that lost its store gets a configured range back by its log, and that range's

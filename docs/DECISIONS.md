@@ -36688,14 +36688,15 @@ as left, and the check takes the replica for removed. D-166 had that as an open 
 
 ### The exception of #220
 
-Meta has to name each right half within a bound, and the bound asks nothing of one that can elect no leader.
-For that it counts a voter as one that cannot vote if a split's apply made its R on a quarantined P (D-142).
-A node that left R, was taken back and then lost its store applies the split again, and its mark refuses that
-R. So the bound would ask of a range that it did not ask of before, and could fail on a correct node. The
-exception now counts such a voter too, beside D-214's (`RightHalf::had_left`): it had a vote in P at `s`, its P
-was quarantined, and since then its node has not lost its store again and has not been given an R. On a
-correct node this excuses no range that was not excused with the apply as it was. No run has such a voter,
-since the sweep that asks the bound makes no moves. A unit test has it.
+Meta has to name each right half within a bound, and the bound asks nothing of one that can elect no leader. For
+that it counts a voter as one that cannot vote if a split's apply made its R on a quarantined P (D-142). A node
+that left R, was taken back and then lost its store applies the split again, and its mark refuses that R. So the
+bound would ask of a range that it did not ask of before, and could fail on a correct node. The exception now
+counts such a voter too, beside D-214's (`RightHalf::had_left`): it had a vote in P at `s`, its P was
+quarantined, and since then its node has not lost its store again and has not been given an R
+([ruling](https://github.com/pchrysostomou/ananke/issues/220#issuecomment-8012771518)). On a correct node this
+excuses no range that was not excused with the apply as it was. No run has such a voter, since the sweep that
+asks the bound makes no moves. A unit test has it.
 
 ### The variants
 
