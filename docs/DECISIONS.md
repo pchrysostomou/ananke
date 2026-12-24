@@ -35834,16 +35834,21 @@ plants ([51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584
 The review after that found more lines without a test
 ([51590153829](https://github.com/pchrysostomou/ananke/actions/runs/51590153829)). A hold that nothing ends could
 be measured by a true clock and not by its node's, and it could be excused on a replica that leads, that was re-seeded
-or that has no term in the trace. In the node, a deletion that the engine refuses could count as done, and one that
-fails could give the core back. Tests ask for all of it now, and for the hold that the next one cuts
-([51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846), beside three controls).
+or that has no term in the trace. In the node, a deletion that the engine refuses could count as done, and one whose
+switch fails could give the core back. Tests ask for all of it now, and for the hold that the next one cuts
+([51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846), beside three controls). The last
+review found two more: a hold could be measured by another server's clock, and a crash of another node could cut
+one ([51601907723](https://github.com/pchrysostomou/ananke/actions/runs/51601907723), beside a control).
 
 The last part has these
 ([51444641219](https://github.com/pchrysostomou/ananke/actions/runs/51444641219),
 [51446035725](https://github.com/pchrysostomou/ananke/actions/runs/51446035725), for the first
 [51439829581](https://github.com/pchrysostomou/ananke/actions/runs/51439829581), and for the hold that
 nothing ends and what is asked again [51584244263](https://github.com/pchrysostomou/ananke/actions/runs/51584244263)
-and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678)):
+and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678); for the next hold, the clocks,
+the replicas that owe no election and the deletion that is refused or whose switch fails
+[51593581846](https://github.com/pchrysostomou/ananke/actions/runs/51593581846) and
+[51601907723](https://github.com/pchrysostomou/ananke/actions/runs/51601907723)):
 
 | taken out or changed | what failed |
 |---|---|
@@ -35856,8 +35861,9 @@ and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/515842646
 | a hold that nothing ends is exempt; every hold is asked for its length, also one that ends; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound` and `a_removed_voter_is_no_violation_and_is_counted`, each |
 | a crash ends a hold, or the end of the next hold counts for it; the end of another replica's hold does, four plants; a replica with no vote is excused; an append puts the gap off; the gap outlives a crash | the first of these two, each |
 | a hold is ended by the end of the replica's next one; the next one leaves the first counting, or does not start a count of its own; the hold of another range or another server cuts it | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
-| a hold that nothing ends is measured by a true clock; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
-| a deletion that the engine refuses counts as done; one that fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
+| a hold that nothing ends is measured by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
+| a crash of another node cuts a hold, or forgets one that nothing ends | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
+| a deletion that the engine refuses counts as done; one whose switch fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
 | the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
 | the snapshot task does not ask for the silence, the span, the incarnation or the range's hold before the mark | the same, each |
