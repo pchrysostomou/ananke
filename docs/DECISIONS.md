@@ -35323,7 +35323,8 @@ since nobody else led when it was asked.
 - **A hand-over asked for twice, or of two servers.** The first `TimeoutNow` ends the lease. The two
   servers stand in the same term, and a server votes once in a term.
 - **A hand-over to a server that cannot stand**, since it is no voter any more or is re-seeded. It
-  ignores the message (RAFT.md §3). The leader stays in office, without a lease.
+  ignores the message (RAFT.md §3). The leader stays in office, without a lease unless it is the only
+  voter.
 - **A group that starts again as a whole.** Everybody waits, and nobody's own timer fires sooner. The
   cost is below. A group of one voter elects itself at its timer, as before.
 - **A re-seeded server** promises nothing and never votes, so it does not wait (D-035).
