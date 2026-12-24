@@ -2540,9 +2540,11 @@ impl<E: Environment> ServerApplier<E> {
     /// yet. A node that lost its store can hold one. The parent, a range configuration names,
     /// comes back by its log from the first entry. It holds no descriptor until that log brings
     /// one: this split's, an earlier split's (PROPOSED D-138), or that of a change of its voters
-    /// (D-160). Till then the overlap rule lets R's leader install R beside it (D-128). That R
-    /// stands at the split or past it, with votes and a log of its own. Where R has split since,
-    /// one of the ranges it split into can come first, and R later or never.
+    /// (D-160). An install of the parent's own, from before this split, brings one too, and the
+    /// host's table has that one once the host has stepped the install (D-133). Till then the
+    /// overlap rule lets R's leader install R beside it (D-128). That R stands at the split or
+    /// past it, with votes and a log of its own. Where R has split since, one of the ranges it
+    /// split into can come first, and R later or never.
     ///
     /// So the apply first looks for either in the host's table ([`right_half_is_held`]). It names
     /// every initialised replica of the node but one that configuration names, while the host has
@@ -3593,8 +3595,9 @@ fn descriptors_for(
 /// Along the owners of a key generations strictly rise (SHARD.md §1). So a range of a later
 /// generation got its key after the parent had it, and only R and the ranges it split into do.
 /// The table can also have a range that the parent itself came of, over a span that it gives
-/// up at a split its own log has not brought it to yet: an earlier split of its own gives it a
-/// descriptor, or a change of its voters does (D-160). That one is older, and no R.
+/// up at a split its own log has not brought it to yet. An earlier split of its own gives it a
+/// descriptor, a change of its voters does (D-160), or the host steps an install of its own from
+/// before that split (D-133). That one is older, and no R.
 // D-214
 fn right_half_is_held(
     parent: &RangeDescriptor,
@@ -5754,8 +5757,10 @@ mod tests {
     /// split makes it or some changes later, and a range that R has split into, over a part of
     /// R's span. It takes no other range for it. The parent is none, though the table has it over
     /// R's span before the split. A range that the parent came of is none, and can stand over
-    /// R's span too, where its own log has not brought it to that split yet: a voter makes R
-    /// beside it. A later range that begins or ends where R's span does is none.
+    /// R's span too, where its own log has not brought it to that split yet. A later range that
+    /// begins or ends where R's span does is none: the parent can split the half that it keeps
+    /// here again later, and that split's right half can reach the node first. A voter makes R
+    /// beside both.
     // D-214
     #[test]
     fn a_split_takes_no_older_range_and_no_neighbour_for_its_right_half() {
@@ -5773,13 +5778,14 @@ mod tests {
             ..parent.clone()
         };
         let older = over(2, b"a", b"z", 2);
+        let later = over(10, b"k3", b"k5", 5);
         for (here, is_held) in [
             (over(9, b"k5", b"k9", 4), true),
             (over(9, b"k5", b"k7", 6), true),
             (over(12, b"k7", b"k9", 5), true),
             (parent.clone(), false),
             (older.clone(), false),
-            (over(10, b"k3", b"k5", 5), false),
+            (later.clone(), false),
             (over(11, b"k9", b"kz", 5), false),
         ] {
             let what = format!("{here:?}");
@@ -5792,17 +5798,18 @@ mod tests {
         }
         assert!(!right_half_is_held(&parent, &span, &BTreeMap::new()));
 
-        let before = [(parent.range, parent.clone()), (older.range, older.clone())].into();
+        let beside_them = |of_the_split: &[RangeDescriptor]| -> BTreeMap<_, _> {
+            let others = [older.clone(), later.clone()];
+            let all = of_the_split.iter().cloned().chain(others);
+            all.map(|here| (here.range, here)).collect()
+        };
+        let before = beside_them(std::slice::from_ref(&parent));
         let (_, table, _) = split_observed(&parent, &before, ServerId(1), case.r);
         let halves = [over(4, b"k0", b"k5", 4), over(9, b"k5", b"k9", 4)];
-        let after: BTreeMap<_, _> = halves
-            .into_iter()
-            .chain([older])
-            .map(|here| (here.range, here))
-            .collect();
         assert_eq!(
-            table, after,
-            "a voter makes R beside the range that P came of"
+            table,
+            beside_them(&halves),
+            "a voter makes R beside the range that P came of and beside one of the half P keeps"
         );
     }
 
