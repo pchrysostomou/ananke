@@ -417,6 +417,208 @@ fn an_install_that_moved_on_or_was_cut_is_counted_and_not_judged() {
     }
 }
 
+/// Node 4's install of range 6's snapshot at 5, which gave up a part of the range's span, with
+/// node 1's `take` of it if there is one. The engine numbered the switch at 20 ms. At 30 ms the
+/// node read the installed state, and the keys `found` in the part given up. `others` are the
+/// other records of the run, each at its millisecond: one at 30 ms comes after the read.
+fn an_install_that_gave_up(
+    take: Vec<TraceRecord>,
+    found: &[&[u8]],
+    others: &[(u64, TraceRecord)],
+) -> Vec<TraceRecord> {
+    let left = TraceEvent::RaftSnapshotLeft {
+        server: 4,
+        range: 6,
+        last_index: 5,
+        last_term: 1,
+        keys: found.iter().map(|key| user_key(key)).collect(),
+    };
+    let mut left = at_ms(30, record(4, left));
+    left.decided = at_ms(20, left.clone()).at;
+    let [switch, read, installed] = <[_; 3]>::try_from(an_install(5, (3, 30))).expect("three");
+    let take = take.into_iter().map(|record| (0, record));
+    let install = [(25, switch), (30, read), (30, installed)];
+    let mut records: Vec<TraceRecord> = take
+        .chain(install)
+        .chain(others.iter().cloned())
+        .chain([(99, crashed(9))])
+        .map(|(ms, record)| at_ms(ms, record))
+        .collect();
+    let read = records.iter().position(|record| record.at == left.at);
+    records.insert(read.expect("the read"), left);
+    records.sort_by_key(|record| record.at);
+    records
+}
+
+/// Entry 9 of `range` on `node`, which names `key`.
+fn names(node: u64, range: u64, key: &[u8]) -> TraceRecord {
+    applied(node, range, 9, key, ApplyEffect::Applied)
+}
+
+/// A key in the span that an install gave up is a violation, unless an entry of another range of
+/// that node wrote it since the switch was numbered. A take of the snapshot is not needed for it.
+/// The second case is a job of the range that ran inside the switch, and the first a switch that
+/// replaced the installed span alone. The correct node has the third: a parent that its log brought
+/// back after a lost store writes there, since it is held to no span.
+#[test]
+fn a_key_in_the_span_that_an_install_gave_up_is_caught_but_for_another_ranges_entry() {
+    let take = || a_take(1, (3, 30));
+    let refused = applied(4, 7, 9, b"k", ApplyEffect::OutOfSpan);
+    let words = |keys: &str| {
+        Err(format!(
+            "installed state: node 4 installed range 6's snapshot at index 5 of term 1 and left \
+             {keys} in the span that it gave up, the first \"k\""
+        ))
+    };
+    // The keys read, the other records, and how many keys are other ranges' or are named.
+    type Case = (
+        &'static str,
+        &'static [&'static [u8]],
+        Vec<(u64, TraceRecord)>,
+        Result<usize, &'static str>,
+    );
+    let cases: [Case; 12] = [
+        ("no entry wrote it", &[b"k"], vec![], Err("1 keys")),
+        (
+            "an entry of the range itself",
+            &[b"k"],
+            vec![(22, names(4, 6, b"k"))],
+            Err("1 keys"),
+        ),
+        (
+            "an entry of another range",
+            &[b"k"],
+            vec![(22, names(4, 7, b"k"))],
+            Ok(1),
+        ),
+        (
+            "one that shows before it is traced",
+            &[b"k"],
+            vec![(30, names(4, 7, b"k"))],
+            Ok(1),
+        ),
+        (
+            "one from before the numbering, which the switch replaces",
+            &[b"k"],
+            vec![(19, names(4, 7, b"k"))],
+            Err("1 keys"),
+        ),
+        (
+            "one from after the read",
+            &[b"k"],
+            vec![(31, names(4, 7, b"k"))],
+            Err("1 keys"),
+        ),
+        (
+            "one that was refused",
+            &[b"k"],
+            vec![(22, refused)],
+            Err("1 keys"),
+        ),
+        (
+            "one on another node",
+            &[b"k"],
+            vec![(22, names(3, 7, b"k"))],
+            Err("1 keys"),
+        ),
+        (
+            "one that names another key",
+            &[b"k"],
+            vec![(22, names(4, 7, b"l"))],
+            Err("1 keys"),
+        ),
+        (
+            "two keys, and an entry for one",
+            &[b"j", b"k"],
+            vec![(22, names(4, 7, b"j"))],
+            Err("1 keys"),
+        ),
+        ("two keys, and none", &[b"k", b"l"], vec![], Err("2 keys")),
+        (
+            "two keys, and an entry for each",
+            &[b"k", b"l"],
+            vec![(22, names(4, 7, b"k")), (23, names(4, 8, b"l"))],
+            Ok(2),
+        ),
+    ];
+    for (name, found, others, says) in cases {
+        let (verdict, of_others) = match says {
+            Ok(others) => (Ok(()), others),
+            Err(keys) => (
+                words(keys),
+                usize::from(found.len() == 2 && keys == "1 keys"),
+            ),
+        };
+        for (take, takes) in [(take(), 1), (Vec::new(), 0)] {
+            let counts = InstallCounts {
+                takes,
+                compared: takes,
+                untaken: 1 - takes,
+                of_others,
+                ..InstallCounts::default()
+            };
+            let records = an_install_that_gave_up(take, found, &others);
+            assert_eq!(check_24(&records), (verdict.clone(), counts), "{name}");
+        }
+    }
+    // The read is judged once its instant is over, and a crash at that instant ends it: the
+    // entry that wrote the key could be on its way to the trace.
+    let crash = an_install_that_gave_up(take(), &[b"k"], &[(30, crashed(4))]);
+    let mut cut = an_install_that_gave_up(take(), &[b"k"], &[]);
+    cut.pop();
+    let counts = InstallCounts {
+        takes: 1,
+        compared: 1,
+        ..InstallCounts::default()
+    };
+    assert_eq!(check_24(&crash), (Ok(()), counts), "a crash");
+    assert_eq!(check_24(&cut), (Ok(()), counts), "the run's end");
+    let later = an_install_that_gave_up(take(), &[b"k"], &[(31, crashed(4))]);
+    assert_eq!(check_24(&later).0, words("1 keys"), "a crash later");
+}
+
+/// The last entry that named the key decides, by its range and by its instant. Every history of
+/// up to three entries of range 6 and of another one that name the key: before the switch is
+/// numbered, at that instant, before the read, at its instant and after it.
+#[test]
+fn the_last_entry_that_names_a_key_says_whose_it_is() {
+    let whens = [19, 20, 29, 30, 31];
+    let entries: Vec<(u64, u64)> = whens.iter().flat_map(|at| [(*at, 6), (*at, 7)]).collect();
+    let mut histories = vec![Vec::new()];
+    for _ in 0..3 {
+        for before in histories.clone() {
+            let after = |entry: &&(u64, u64)| {
+                before
+                    .last()
+                    .is_none_or(|last: &(u64, u64)| last.0 <= entry.0)
+            };
+            histories.extend(
+                entries
+                    .iter()
+                    .filter(after)
+                    .map(|entry| [&before[..], &[*entry]].concat()),
+            );
+        }
+    }
+    histories.sort();
+    histories.dedup();
+    let mut failed = 0;
+    for history in &histories {
+        let others: Vec<(u64, TraceRecord)> = history
+            .iter()
+            .map(|(ms, range)| (*ms, names(4, *range, b"k")))
+            .collect();
+        let last = history.iter().rfind(|(ms, _)| *ms <= 30);
+        let sound = matches!(last, Some((20.., 7)));
+        let records = an_install_that_gave_up(Vec::new(), &[b"k"], &others);
+        let (verdict, counts) = told(&records);
+        assert_eq!(verdict.is_ok(), sound, "{history:?}");
+        assert_eq!(counts.of_others, usize::from(sound), "{history:?}");
+        failed += usize::from(!sound);
+    }
+    assert_eq!((histories.len(), failed), (351, 200));
+}
+
 /// The check is asked at a run's end and stops no run. Every fold that stops one comes before
 /// it, check 23 among them.
 #[test]
@@ -639,6 +841,7 @@ fn check_24_fails_exactly_where_an_install_or_a_take_holds_other_than_the_first_
         untaken: 138_668,
         moved_on: 3_680,
         cut: 11_482,
+        of_others: 0,
     };
     assert_eq!(sum, counts);
 }

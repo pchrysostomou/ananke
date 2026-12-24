@@ -1603,15 +1603,18 @@ when its consequence lands.
     the store ends the comparison of terms and votes, since a replica fed again is
     quarantined and never votes (D-035), and not that of the mark. Cheap, exact.
 24. **An install holds what its take held** (D-216; number 23 is D-211's). Fold
-    `RaftSnapshot`, `RaftSnapshotState`, `SpanInstalled`, `RaftApply`, `RangeRemoved`,
-    `RangesRestated` and `NodeCrashed`. A snapshot is known by its range, its last index and
+    `RaftSnapshot`, `RaftSnapshotState`, `RaftSnapshotLeft`, `SpanInstalled`, `RaftApply`,
+    `RangeRemoved`, `RangesRestated` and `NodeCrashed`. A snapshot is known by its range, its last index and
     that entry's term. Every take of one snapshot holds the same user keys, on whichever node,
     since what a range holds at an index follows from its log. So an install whose user keys
     differ from those of the first take of its snapshot is a violation, and so is a later
     take that does. A take read back while its replica was applied elsewhere, or beside an
     install of the range, says nothing. An install read back at an applied index past the
     snapshot may differ. Such an install, and one whose take was never read back, is counted
-    and not judged. Asked at the run's end. Cheap.
+    and not judged. A key that the node reads in the part of the range's span that the
+    install gave up is a violation as well, unless the last entry of that node that names it is
+    another range's and was applied since the switch was numbered: a replica that its log
+    brought back after a lost store is held to no span. Asked at the run's end. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and

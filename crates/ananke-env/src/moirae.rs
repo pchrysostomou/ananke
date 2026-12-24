@@ -44,6 +44,7 @@
 //! | `RaftFenced` / `RaftReseedSettled`       | `log` `ananke.raft.fenced` / `.reseed-settled` |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
+//! | `RaftSnapshotLeft`                       | `log` `ananke.raft.snapshot-left`             |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
 //! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
@@ -1334,6 +1335,26 @@ fn convert(
                 ("user_keys", int(*user_keys)),
                 ("user_digest", int(*user_digest)),
                 ("log_keys", int(*log_keys)),
+            ])),
+        ),
+        // D-216: what stands in the part of the span that an install gave up.
+        TraceEvent::RaftSnapshotLeft {
+            server,
+            range,
+            last_index,
+            last_term,
+            keys,
+        } => log(
+            "ananke.raft.snapshot-left",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("last_index", int(*last_index)),
+                ("last_term", int(*last_term)),
+                (
+                    "keys",
+                    Json::Array(keys.iter().map(|key| Json::str(&hex(key))).collect()),
+                ),
             ])),
         ),
         // PROPOSED(D-134): a hold let go with no switch is traced.
