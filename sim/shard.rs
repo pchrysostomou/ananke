@@ -3731,10 +3731,15 @@ impl Report {
     // D-113: §6, #220.
     #[must_use]
     pub fn meta_lags_excused(&self) -> Vec<MetaLag> {
+        self.meta_lags_that(RightHalf::excused)
+    }
+
+    /// The lags of the live ranges that are right halves for which `reading` holds.
+    fn meta_lags_that(&self, reading: impl Fn(&RightHalf) -> bool) -> Vec<MetaLag> {
         let halves = self.right_halves();
         self.meta_lags_of_live_ranges()
             .into_iter()
-            .filter(|lag| halves.get(&lag.range).is_some_and(RightHalf::excused))
+            .filter(|lag| halves.get(&lag.range).is_some_and(&reading))
             .collect()
     }
 
@@ -3745,15 +3750,7 @@ impl Report {
     // D-142
     #[must_use]
     pub fn meta_lags_excused_by_the_quarantine(&self) -> Vec<MetaLag> {
-        let halves = self.right_halves();
-        self.meta_lags_of_live_ranges()
-            .into_iter()
-            .filter(|lag| {
-                halves
-                    .get(&lag.range)
-                    .is_some_and(RightHalf::excused_by_the_quarantine)
-            })
-            .collect()
+        self.meta_lags_that(RightHalf::excused_by_the_quarantine)
     }
 
     /// The lags of [`Report::meta_lags_excused`] that only D-214's reading excuses: a right half
@@ -3762,15 +3759,7 @@ impl Report {
     // D-214
     #[must_use]
     pub fn meta_lags_excused_beside_a_part(&self) -> Vec<MetaLag> {
-        let halves = self.right_halves();
-        self.meta_lags_of_live_ranges()
-            .into_iter()
-            .filter(|lag| {
-                halves
-                    .get(&lag.range)
-                    .is_some_and(RightHalf::excused_beside_a_part)
-            })
-            .collect()
+        self.meta_lags_that(RightHalf::excused_beside_a_part)
     }
 
     /// The meta convergence bound (SHARD.md §8): after the last fault's heal (PROPOSED D-150),
@@ -5582,6 +5571,12 @@ mod tests {
         let none = BTreeSet::new();
 
         let beside = applies_beside(3, PART);
+        // The list that the sweep prints of each reading goes by that reading alone.
+        let report = report_over(beside.clone(), 0);
+        let has = |lags: Vec<MetaLag>| lags.iter().any(|lag| lag.range == RIGHT);
+        assert!(has(report.meta_lags_excused()));
+        assert!(has(report.meta_lags_excused_beside_a_part()));
+        assert!(!has(report.meta_lags_excused_by_the_quarantine()));
         let since = |records: &[TraceRecord]| [&beside[..], records].concat();
         let node = NodeId::new(3);
         let starts_again = [

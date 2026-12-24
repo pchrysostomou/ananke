@@ -7306,6 +7306,7 @@ pub(crate) mod tests {
                     async move {
                         env.clock().sleep(HELD / 2).await;
                         assert!(!switching.holds(R5), "one that waits holds nothing");
+                        assert_eq!(lock(&switching.state).spans.len(), 1, "nor a span");
                         env.clock().sleep(HELD / 2).await;
                         drop(made);
                     }
