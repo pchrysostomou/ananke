@@ -129,11 +129,29 @@ fn buggy_as_found(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     )
 }
 
+/// A run as its seed was found, where that was with D-195's answers on, or where they left the pin
+/// in place: what D-209 to D-220 changed is off, as in [`as_found`], and nothing else.
+// D-221
+fn found_after_d195(
+    seed: u64,
+    cores: impl Into<Variants>,
+    node: NodeVariants,
+    range: RangeVariants,
+) -> raft::Report {
+    raft::run_on_the_node(
+        seed,
+        raft_as_found(cores),
+        node_as_found(node),
+        ranges_as_found(range),
+    )
+}
+
 /// A pin's situation, which D-195's answers moved seed `seed` off: `found` is the pin's run as
 /// its seed was found ([`as_found`]), where the pin asserts its mechanism and `reaches` must hold
 /// first, since a predicate false there would assert no absence at all; `now` is the same run on
 /// the node as it stands, where the situation is asserted absent, so that the day it is reached
-/// again this says so (CLAUDE.md).
+/// again this says so (CLAUDE.md). The same is asked of the pins that D-209 to D-220 moved, with
+/// [`found_after_d195`]'s run (D-221).
 // D-195
 fn moved_by_d195(
     seed: u64,
@@ -1589,6 +1607,8 @@ mod worker_counts;
 /// ranges. The whole 20-seed sweep has a unique higher peak on seed 17.
 // D-195: seeds 0 and 1 tied until the clients went past a node with no replica of the range,
 // which moved both schedules.
+// D-221: the seeds are here for their tie alone, which D-209, D-210, D-215 and D-219 undid. They
+// run as they were found, so no later move of the schedules can undo it again.
 #[test]
 fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
     let test = "the_node_names_the_same_tied_read_peak_with_one_worker_and_four";
@@ -1596,7 +1616,12 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         const FIRST: u64 = 2;
         let coverage = std::sync::Mutex::new(Coverage::default());
         let reports = sweep(2, |nth| {
-            let report = correct(FIRST + nth);
+            let report = raft::run_on_the_node(
+                FIRST + nth,
+                raft_as_found(Variants::default()),
+                node_as_found(NodeVariants::correct()),
+                ranges_as_found(RangeVariants::correct()),
+            );
             assert_eq!(report.reads_outstanding_worst().unwrap().2, 5);
             let mut mine = Coverage::default();
             mine.add(&report);
@@ -3894,9 +3919,18 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_
 /// (D-109): 48 and 66 until PROPOSED D-127 moved the node's schedules, and 12 and 20 on its
 /// tree, each a resend of a split parent's first generation applied at an index above the
 /// split's update.
+///
+/// D-209, D-210, D-215 and D-219 moved 12 and 30 off the shape. They are compared as they were
+/// found, and beside them the two lowest seeds that trip check 16 on the node as it stands
+/// ([`META_REORDER_PINNED`]), of five in the first thousand: 15, 327, 449, 664 and 680.
 // PROPOSED(D-127): 48 and 66 moved off the shape; 12, 20 and 30 trip among the hundred.
 // Q27 moves seed 20 off its second split. Seed 30 keeps the index-ordered resend.
-const META_REORDER_PINNED: [u64; 2] = [12, 30];
+// D-221: run as found.
+const META_REORDER_FOUND: [u64; 2] = [12, 30];
+
+/// [`META_REORDER_FOUND`]'s shape on the node as it stands.
+// D-221
+const META_REORDER_PINNED: [u64; 2] = [15, 327];
 
 /// Check 16 against `MetaOverwritesByArrival` (SHARD.md §12, Stage C's exit): a resend
 /// of a split parent's old descriptor that the variant's meta range stores after the
@@ -3905,9 +3939,10 @@ const META_REORDER_PINNED: [u64; 2] = [12, 30];
 /// index (D-109): 19, 2 (seeds 48 and 66) and 0; on PROPOSED D-127's tree, 3 of
 /// the first hundred (seeds 12, 20 and 30) and 1 of the first twenty. The comparison never sees more
 /// than a hundred seeds, and two in a hundred is under D-061's 5 %, so the tier's catch
-/// is printed and not asserted; the comparison is held in violation on the two seeds
-/// pinned ([`META_REORDER_PINNED`]) at every tier, as check 18's grants clause is on its
-/// pins, and the variant's own catch is asserted over a thousand seeds from the premerge
+/// is printed and not asserted; the comparison is held in violation on the seeds
+/// pinned ([`META_REORDER_FOUND`], [`META_REORDER_PINNED`]) at every tier, as check 18's grants
+/// clause is on its pins, and the variant's own catch is asserted over a thousand seeds from the
+/// premerge
 /// (`a_meta_range_that_stores_updates_as_they_arrive_is_caught_by_check_16_after_a_split`).
 /// The split it needs, on 999 of the 1 000, at every tier.
 // D-106: the range layer's folds compared fold by fold, per pair.
@@ -3934,7 +3969,8 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
          {compared} compared"
     );
     // Before Q27, seed 20 split range 4 and reapplied its first generation
-    // at meta index 57 after generation 2 at 55. Now only range 3 splits.
+    // at meta index 57 after generation 2 at 55. After Q27 only range 3 split. D-209, D-210 and
+    // D-215 each bring range 4's split back, and no first generation is applied after it (D-221).
     let old = node_records(20, &[RangeVariant::MetaOverwritesByArrival]);
     let parents: BTreeSet<_> = old
         .iter()
@@ -3943,18 +3979,34 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
             _ => None,
         })
         .collect();
-    assert_eq!(parents, BTreeSet::from([3]));
+    assert_eq!(parents, BTreeSet::from([3, 4]));
     invariants::folded(&old)
         .verdict_of(Fold::MetaNeverGoesBack)
         .unwrap();
-    let pinned: Vec<(u64, Option<String>)> = sweep(META_REORDER_PINNED.len() as u64, |at| {
-        let seed = META_REORDER_PINNED[usize::try_from(at).expect("two pins")];
-        let words = match found.get(usize::try_from(seed).expect("a small seed")) {
+    // D-221: the seeds as they were found, and the node as it stands.
+    let pins = [
+        META_REORDER_FOUND.map(|seed| (seed, true)),
+        META_REORDER_PINNED.map(|seed| (seed, false)),
+    ]
+    .concat();
+    let pinned: Vec<(u64, Option<String>)> = sweep(pins.len() as u64, |at| {
+        let (seed, as_found) = pins[usize::try_from(at).expect("four pins")];
+        let taken = [RangeVariant::MetaOverwritesByArrival];
+        let compared = found
+            .get(usize::try_from(seed).expect("a small seed"))
+            .filter(|_| !as_found);
+        let words = match compared {
             Some(compared) => compared.tripped.get(&Fold::MetaNeverGoesBack).cloned(),
             None => compare_range_folds(
                 seed,
                 "MetaOverwritesByArrival, pinned",
-                &node_records(seed, &[RangeVariant::MetaOverwritesByArrival]),
+                &if as_found {
+                    let ranges = RangeVariants::of(&taken);
+                    found_after_d195(seed, Variants::default(), NodeVariants::correct(), ranges)
+                        .records
+                } else {
+                    node_records(seed, &taken)
+                },
             )
             .unwrap_or_else(|mismatch| panic!("{mismatch}"))
             .tripped
@@ -4294,7 +4346,16 @@ fn the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignor
 /// applies at index 2 what a replica of the other applied first. The clause's other two
 /// branches, two blocks sharing an id and an empty block, are reached by no variant and no
 /// instrument.
-const GRANTS_PINNED: [u64; 4] = [41, 74, 81, 82];
+///
+/// D-209 and D-210 moved all four off the shape. They are compared as they were found, and beside
+/// them the four lowest seeds that trip the clause on the node as it stands ([`GRANTS_PINNED`]),
+/// of 20 in the first thousand.
+// D-221: run as found.
+const GRANTS_FOUND: [u64; 4] = [41, 74, 81, 82];
+
+/// [`GRANTS_FOUND`]'s shape on the node as it stands.
+// D-221
+const GRANTS_PINNED: [u64; 4] = [66, 113, 117, 123];
 
 /// The two nodes a violation of the grants clause's agreement branch at index 2 of range 0
 /// names — the first apply's grantee and the other replica's — when both were granted the
@@ -4458,9 +4519,9 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_blo
 /// fold trips.
 ///
 /// **Check 18's grants clause** (`IdsUnique`), which no variant of §10 trips, is compared
-/// here on a violation at every tier: the variant trips it on 4 of the first hundred
-/// seeds and none of the first twenty, so those four are pinned ([`GRANTS_PINNED`]) and
-/// compared fold by fold whatever the tier, each asserting its mechanism.
+/// here on a violation at every tier: the variant trips it on 1 of the first hundred
+/// seeds and none of the first twenty, so eight are pinned ([`GRANTS_FOUND`],
+/// [`GRANTS_PINNED`]) and compared fold by fold whatever the tier, each asserting its mechanism.
 // D-106: the range layer's folds compared fold by fold, per pair.
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps() {
@@ -4490,14 +4551,37 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
     // The pins: each seed's comparison is the one above where the tier compared it, and
     // is run here where it did not, so the grants clause is compared fold by fold on a
     // violation at the gate's twenty too (#163's review).
-    let pinned: Vec<(u64, Option<String>)> = sweep(GRANTS_PINNED.len() as u64, |at| {
-        let seed = GRANTS_PINNED[usize::try_from(at).expect("four pins")];
-        let words = match found.get(usize::try_from(seed).expect("a small seed")) {
+    // D-221: the seeds as they were found, and the node as it stands.
+    let as_it_was_found = |seed: u64| {
+        membership::run_on_node(
+            Cluster::Node,
+            seed,
+            raft_as_found(Variants::default()),
+            node_as_found(NodeVariants::correct()),
+            ranges_as_found(taken),
+        )
+        .records
+    };
+    let pins = [
+        GRANTS_FOUND.map(|seed| (seed, true)),
+        GRANTS_PINNED.map(|seed| (seed, false)),
+    ]
+    .concat();
+    let pinned: Vec<(u64, Option<String>)> = sweep(pins.len() as u64, |at| {
+        let (seed, as_found) = pins[usize::try_from(at).expect("eight pins")];
+        let compared = found
+            .get(usize::try_from(seed).expect("a small seed"))
+            .filter(|_| !as_found);
+        let words = match compared {
             Some(compared) => compared.tripped.get(&Fold::RangeIds).cloned(),
             None => compare_range_folds(
                 seed,
                 "AnyFreshNodeBootstraps on the membership scenario, pinned",
-                &membership_run(seed),
+                &if as_found {
+                    as_it_was_found(seed)
+                } else {
+                    membership_run(seed)
+                },
             )
             .unwrap_or_else(|mismatch| panic!("{mismatch}"))
             .tripped
@@ -4526,7 +4610,8 @@ fn the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_nod
     }
     println!(
         "range folds: AnyFreshNodeBootstraps: check 18's grants clause compared in violation \
-         on the pinned seeds {GRANTS_PINNED:?}, each the agreement branch at index 2 of range 0"
+         on the pinned seeds {GRANTS_FOUND:?} as found and {GRANTS_PINNED:?} as the node stands, \
+         each the agreement branch at index 2 of range 0"
     );
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());

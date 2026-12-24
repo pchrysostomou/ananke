@@ -1161,12 +1161,22 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
 
 /// Server 4 joins alone. Its first store takes the change's no-op, and the answer is held on
 /// the wire. The store is lost, and the leader hears the next one, which is empty. Then the held
-/// answer comes. With the leader before D-212 it ends the round, and the joint entry names 4.
-/// The check names the entry.
-// D-216
+/// answer comes. It ends the round, and the joint entry names 4. The check names the entry.
+/// The correct leader does the same as the one before D-212: it takes back a catch-up that has
+/// ended, and a round that is still open only at an answer with the re-seeded mark. That is open
+/// (D-212).
+// D-212, D-216
 #[test]
 fn a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13() {
-    let (mut group, target) = adding(&[4], &config(Variant::ReseededCountsAtOnce));
+    for leader in [Variant::ReseededCountsAtOnce, Variant::Correct] {
+        a_lost_stores_answer_comes_behind_the_next_ones(leader);
+    }
+}
+
+/// The run of the test above with one leader.
+// D-216
+fn a_lost_stores_answer_comes_behind_the_next_ones(leader: Variant) {
+    let (mut group, target) = adding(&[4], &config(leader));
     let answers = |from: ServerId, message: &Message| {
         from == s(4)
             && matches!(message, Message::AppendEntriesResponse { success: true, match_index, .. }

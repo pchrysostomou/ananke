@@ -63,7 +63,9 @@ of the conflicting term) and drops what was in flight past it. From then on it p
 with one message at a time until a success, and a rejection of anything but the
 outstanding probe is stale and ignored: the pipeline's other messages are rejected too,
 each with an older `prev_index` carried back in the response, and acting on each would
-restart the probe as many times, which is a flood the sweep found (D-026). Conflicts
+restart the probe as many times, which is a flood the sweep found (D-026). A hint is 1 at
+least, but for the rejection of an append of an earlier term. That one has a hint of 0, and
+the leader takes nothing from it (below, D-215). Conflicts
 truncate only from the first genuinely conflicting entry (rule 3), and only a follower
 truncates; a leader appends (rule 8).
 
@@ -229,6 +231,25 @@ nothing waits for it. With its term the follower would forget its leader and vot
 anyone. This and the vote request above are the two exceptions to the rule that a higher
 term makes a follower of anyone. What a leader of a later term sends does lift the
 promise: that leader has been elected already, so the lease of the earlier one is over.
+
+A core counts its promise in ticks, from the step that took the leader's append. The loop
+that steps it can be late, because it waited for its disk or because its process did not
+run. Then ticks are due and appends wait. An append of the core's own term or of a later
+one waits until the ticks that were due when the loop took it are stepped, all but the last.
+If older ticks came after it they would count against its promise, which would end while the
+lease still runs. One may, since the lease is short of the promise by a tick for that, its
+margin. `crates/ananke-raft/src/ticker.rs` has the sum. The loop draws nothing for this.
+Nothing else waits, since a leader needs the answers of its followers to stay in office. An
+append of an earlier term does not, since the core refuses it whatever comes first, and that
+promises nothing. On the node the whole round waits if an append in it does (§3).
+
+A leader counts the answers to its present office only. If it led before, one of its old
+appends can reach a follower that is in the new term already. The follower refuses it in
+that term, and echoes its `sent`. That says nothing about a promise to this office. It can
+be the reading of an earlier process's clock, and a clock starts with its process (D-013).
+Nor does the place that the old append named say where the follower's log ends. So the
+leader takes nothing from such an answer: no promise, no confirmation of a read, no sign of
+life, and no word about the log or the store. It knows the answer by its hint of 0.
 
 **Membership changes by joint consensus (thesis §4.3).** A change from C_old to C_new
 is two log entries: `C_old,new` and, once that is committed, `C_new`. While the joint
@@ -974,8 +995,10 @@ waits in the inbox for the next:
 
 - `raft`: owns the core and the timers; one loop over a `race` of the inbox, the tick,
   proposals and completions; executes every output in order, awaiting each `Persist`
-  before the `Send`s that follow it. It stamps a decision time before each step of the
-  core and traces the step's events with it once they are durable (§2, D-047).
+  before the `Send`s that follow it. If the loop is late, an append of the core's own term or
+  of a later one waits for the ticks that were due when the loop took it, all but the last
+  (§1, D-215). It stamps a decision time before each step of the core and traces the step's
+  events with it once they are durable (§2, D-047).
 
   On the node (SHARD.md §4, Q41) one `raft` task holds *every* core, keyed by range, on
   one ticker, and keeps that order per core rather than for the task: the outputs that
@@ -1073,7 +1096,12 @@ records since their last look (D-044, D-046); a decision time on every trace
 record beside its durability time (§2, D-047); and a frame-length limit on one direction
 of a link, `Sim::limit_frames`, a path-MTU black hole that loses a stream's chunks and
 passes its heartbeats and their rejections, which the check-quorum re-seed scenario
-blocks a stream with (D-049).
+blocks a stream with (D-049). The shapes of a lease needed four more (D-215): a process that
+stands still and goes on, `Sim::pause` and `Sim::resume`; another delay for one node's disk
+while a run goes on, `Sim::set_disk_delay`; frames that stay under way until the scenario
+lets them arrive, `Sim::hold_frames` and `Sim::release_frames`; and a node's clock that
+starts again with its process, `Sim::start_clock`. Without that call it runs on over a
+restart. None of them draws.
 
 ## 4. The linearizability checker
 
@@ -1149,11 +1177,14 @@ thousand-seed tier and never below it (CLAUDE.md, D-061).
 scenario, `sim/quorum.rs`, which builds their situation on every seed and is asserted to
 catch each on every seed at every tier; the random sweep reaches it too rarely to
 catch either, once in a thousand seeds (D-049).
-`LeaseOutlivesHandOver`, `HandOverMarkKept` and `PromiseForgottenAtStart` are caught by
-the three shapes of `sim/lease.rs`, on over nine seeds in ten and at every tier. The
-sweep's own schedules reach the last two, on 1 and on 15 of a thousand seeds, and no stale
-read follows there. `PromiseForgottenAtAnswer` needs an answer that is under way for
-longer than any message of the simulator, so a test of the cores catches it (D-215).
+Six variants are about the promise behind a lease (D-215), and the six shapes of
+`sim/lease.rs` catch five of them at every tier. `LeaseOutlivesHandOver`,
+`HandOverMarkKept` and `PromiseForgottenAtStart` are caught on over nine seeds in ten,
+`AnswerToAnEarlierTermCounts` on over eight, and `LateTicksAfterMessages` on two to five.
+The sweep's own schedules reach only two of them, `HandOverMarkKept` and
+`PromiseForgottenAtStart`, on 1 and on 15 of a thousand seeds, and no stale read follows
+there. `PromiseForgottenAtAnswer` needs an answer that is under way while a new leader's
+guard comes to trust its followers, so a test of the cores catches it.
 `LeftOutNeverStands`, `LeftOutCountsItself` and `SilentServerKeepsItsLeader` are caught by
 `sim/left_out.rs`. A seed runs a hundred random worlds of bare cores there, each with one
 change of the voters that a stop cuts short, and one run on each cluster that builds the
@@ -1166,7 +1197,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's thirty-one rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's thirty-three rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1207,6 +1238,8 @@ no known-buggy variant: its crash test,
 | `LeftOutForgetsItsTail` | §1: before it is silent, a server that is left out also knows an entry of the last term in its log to be committed (D-213); the variant asks for the entry of its configuration alone | a test of the cores, `a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committed`: nobody leads in twenty maximum election timeouts, with a majority up on each side | a removed server that won a term, and whose entry of that term nobody took. A checkpoint then tells it that its removal is committed, and it keeps the entry. Lost messages and one restart lead there |
 | `DeposedLeaderStandsAtOnce` | §1: a leader that an answer in a newer term deposes counts its timer from zero (D-219); the variant keeps the timer that it had in office, which is the core as built before | the lead stays where it was handed: the old leader stands at its next tick and takes it back, on every seed of `left_out::handed_over`, on both clusters. It breaks no safety and no liveness check of the sweeps | a leader that hands over and hears of the new term from an answer, before the new leader's vote request or its first append |
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
+| `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 477 and 346 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
+| `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

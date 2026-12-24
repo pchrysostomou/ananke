@@ -101,16 +101,20 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-23, Stage D, the promise behind a lease (D-215).** A leader that hands over
+**2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
 has no lease for the rest of its term, unless it is the only voter, and the mark on a
 vote request is for the one election that the leader asked for (#361). A server that
 starts keeps the longest promise it can have made for one minimum election timeout
-(#362), and no answer in a later term lifts a promise. `sim/lease.rs` builds the three
-shapes that broke one, and the sweeps of the correct system ask on every seed whether
-promises are kept. The decision moves the sweeps' schedules, from a read at a leader
-that has handed over or from a start. A pin that runs its seed as it was found has its
-cores as they were, with `raft_as_found`. The pins that run the system as it stands are
-repaired by the batch's one audit.
+(#362), and no answer in a later term lifts a promise. An append of its core's own term or
+of a later one waits for the ticks of a late loop, so they do not count against its
+promise (#367). A leader takes nothing from an answer to an append of an earlier term
+(#374). `sim/lease.rs` builds the six
+shapes that show what a system without these rules does, and the sweeps of the correct
+system ask on every seed whether promises are kept. The decision moves the sweeps'
+schedules, from a read at a leader that has handed over or from a start, and on a few
+seeds from a loop that was late. A pin that runs its seed as it was found has its
+servers as they were, with `raft_as_found`. The pins that run the system as it stands
+are repaired by the batch's one audit.
 
 **2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
 store lost the votes it gave, and one of them could elect a leader that lacks a

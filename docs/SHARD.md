@@ -463,7 +463,10 @@ groups (Q2, Q14):
   falls due meanwhile is held as one tick. Once the persist resolves, the held messages
   and ticks are stepped in the order they arrived or fell due, every missed tick
   stepped, none collapsed, as today's loop steps each tick it missed while `execute`
-  awaited a persist ([node.rs:1032–1044][single-group-ticker]). Sends leave through a per-peer outbox, one frame
+  awaited a persist ([node.rs:1032–1044][single-group-ticker]). The task itself is late if
+  its process did not run for a while. Then a round waits for the ticks that were due when the
+  task took it, all but the last, if an append in it is of its core's own term or of a later
+  one (RAFT.md §1, D-215). Sends leave through a per-peer outbox, one frame
   per peer per flush, cut under `MAX_FRAME_LEN`. Figure 2's discipline (RAFT.md §1)
   holds per group: no output of a core is executed before a persist that precedes it
   in that core's outputs is durable, and no step of a core runs on state its own disk
@@ -1859,10 +1862,10 @@ filed as issue #47 rather than built (Q39).
 Each is a variant on the layer whose rule it breaks, and each breaks one rule with a
 reference. Variants are a set whose empty set is the correct system, and a set turns off
 exactly its members' fixes (D-045). Phase 3's live in a variant set of the range
-layer's own, in `ananke-shard`, carried beside `ananke-raft`'s `Variants(u32)`, which
-stays unchanged with sixteen of thirty-two bits used (core.rs:159-202, 243;
-DECISIONS.md:2700-2705); Phase 2 variants re-asserted on the new node keep their bits
-(Q37). The correct
+layer's own, in `ananke-shard`, carried beside `ananke-raft`'s `Variants`, which the range
+layer's rules do not enter. That set was a `u32` with sixteen bits used when this was
+planned, and is a `u64` since D-215. Phase 2 variants re-asserted on the new node keep
+their bits (Q37). The correct
 system must pass every seed. Each variant must be caught by the named check on some
 seeds. None of the rates below is measured, so no tier is claimed yet: a variant whose
 situation a directed scenario builds on every seed is asserted caught on every seed at
