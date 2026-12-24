@@ -1588,6 +1588,8 @@ pub(crate) mod fixture;
 pub mod placeholder;
 
 #[cfg(test)]
+mod deposed;
+#[cfg(test)]
 mod registration;
 
 #[cfg(test)]
