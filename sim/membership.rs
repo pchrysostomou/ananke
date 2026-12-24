@@ -30,7 +30,8 @@
 //! enum existed, so seed 7's trace is byte for byte the trace it was pinned on.
 //! [`Cluster::Node`] is SHARD.md §4's node: `ananke_shard::server::run`, **four ranges
 //! on every one of the five nodes**, each range placed as today's one group is —
-//! servers 1 to 3 its voters, servers 4 and 5 outside it with empty replicas. What
+//! servers 1 to 3 its voters, servers 4 and 5 outside it. These two hold no replica of
+//! it until its leader fills their placeholder with a snapshot (D-109). What
 //! differs between them is small and is all on the enum and the four functions below:
 //! how a server is spawned, which ranges it holds, which range a partition's leader is
 //! read of, how a request is encoded, and whether a joining server is fed by snapshot.
@@ -50,18 +51,23 @@
 //!
 //! **What this scenario keeps unreached is asserted absent, with its reason, on every
 //! seed** (CLAUDE.md): its node cluster runs at [`NODE_SNAPSHOT_THRESHOLD`], `1 << 30`,
-//! so no replica reaches the threshold, no core asks for a take, a record or a stream,
-//! and no joiner is fed one. The `snapshot` task *is* wired to
-//! `ananke_shard::server::ServerHost` (PROPOSED D-083), and the raft-arms sweep runs
-//! its node at 12 and measures the path on every seed (PROPOSED D-086); this scenario's
-//! rates and bounds were measured without it, and it keeps its own setting rather than
-//! become a different scenario unmeasured (see the constant). The half of issue #46
-//! that is *met* — a joining server fed by a snapshot in its learner phase, and the
-//! configuration key an install's repair writes — therefore stays asserted on
-//! [`Cluster::OneGroup`], unmoved and unweakened, and on the node [`Report::check`]
-//! fails any seed whose replicas reach the threshold, whose trace holds a snapshot
-//! action, or whose joiners were fed one: that is the scenario's own configuration
-//! being held to, and the day it is changed the sweep says so.
+//! so no replica reaches the threshold and no leader compacts its log. The raft-arms
+//! sweep runs its node at 12 and measures that on every seed (PROPOSED D-086); this
+//! scenario's rates and bounds were measured without it, and it keeps its own setting
+//! rather than become a different scenario unmeasured (see the constant).
+//! [`Report::check`] fails any seed on the node whose replicas reach the threshold: that
+//! is the scenario's own configuration being held to, and the day it is changed the
+//! sweep says so. A joiner is fed by a snapshot there all the same. It holds nothing of a
+//! range, so the range's leader fills its placeholder with one (D-109), and the check asks
+//! that of every joiner and every range where the grow completed. What issue #46 asks of a
+//! joiner behind a compacted prefix stays asserted on [`Cluster::OneGroup`], unmoved and
+//! unweakened.
+//!
+//! **On the node, servers 4 and 5 give their replicas up again** (D-166). A change back to
+//! {1, 2, 3} drops them, or the change that was adding them is lost with its leader. They
+//! hear no leader then, ask whether the range dropped them, and delete their replicas. So
+//! this is the sweep that asks the election timer check and the majority rule of replicas
+//! that their nodes removed ([`Report::judged`]).
 //!
 //! The checks are the sweep's (RAFT.md §2): the log invariants and rule folds,
 //! commit majority against the configuration in force, linearizability, and, on
@@ -91,7 +97,6 @@ use ananke_env::{Clock, Either, Environment, Instant, Network, NodeId, Socket, T
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
-use ananke_raft::message;
 use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_storage::EngineConfig;
@@ -104,8 +109,8 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, LIVENESS_TIMEOUTS, SLICE, TICK,
-    admin_addr, client_on, election_max, leader_of_range, server_addr,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
+    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -116,8 +121,8 @@ pub const SNAPSHOT_THRESHOLD: u64 = 12;
 // PROPOSED(D-058): the membership scenario past the snapshot threshold.
 pub const SNAPSHOT_CHUNK: usize = 4096;
 /// The **node** cluster's `snapshot_threshold`, `1 << 30`: far above what a run writes,
-/// so no replica of the node cluster reaches it and no core asks for a take, a record
-/// or a stream.
+/// so no replica of the node cluster reaches it and no leader compacts its log. A take for
+/// a joiner's placeholder asks for no threshold (D-109).
 ///
 /// Until PROPOSED D-086 this was `raft::NODE_SNAPSHOT_THRESHOLD`, shared with the
 /// raft-arms sweep, and the absence it produced had a different reason: the `snapshot`
@@ -125,8 +130,8 @@ pub const SNAPSHOT_CHUNK: usize = 4096;
 /// sweep runs its node at 12 and reaches the path on every seed. This scenario keeps
 /// `1 << 30` as **its own** setting, because PROPOSED D-084's overlap, its rates and
 /// tiers and its two per-range bounds were all measured with the path unreached, and a
-/// threshold that reached it would be a different scenario — joiners fed by streams on
-/// a node — with every figure re-measured. That is the owner's to take; D-086 records
+/// threshold that reached it would be a different scenario — leaders that compact under a
+/// change — with every figure re-measured. That is the owner's to take; D-086 records
 /// it as not taken. The absence is still asserted on every seed, with this reason.
 // PROPOSED(D-086): the threshold is this scenario's own, not the raft sweep's.
 pub const NODE_SNAPSHOT_THRESHOLD: u64 = 1 << 30;
@@ -578,8 +583,8 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// One node of [`Cluster::Node`], configured as this scenario needs it: the
 /// scenario's tick, drift bound and address book over [`crate::ranges`]'s four
 /// ranges, with **each range placed as today's one group is** — servers 1 to
-/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, their replicas
-/// created empty and caught up by a leader's entries.
+/// [`INITIAL_VOTERS`] its voters and servers 4 and 5 outside it, which hold no replica of
+/// it until its leader fills their placeholder with a snapshot (D-109).
 ///
 /// Two parameters are **not** the one-group server's, and each is an absence this
 /// scenario asserts rather than leaves to be found (CLAUDE.md):
@@ -588,7 +593,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 ///   `1 << 30`, far above what a run writes, where the one-group server's is
 ///   [`SNAPSHOT_THRESHOLD`], 12. The node's `snapshot` task is wired (PROPOSED D-083)
 ///   and the raft-arms sweep runs its node at 12 (PROPOSED D-086); a threshold of 12
-///   here would be a scenario with joiners fed by streams, whose overlap, rates and
+///   here would be a scenario with leaders that compact, whose overlap, rates and
 ///   per-range bounds nobody has measured. [`Report::check`] asserts on every seed
 ///   that no replica reached the threshold, so the day the setting is changed the
 ///   sweep says so.
@@ -619,7 +624,7 @@ pub fn node_server_config(
             .collect(),
         ranges: crate::ranges::ranges(),
         // SHARD.md §2: the bootstrap nodes are the same list on every node; a node not
-        // among them starts its replicas with an empty configuration (PROPOSED D-096).
+        // among them starts with no replica of the ranges (D-096, D-109).
         bootstrap: (1..=INITIAL_VOTERS).map(ServerId).collect(),
         raft: RaftConfig {
             variants: variants.into(),
@@ -638,7 +643,7 @@ pub fn node_server_config(
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
         node,
-        // PROPOSED(D-105): the range layer's set beside the node's.
+        // D-105: the range layer's set beside the node's.
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this
         // scenario runs.
         range_variants: range,
@@ -683,13 +688,13 @@ fn spawn_server(
 /// attempt and then fall back. The node's joiners are fed by a snapshot all the same:
 /// a node that joins holds nothing (SHARD.md §2), the leader's first message to it
 /// makes it a placeholder of the range, and the placeholder's refused server's answer
-/// has whichever leader it is take a snapshot and stream it (§5, Q22; PROPOSED D-109),
+/// has whichever leader it is take a snapshot and stream it (§5, Q22; D-109),
 /// which [`Report::check`] asserts of every joiner and every range (until D-109 a
 /// joiner here started with the configured ranges as replicas of an empty
 /// configuration, D-076's interim, caught up by the log alone, and the snapshot path
 /// was asserted absent here).
 // PROPOSED(D-084): the one-group server's grow asks a compacted leader.
-// PROPOSED(D-109): the node's joiners are fed through their placeholders.
+// D-109: the node's joiners are fed through their placeholders.
 #[must_use]
 pub fn feeds_joiners_by_snapshot(cluster: Cluster) -> bool {
     match cluster {
@@ -771,7 +776,7 @@ impl Report {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(self.cluster.decoder()))
             .expect("the membership trace exports to moirae v2")
     }
 
@@ -860,9 +865,9 @@ impl Report {
     /// which is the wedge the clause is there to see. A planted wedge of range 5's
     /// writes showed it over ten thousand seeds: on each of the 3 626 runs it wedged, the
     /// history held no write of range 5 after the heal while the clients had asked for
-    /// three to twenty-four (PROPOSED D-103). A history-based "asked" would have passed
+    /// three to twenty-four (D-103). A history-based "asked" would have passed
     /// every one of them.
-    // PROPOSED(D-103): a range no client asked for a write after the heal is no evidence.
+    // D-103: a range no client asked for a write after the heal is no evidence.
     #[must_use]
     pub fn write_asked_after_heal_of(&self, range: u64) -> bool {
         let key_range = self.cluster.key_range();
@@ -886,7 +891,7 @@ impl Report {
     /// What a range not asked for a write after the heal is still held to: asked for
     /// operations and answering none of them, it served nothing after the heal, which
     /// is a wedge whatever the operations were.
-    // PROPOSED(D-103): a range asked after the heal and answering nothing still fails.
+    // D-103: a range asked after the heal and answering nothing still fails.
     #[must_use]
     pub fn operations_after_heal_of(&self, range: u64) -> (usize, usize) {
         let key_range = self.cluster.key_range();
@@ -967,14 +972,14 @@ impl Report {
     /// asked, so nothing unanswered is evidence. That is a hole, not the "fails such a
     /// range outright" an earlier version of this comment said: on 314ac8f, seed 1969
     /// showed the outright reading failing a range that was asked only reads and served
-    /// every one (PROPOSED D-103). The membership sweep's `ranges_not_asked_after_heal`
+    /// every one (D-103). The membership sweep's `ranges_not_asked_after_heal`
     /// coverage counts the runs that reach it, at every tier (none on the correct node
     /// at ten thousand seeds), and the driver write to each range after the heal that
     /// D-103 recommends to the owner is what would close it. This is still the weaker of
     /// the two clauses, and not, as an earlier draft of this comment had it, the one with
     /// the most to be wrong about.
     // PROPOSED(D-084): an availability check of a node is a check of each of its ranges.
-    // PROPOSED(D-103): a range asked no write that answered once passes both clauses.
+    // D-103: a range asked no write that answered once passes both clauses.
     #[must_use]
     pub fn longest_completion_gap_of(&self, range: u64) -> Option<Duration> {
         let key_range = self.cluster.key_range();
@@ -1278,7 +1283,7 @@ impl Report {
     /// Whether server `joiner`'s replica of `range` was created by an install into the
     /// placeholder it made of the range: a `RangeReplicaCreated` of the range on its
     /// node, and after it a `RangeCreated { cause: snapshot }` there (SHARD.md §5, Q22).
-    // PROPOSED(D-109): a node that joins gets every range through its placeholder.
+    // D-109: a node that joins gets every range through its placeholder.
     #[must_use]
     pub fn installed_into_a_placeholder(&self, joiner: u64, range: u64) -> bool {
         let on = |record: &TraceRecord| {
@@ -1302,6 +1307,73 @@ impl Report {
         })
     }
 
+    /// The node's completed live installs, by (server, range). A restart that
+    /// merely restates a snapshot does not open an install. A crash can interrupt
+    /// the switch before the restored core becomes visible.
+    ///
+    /// # Errors
+    ///
+    /// A second live switch began on the same replica before recovery, recovery
+    /// reported another floor or lacked its preceding membership statement, or a run
+    /// that was not stopped ended between snapshot read-back and recovery.
+    pub fn stated_installs(&self) -> Result<BTreeSet<(u64, u64)>, String> {
+        let mut pending = BTreeMap::new();
+        let mut completed = BTreeSet::new();
+        let mut restating = raft::Restating::default();
+        for (i, record) in self.records.iter().enumerate() {
+            restating.saw(record);
+            match record.event {
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    taken: false,
+                    ..
+                } if !restating.restated() => {
+                    if pending.insert((server, range), last_index).is_some() {
+                        return Err(format!(
+                            "seed {}: second switch before recovery of server {server} range {range}",
+                            self.seed
+                        ));
+                    }
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    let server = u64::from(node.get());
+                    pending.retain(|&(n, _), _| n != server);
+                }
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    applied,
+                    ..
+                } => {
+                    if let Some(floor) = pending.remove(&(server, range)) {
+                        let previous = i.checked_sub(1).map(|p| &self.records[p].event);
+                        if floor != applied
+                            || !matches!(previous,
+                            Some(TraceEvent::RaftConfig { server: who, range: group, index, .. })
+                                if *who == server && *group == range && *index >= floor)
+                        {
+                            return Err(format!(
+                                "seed {}: server {server} recovered range {range} at {applied} without stating its installed configuration at floor {floor}",
+                                self.seed
+                            ));
+                        }
+                        completed.insert((server, range));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.stopped.is_none() && !pending.is_empty() {
+            return Err(format!(
+                "seed {}: trace ended after snapshot read-back and before recovery; cannot verify installed membership for {pending:?}",
+                self.seed
+            ));
+        }
+        Ok(completed)
+    }
+
     /// The highest index any replica of any range appended, committed or applied:
     /// the condition behind every snapshot action a core can ask for, which the node
     /// cluster asserts stayed below its threshold.
@@ -1320,27 +1392,47 @@ impl Report {
             .unwrap_or(0)
     }
 
+    /// The timer check and the majority rule, asked of this run ([`Judged`]), and what the two
+    /// had to judge. No node loses its store here, so every voter is to be able to vote. Not in
+    /// [`Report::check`], whose verdict the variant's test reads.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-166
+    pub fn judged(&self) -> Result<Judged, String> {
+        raft::Report::over_the_trace(self.seed, self.run.clone(), self.records.clone())
+            .judged(&BTreeSet::new())
+    }
+
     /// Every property the run must satisfy, or the first violation.
     ///
     /// # Errors
     ///
     /// A message naming the seed and the violation.
     pub fn check(&self) -> Result<(), String> {
+        self.checked().map(|_| ())
+    }
+
+    /// [`Report::check`], and how often check 13 had an incoming voter to judge.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the seed and the violation.
+    // D-216
+    pub fn checked(&self) -> Result<invariants::IncomingJudged, String> {
         let seed = self.seed;
         let fail = |what: String| Err(format!("seed {seed}: {what}"));
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        if let Err(violation) = invariants::all(crate::traced(&self.records)) {
-            return fail(violation);
-        }
-        if let Err(violation) =
-            invariants::commit_majority(crate::traced(&self.records), INITIAL_VOTERS as usize)
-        {
+        let mut checker = membership_checker(self.variants);
+        checker.extend(crate::traced(&self.records));
+        if let Err(violation) = checker.verdict() {
             return fail(violation);
         }
         // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18 on the node cluster (Q40).
-        // PROPOSED(D-097)
+        // D-097
         if self.cluster == Cluster::Node
             && let Err(violation) = ananke_shard::invariants::all(&self.records)
         {
@@ -1359,7 +1451,7 @@ impl Report {
         // `RaftMatchStarted` states, folded here as in the raft sweep — this is the
         // scenario that drives changes, so it is where learners and re-tracked
         // followers raise a match.
-        // PROPOSED(D-096): the oracle holds a record's range to every range hosted, the
+        // D-096: the oracle holds a record's range to every range hosted, the
         // two system ranges included; the membership changes stay the user ranges'.
         if let Err(violation) = raft::payload_is_well_formed(&self.records, &self.cluster.hosted())
         {
@@ -1409,7 +1501,7 @@ impl Report {
         // this scenario's threshold still keeps out is the leaders' compaction, and that
         // half of the absence stays asserted with its reason (PROPOSED D-086).
         // PROPOSED(D-084): the node's compaction asserted absent.
-        // PROPOSED(D-109): and its joiners fed through their placeholders, asserted.
+        // D-109: and its joiners fed through their placeholders, asserted.
         if self.cluster == Cluster::Node {
             let highest = self.highest_index();
             if highest >= NODE_SNAPSHOT_THRESHOLD {
@@ -1480,7 +1572,7 @@ impl Report {
                     // (seed 1969 on 314ac8f). What it *was* asked for still is: a range
                     // asked for operations after the heal that answered none of them
                     // served nothing, and fails here.
-                    // PROPOSED(D-103): a range not asked for a write after the heal is
+                    // D-103: a range not asked for a write after the heal is
                     // no evidence; one asked for anything and answering nothing still is.
                     None if !self.write_asked_after_heal_of(range) => {
                         let (asked, returned) = self.operations_after_heal_of(range);
@@ -1519,7 +1611,13 @@ impl Report {
                 ));
             }
         }
-        Ok(())
+        // D-212: last, so a run that breaks another check names that one.
+        if let Err(violation) = invariants::settled_once(crate::traced(&self.records))
+            .and_then(|()| invariants::no_vote_after_a_loss(crate::traced(&self.records)))
+        {
+            return fail(violation);
+        }
+        Ok(checker.incoming_judged())
     }
 }
 
@@ -1605,12 +1703,24 @@ struct Leadership {
     waited: Duration,
 }
 
-impl Default for Watch {
-    fn default() -> Self {
+/// The Raft checks of a run whose cores carry `variants` ([`crate::judging`]).
+fn membership_checker(variants: Variants) -> invariants::Checker {
+    crate::judging(
+        invariants::Checker::for_membership(
+            INITIAL_VOTERS as usize,
+            RaftConfig::default().election_ticks.0,
+        ),
+        variants,
+    )
+}
+
+impl Watch {
+    /// A watch over a run whose cores carry `variants`.
+    fn of(variants: Variants) -> Self {
         Self {
             slices: 0,
             stopped: None,
-            checker: invariants::Checker::new(INITIAL_VOTERS as usize),
+            checker: membership_checker(variants),
             checked: 0,
         }
     }
@@ -1777,15 +1887,23 @@ impl Driver {
                 match reply {
                     Some(Reply::Outcome(_)) => return,
                     // PROPOSED(D-058): a request for one server alone ends where that
-                    // server is not the leader; the driver asks again.
-                    Some(Reply::NotLeader { .. }) if only.is_some() => return,
+                    // server is not the leader; the driver asks again. A server with
+                    // no replica of the range answers it `RangeMismatch`, and it ends
+                    // there too, rather than going on to another server (D-195).
+                    Some(Reply::NotLeader { .. } | Reply::RangeMismatch { .. })
+                        if only.is_some() =>
+                    {
+                        return;
+                    }
                     Some(Reply::NotLeader { leader: Some(l) }) => target = l.0,
                     None if only.is_some() => {
                         inner.clock().sleep(Duration::from_millis(25)).await;
                     }
-                    // An operator's command names no key, so no server answers it
-                    // with a mismatch; one that did is tried elsewhere all the same.
-                    // PROPOSED(D-097)
+                    // An operator's command names no key, so no replica answers it
+                    // with a mismatch; a server with no replica of the range does,
+                    // carrying nothing (D-195), and is passed over as one with no
+                    // leader is.
+                    // D-097
                     Some(Reply::NotLeader { leader: None } | Reply::RangeMismatch { .. })
                     | None => {
                         inner.clock().sleep(Duration::from_millis(25)).await;
@@ -1844,7 +1962,9 @@ impl Driver {
     // PROPOSED(D-084): a change is a change of a range.
     fn change_complete(&self, range: u64, voters: &[u64]) -> bool {
         let mut in_force: BTreeSet<u64> = BTreeSet::new();
-        for record in self.sim.trace() {
+        let records = self.sim.trace();
+        let mut records = records.iter().peekable();
+        while let Some(record) = records.next() {
             if let TraceEvent::RaftConfig {
                 server,
                 range: of,
@@ -1856,6 +1976,19 @@ impl Driver {
                 && *of == range
                 && *index > 0
                 && old.as_slice() == voters
+                // On the node, skip a statement that a recovery follows directly: it
+                // restates a configuration and adopts no entry. A joiner's first
+                // install states the initial voters, the shrink's target, at a
+                // positive floor. Startup also states its voters before recovery.
+                // Each node starts once at index zero here.
+                // A compacted restart could state old voters at a positive floor.
+                // A committed final change has adoption records from its quorum.
+                // The driver can still count outsiders and truncation reverts (#202).
+                && !(self.cluster == Cluster::Node && matches!(
+                    records.peek().map(|next| &next.event),
+                    Some(TraceEvent::RaftRecovered { server: who, range: which, .. })
+                        if who == server && which == of
+                ))
             {
                 in_force.insert(*server);
             }
@@ -2056,7 +2189,7 @@ pub fn run_on_with_node(
     range: RangeVariants,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::new(config_on(cluster, seed, &schedule));
+    let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
@@ -2079,7 +2212,7 @@ pub fn run_on_with_node(
     let mut driver = Driver {
         cluster,
         sim,
-        watch: Watch::default(),
+        watch: Watch::of(variants),
         servers,
         clients,
         admin,
@@ -2111,10 +2244,7 @@ pub fn run_on_with_node(
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for s in &stats {
-        let s = s.lock().unwrap();
-        clients_total.completed += s.completed;
-        clients_total.abandoned += s.abandoned;
-        clients_total.redirected += s.redirected;
+        clients_total.add(&s.lock().unwrap());
     }
     Report {
         seed,
@@ -2300,19 +2430,40 @@ mod tests {
     /// liveness clause called it wedged because no write of it completed.
     const SEED_1969: u64 = 1969;
 
+    /// The seed whose run seed 1969's shape is built from: the first from 1969 on with a range
+    /// asked reads, each answered, before its first write after the heal, with no other range
+    /// owed a write where the shape is cut, just before that write, and with none of those reads
+    /// answered by a write asked after the cut. It was 1969 itself until PROPOSED D-127 moved its
+    /// schedule off the shape, then 1972 until D-195 did the same to that one, and then 1973
+    /// until D-166. There client 1's read of `k3`, asked 150 ms after the heal, returns what
+    /// client 2 put 113 ms later, and that put is the range's first write: cut before it, the
+    /// history has an answer that nothing in it wrote. Seed 1972 has the whole shape again. On
+    /// D-195's tree seed 1969's run has such a range again, range 2, cut 1.234 s after the heal,
+    /// but range 5 returns the first write it was asked 1.257 s after it, so there range 5 fails
+    /// the clause for itself, and it does so on D-166's.
+    ///
+    /// D-209 and D-213 moved seed 1972 off the shape together: the last heal is 400 ms later,
+    /// and where range 5 is cut, range 4 is still owed the write that it was asked. Seed 1969
+    /// has the whole shape again. So has about every third seed after it: 91 of the 300 from
+    /// 1969 on.
+    // PROPOSED(D-127)
+    // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969.
+    const SHAPE_SEED: u64 = 1969;
+
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
     /// absent, and this asserts the absence rather than a bare green.
     ///
-    /// The reason is a moved schedule and not a changed reading. Its heal is still at
-    /// 2.95 s and its run still ends at 5.35 s, but PRs #134 to #136 (the meta range, the
-    /// range ids and the split's arms, D-098 to D-100) moved every node schedule, and the
-    /// clients' draws after the heal moved with them: range 5 is asked for eight writes
-    /// after the heal here and the first returns 376 ms after it. The day a schedule move
+    /// The reason is a moved schedule and not a changed reading. PRs #134 to #136 (the meta
+    /// range, the range ids and the split's arms, D-098 to D-100) moved every node schedule,
+    /// and the clients' draws after the heal moved with them; later changes moved it again.
+    /// On D-195's tree the last heal is at 3.35 s, where it was at 2.95 s, and the last record
+    /// at 5.75 s. Range 5 is asked for ten writes after the heal, and the first returns
+    /// 1.257 s after it. The print below says what it does today. The day a schedule move
     /// brings a range of this seed back to no write asked, this fails, and the pin is
     /// upgraded to its mechanism — the run passes, and that range answered what it was
-    /// asked — which the test below builds from this run's own records meanwhile.
-    // PROPOSED(D-103): a range not asked for a write after the heal is no evidence.
+    /// asked — which the test below builds from another run's records meanwhile.
+    // D-103: a range not asked for a write after the heal is no evidence.
     #[test]
     fn seed_1969_no_longer_leaves_a_range_unasked_for_a_write_after_the_heal() {
         let report = run_on(Cluster::Node, SEED_1969, Variant::Correct);
@@ -2327,16 +2478,39 @@ mod tests {
                 report.last_heal
             );
         }
+        let key_range = Cluster::Node.key_range();
+        let asked = |record: &&TraceRecord| {
+            record.at >= report.last_heal
+                && matches!(
+                    &record.event,
+                    TraceEvent::ClientInvoke { op, .. }
+                        if op.is_write() && key_range(op.key()) == 5
+                )
+        };
+        let first = report.time_to_write_after_heal_of(5);
+        eprintln!(
+            "seed 1969: healed at {:?}, its last record at {:?}; range 5 was asked for {} writes \
+             after the heal, and the first to return did so {first:?} after it",
+            report.last_heal,
+            report.records.last().map(|record| record.at),
+            report.records.iter().filter(asked).count()
+        );
         assert!(
-            report.time_to_write_after_heal_of(5).is_some(),
+            first.is_some(),
             "seed 1969's range 5 completed a write after the heal"
         );
     }
 
-    /// Seed 1969's shape, built from seed 1969's own run on this tree, and the clause's
-    /// answer to it and to the wedges beside it (PROPOSED D-103). No record is invented:
-    /// every case is the run's own records, cut short, with some left out or with one
-    /// range's answers kept.
+    /// Seed 1969's shape, built from a run of this tree, and the clause's answer to it and
+    /// to the wedges beside it (D-103). No record is invented: every case is the
+    /// run's own records, cut short, with some left out or with one range's answers kept.
+    ///
+    /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
+    /// holds moved its schedule so that no range of it was asked reads before its first write
+    /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
+    /// shape. Then it was seed 1973's until D-166 and seed 1972's again until D-209 and D-213,
+    /// and it is seed 1969's own once more, the first from 1969 on that carries it
+    /// ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2354,12 +2528,16 @@ mod tests {
     ///   the invocations;
     /// - cut just after the range's leader proposed one of its writes, it fails the same
     ///   way: proposed, and never applied.
-    // PROPOSED(D-103): a range not asked for a write after the heal is no evidence; one
+    // D-103: a range not asked for a write after the heal is no evidence; one
     // asked for anything and answering nothing still is.
+    // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
+    // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
+    // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
+    // D-221: built on seed 1969 again, since D-209 and D-213 moved seed 1972 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
-        let mut report = run_on(Cluster::Node, SEED_1969, Variant::Correct);
-        assert!(report.uniform(), "seed 1969 is uniformly scheduled");
+        let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
+        assert!(report.uniform(), "seed {SHAPE_SEED} is uniformly scheduled");
         let ran = report.records.clone();
         let heal = report.last_heal;
         let key_range = Cluster::Node.key_range();
@@ -2394,12 +2572,15 @@ mod tests {
                 None
             })
             .max_by_key(|&(_, cut, _)| cut)
-            .expect(
-                "some range of seed 1969 was asked reads after the heal, each answered, before its \
-                 first write: if the schedule has moved off it, build the shape on another seed",
-            );
+            .unwrap_or_else(|| {
+                panic!(
+                    "some range of seed {SHAPE_SEED} was asked reads after the heal, each \
+                     answered, before its first write: if the schedule has moved off it, build \
+                     the shape on another seed"
+                )
+            });
         let wedged = Some(format!(
-            "seed {SEED_1969}: liveness: no client write of range {range} completed after the \
+            "seed {SHAPE_SEED}: liveness: no client write of range {range} completed after the \
              last heal at {heal:?}"
         ));
         let is_answer = |record: &TraceRecord| {
@@ -2445,7 +2626,7 @@ mod tests {
         assert_eq!(
             verdict(&mut report, unanswered.clone()),
             Some(format!(
-                "seed {SEED_1969}: liveness: range {range} completed no operation after the last \
+                "seed {SHAPE_SEED}: liveness: range {range} completed no operation after the last \
                  heal at {heal:?}, of {} asked, none of them a write",
                 reads.len()
             )),

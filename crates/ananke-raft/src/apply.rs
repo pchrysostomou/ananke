@@ -41,7 +41,7 @@ pub fn user_key(user: &[u8]) -> Bytes {
 
 /// The user key an encoded key of the user's store carries: the inverse of
 /// [`user_key`], `None` for a key of another tenant or table.
-// PROPOSED(D-100): a restart reads a split's right half back from its descriptor.
+// D-100: a restart reads a split's right half back from its descriptor.
 #[must_use]
 pub fn user_key_of(encoded: &[u8]) -> Option<&[u8]> {
     let prefix = user_key(&[]);
@@ -98,7 +98,7 @@ pub enum Command {
     /// state machine applies as a maximum by generation. An entry, applied by the
     /// range layer before [`apply_command`] sees it; this crate reads nothing of it
     /// (SHARD.md, Q40), and a one-group server never receives one.
-    // PROPOSED(D-098)
+    // D-098
     MetaUpdate {
         /// The descriptors, encoded.
         descriptors: Vec<Bytes>,
@@ -107,7 +107,7 @@ pub enum Command {
     /// asked of the meta range, the descriptor of the range whose span holds `key`.
     /// A read, served as a get is and never an entry, and not a command that touches
     /// `key`: it asks *about* it (Q36), so [`Command::key`] is `None`.
-    // PROPOSED(D-098)
+    // D-098
     Lookup {
         /// The key asked about.
         key: Bytes,
@@ -118,12 +118,44 @@ pub enum Command {
     /// the range layer before [`apply_command`] sees it, as a `MetaUpdate` is; this
     /// crate reads nothing of it, and a one-group server never receives one. It
     /// touches no key of the command's own, so [`Command::key`] is `None`.
-    // PROPOSED(D-099)
+    // D-099
     Refill {
         /// The asking node.
         node: u64,
         /// The nonce of the node's current run.
         run: u64,
+    },
+    /// Register a node with the root range (SHARD.md §2, Q8).
+    AddNode {
+        /// Cluster-wide server id.
+        node: u64,
+        /// Socket address in the root record's text format.
+        address: Bytes,
+    },
+    /// Mark a node for draining at its registered address (SHARD.md §7, Q8).
+    RemoveNode {
+        /// Cluster-wide server id.
+        node: u64,
+        /// Socket address the operator expects to remove.
+        address: Bytes,
+    },
+    /// Read a node's registration from the leader of the root range.
+    LookupNode {
+        /// Cluster-wide server id.
+        node: u64,
+    },
+    /// Read the addressed range's own applied descriptor through its leader (Q31).
+    DescribeRange,
+    /// Ask this node whether a replica of the addressed range is present (Q26).
+    ProbeReplica,
+    /// Ask the range leader for one replacement at the stated descriptor generation.
+    MoveReplica {
+        /// Generation observed by the operator.
+        generation: u64,
+        /// The voter to remove.
+        from: u64,
+        /// The node to admit.
+        to: u64,
     },
     /// A split of the range at `key` (SHARD.md §5, Q18, Q19): asked by an operator
     /// with `right` zero, and proposed by the leader with `right` the id it took from
@@ -133,7 +165,7 @@ pub enum Command {
     /// reads nothing of, and a one-group server never receives. It touches no key of
     /// its own: `key` is where the span is cut, so [`Command::key`] is `None` and
     /// the range layer checks it against the span itself.
-    // PROPOSED(D-100)
+    // D-100
     Split {
         /// The right half's first key.
         key: Bytes,
@@ -156,15 +188,27 @@ impl Command {
             | Command::MetaUpdate { .. }
             | Command::Lookup { .. }
             | Command::Refill { .. }
-            | Command::Split { .. } => None,
+            | Command::Split { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::LookupNode { .. }
+            | Command::DescribeRange
+            | Command::ProbeReplica
+            | Command::MoveReplica { .. } => None,
         }
     }
 
     /// Whether the command is a read: served at an applied index, never an entry.
-    // PROPOSED(D-098)
+    // D-098
     #[must_use]
     pub fn is_read(&self) -> bool {
-        matches!(self, Command::Get { .. } | Command::Lookup { .. })
+        matches!(
+            self,
+            Command::Get { .. }
+                | Command::Lookup { .. }
+                | Command::LookupNode { .. }
+                | Command::DescribeRange
+        )
     }
 }
 
@@ -178,13 +222,13 @@ pub enum Outcome {
     /// What a get found.
     Value(Option<Bytes>),
     /// A split was refused, at its proposal or at its apply (SHARD.md §5, Q23;
-    /// PROPOSED D-100), with the reason.
+    /// D-100), with the reason.
     Refused(SplitRefusal),
 }
 
 /// Why a split was refused (SHARD.md §5): the leader's checks at proposal, for
 /// liveness, and every replica's re-check at apply, against shared state.
-// PROPOSED(D-100)
+// D-100
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitRefusal {
     /// The key is not strictly inside the range's span.
@@ -194,7 +238,7 @@ pub enum SplitRefusal {
     /// The configuration in force at the split is joint, or a change is in flight.
     ConfigurationChanging,
     /// The node's block of range ids holds none and range 0 has not refilled it
-    /// (Stage C's question 1, PROPOSED D-092).
+    /// (Stage C's question 1, D-092).
     NoRangeId,
     /// The range is a system range, which neither splits nor merges in Phase 3
     /// (SHARD.md §1).
@@ -318,6 +362,32 @@ impl Command {
                 out.put_u64_le(*node);
                 out.put_u64_le(*run);
             }
+            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
+                let tag = if matches!(self, Command::AddNode { .. }) {
+                    10
+                } else {
+                    11
+                };
+                out.put_u8(tag);
+                out.put_u64_le(*node);
+                put_bytes(&mut out, address);
+            }
+            Command::LookupNode { node } => {
+                out.put_u8(12);
+                out.put_u64_le(*node);
+            }
+            Command::DescribeRange => out.put_u8(13),
+            Command::ProbeReplica => out.put_u8(14),
+            Command::MoveReplica {
+                generation,
+                from,
+                to,
+            } => {
+                out.put_u8(15);
+                for field in [generation, from, to] {
+                    out.put_u64_le(*field);
+                }
+            }
             Command::Split { key, right } => {
                 out.put_u8(9);
                 put_bytes(&mut out, key);
@@ -416,6 +486,38 @@ impl Command {
                     right: bytes.get_u64_le(),
                 }
             }
+            tag @ (10 | 11) => {
+                if bytes.len() < 8 {
+                    return Err(bad("command torn"));
+                }
+                let node = bytes.get_u64_le();
+                let address = get_bytes(&mut bytes)?;
+                if tag == 10 {
+                    Command::AddNode { node, address }
+                } else {
+                    Command::RemoveNode { node, address }
+                }
+            }
+            12 => {
+                if bytes.len() < 8 {
+                    return Err(bad("command torn"));
+                }
+                Command::LookupNode {
+                    node: bytes.get_u64_le(),
+                }
+            }
+            13 => Command::DescribeRange,
+            14 => Command::ProbeReplica,
+            15 => {
+                if bytes.len() < 24 {
+                    return Err(bad("command torn"));
+                }
+                Command::MoveReplica {
+                    generation: bytes.get_u64_le(),
+                    from: bytes.get_u64_le(),
+                    to: bytes.get_u64_le(),
+                }
+            }
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -460,13 +562,19 @@ pub async fn apply_command<E: Environment>(
         }
         Some(Command::Get { key }) => Outcome::Value(store.engine().get(&user_key(key)).await?),
         // A meta update is the range layer's, applied by the node's applier before
-        // this is called; a lookup is a read and never an entry (PROPOSED D-098).
+        // this is called; a lookup is a read and never an entry (D-098).
         Some(Command::Transfer { .. })
         | Some(Command::Change { .. })
         | Some(Command::MetaUpdate { .. })
         | Some(Command::Lookup { .. })
         | Some(Command::Refill { .. })
-        | Some(Command::Split { .. }) => Outcome::Done,
+        | Some(Command::Split { .. })
+        | Some(Command::AddNode { .. })
+        | Some(Command::RemoveNode { .. })
+        | Some(Command::LookupNode { .. })
+        | Some(Command::DescribeRange)
+        | Some(Command::ProbeReplica)
+        | Some(Command::MoveReplica { .. }) => Outcome::Done,
     };
     store.apply(index, batch).await?;
     Ok(outcome)
@@ -519,6 +627,22 @@ mod tests {
             Command::Split {
                 key: Bytes::from_static(b"m"),
                 right: 7,
+            },
+            Command::AddNode {
+                node: 4,
+                address: Bytes::from_static(b"127.0.0.1:7014"),
+            },
+            Command::RemoveNode {
+                node: 4,
+                address: Bytes::from_static(b"[::1]:7014"),
+            },
+            Command::LookupNode { node: 4 },
+            Command::DescribeRange,
+            Command::ProbeReplica,
+            Command::MoveReplica {
+                generation: 7,
+                from: 2,
+                to: 4,
             },
             Command::Split {
                 key: Bytes::new(),
