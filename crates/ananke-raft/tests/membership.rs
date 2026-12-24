@@ -3811,6 +3811,16 @@ fn first_answer(again: bool) {
     let config = config(Variant::ReseededCountsAtOnce);
     let voters: &[u64] = &[1, 2, 3];
     let mut group = Group::with_config(&[(1, voters), (2, voters), (3, voters)], &config);
+    // A node names its store when it makes or opens it, and the cores alone do not.
+    group.events.push(TraceEvent::RaftRecovered {
+        server: 3,
+        range: config.range,
+        term: 0,
+        applied: 0,
+        last_index: 0,
+        incarnation: group.incarnation(s(3)),
+        state: RecoveredAs::Neither,
+    });
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
