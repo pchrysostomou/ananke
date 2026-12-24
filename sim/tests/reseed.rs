@@ -43,10 +43,10 @@
 
 use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
-use ananke_shard::invariants::Fold;
+use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::reseed::{self, Report};
-use ananke_sim::{seeds, sweep, verdict};
+use ananke_sim::{seeds, sweep, tally, verdict};
 
 /// The correct system.
 fn correct(seed: u64) -> Report {
@@ -123,8 +123,11 @@ fn tier_under(what: &str, run: u64, entry: &str) {
 fn the_reseed_shape_holds_on_every_seed() {
     let run = shape_seeds();
     tier("the correct system", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = correct(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         let held: usize = report.read().waited_for_a_slot.values().sum();
         (report.check(), held)
     });
@@ -141,6 +144,7 @@ fn the_reseed_shape_holds_on_every_seed() {
     let exercised = held.iter().filter(|h| **h > 0).count();
     #[allow(clippy::cast_precision_loss)]
     let rate = exercised as f64 * 100.0 / run as f64;
+    println!("reseed shape: {}", judged.into_inner().unwrap());
     println!(
         "reseed shape: the cap of {} held a stream back on {exercised} of {run} seeds          ({rate:.1} %); held-back chunks median {}, most {}",
         reseed::RECEIVE_CAP,
@@ -386,8 +390,11 @@ fn caught(variant: NodeVariant, run: u64) {
 fn a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined() {
     let run = shape_seeds();
     tier_under("the re-seed after a split", run, "D-115");
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         report.check()?;
         report.reached()?;
         // D-117
@@ -416,6 +423,10 @@ fn a_reseeded_nodes_right_half_comes_back_through_its_placeholder_quarantined() 
             )),
         }
     });
+    println!(
+        "reseed after a split, the quarantine: {}",
+        judged.into_inner().unwrap()
+    );
     verdict(&verdicts).expect(
         "a re-seed after a split creates P at the split's generation, brings the right half \
          back quarantined and leaves the directory it refused untouched, on every seed",
@@ -507,8 +518,11 @@ fn unconfirmable_figures(what: &str, run: u64, reports: &[(u64, u64, u64, usize)
 fn a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing() {
     let run = shape_seeds();
     tier("a leader that can confirm no read", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = reseed::run_unconfirmable_reads(seed, Variants::default());
+        *tally(&judged) += invariants::judged(&report.records);
         let verdict = report
             .check()
             .and_then(|()| report.reached())
@@ -523,6 +537,10 @@ fn a_leader_that_can_confirm_no_read_refuses_it_and_goes_on_committing() {
     });
     let figures: Vec<(u64, u64, u64, usize)> = results.iter().map(|(_, f)| *f).collect();
     unconfirmable_figures("the correct leader", run, &figures);
+    println!(
+        "a leader that can confirm no read: {}",
+        judged.into_inner().unwrap()
+    );
     let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
     verdict(&verdicts).expect("the correct leader refuses what it can never confirm");
 }
@@ -603,8 +621,11 @@ fn a_leader_that_keeps_the_reads_it_can_never_confirm_is_caught_by_the_bound() {
 fn a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm() {
     let run = HIGH_RATE_SHARE;
     tier("a refused follower whose stream stalls", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(run, |seed| {
         let report = reseed::run_unconfirmable_reads_stalled(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         let verdict = report
             .check()
             .and_then(|()| report.reached())
@@ -619,6 +640,10 @@ fn a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm() {
     });
     let figures: Vec<(u64, u64, u64, usize)> = results.iter().map(|(_, f)| *f).collect();
     unconfirmable_figures("a stalled refused follower", run, &figures);
+    println!(
+        "a stalled refused follower: {}",
+        judged.into_inner().unwrap()
+    );
     let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
     verdict(&verdicts).expect("a refused follower that stays refused counts as unable");
 }
@@ -640,8 +665,11 @@ fn a_refused_follower_whose_stream_stalls_counts_as_unable_to_confirm() {
 fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
     let run = shape_seeds();
     tier("the re-seed after a split, the right half's keys", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(run, |seed| {
         let report = reseed::run_after_split(seed);
+        *tally(&judged) += invariants::judged(&report.records);
         report.check()?;
         report.reached()?;
         report.right_keys_survive()?;
@@ -656,6 +684,10 @@ fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
         .filter(|(_, outcome)| matches!(outcome, Ok(true)))
         .map(|(seed, _)| seed as u64)
         .collect();
+    println!(
+        "reseed after a split, the right half's keys: {}",
+        judged.into_inner().unwrap()
+    );
     println!(
         "reseed: the right half's install landed before P's on {} of {run} seeds: {first:?}",
         first.len()
@@ -830,8 +862,11 @@ fn a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs()
 fn a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_nor_takes() {
     let run = HIGH_RATE_SHARE;
     tier("the split after a re-seed, correct", run);
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_after_reseed(seed, NodeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         report.check()?;
         report.reached()?;
         report.refused_untouched()?;
@@ -865,6 +900,10 @@ fn a_right_half_made_after_a_reseed_is_quarantined_and_its_node_neither_leads_no
         }
         Ok(())
     });
+    println!(
+        "the split after a re-seed, correct: {}",
+        judged.into_inner().unwrap()
+    );
     verdict(&verdicts).expect("a right half made after a re-seed is quarantined on every seed");
 }
 
@@ -958,12 +997,19 @@ fn a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back() {
         run,
         "D-138",
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let verdicts = sweep(run, |seed| {
         let report = reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct());
+        *tally(&judged) += invariants::judged(&report.records);
         report.replayed_reached()?;
         report.check()?;
         report.replayed_split_taken()
     });
+    println!(
+        "the split of a range the log rebuilt, correct: {}",
+        judged.into_inner().unwrap()
+    );
     verdict(&verdicts)
         .expect("a re-seeded node takes the split of a range its log brought back on every seed");
 }
