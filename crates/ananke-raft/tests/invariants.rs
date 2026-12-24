@@ -1909,8 +1909,8 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
 }
 
 /// What a store held counts until the leader hears a later one. Learner 4 has up to three
-/// stores, one after the other, at the incarnations 1 to 3, and it answers with 0 while it has
-/// none. Such an answer can come late, and it takes nothing from a store that the leader hears
+/// stores, one after the other, at the incarnations 1 to 3 or at 9 and then 2, and it answers with 0
+/// while it has none. Such an answer can come late, and it takes nothing from a store that the leader hears
 /// after it. Each trace is what the stores did since the leader of term 2 accepted the change,
 /// with what the leader heard of them, until it ended its round at 7.
 // D-216
@@ -1966,6 +1966,8 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
             true,
             vec![store(1), to(7), hears(0)],
         ),
+        // The trace is the same if the store was removed, a crash cut its removal from the trace, and
+        // the node came back without it. Then the answer is not late, and the check cannot tell.
         (
             "it comes late, and the node of the store is down",
             true,
@@ -2021,6 +2023,22 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
             "an answer of the first store comes behind the next one's",
             false,
             vec![store(1), to(7), lost(), store(2), hears(2), hears(1)],
+        ),
+        // A number is a random draw, so which store came later is not in it.
+        (
+            "the later store has the lower number, and it is empty",
+            false,
+            vec![store(9), to(7), lost(), store(2), hears(2)],
+        ),
+        (
+            "the later store has the lower number, and an answer of the first one comes behind it",
+            false,
+            vec![store(9), to(7), lost(), store(2), hears(2), hears(9)],
+        ),
+        (
+            "the later store has the lower number, and took the target",
+            true,
+            vec![store(9), to(7), lost(), store(2), to(7), hears(2)],
         ),
         (
             "the store that the leader has heard held the target, and is lost since",

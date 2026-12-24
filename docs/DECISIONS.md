@@ -37568,6 +37568,15 @@ The first answer that L gets of a server leaves no `RaftProgressReset`. If that 
 store's, and an answer of the lost one comes behind it, the record names the lost one. What that
 store had taken counts then, although L has heard the new one.
 
+**So does a store whose removal a crash cut from the trace.** The engine makes a removal durable by the
+rename of `CURRENT` and the directory's sync, and traces `RangeRemoved` when that sync has ended
+(`switch_current_in` and `finish_install` in `engine.rs`; D-167). A crash during the sync can keep the
+rename. The node starts without the replica then, and no record says so of this range. L hears that there
+is no store, which is true, and for the check the store is still there on a node that is down. What it
+had taken counts, and the check passes a leader that knows better
+([51628107917](https://github.com/pchrysostomou/ananke/actions/runs/51628107917)). The next start's
+`RangesRestated` does not name the range, so a later change could close it.
+
 A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
 removal and the creation after it. So how far the log reached at the crash is kept until the next
 start has said which store the node has, and at which term. A start states the store's whole log
@@ -37888,7 +37897,8 @@ creations on another node and of another range, which end no removal, are among 
 - `a_round_counts_for_the_change_that_its_leader_accepted_last` has the lines on the round and its
   change, in 10 traces.
 - `check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one` has the lines on what the
-  leader has heard, in 21 traces of up to three stores. In eight of them it hears that there is none.
+  leader has heard, in 24 traces of up to three stores. A number is a random draw, and in three of them
+  the later store has the lower one. In eight of them it hears that there is none.
   In two more it heard that before the change. In four the word is another leader's, or about
   another range.
 - `check_13_agrees_with_the_learners_own_history_on_every_short_one` takes a learner through every
@@ -38007,7 +38017,8 @@ The older runs had the tests without the records put in, and the tests have only
 
 | Check 13 | Tests that failed |
 |---|---|
-| an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| the later of two stores is the one with the higher number ([51635576795](https://github.com/pchrysostomou/ananke/actions/runs/51635576795)) | `check_13_counts_…` |
 | it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
 | it does not forget the first of them | `check_13_agrees_…` |
 | it does not forget the log at a crash | `check_13_reads_…`, `check_13_agrees_…` |
