@@ -2522,7 +2522,7 @@ async fn right_writer<E: Environment>(env: E) {
 /// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
 /// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
 // D-128
-fn keys_on_disk(
+pub(crate) fn keys_on_disk(
     sim: &mut Sim,
     at: NodeId,
     dir: &Path,
