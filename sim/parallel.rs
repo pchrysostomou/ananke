@@ -204,6 +204,8 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
     let site = CallSite::new(Location::caller());
     let failures = Mutex::new(Failures::default());
     let said = Mutex::new(BTreeMap::new());
+    ananke_raft::invariants::AUDIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("AUDIT sweep of {count}");
     let results: Vec<_> = (0..count)
         .into_par_iter()
         .filter_map(|input| {
