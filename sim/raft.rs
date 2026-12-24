@@ -6393,8 +6393,10 @@ impl Report {
     /// deletion, or the release where nothing was deleted. A crash does not. It cuts the hold,
     /// and the trace does not say what the node would have done.
     ///
-    /// An install's hold needs no such question. Its one record is traced where it ends, so a
-    /// hold that nothing ends has none, and nothing exempts it (PROPOSED D-091, D-134).
+    /// An install's hold is not asked this. It has no record before its switch or its release,
+    /// so one that comes to neither exempts nothing. One whose switch is traced and whose core
+    /// is never given back does exempt its replica, until the node crashes or the run ends
+    /// (PROPOSED D-091, D-134).
     // D-166
     fn collection_ends(records: &[TraceRecord], index: usize, range: u64, server: u64) -> bool {
         let ended = records[index + 1..].iter().find_map(|r| match &r.event {
@@ -6845,8 +6847,8 @@ impl Report {
                 // the hold is as long as the disk makes it. The node traces where it takes
                 // the hold, as it takes it, so the exemption opens there under either
                 // reading of the records. Mostly the replica's `RangeRemoved` ends it, above.
-                // A hold that nothing ends would exempt its replica for the rest of the run,
-                // which an install's never does, so that one is asked how long it lasts.
+                // A hold that nothing ends would exempt its replica for the rest of the run, so
+                // that one is asked how long it lasts.
                 TraceEvent::RangeCollectionHeld { server, range } if resets.collection_hold => {
                     let replica = (*range, *server);
                     if up.remove(&replica) {
@@ -13706,13 +13708,12 @@ mod tests {
     }
 
     /// What exempts a held core is a hold that ends: at the deletion, however late, or at the
-    /// release. One that nothing ends is a gap once it has lasted longer than the bound, as an
-    /// install's is, which has no record then and reads as a core that runs. Here the hold
-    /// begins at 300 ms and the bound is 400 ms. The end of another replica's hold does not end
-    /// it. An append of the leader does not put the gap off, since a held core takes none, and
-    /// that the replica is a learner does not excuse it. A crash cuts the hold and does not end
-    /// it: one that was within the bound then is no gap, and one that was past it is, whatever
-    /// becomes of the next hold.
+    /// release. One that nothing ends is a gap once it has lasted longer than the bound. Here the
+    /// hold begins at 300 ms and the bound is 400 ms. The end of another replica's hold does not
+    /// end it. An append of the leader does not put the gap off, since a held core takes none,
+    /// and that the replica is a learner does not excuse it. A crash cuts the hold and does not
+    /// end it: one that was within the bound then is no gap, and one that was past it is,
+    /// whatever becomes of the next hold.
     // D-166
     #[test]
     fn a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound() {

@@ -35388,21 +35388,34 @@ are measured all through, and a silence that was past the bound before the hold 
 core for that long, so only traces written by hand hold the exemption. Each of its lines has one, and one has
 a real gap that it must not hide.
 
-**Only a hold that ends is exempt**, at the deletion or at the release. The one record of an install's hold is
-traced where the hold ends. So an install's hold that nothing ends has no record, and the check reads its core as
-one that runs. A collection's hold has a record where it begins, and at first it exempted its replica to the end
-of the run where nothing ended it. A node that never let a core go passed. Now such a hold is a gap itself, once
-it has lasted longer than the bound. The check asks for the length of the hold alone. An append that reaches the
-node does not put the gap off, since a held core takes none, and that the replica is a learner does not excuse it.
-A crash cuts a hold and does not end it. The gap has words of its own, and no trace event is new for it. Every
-scenario that asks the timer check asks this. A correct node has room: the longest hold of 10,000 membership seeds
-is 206 ms, half the bound, and none was open when its run ended
+**Only a hold that ends is exempt**, at the deletion or at the release. A collection's hold has a record where it
+begins, and at first it exempted its replica to the end of the run where nothing ended it. A node that never let a
+core go passed. Now such a hold is a gap itself, once it has lasted longer than the bound, by the clock of its node.
+The check asks for the length of the hold alone. An append that reaches the node does not put the gap off, since a
+held core takes none. That the replica is a learner does not excuse it, nor that it leads, was re-seeded or has no
+term in the trace yet. A crash cuts a hold and does not end it. The gap has words of its own, and no trace event is
+new for it. Every scenario that asks the timer check asks this.
+
+An install's hold has no record before its switch or its release. So one that comes to neither has none, and the
+check reads its core as one that runs. One whose switch is traced and whose core is never given back is still
+exempt, until its node crashes or the run ends (D-091). That gap is older than this entry, which leaves it open.
+
+In the membership sweep a correct node has room: the longest hold of 10,000 membership seeds is 206 ms, half the
+bound, and none was open when its run ended
 ([51467311718](https://github.com/pchrysostomou/ananke/actions/runs/51467311718),
 [51467517186](https://github.com/pchrysostomou/ananke/actions/runs/51467517186) and
 [51468216259](https://github.com/pchrysostomou/ananke/actions/runs/51468216259)).
 
-Two limits stay. A hold that does end is exempt however long it lasted, as an install's is. The tests of runs that
-collect print the longest. And the timer check is asked of uniform runs alone, and of ranges with a majority up.
+Three limits stay. A hold that does end is exempt however long it lasted, as an install's is. The tests of runs
+that collect print the longest. The timer check is asked of uniform runs alone, and of ranges with a majority up.
+And a hold that a crash or the end of the run cuts past the bound fails a correct node. A hold lasts as long as the
+disk takes, and as long as the jobs before it in the queue of the snapshot task take. Neither has to do with an
+election. No run of this tree has such a hold. Where the disk takes up to 10 ms for an operation and not 2, four of
+200 membership seeds end inside one, and the check fails each
+([51591146716](https://github.com/pchrysostomou/ananke/actions/runs/51591146716)). The installs of the
+sharded sweep wait in the same queue, and hold a core for up to 959 ms: 225 of their 8,556 holds at 1,000 seeds are
+past 400 ms ([51590088826](https://github.com/pchrysostomou/ananke/actions/runs/51590088826)). So before
+nodes collect there, a hold that nothing ends needs a bound of its own, above the longest that is measured there.
 
 **Every server of the run.** `server_of` in `sim/raft.rs` turned an address into a server for servers 1 to 3
 alone. It is `server_addr` read backwards now. These read it:
@@ -35623,8 +35636,8 @@ passages first. Each edit of this entry since:
   refuses for no change"; `RangeCollectionHeld`, "a node holds the core of its own replica, which it is about to
   delete on such an answer (§7, step 5; D-166)"; and `RangeCollectionReleased`, "the node let that hold go with
   nothing deleted, because something had changed since the answer or because the mark or the deletion failed
-  (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: a crash, or a deletion that
-  quiesces the engine".
+  (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: at a crash, or on an error, such
+  as a deletion that quiesces the engine".
 - **§8, check 8.** After "unless it says that the node has left R since." now follows: "A statement of P at or past
   `s` counts as the apply only where it is the first that the trace says of that replica at or past `s`. A voter
   of the split that holds R owes it from the moment it holds it, whatever the trace says of its replica of P
@@ -35806,7 +35819,9 @@ not lead, its descriptor and its incarnation before the hold, and the silence, t
 the mark. With each of these out, the library tests of the two crates passed at 20 seeds, and so did all of
 `collection` ([51465565586](https://github.com/pchrysostomou/ananke/actions/runs/51465565586) and
 [51583151582](https://github.com/pchrysostomou/ananke/actions/runs/51583151582), where one trace of the timer check
-failed in every case, the control's too, and is mended). Then rules 1, 2, 4 and 5 were taken out again line by line,
+failed in every case, as it did in the control of the same tree
+([51583057496](https://github.com/pchrysostomou/ananke/actions/runs/51583057496)), and is mended). Then rules
+1, 2, 4 and 5 were taken out again line by line,
 and with them the refusal of a question that does not carry its asker's client. A test caught each of these 22
 plants ([51584264678](https://github.com/pchrysostomou/ananke/actions/runs/51584264678) and
 [51584352767](https://github.com/pchrysostomou/ananke/actions/runs/51584352767)).
@@ -35852,8 +35867,8 @@ and [51584264678](https://github.com/pchrysostomou/ananke/actions/runs/515842646
   the run cuts the hold.
 - **To open the hold at the leader's answer.** The core still ticks then, and a hold need not follow. A replica
   that stopped campaigning after an answer would be excused.
-- **To read a core that is never let go as one that runs**, as an install's is read. A core can be let go because
-  its leader was heard after all, and that leader goes on sending. Each of its appends would put the gap off. With a
+- **To read a core that is never let go as one that runs**, as an install's is read before its switch. A core can
+  be let go because its leader was heard after all, and that leader goes on sending. Each of its appends would put the gap off. With a
   node that lets no such core go, two of 1,000 membership seeds hold one to the end of the run, and the timer check
   without any exemption finds nothing more on either
   ([51465409226](https://github.com/pchrysostomou/ananke/actions/runs/51465409226)).

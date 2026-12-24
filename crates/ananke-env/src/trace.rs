@@ -673,9 +673,9 @@ pub enum TraceEvent {
     /// A node holds the core of its own replica, which it is about to delete on a leader's
     /// answer that the range dropped it (SHARD.md §7, Q27). A held core takes no tick, no
     /// message and no request. The hold ends at the replica's `RangeRemoved`, at its
-    /// [`TraceEvent::RangeCollectionReleased`], or where the node stops: at a crash, or at a
-    /// deletion that quiesces the engine, which has neither record. No other record says when it
-    /// began: the answer comes before it and may be followed by none.
+    /// [`TraceEvent::RangeCollectionReleased`], or where the node stops, which has neither
+    /// record: at a crash, or on an error, such as a deletion that quiesces the engine. No other
+    /// record says when it began: the answer comes before it and may be followed by none.
     // D-166
     RangeCollectionHeld {
         /// The server.
