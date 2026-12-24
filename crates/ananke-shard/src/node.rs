@@ -2173,26 +2173,24 @@ mod tests {
         )
     }
 
-    /// A node that stood still owes the ticks that fell due meanwhile, and a heartbeat can wait
+    /// A node that stood still owes the ticks that fell due meanwhile, and an append can wait
     /// for it. It steps those ticks first, all but one, so the promise that it makes with its
     /// answer is as long as the leader's lease takes it to be: it refuses a pre-vote that comes
-    /// 70 ms after the heartbeat was sent, and grants one that comes once the promise is over. The
-    /// heartbeat is neither the first message of its round nor the last.
+    /// 70 ms after the append was sent, and grants one that comes once the promise is over. So it
+    /// does for a heartbeat, for an append with an entry, and for a heartbeat of a leader in a
+    /// later term. The append is neither the first message of its round nor the last, and the
+    /// others are of a range whose core is in a later term than the append.
     ///
     /// The pair: `LateTicksAfterMessages` is the node that lets the lot say which comes first. On
     /// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
     /// while the leader's lease runs.
-    // D-215: an append waits for the ticks of a late loop.
+    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop.
     #[test]
-    fn a_node_that_stood_still_steps_its_ticks_before_a_heartbeat() {
+    fn a_node_that_stood_still_steps_its_ticks_before_an_append() {
         let ms = Duration::from_millis;
-        let heartbeat = Message::AppendEntries {
-            term: 1,
-            prev_index: 0,
-            prev_term: 0,
-            entries: Vec::new(),
-            commit: 0,
-            sent: 1,
+        let cores = || {
+            let other = core_in_term(R2, 9, RaftConfig::default());
+            vec![(R1, core(R1)), (R2, other)]
         };
         let other = ServerId(3);
         let question = Received {
@@ -2201,31 +2199,31 @@ mod tests {
             ..arrival(
                 R1,
                 Message::PreVote {
-                    term: 2,
-                    last_index: 0,
-                    last_term: 0,
+                    term: 3,
+                    last_index: 1,
+                    last_term: 1,
                 },
             )
         };
-        // It asked for no pre-vote, so this one says nothing to it.
+        // Its range asked for no pre-vote, so this one says nothing to it.
         let beside = arrival(
-            R1,
+            R2,
             Message::PreVoteResponse {
-                term: 1,
+                term: 9,
                 granted: false,
             },
         );
-        let feed = [
-            (ms(5), arrival(R1, heartbeat.clone())),
-            (ms(79), beside.clone()),
-            (ms(80), arrival(R1, heartbeat)),
-            (ms(81), beside),
-            (ms(150), question.clone()),
-            (ms(175), question),
-        ];
-        let answers = |seed, raft: Variants| -> Vec<bool> {
+        let answers = |seed, waiting: &Message, raft: Variants| -> Vec<bool> {
+            let feed = [
+                (ms(5), arrival(R1, heartbeat(1))),
+                (ms(79), beside.clone()),
+                (ms(80), arrival(R1, waiting.clone())),
+                (ms(81), beside.clone()),
+                (ms(150), question.clone()),
+                (ms(185), question.clone()),
+            ];
             let run = run_with(Setup {
-                cores: one_range,
+                cores,
                 feed: &feed,
                 duration: ms(200),
                 still: Some((ms(8), ms(88))),
@@ -2242,21 +2240,23 @@ mod tests {
             });
             votes.collect()
         };
-        let mut broken = 0;
-        for seed in 0..20 {
-            assert_eq!(
-                answers(seed, Variants::correct()),
-                [false, true],
-                "seed {seed}"
-            );
-            let late = answers(seed, Variant::LateTicksAfterMessages.into());
-            assert!(
-                late[1],
-                "seed {seed}: the promise is over by then: {late:?}"
-            );
-            broken += usize::from(late[0]);
+        for waiting in [heartbeat(1), append(1, 1), heartbeat(2)] {
+            let mut broken = 0;
+            for seed in 0..20 {
+                assert_eq!(
+                    answers(seed, &waiting, Variants::correct()),
+                    [false, true],
+                    "seed {seed}, {waiting:?}"
+                );
+                let late = answers(seed, &waiting, Variant::LateTicksAfterMessages.into());
+                assert!(
+                    late[1],
+                    "seed {seed}: the promise is over by then: {late:?}"
+                );
+                broken += usize::from(late[0]);
+            }
+            assert!(broken > 0, "the lot never gives it first: {waiting:?}");
         }
-        assert!(broken > 0, "the lot never gives the heartbeat first");
     }
 
     /// A node can stand still while it leads. The answers that keep it in office wait then beside

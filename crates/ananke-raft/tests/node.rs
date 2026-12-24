@@ -11,10 +11,10 @@ use std::time::Duration;
 use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig};
-use ananke_env::{Clock, Environment, FileSystem, Network, NodeId, Socket, TraceEvent};
+use ananke_env::{Clock, Environment, FileSystem, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
-use ananke_raft::core::Persist;
+use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
@@ -110,6 +110,25 @@ fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
             };
             let _ = sock.send(addr(1), frame.encode()).await;
         }
+    });
+}
+
+/// A peer that is written by hand too, and says these things to server 1 at these times, whatever
+/// it hears.
+fn spawn_script(sim: &Sim, node: NodeId, id: u64, script: Vec<(Duration, Message)>) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("script", async move {
+        let sock = inner.net().bind(addr(id)).await.unwrap();
+        for (at, message) in script {
+            inner.clock().sleep_until(Instant::ZERO + at).await;
+            let frame = Frame {
+                from: ServerId(id),
+                message,
+            };
+            sock.send(addr(1), frame.encode()).await.unwrap();
+        }
+        std::future::pending::<()>().await;
     });
 }
 
@@ -436,6 +455,78 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
         lost <= 2,
         "behind an old append {lost} of 20 leaders give up"
     );
+}
+
+/// A follower whose disk is slow is late, and an append can wait for it. It steps the ticks that
+/// fell due meanwhile first, all but one, so the promise that it makes with its answer is as long
+/// as the leader's lease takes it to be. It refuses a pre-vote that is sent 70 ms after the
+/// append, and grants one that comes once the promise is over. So it does for a heartbeat, for an
+/// append with an entry, and for a heartbeat of a leader in a later term.
+///
+/// The pair: `LateTicksAfterMessages` is the server that lets the lot say which comes first. On
+/// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
+/// while the leader's lease runs.
+// D-215: an append of the core's own term or of a later one waits for the ticks of a late loop.
+#[test]
+fn a_follower_that_was_slow_to_write_steps_its_ticks_before_an_append() {
+    let ms = Duration::from_millis;
+    let answers = |seed, waiting: &Message, variants: Variants| -> Vec<bool> {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let [server, leader, other] = [(); 3].map(|()| sim.add_node());
+        let mut config = node_config(1, &[1, 2, 3]);
+        config.raft.variants = variants;
+        spawn_server(&sim, server, config);
+        let appends = vec![(ms(5), append(1, 0, true)), (ms(78), waiting.clone())];
+        spawn_script(&sim, leader, 2, appends);
+        let question = Message::PreVote {
+            term: 3,
+            last_index: 2,
+            last_term: 1,
+        };
+        let questions = vec![(ms(148), question.clone()), (ms(185), question)];
+        spawn_script(&sim, other, 3, questions);
+        // It writes the entry of the first append from 6 ms until 86 ms.
+        sim.run_until(Instant::ZERO + Duration::from_micros(5_500));
+        sim.set_disk_delay(server, ms(80), ms(80));
+        sim.run_for(ms(1));
+        sim.set_disk_delay(server, Duration::ZERO, Duration::ZERO);
+        sim.run_until(Instant::ZERO + ms(200));
+        let records = sim.trace();
+        let answers = |event: &TraceEvent| {
+            matches!(
+                sent_by(1, event),
+                Some(Message::AppendEntriesResponse { .. })
+            )
+        };
+        let first = records.iter().find(|record| answers(&record.event));
+        let first = first.expect("it takes the append").at;
+        assert!(first >= Instant::ZERO + ms(86), "seed {seed}: it is late");
+        let votes = records.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftVote { granted, pre, .. } => {
+                assert!(pre, "nobody asks for a vote");
+                Some(granted)
+            }
+            _ => None,
+        });
+        votes.collect()
+    };
+    for waiting in [append(1, 1, false), append(1, 1, true), append(2, 1, false)] {
+        let mut broken = 0;
+        for seed in 0..20 {
+            assert_eq!(
+                answers(seed, &waiting, Variants::correct()),
+                [false, true],
+                "seed {seed}, {waiting:?}"
+            );
+            let late = answers(seed, &waiting, Variant::LateTicksAfterMessages.into());
+            assert!(
+                late[1],
+                "seed {seed}: the promise is over by then: {late:?}"
+            );
+            broken += usize::from(late[0]);
+        }
+        assert!(broken > 0, "the lot never gives it first: {waiting:?}");
+    }
 }
 
 /// A store with a table flushed, then that table removed from the disk: the next
