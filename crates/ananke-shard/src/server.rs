@@ -6036,7 +6036,8 @@ pub(crate) async fn take_made<E: Environment>(
         env,
         id: ServerId(1),
         sock,
-        stores: Arc::default(),
+        // A job runs only on the store that the host's table has for its range (D-220).
+        stores: Arc::new(Mutex::new([(range, store.clone())].into_iter().collect())),
         replicas: Arc::default(),
         local: Queue::new(),
         snaps,
