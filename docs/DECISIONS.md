@@ -37576,6 +37576,10 @@ is no store, which is true, and for the check the store is still there on a node
 had taken counts, and the check passes a leader that knows better
 ([51628107917](https://github.com/pchrysostomou/ananke/actions/runs/51628107917)). The next start's
 `RangesRestated` does not name the range, so a later change could close it.
+The check before this entry failed the run of the first answer and passed that of the removal, since it
+took nothing from a log at a removal, not even at one that the trace has
+([51638445913](https://github.com/pchrysostomou/ananke/actions/runs/51638445913) on the tree before it,
+[51639152967](https://github.com/pchrysostomou/ananke/actions/runs/51639152967) on real cores).
 
 A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
 removal and the creation after it. So how far the log reached at the crash is kept until the next
