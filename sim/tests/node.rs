@@ -1589,6 +1589,8 @@ mod worker_counts;
 /// ranges. The whole 20-seed sweep has a unique higher peak on seed 17.
 // D-195: seeds 0 and 1 tied until the clients went past a node with no replica of the range,
 // which moved both schedules.
+// D-221: the seeds are here for their tie alone, which D-209, D-210, D-215 and D-219 undid. They
+// run as they were found, so no later move of the schedules can undo it again.
 #[test]
 fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
     let test = "the_node_names_the_same_tied_read_peak_with_one_worker_and_four";
@@ -1596,7 +1598,12 @@ fn the_node_names_the_same_tied_read_peak_with_one_worker_and_four() {
         const FIRST: u64 = 2;
         let coverage = std::sync::Mutex::new(Coverage::default());
         let reports = sweep(2, |nth| {
-            let report = correct(FIRST + nth);
+            let report = raft::run_on_the_node(
+                FIRST + nth,
+                raft_as_found(Variants::default()),
+                node_as_found(NodeVariants::correct()),
+                ranges_as_found(RangeVariants::correct()),
+            );
             assert_eq!(report.reads_outstanding_worst().unwrap().2, 5);
             let mut mine = Coverage::default();
             mine.add(&report);
