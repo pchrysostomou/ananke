@@ -1239,6 +1239,7 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
+                            by_lease: true,
                         },
                         None,
                         Some(id),
