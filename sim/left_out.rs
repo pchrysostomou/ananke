@@ -6,7 +6,7 @@
 //! on a server that its latest configuration leaves out. The others lose to that log. If the
 //! server may not stand either, the range has no leader, although a majority of each side of
 //! the change is up. The rule (RAFT.md §1) is that such a server stands until it knows that
-//! the range can do without it. It is asked here in two ways:
+//! the range can do without it. It is asked here in three ways:
 //!
 //! - [`world`]: random worlds of bare cores, no simulator, with one change that a random stop
 //!   cuts short. In the end a world has a leader exactly where the majority rule of the sweeps
@@ -19,6 +19,9 @@
 //! - [`unfinished`]: the dead end built on purpose on every seed, on the one-group server and
 //!   on the node. The last configuration reaches the server that leaves, and no other, and
 //!   then the leader is gone for the hold.
+//! - [`started_again`]: a server that knows that it is out crashes and starts again, on both. A
+//!   restart keeps what it had applied, and forgets what else it knew to be committed. So it is
+//!   silent if it had applied its removal, and stands if it had not.
 //!
 //! `Variant::LeftOutNeverStands`, the core as built before, has no leader for the whole hold.
 //! `Variant::LeftOutCountsItself`, a left-out server that counts its own vote, elects two
@@ -71,9 +74,11 @@ const MEMBERS: u64 = 6;
 pub const PATIENCE: u64 = 200;
 /// Two windows of check quorum, in ticks.
 const WINDOWS: u64 = 20;
-/// For how long a server may name a leader that it does not hear, in ticks: two maximum election
-/// timeouts. Its timer runs out after one at the most, and a vote it gives in that leader's own
-/// term starts the timer once more.
+/// For how long a server of a world may name a leader that it does not hear, in ticks: two
+/// maximum election timeouts. Its timer runs out after one at the most, and the vote that it
+/// gives in that leader's own term starts the timer once more. A world doubles no message. A
+/// network that does can bring a copy of the request late, and each copy that is granted starts
+/// the timer again.
 pub const NAMED_UNHEARD: u64 = 40;
 /// The most steps a world takes between the change's request and the stop. A change of three
 /// voters takes about thirty deliveries.
@@ -575,7 +580,7 @@ fn log_end(core: &Raft) -> (Term, Index) {
     (core.last_term(), core.last_index())
 }
 
-// ----------------------------------------------------------------- the two directed shapes
+// --------------------------------------------------------------- the three directed shapes
 
 /// How long the cluster runs before the scenario starts: every range has a leader that has
 /// been in office for several election timeouts.
@@ -592,7 +597,11 @@ const DELAY_MAX: Duration = Duration::from_millis(3);
 const DISK_MAX: Duration = Duration::from_micros(500);
 /// How closely the scenario watches the trace for the instant it waits for.
 const LOOK: Duration = Duration::from_micros(250);
-/// How long the leader of the unfinished change stays away: fifteen maximum election timeouts.
+/// How closely it watches where a server crashes between a commit and its apply: an apply takes
+/// a write and a sync of the disk, 200 µs at the least.
+const CLOSE: Duration = Duration::from_micros(50);
+/// How long the leader of the unfinished change stays away, and how long the voters get for an
+/// election after the server that is out has started again: fifteen maximum election timeouts.
 pub const AWAY: Duration = Duration::from_millis(3000);
 /// How long the new leader goes unheard after the old one is deposed. A timer that had run out
 /// already fires within a tick, and the two round trips of an election with their writes take
@@ -608,14 +617,25 @@ const ADMIN: u64 = 97 << 32;
 /// Who plays which part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cast {
-    /// The leader when the scenario starts.
+    /// The leader when the scenario starts. In [`started_again`] it is the one that leaves.
     pub leader: u64,
-    /// In [`unfinished`] the voter that stays; in [`handed_over`] the third server.
+    /// In [`unfinished`] the voter that stays; in [`handed_over`] the third server; in
+    /// [`started_again`] one of the two voters that stay.
     pub third: u64,
-    /// In [`unfinished`] the voter that leaves; in [`handed_over`] the one that is to lead.
+    /// In [`unfinished`] the voter that leaves; in [`handed_over`] the one that is to lead; in
+    /// [`started_again`] the other voter that stays.
     pub other: u64,
-    /// In [`unfinished`] the server that joins; in [`handed_over`] nobody, 0.
+    /// In [`unfinished`] the server that joins; in the two others nobody, 0.
     pub joins: u64,
+}
+
+/// How far the server of [`started_again`] got with the entry that leaves it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// It has applied it, and its store says so.
+    Applied,
+    /// It has committed it, and the apply is not on its disk yet.
+    Committed,
 }
 
 /// One directed run.
@@ -633,10 +653,11 @@ pub struct Report {
     pub cast: Cast,
     /// The step of the setup that did not happen in time, if one did not.
     pub missed: Option<&'static str>,
-    /// The index of the last configuration's entry in [`unfinished`]; the term the lead was
-    /// handed over in, in [`handed_over`].
+    /// The index of the last configuration's entry in [`unfinished`] and [`started_again`]; the
+    /// term the lead was handed over in, in [`handed_over`].
     pub mark: u64,
-    /// The hold: while the leader is away, or from the vote to the end of the run.
+    /// The hold: while the leader is away, or from the vote or the restart to the end of the
+    /// run.
     pub hold: (Instant, Instant),
     /// The trace as records.
     pub records: Vec<TraceRecord>,
@@ -759,6 +780,16 @@ impl Stage {
         budget: Duration,
         answer: impl Fn(&TraceEvent) -> Option<T>,
     ) -> Option<T> {
+        self.watch(LOOK, budget, answer)
+    }
+
+    /// [`Stage::until`], with a look at the trace every `look`.
+    fn watch<T>(
+        &mut self,
+        look: Duration,
+        budget: Duration,
+        answer: impl Fn(&TraceEvent) -> Option<T>,
+    ) -> Option<T> {
         let mut waited = Duration::ZERO;
         loop {
             let records = self.sim.trace_from(self.read);
@@ -771,8 +802,8 @@ impl Stage {
             if waited >= budget {
                 return None;
             }
-            self.sim.run_for(LOOK);
-            waited += LOOK;
+            self.sim.run_for(look);
+            waited += look;
         }
     }
 
@@ -978,6 +1009,94 @@ pub fn handed_over(cluster: Cluster, seed: u64, variants: impl Into<Variants>) -
     stage.report(cast, term, None, from, to)
 }
 
+/// A server that knows that it is out crashes, and starts again at once.
+///
+/// The leader takes itself out: the change is to the two other voters. So it commits the last
+/// configuration itself, and leaves office with that. It crashes when it has got as far with the
+/// entry as `removal` says. The run goes on until one of the voters leads, and for a second
+/// more.
+#[must_use]
+pub fn started_again(
+    cluster: Cluster,
+    seed: u64,
+    variants: impl Into<Variants>,
+    removal: Removal,
+) -> Report {
+    let mut stage = Stage::new(cluster, seed, variants.into(), INITIAL_VOTERS);
+    stage.sim.run_for(WARMUP);
+    let range = stage.range;
+    let leader = leader_of_range(&stage.sim, range);
+    let (third, other) = followers(seed, leader);
+    let cast = Cast {
+        leader,
+        third,
+        other,
+        joins: 0,
+    };
+    let target = vec![third.min(other), third.max(other)];
+    let start = stage.sim.now();
+    stage.read = stage.sim.trace_len();
+    stage.ask(
+        leader,
+        Command::Change {
+            voters: target.clone(),
+        },
+    );
+    let last = stage.until(SETUP, |event| match event {
+        TraceEvent::RaftConfig {
+            server,
+            range: of,
+            index,
+            old,
+            joint: false,
+            ..
+        } if (*server, *of) == (leader, range) && *old == target && *index > 0 => Some(*index),
+        _ => None,
+    });
+    let Some(last) = last else {
+        return stage.report(cast, 0, Some("the last configuration"), start, start);
+    };
+    let known = stage.watch(CLOSE, SETUP, |event| match event {
+        TraceEvent::RaftCommit {
+            server,
+            range: of,
+            index,
+            ..
+        } if removal == Removal::Committed => {
+            ((*server, *of) == (leader, range) && *index >= last).then_some(())
+        }
+        TraceEvent::RaftApply {
+            server,
+            range: of,
+            index,
+            ..
+        } if removal == Removal::Applied => {
+            ((*server, *of) == (leader, range) && *index >= last).then_some(())
+        }
+        _ => None,
+    });
+    if known.is_none() {
+        return stage.report(cast, last, Some("the end of the change"), start, start);
+    }
+    let from = stage.sim.now();
+    stage.sim.crash(node(leader));
+    stage.sim.restart(node(leader));
+    stage.spawn(leader);
+    stage.read = stage.sim.trace_len();
+    let voter = stage.until(AWAY, |event| match event {
+        TraceEvent::RaftLeader {
+            server, range: of, ..
+        } if *of == range && *server != leader => Some(()),
+        _ => None,
+    });
+    if voter.is_some() {
+        stage.sim.run_for(AFTER);
+    }
+    let to = stage.sim.now();
+    let missed = voter.is_none().then_some("a voter in the lead");
+    stage.report(cast, last, missed, from, to)
+}
+
 impl Report {
     /// The trace as moirae JSONL (D-052).
     ///
@@ -1052,6 +1171,28 @@ impl Report {
         format!("seed {} on {:?}: {why}", self.seed, self.cluster)
     }
 
+    /// Whether `server`, which is out and led in `term`, has left office since and asked for
+    /// nothing after that.
+    fn went_quiet(&self, server: u64, term: u64) -> Result<(), String> {
+        let gone = self.held().find_map(|(at, event)| match event {
+            TraceEvent::RaftTerm {
+                server: who,
+                range,
+                term: of,
+                role: "follower",
+                ..
+            } if (*who, *range) == (server, self.range) && *of >= term => Some(at),
+            _ => None,
+        });
+        let Some(gone) = gone else {
+            return Err(self.no("the server that leaves is still in office"));
+        };
+        if let Some(at) = self.stood(server).into_iter().find(|&at| at > gone) {
+            return Err(self.no(format_args!("it left at {gone:?} and stood at {at:?}")));
+        }
+        Ok(())
+    }
+
     /// Whether [`unfinished`] built its situation: the last configuration at the leader and at
     /// the voter that leaves and at no other, uncommitted, and the leader gone for the hold.
     ///
@@ -1114,22 +1255,7 @@ impl Report {
         if first != self.cast.other {
             return Err(self.no(format_args!("server {first} led first, of {led:?}")));
         }
-        let gone = self.held().find_map(|(at, event)| match event {
-            TraceEvent::RaftTerm {
-                server,
-                range,
-                term: of,
-                role: "follower",
-                ..
-            } if (*server, *range) == (first, self.range) && *of >= term => Some(at),
-            _ => None,
-        });
-        let Some(gone) = gone else {
-            return Err(self.no("the server that leaves is still in office"));
-        };
-        if let Some(at) = self.stood(first).into_iter().find(|&at| at > gone) {
-            return Err(self.no(format_args!("it left at {gone:?} and stood at {at:?}")));
-        }
+        self.went_quiet(first, term)?;
         let last = led.last().map_or(0, |&(server, _)| server);
         if ![self.cast.third, self.cast.joins].contains(&last) {
             return Err(self.no(format_args!("no voter leads after it: {led:?}")));
@@ -1177,5 +1303,70 @@ impl Report {
             )));
         }
         Ok(())
+    }
+
+    /// Whether [`started_again`] built its situation: the server that is out has started again
+    /// with the entry that leaves it out in its log, applied or not as `removal` says, and a
+    /// voter leads after that.
+    ///
+    /// # Errors
+    ///
+    /// What is missing.
+    pub fn started_again_was_built(&self, removal: Removal) -> Result<(), String> {
+        if let Some(step) = self.missed {
+            return Err(self.no(format_args!("setup: {step} did not come")));
+        }
+        let found = self.held().find_map(|(_, event)| match event {
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                applied,
+                last_index,
+                ..
+            } if (*server, *range) == (self.cast.leader, self.range) => {
+                Some((*applied, *last_index))
+            }
+            _ => None,
+        });
+        let last = self.mark;
+        match found {
+            Some((applied, end))
+                if last <= end && (last <= applied) == (removal == Removal::Applied) =>
+            {
+                Ok(())
+            }
+            _ => Err(self.no(format_args!(
+                "setup: it is out from index {last}, and started again with {found:?} as its \
+                 applied index and the end of its log"
+            ))),
+        }
+    }
+
+    /// [`started_again`]: Raft's checks, and the server that is out asks for votes exactly where
+    /// its store does not tell it that it is out. If it wins, it leaves office and is silent.
+    ///
+    /// # Errors
+    ///
+    /// The first of these that does not hold.
+    pub fn check_started_again(&self, removal: Removal) -> Result<(), String> {
+        self.started_again_was_built(removal)?;
+        self.invariants()?;
+        let out = self.cast.leader;
+        match (removal, self.stood(out).first()) {
+            (Removal::Applied, Some(at)) => {
+                return Err(self.no(format_args!(
+                    "it had applied its removal and asked for votes {:?} after its start",
+                    at.duration_since(self.hold.0)
+                )));
+            }
+            (Removal::Committed, None) => {
+                return Err(self.no("it had not applied its removal and asked for no vote"));
+            }
+            _ => {}
+        }
+        match self.led().iter().find(|&&(server, _)| server == out) {
+            Some(&(_, term)) => self.went_quiet(out, term),
+            None => Ok(()),
+        }
     }
 }

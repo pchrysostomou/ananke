@@ -9,12 +9,15 @@
 //!   bound.
 //! - The dead end built on purpose, on both clusters: the change ends without its leader on
 //!   every seed, and under `LeftOutNeverStands` on no seed.
+//! - A server that is out and starts again, on both clusters: it asks for no vote where it had
+//!   applied its removal, and does where it had not, each on every seed.
 //! - The lead handed over with the new leader unheard, on both clusters: it stays where it was
 //!   handed on every seed, and under `DeposedLeaderStandsAtOnce` on no seed.
 
 use ananke_raft::core::{Variant, Variants};
 use ananke_sim::left_out::{
-    AWAY, PATIENCE, Report, UNHEARD, WORLDS, handed_over, unfinished, worlds,
+    AWAY, PATIENCE, Removal, Report, UNHEARD, WORLDS, handed_over, started_again, unfinished,
+    worlds,
 };
 use ananke_sim::raft::Cluster;
 use ananke_sim::{seeds, sweep, verdict, write_trace};
@@ -179,6 +182,44 @@ fn a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves() {
             results.iter().filter_map(|(_, waited, ..)| *waited).max()
         );
         assert_eq!(caught, results.len(), "{cluster:?}: caught on every seed");
+    }
+}
+
+/// A server that knows that it is out crashes and starts again. Its store keeps its applied
+/// index, and both servers give that to the core before the first tick. So it asks for no vote
+/// if it had applied its removal. If it had only committed it, it has forgotten that, and
+/// stands.
+// D-213
+#[test]
+fn a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart() {
+    for cluster in CLUSTERS {
+        let results = sweep(seeds(), |seed| {
+            let run = |name: &str, removal: Removal| {
+                let report = started_again(cluster, seed, Variants::default(), removal);
+                let result = kept(name, &report, report.check_started_again(removal));
+                (report, result)
+            };
+            let (_, applied) = run("left-out-applied", Removal::Applied);
+            let (report, committed) = run("left-out-committed", Removal::Committed);
+            let out = report.cast.leader;
+            let first = report.stood(out).first().copied();
+            let waited = first.map(|at| at.duration_since(report.hold.0));
+            let won = report.led().iter().any(|&(server, _)| server == out);
+            (applied.and(committed), waited, won)
+        });
+        let verdicts: Vec<_> = results
+            .iter()
+            .map(|(verdict, ..)| verdict.clone())
+            .collect();
+        verdict(&verdicts).unwrap_or_else(|why| panic!("{cluster:?}: {why}"));
+        println!(
+            "started again on {cluster:?}: {} seeds, no vote asked for where the removal was \
+             applied; where it was only committed the server stood at most {:?} after its start \
+             and led one term on {}",
+            results.len(),
+            results.iter().filter_map(|(_, waited, _)| *waited).max(),
+            results.iter().filter(|(.., won)| *won).count()
+        );
     }
 }
 

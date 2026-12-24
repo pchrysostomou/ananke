@@ -145,10 +145,11 @@
 8	raft	0.4	seed_164_which_a_local_ten_thousand_seed_run_found_stays_green	1
 8	raft	0.3	seed_385_which_a_local_ten_thousand_seed_run_found_stays_green	3
 8	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 9: 6071.1 cpu s
+# shard 9: 6498.7 cpu s
 9	split	3363.0	a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_every_seed	6
 9	engine	1193.9	a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught	2
 9	node	613.0	a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario	1
+9	left_out	427.6	a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart	2
 9	node	339.1	a_fresh_node_that_bootstraps_itself_is_caught_by_check_7_where_it_is_not_a_bootstrap_node	5
 9	split	217.6	a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looked_up_next	5
 9	collection	132.6	a_node_that_restarted_or_lost_its_store_knows_what_it_left	1
