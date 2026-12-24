@@ -36569,7 +36569,7 @@ They stay as they were written. Read them with this:
 tasks, on a disk whose every operation takes a millisecond or two. Its replica has applied entry 7 when an
 install at 11 holds the core. A job that the core had left reaches the `apply` task at every point of the
 install in turn, half a millisecond apart. The node then crashes and starts again, and is compared with its
-leader before and after ([51457505763](https://github.com/pchrysostomou/ananke/actions/runs/51457505763)).
+leader before and after ([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699)).
 
 | the job | runs | correct: as the leader | a job waited in | the install waited in | variant: as the leader | something else | the range failed | the store does not open |
 |---|---|---|---|---|---|---|---|---|
@@ -36596,7 +36596,7 @@ the queue, before them on some seeds and among them on others. Of 1,000 seeds
 
 | | correct | variant |
 |---|---|---|
-| seeds on which a delete ran after the switch had its number | 0 | 977 |
+| the most deletes on one seed that the trace has after the switch got its number | 0 | 48 |
 | seeds that lost a key, and the most keys on one | 0 | 977, 48 |
 | seeds on which a client found a key missing, and the history is not linearizable | 0 | 248 |
 | seeds on which the store refused an entry, and the range failed on the node | 0 | 729 |
@@ -36634,15 +36634,15 @@ did not. It names all 125 now and no other run.
 | the hold until the apply has ended: it is let go before the apply | the same three |
 | the hold of a take; of a record | a take or a record, a collection |
 | the look for the range's store after the wait | a collection |
-| the install's hold | seven, those of D-133, of a split and of check 8 among them |
+| the install's hold | seven, D-133's, D-214's and route 4's among them |
 | the install's hold from the switch to `Switched` | five, D-133's among them |
-| the collection's hold | three, D-133's and D-214's among them |
+| the collection's hold | three, D-195's and D-211's among them |
 | the record of a wait; its decision at the wait's start; whose wait it was | five, four, five |
 | the free hold's silence: a wait is traced where none was | four |
 | the table at the switch: at `Switched` as before | five, route 2's among them |
 | the same written when the engine numbers the switch | three, a refused switch's among them |
 | what the table held before, in the message to the host; the host's use of it | D-132's test of the whole span; the host's test |
-| check 8's clause, at the right half's creation; at the install's read-back; both | its unit test, and route 4's |
+| check 8's clause, at the right half's creation; at the install's read-back; both | its unit test; that and route 4's; the same two |
 | the snapshot's last entry in the clause; a split past it; the spans; the clause's end at a crash, a refusal and a removal | its unit test, each |
 | on whole nodes, the hold of the jobs; of the install | the run on whole nodes, each |
 
@@ -36705,9 +36705,10 @@ Four of the tests are pins, and each passes:
 
 **The nightly's rows.** The two tests on whole nodes ran alone beside the reference test on two machines
 ([51460437162](https://github.com/pchrysostomou/ananke/actions/runs/51460437162)). They weigh 1,398.5 and 114.2
-CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group 1. It took 124 s on average in
-the last seven green gates, the least of the six groups. The other tests are the shard library's, which has no
-rows.
+CPU seconds at 10,000 seeds. Shard 1 stays the longest. In CI they are in group 1. With them it took 142 s in
+this branch's gate at 20 seeds, the least of the six groups
+([51467003031](https://github.com/pchrysostomou/ananke/actions/runs/51467003031)). The other new tests are unit
+tests of the shard crate and one of the simulator, which have no rows.
 
 ### What is left
 
