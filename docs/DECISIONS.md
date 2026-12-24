@@ -35570,6 +35570,10 @@ same delegation.
   come back. It has a lease for just as long as it is alone. In the second a late hand-over meets the
   change at three moments: before the change is committed, after that, and at a server that has the
   change itself. Nobody is elected beside a leader whose lease holds.
+- `a_change_without_the_asked_server_brings_no_lease_back` and `the_last_voters_wait_for_the_joint_entry`.
+  In the first another server takes the place of the one that was asked, which is elected all the same
+  while the old leader still leads. The second holds what the lease of the only voter rests on: the voters
+  in which a change ends come into force once the joint entry is committed, and not at a commit before it.
 - `the_mark_of_a_hand_over_holds_for_one_election` (#361). Five servers, and a request that is on its
   way while two leaders are elected. With `HandOverMarkKept` (bit 23) it takes a voter from the
   second one's lease.
@@ -35588,7 +35592,11 @@ same delegation.
   server down. With the variant neither ever commits.
 - `only_an_answer_to_an_earlier_term_has_a_hint_of_0`. Every append of up to two entries meets every log
   of up to three, whole or behind a snapshot. 11,650 answers to an append of an earlier term have the
-  hint of 0, and none of 50,352 other rejections has it.
+  hint of 0, and none of 50,352 other rejections has it
+  ([51461823119](https://github.com/pchrysostomou/ananke/actions/runs/51461823119) prints the counts). Two
+  answers come from no core, a refused server's and that of a node without a replica. They have a hint of 1,
+  and other tests fail if it is 0
+  ([51595094459](https://github.com/pchrysostomou/ananke/actions/runs/51595094459)).
 - `no_random_schedule_finds_a_broken_promise_or_a_stale_lease`. Cores of three voters, of five, of
   three whose voters change, and of three whose voters can shrink to one take random ticks, messages,
   hand-overs, starts and cuts. Each server's clock starts with its process. After each step no lease
@@ -35724,8 +35732,9 @@ The row of the split was not tried again. And each line of rules 5 and 6 taken o
 | every other rejection has a hint of 1 at least | `only_an_answer_to_an_earlier_term_has_a_hint_of_0` |
 | the simulator stops a process; gives a disk another delay; holds a frame; starts a clock again | its own unit tests of each, and the shapes that need it |
 
-No test notices if a run as found lacks one of the two new variants. The twenty tests that run their seed so
-hold without either ([51460628781](https://github.com/pchrysostomou/ananke/actions/runs/51460628781)).
+No test notices if a run as found lacks one of the two new variants. Twenty tests run their seed so.
+Without either variant seventeen of them pass, and three fail with the words that they have on this branch
+in any case ([51460628781](https://github.com/pchrysostomou/ananke/actions/runs/51460628781)).
 
 The only voter's lease and the longer wait were tried in the same way
 ([51462493121](https://github.com/pchrysostomou/ananke/actions/runs/51462493121)):
@@ -35738,33 +35747,47 @@ The only voter's lease and the longer wait were tried in the same way
 | the lease comes back 30 ticks after `TimeoutNow` | the first, and `a_promise_made_after_a_hand_over_brings_no_lease_back` |
 | it comes back when the server that was asked answers the leader again | the same two, and the schedules |
 
+And two more, each with a test that the last review asked for
+([51593235760](https://github.com/pchrysostomou/ananke/actions/runs/51593235760)):
+
+| Planted | What fails |
+|---|---|
+| the lease stays away only while the server that was asked is a voter | `a_change_without_the_asked_server_brings_no_lease_back` |
+| the last voters of a change need not wait for the commit of the joint entry | the same test, `the_last_voters_wait_for_the_joint_entry`, and the schedules |
+
 **The system as it was.** With the six variants on, the branch runs as its base did. In the premerge at
 1,000 seeds every test of the base prints the same lines, but for the line numbers of five panics
 ([51402814469](https://github.com/pchrysostomou/ananke/actions/runs/51402814469) the base,
-[51458361253](https://github.com/pchrysostomou/ananke/actions/runs/51458361253) the branch). And the
+[51594359048](https://github.com/pchrysostomou/ananke/actions/runs/51594359048) the branch). The run of the
+branch is red for five of its own unit tests alone, which hold these rules and fail without them. And the
 traces of 6,500 runs of all scenarios, 669,815,907 records, are the same, hash for hash
 ([51403438351](https://github.com/pchrysostomou/ananke/actions/runs/51403438351),
-[51456802794](https://github.com/pchrysostomou/ananke/actions/runs/51456802794)).
+[51469167569](https://github.com/pchrysostomou/ananke/actions/runs/51469167569)).
 
 **What moves.** A run is the old one up to the first of these: a read that a leader gets after it has
 handed over, which a round serves now; a vote or pre-vote that a server refuses just after its start;
 on a few seeds, a vote request that has no mark any more; and the ticks of a late loop that go before an
 append. The digests of the branch as it is
-([51454917474](https://github.com/pchrysostomou/ananke/actions/runs/51454917474))
-say how many runs get there:
+([51469148136](https://github.com/pchrysostomou/ananke/actions/runs/51469148136))
+say how many runs get there. The columns for the rules say how many runs of the branch change if that rule
+alone is taken out ([51593607250](https://github.com/pchrysostomou/ananke/actions/runs/51593607250)).
+Without rule 4 or rule 6 none does.
 
-| Scenario | Runs that change |
-|---|---|
-| the raft sweep; the node sweep; the sharded sweep | 689; 966; 783 of 1,000 each |
-| membership on one group; on the node | 221 of 1,000; 51 of 300 |
-| ranges; the vote shape of a split; a move | 100 of 300; 180 of 200; 5 of 100 |
-| quorum on one group and on the node, re-seed, re-seed after a split, install, the other shapes of a split | none |
+| Scenario | Runs that change | Rule 1 | Rule 2 | Rule 3 | Rule 5 |
+|---|---|---|---|---|---|
+| the raft sweep | 689 of 1,000 | 270 | 1 | 573 | 3 |
+| the node sweep | 966 of 1,000 | 353 | 8 | 946 | 18 |
+| the sharded sweep | 783 of 1,000 | 166 | 23 | 725 | 20 |
+| membership on one group | 221 of 1,000 | 204 | none | 14 | 4 |
+| membership on the node | 51 of 300 | 50 | 1 | none | none |
+| ranges | 100 of 300 | none | none | 100 | none |
+| the vote shape of a split | 180 of 200 | none | none | 180 | none |
+| a move | 5 of 100 | none | none | 5 | none |
+| quorum on one group and on the node, re-seed, re-seed after a split, install, the other shapes of a split | none | none | none | none | none |
 
-The first four rules alone change all of these but six
-([51415082772](https://github.com/pchrysostomou/ananke/actions/runs/51415082772)). Rule 5 changes 45 runs
-of theirs: 3 of the raft sweep, 18 of the node sweep, 20 of the sharded sweep and 4 of membership on one
-group ([51451615865](https://github.com/pchrysostomou/ananke/actions/runs/51451615865)).
-Rule 6 changes none.
+The first four rules alone change all of these runs but six
+([51415082772](https://github.com/pchrysostomou/ananke/actions/runs/51415082772)), and rule 5 changes
+45 runs of theirs ([51451615865](https://github.com/pchrysostomou/ananke/actions/runs/51451615865)).
 
 The lease of the only voter moves none of these runs. The digests are the same with it and without it
 ([51460868222](https://github.com/pchrysostomou/ananke/actions/runs/51460868222)). With the four
@@ -35784,9 +35807,13 @@ more ([51416119650](https://github.com/pchrysostomou/ananke/actions/runs/5141611
 the eleven find that too,
 `seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone`
 ([51460407660](https://github.com/pchrysostomou/ananke/actions/runs/51460407660)). Rule 6 moves no pin.
-So 19 tests fail on this branch by itself, seven, nine and three, and nothing else in its gate at 20 seeds
-([51459086248](https://github.com/pchrysostomou/ananke/actions/runs/51459086248)). They are repaired
-in the one audit of the batch that this decision lands in.
+So 19 tests fail on this branch by itself, seven, nine and three. Each of them pins a seed. Nothing else fails
+in its gate at 20 seeds, which was run to its end past them
+([51593254705](https://github.com/pchrysostomou/ananke/actions/runs/51593254705)). With one rule alone in the
+system, rule 1 fails nine of them, rule 3 fifteen, six of which are the same, and the others none. The
+nineteenth is seed 189, which takes rules 3 and 5 together
+([51593584067](https://github.com/pchrysostomou/ananke/actions/runs/51593584067)). They are repaired in the
+one audit of the batch that this decision lands in.
 
 At 1,000 seeds every sweep of the correct system passes
 ([51461844584](https://github.com/pchrysostomou/ananke/actions/runs/51461844584) on one group,
