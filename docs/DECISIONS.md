@@ -35400,7 +35400,8 @@ scenario that asks the timer check asks this.
 
 An install's hold has no record before its switch or its release. So one that comes to neither has none, and the
 check reads its core as one that runs. One whose switch is traced and whose core is never given back is still
-exempt, until its node crashes or the run ends (D-091). That gap is older than this entry, which leaves it open.
+exempt, until its node crashes or the run ends (D-091). That gap is older than this entry, which leaves it open
+(#376).
 
 In the membership sweep a correct node has room: the longest hold of 10,000 membership seeds is 206 ms, half the
 bound, and none was open when its run ended
