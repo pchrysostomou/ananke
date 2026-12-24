@@ -39333,7 +39333,7 @@ and `cargo test -p ananke-sim --all-features --test left_out`.
   has its whole log, and then it takes the next write. So the other one asks for its vote with a log
   that is an entry behind, and is refused, in 1,540 of the 12,665 hand-overs above that ended an
   office. The thesis has the old leader take no new request meanwhile (§3.10). That is a change of its
-  own.
+  own ([#299](https://github.com/pchrysostomou/ananke/issues/299)).
 
 ---
 

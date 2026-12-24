@@ -3055,7 +3055,8 @@ fn removed_with_a_write() -> (Group, Index) {
 /// What a removed server costs. Each answer to a late acknowledgement brings it all that is new
 /// in the leader's log, so it can hold what was written after its removal, and win one term with
 /// that after it has committed. The first entry that commits while it is neither in its log nor
-/// on its way there ends this for as long as it stays up: it goes on asking and can win no more.
+/// on its way there ends this for as long as it stays up: it goes on asking and can win no later
+/// term.
 /// And it is told that it is out where one more of its answers finds something new in the
 /// leader's log, since that brings it the commit index. Where nothing is new, it is told nothing.
 /// A start before it has applied its removal forgets what it was told, and then it can win again.
