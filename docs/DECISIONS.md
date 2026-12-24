@@ -36386,10 +36386,10 @@ The variant shaped the schedule and had no other part in it. The correct node re
 snapshot applied inside them. None of the seven left other keys than its take held.
 
 **What else it can do** (#225). A plain write puts an older value over the snapshot's. On range 0 a refill
-takes the counter of range ids back, and two splits get the same id. An entry past the snapshot is applied
-twice. A take or a record puts a record below the snapshot into a store whose log begins after it, and the
-store does not open after a crash. An entry that has asked the applied index before the switch, and reaches
-the store after it, is refused, and the range applies nothing more on that node.
+takes the counter of range ids back, and two splits get the same id. An entry past the snapshot was applied
+twice until D-126 kept its index. A take or a record puts a record below the snapshot into a store whose log
+begins after it, and the store does not open after a crash. An entry that has asked the applied index before
+the switch, and reaches the store after it, is refused, and the range applies nothing more on that node.
 
 **When a job asked.** For an entry the task read the applied index at the head of its loop, and for a take or
 a record at its start. A split, a change of voters and a registration then took the hold and asked again under
@@ -36413,14 +36413,17 @@ the ruling's. In check 8 it names less than the ruling says, and says why.
    finds that the range's store has gone, and writes nothing.
 4. The host's table has the installed descriptor from the switch on. An install into a placeholder did that
    already. An install onto a replica that is there left it to the host's step of `Switched`. So a
-   placeholder that is admitted between the two now sees the range.
+   placeholder that is admitted between the two now sees the range. The span that the range had before the
+   switch stays closed until that step. An install into a placeholder over a part that the range gave up
+   waits for it, since the trace has the range over that part for as long, and check 8 would name the two.
 5. Check 8's install clause also names a right half whose split is traced after the switch that removed its
    keys, where the snapshot covers the split.
 
-A side that had to wait says so once it goes on: `RaftSwitchWaited { server, range, install }`. It is
-decided where the wait began and traced where it ended (D-047), so the one record says how long the wait
-was. `NodeVariant::JobsRunInsideTheSwitch` (bit 61) keeps the hold and the table as they were before this
-entry.
+A job that had to wait, for an install or for a collection, says so once it goes on, and so does an install
+onto a replica that is there: `RaftSwitchWaited { server, range, install }`. It is decided where the wait
+began and traced where it ended (D-047), so the one record says how long the wait was. An install into a
+placeholder waits in silence, and a split for its right half (D-214). `NodeVariant::JobsRunInsideTheSwitch`
+(bit 61) keeps the hold and the table as they were before this entry.
 
 ### Where it differs from the ruling
 
@@ -36434,9 +36437,9 @@ install's read-back, which says where the snapshot ends, and names R only if its
 | route | before | now |
 |---|---|---|
 | 1. A job between the numbering and the switch writes over the installed state | closed for a split (D-133), a change of voters (D-160) and a registration (D-159) | closed for every entry, a take and a record, by rules 1 to 3 |
-| 2. An entry past the snapshot, applied between the switch and `Switched`, is applied again after it | the same | closed by rules 1 and 2 |
+| 2. An entry past the snapshot, applied between the switch and `Switched`, is applied again after it | closed by D-126, which keeps the index | nothing runs there, by rules 1 and 2 |
 | 2, second part. A placeholder admitted there sees no overlap with a range that the table had no descriptor of, and the range's next install takes its keys | open, and asserted open by a test | closed by rule 4 |
-| 3. An entry that asked the applied index before the switch reaches the store after it, and the range fails | closed for a split | closed by rule 1: the question is asked inside the hold |
+| 3. An entry that asked the applied index before the switch reaches the store after it, and the range fails | closed for a split, a change of voters and a registration | closed by rule 1: the question is asked inside the hold |
 | 4. Check 8 does not see a right half that is traced after the switch that removed its keys | open | closed by rule 5, as far as the trace can tell |
 
 The trace cannot tell in two cases. A crash can cut the right half's `RangeCreated`, or the read-back of the
@@ -36451,34 +36454,44 @@ install.
 - **Nothing else writes the range.** Its core is held from the install's decision to `Switched` and persists
   nothing (D-066, D-083). The `apply` task is the only other writer of a range's keys and of its record.
 - **The holds make no circle.** The `apply` task alone holds two ranges, a parent and then its right half
-  (D-214). The `snapshot` task holds nothing while it waits for a range. Once it holds one it waits for the
-  engine and the disk, and for no job of the `apply` task: a take or a record that it needs has ended. The
-  `raft` task waits for no hold, and steps `Switched` whatever waits.
+  (D-214). The `snapshot` task holds nothing while it waits for a range, or for the span that an install gave
+  up. Once it holds one it waits for the engine and the disk, and for no job of the `apply` task: a take or a
+  record that it needs has ended. The `raft` task waits for no hold, and steps `Switched` whatever waits.
 - **An install does not wait for ever.** It asks for the range every millisecond. The `apply` task lets the
   range go after each entry and takes it for the next one at once. So an install that comes among entries of
   its range waits for all of them that stand together in the queue. Their number is bounded, because the core
   that would add to them is held. If they bring the store to `L`, the install has nothing to switch and is
   answered as installed (D-132).
 - **The table and the store agree.** Between the switch and `Switched` the engine holds the installed state.
-  What reads the table there is the overlap rule, a split's look for its right half (D-214), the check of a
-  request at receipt, and the answer to a client that asks for a range that the node does not hold. Each now
-  reads what the engine has. The host still learns what the table held before, from the `snapshot` task's
-  message, and creates a replica or states a new descriptor by that as it did.
+  What reads the table there is the overlap rule, a split's look for its right half (D-214), a collection's
+  look for what overlaps its range, the scan for ranges that are quiet, the answer to a probe, and every answer
+  that names the node's ranges: at receipt, when a read is served, at a write's apply, and for a range that the
+  node does not hold. Each gets what the engine has.
+- **The read-back is over what the switch replaced.** An install reads back the span that the range had in the
+  table until the switch, and the snapshot's where it had none, as it did before this entry. So a key that a
+  switch leaves in a part that the range gave up shows in the record of the install.
+- **The host's step is as it was.** The host still learns what the table held before, from the `snapshot`
+  task's message, and creates a replica or states a new descriptor by that as it did.
 
 ### What the older rules are left with
 
-D-126 keeps an index that a late job had carried past the snapshot. On the correct node no job runs late now,
-so there is nothing to keep. The rule stays for the variant. Its pair, `SwitchForgetsLateApplies`, puts the
-late entries into the store past the hold. A split, a change of voters and a registration took the hold
-themselves (D-133, D-160, D-159). They do that under the variant alone, since the loop holds the range for them.
-`SplitAppliesInsideTheSwitch` takes both sides' hold out, so under it no job waits any more, where a change
-of voters and a registration did.
+D-126 has two rules. The first is that the restatements at the switch and at `Switched` take nothing back. On
+the correct node no job runs between the numbering and `Switched` now, so they have nothing to keep, and the
+rule stays for the variant. The second, that a compaction carries the applied watermark with it, is still
+needed on the correct node. A job that the replaced core left runs after `Switched`, and a record behind an
+entry past the snapshot has the new replica compact past its watermark. Without the rule its next `Apply`
+names an entry that it no longer holds, and the node's `raft` task ends (#113). The pair of both,
+`SwitchForgetsLateApplies`, puts the late entries into the store past the hold. A split, a change of voters
+and a registration took the hold themselves (D-133, D-160, D-159). They do that under the variant alone,
+since the loop holds the range for them.
+`SplitAppliesInsideTheSwitch` takes both sides' hold out, so under it no job holds its range any more. A change
+of voters and a registration still did, but no install held the range against them there.
 
 ### Cost
 
 A hold that is free is taken without an await, and no number is drawn. So a run of the correct node moves only
-where a job and an install of one range meet, or where something reads the table between the switch and
-`Switched`.
+where a job and an install of one range meet, where a placeholder's install meets the span that an install
+gave up, or where something reads the table between the switch and `Switched`.
 
 **How often.** Seeds 0 to 9,999 of the node sweep make 154,555 installs, and those of the sharded sweep
 105,818 ([51461756699](https://github.com/pchrysostomou/ananke/actions/runs/51461756699),
@@ -36507,8 +36520,8 @@ order (Q14).
   for the one of its own that runs, and for those of its own that stand right behind that one.
 - **Numbering the install when it switches.** A write between the call and the switch would then go under the
   installed state, and the delete above would do no harm. The engine promises the reverse, that a write after
-  the call is read over the install (D-054, D-068). An entry past the snapshot would be lost where it is now
-  applied twice, and a store that changes under a running apply would still fail the range.
+  the call is read over the install (D-054, D-068). An entry past the snapshot, which stays applied now
+  (D-126), would be lost, and a store that changes under a running apply would still fail the range.
 - **The question after the switch alone**: letting every job run, and comparing the store with the snapshot
   afterwards. An index can be restated. A key that a late delete hid cannot be told from one that the
   snapshot did not have.
@@ -36717,6 +36730,10 @@ tests of the shard crate and one of the simulator, which have no rows.
   took, or the read-back of the install that took them. Check 8 names neither. On the correct node no split
   runs inside its range's switch, so this hides only another defect.
 - **The wait of the node's other ranges**, above, with the queues that would take it away.
+- **A wait that nothing ends.** If the `raft` task ends with an error before it steps `Switched`, whoever waits
+  for that range asks every millisecond for ever: the `apply` task with a job of it, or the `snapshot` task
+  with a placeholder over what the range gave up. The node has failed by then, so nothing is lost but a task.
+  Before this entry a split, a change of voters and a registration could wait so.
 - **#225** has no open route after this entry. It can be closed by hand once this is on `main`.
 
 Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_tests -- --nocapture`,
