@@ -167,7 +167,8 @@ Check 21 goes by the incarnation: a start with the one its node removed is a del
 that did not last, and a start with another one is a new replica. A start must state
 every replica its node has, which is check 23's to ask (D-211), and an install must
 hold what its take held, which is check 24. Every test that runs the correct node over
-seeds, and has it pass these checks, prints how often they had something to judge.
+seeds, and has it pass these checks, prints how often they had something to judge,
+but for those that D-216 names.
 The node's clean-up of old snapshot versions now lists the directories before it
 reads the record, and it empties only what is older than the take it runs behind, or
 than an install after that take.
