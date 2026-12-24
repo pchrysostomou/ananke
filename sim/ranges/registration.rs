@@ -891,3 +891,91 @@ fn collect_and_restart(lose_store: bool) {
         Reply::Outcome(Outcome::Value(Some(Bytes::from_static(&[7]))))
     );
 }
+
+/// A node that has lost its store once is given the range back and leaves it again. The mark of
+/// that second removal has to be found at its next start, though the node runs on the engine that
+/// its re-seed built.
+// D-211
+#[test]
+fn a_mark_made_since_a_re_seed_is_found_at_the_next_start() {
+    use ananke_env::RebalancePhase;
+    use ananke_shard::descriptor::RangeDescriptor;
+    let Collected {
+        mut cluster,
+        key,
+        departing,
+        victim,
+        cfg,
+        current,
+        ..
+    } = collect();
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let env = cluster.sim.env(victim);
+    env.clone().spawn("restart-after-loss", {
+        let cfg = cfg.clone();
+        async move {
+            ananke_raft::store::mark_store_lost(&env, &cfg.engine.dir, "lost after collection")
+                .await
+                .unwrap();
+            ananke_shard::server::run(env, cfg).await.unwrap();
+        }
+    });
+    cluster.sim.run_for(Duration::from_secs(1));
+    let back = start_move(&mut cluster, current, 4, departing);
+    cluster.sim.run_for(Duration::from_secs(3));
+    assert_eq!(
+        *back.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done))
+    );
+    let locate = Command::Lookup { key };
+    let Reply::Outcome(Outcome::Value(Some(bytes))) = cluster.call(META_RANGE, locate) else {
+        panic!("no placement")
+    };
+    let there = RangeDescriptor::decode(bytes).unwrap();
+    assert!(
+        there.voters.iter().any(|voter| voter.0 == departing),
+        "{there:?}"
+    );
+    let again = start_move(&mut cluster, there, departing, 4);
+    cluster.sim.run_for(Duration::from_secs(14));
+    assert_eq!(
+        *again.lock().unwrap(),
+        Some(MoveResult::Finished(RebalancePhase::Done))
+    );
+    let left: Vec<u64> = cluster
+        .sim
+        .trace()
+        .into_iter()
+        .filter(|record| record.node == Some(victim))
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeRemoved {
+                range: FIRST_RANGE,
+                kept: Some(kept),
+                ..
+            } => Some(kept.excluded_at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left[0] < left[1], "{left:?}");
+    cluster.sim.crash(victim);
+    cluster.sim.restart(victim);
+    let cursor = cluster.sim.trace_len();
+    start(&cluster.sim, victim, cfg);
+    cluster.sim.run_for(Duration::from_millis(500));
+    let records = cluster.sim.trace();
+    let started: Vec<_> = records[cursor..]
+        .iter()
+        .filter(|record| record.node == Some(victim))
+        .filter_map(|record| match &record.event {
+            TraceEvent::RangesRestated { departed, .. } => Some(departed.clone()),
+            _ => None,
+        })
+        .collect();
+    let checker = ananke_shard::invariants::folded_for_moves(&records);
+    assert_eq!(started, [vec![(FIRST_RANGE, left[1])]]);
+    checker
+        .verdict_of(ananke_shard::invariants::Fold::ReturnAfterRemoval)
+        .unwrap();
+}

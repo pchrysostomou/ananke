@@ -6286,6 +6286,11 @@ mod tests {
             ("removed at 2, cut", cut(2), true),
             ("removed from node 2", leaves(2, 6, 3), true),
             ("range 7 removed", leaves(3, 7, 3), true),
+            (
+                "removed at 3 and then at 2",
+                [leaves(3, 6, 3), leaves(3, 6, 2)].concat(),
+                false,
+            ),
         ] {
             for (second, asked) in [("traced", "apply of 9"), ("cut", "restatement")] {
                 let case = format!("{case}, the second apply {second}");
