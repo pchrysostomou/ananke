@@ -237,7 +237,7 @@ fn probe_mended() {
 }
 
 mod rayon_free {
-    pub fn each<T: Send + Sync + 'static>(count: u64, f: impl Fn(u64) -> Option<T> + Sync) -> Vec<T> {
+    pub fn each<T: Send + Sync + 'static>(count: u64, f: impl Fn(u64) -> Option<T> + Sync + Send) -> Vec<T> {
         crate::sweep(count, f).into_iter().flatten().collect()
     }
 }
