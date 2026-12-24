@@ -375,12 +375,15 @@ impl Group {
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
-        if let Message::AppendEntriesResponse {
-            term,
-            incarnation,
-            reseeded: true,
-            ..
-        } = message
+        // D-215: a leader takes nothing from an answer to an append of an earlier term, and so
+        // it does not hear a mark in it either.
+        if !message.answers_an_earlier_term()
+            && let Message::AppendEntriesResponse {
+                term,
+                incarnation,
+                reseeded: true,
+                ..
+            } = message
             && self.leads(to)
             && self.core(to).term() == term
         {

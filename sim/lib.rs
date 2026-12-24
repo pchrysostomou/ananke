@@ -126,6 +126,8 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::HandOverMarkKept,
     Variant::PromiseForgottenAtStart,
     Variant::PromiseForgottenAtAnswer,
+    Variant::LateTicksAfterMessages,
+    Variant::AnswerToAnEarlierTermCounts,
     // D-219
     Variant::DeposedLeaderStandsAtOnce,
 ];

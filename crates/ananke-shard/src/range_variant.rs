@@ -70,7 +70,7 @@
 //!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
 //!   was before the two decisions, schedule for schedule.
 //!
-//! The set is a `u64` where Raft's is a `u32` (D-105): §10's twenty-eight and the thirteen
+//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the thirteen
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;

@@ -26,7 +26,8 @@ use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 /// rule; the sweep must catch each and pass the correct one. The core enforces the
 /// rules of the protocol; the server (`node.rs`) enforces the two disciplines that
 /// are about I/O order, [`Variant::SendBeforePersist`] and
-/// [`Variant::ApplyBeforeCommit`], and the core ignores those.
+/// [`Variant::ApplyBeforeCommit`], and the one about the order of ticks and messages,
+/// [`Variant::LateTicksAfterMessages`], and the core ignores those.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Variant {
     /// Figure 2 with pre-vote, as RAFT.md §1 says.
@@ -258,6 +259,26 @@ pub enum Variant {
     /// timeouts (#368).
     // D-213: a server that may not stand forgets a leader that it no longer hears.
     SilentServerKeepsItsLeader,
+    /// A loop that is late draws by lot, as a loop on time does, whether an append that waited
+    /// goes before the ticks that are due: both servers as built before D-215. A loop is late
+    /// after a slow write, or when its process has not run for a while. The ticks from before
+    /// the append came are then counted against the promise that it makes, and the promise ends
+    /// too early by as much. So the follower can vote for another server while its leader's
+    /// lease still counts on it (#367). The loops are the servers' business ([`crate::ticker`],
+    /// for `node.rs` here and for `ananke-shard`'s node, which reads its cores' variants for
+    /// it), and the core ignores this variant.
+    // D-215: an append of the core's own term or of a later one waits for the ticks of a late loop.
+    LateTicksAfterMessages,
+    /// A leader takes an answer to an append that it sent in an earlier term for an answer to
+    /// its present office: the core as built before D-215. So it counts the moment at which
+    /// that append was sent as the follower's promise, and as the confirmation of a read. A
+    /// server's clock starts with its process, and if the append is from an earlier process,
+    /// that moment can lie far ahead of what the clock reads now. Then the lease lasts about as
+    /// long as the earlier process was up. And if the append began where the log begins, the
+    /// leader takes the follower for a server without a log. It waits for a snapshot to send
+    /// it, and a new group has none to send, so nothing is committed any more (#374).
+    // D-215: a leader takes nothing from an answer to an append of an earlier term.
+    AnswerToAnEarlierTermCounts,
 }
 
 impl Variant {
@@ -297,13 +318,15 @@ impl Variant {
         Variant::LeftOutForgetsItsTail,
         Variant::DeposedLeaderStandsAtOnce,
         Variant::SilentServerKeepsItsLeader,
+        Variant::LateTicksAfterMessages,
+        Variant::AnswerToAnEarlierTermCounts,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
     /// bit: the correct server is the empty set. The match is exhaustive on
     /// purpose, so a new variant does not compile until it has a bit.
     // D-045: a variant is a set.
-    const fn bit(self) -> u32 {
+    const fn bit(self) -> u64 {
         match self {
             Variant::Correct => 0,
             Variant::SendBeforePersist => 1 << 0,
@@ -337,6 +360,8 @@ impl Variant {
             Variant::LeftOutForgetsItsTail => 1 << 28,
             Variant::DeposedLeaderStandsAtOnce => 1 << 29,
             Variant::SilentServerKeepsItsLeader => 1 << 30,
+            Variant::LateTicksAfterMessages => 1 << 31,
+            Variant::AnswerToAnEarlierTermCounts => 1 << 32,
         }
     }
 }
@@ -344,6 +369,10 @@ impl Variant {
 /// Which known bugs one server carries at once (D-045): a set of
 /// [`Variant`]s, held as a bitmask so it is `Copy`, cheap and deterministic —
 /// no hashing and no allocation on a path every step of the core walks.
+///
+/// The bits are of the running process alone. No message, no file and no trace event
+/// carries them, so a wider mask changes none of those, and no variant's bit is a promise
+/// to a later build.
 ///
 /// The empty set is the correct server, so [`Variants::default`] is correct and
 /// [`Variants::is_correct`] asks whether the set is empty. The set exists so the
@@ -379,7 +408,7 @@ impl Variant {
 /// ```
 // D-045: a variant is a set.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Variants(u32);
+pub struct Variants(u64);
 
 impl Variants {
     /// The correct server: no bug at all.
@@ -491,8 +520,11 @@ pub struct RaftConfig {
     /// How long the guard observes a follower's offset before comparing it, in
     /// nanoseconds: the window over which the fastest response is taken.
     pub guard_window_nanos: u64,
-    /// Taken off every lease, in nanoseconds, beyond the drift bound: the timer's
-    /// tick granularity at the follower.
+    /// Taken off every lease, in nanoseconds, beyond the drift bound. It has to be at
+    /// least a tick: a follower's loop can owe one tick when it takes the message that
+    /// makes its promise, and that tick is counted against the promise
+    /// ([`crate::ticker`]).
+    // D-215: what the margin is spent on.
     pub lease_margin_nanos: u64,
     /// A leader takes a snapshot when its log holds more than this many entries
     /// past the last snapshot it took (RAFT.md §1).
@@ -545,7 +577,9 @@ impl Default for RaftConfig {
 impl RaftConfig {
     /// How long a follower's promise holds from the moment the acknowledged request
     /// was sent, by the leader's clock (RAFT.md §1): the minimum election timeout
-    /// less one tick, scaled down by the drift bound, less the margin.
+    /// less one tick, scaled down by the drift bound, less the margin. The tick is the one
+    /// that can fall due right after the follower has taken the request. The margin is the
+    /// one that can have been due before, and [`crate::ticker`] has the sum.
     #[must_use]
     pub fn lease_span_nanos(&self) -> u64 {
         let ticks = self.election_ticks.0.saturating_sub(1);
@@ -3270,6 +3304,7 @@ impl Raft {
                                     success: false,
                                     prev_index,
                                     match_index: 0,
+                                    // Nowhere to resume from: see `answers_an_earlier_term`.
                                     hint: 0,
                                     echo,
                                     local: 0,
@@ -3284,6 +3319,19 @@ impl Raft {
                     return;
                 }
             }
+        }
+        // The term rule passes this answer, since the follower refused the append in the present
+        // term. But the append is from an earlier office of this server, so the answer is no
+        // promise to the present one, no confirmation of a read and no word of the log, and its
+        // echo is of a clock that may have ended with its process.
+        // D-215: a leader takes nothing from an answer to an append of an earlier term.
+        if message.answers_an_earlier_term()
+            && !self
+                .config
+                .variants
+                .contains(Variant::AnswerToAnEarlierTermCounts)
+        {
+            return;
         }
         match message {
             Message::PreVote {
@@ -3852,7 +3900,7 @@ mod tests {
     #[test]
     fn every_bug_has_its_own_bit_and_correct_has_none() {
         assert_eq!(Variant::Correct.bit(), 0);
-        let mut seen = 0u32;
+        let mut seen = 0u64;
         for &variant in Variant::BUGS {
             let bit = variant.bit();
             assert_ne!(bit, 0, "{variant:?} owns no bit");

@@ -2825,6 +2825,9 @@ impl Report {
             .collect();
         // D-166: the run may have more servers than this scenario's own, and its header has
         // the clock of each. The header of a trace written by hand knows no node.
+        // The rate holds for the whole run, and it is all that the checks read. The offset is
+        // right in every scenario but `lease::earlier_office`, where a clock starts again
+        // (D-215): there it is the one from before.
         let servers = records
             .iter()
             .filter_map(|record| replica_of(&record.event))
