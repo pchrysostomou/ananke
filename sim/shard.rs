@@ -64,7 +64,7 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! checks 7 to 10 and 14 to 23 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
 //! draws none yet (D-168) — in one incremental checker that stops the run at its first
 //! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
@@ -1537,9 +1537,10 @@ struct Watch {
 }
 
 impl Watch {
-    /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
-    fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::for_moves();
+    /// A watch over a run whose cores carry `variants`. Its checkers stop the run, or, for
+    /// [`run_to_the_end`], fold nothing.
+    fn new(variants: Variants, stops: bool) -> Self {
+        let mut checks = raft::Watch::for_moves(variants);
         checks.stops = stops;
         Self {
             checks,
@@ -1723,13 +1724,12 @@ pub fn run_to_the_end(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
-    run_watched(
+    run_to_the_end_with(
         seed,
         Schedule::draw(seed),
         variants.into(),
         node_variants,
         range_variants,
-        Watch::new(false),
     )
 }
 
@@ -1748,7 +1748,7 @@ pub fn run_to_the_end_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(false),
+        Watch::new(variants, false),
     )
 }
 
@@ -1767,7 +1767,7 @@ pub fn run_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(true),
+        Watch::new(variants, true),
     )
 }
 
@@ -1779,7 +1779,7 @@ fn run_watched(
     range_variants: RangeVariants,
     mut watch: Watch,
 ) -> Report {
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
@@ -2967,8 +2967,9 @@ pub struct RightHalf {
     /// The voters holding nothing of it that no apply can ever end, by why.
     pub stuck: BTreeMap<u64, Stuck>,
     /// Every other voter of it: impaired while holding a replica, or holding nothing where an
-    /// apply could still end that. A replica quarantined under D-130 is among them, as it was
-    /// before D-142: every reading of this set but the exception's is as it was.
+    /// apply could still end that, or where it applied the split and that made none. A replica
+    /// quarantined under D-130 is among them, as it was before D-142: every reading of this set
+    /// but the exception's is as it was.
     pub others: BTreeSet<u64>,
     /// The voters of `others` holding a replica quarantined under D-130 where the trace ends,
     /// which #220's exception alone counts with the voters that cannot vote, as it counts a
@@ -2981,6 +2982,20 @@ pub struct RightHalf {
     /// a restatement saying the disk carries no mark, after which the replica can vote, and at
     /// the replica's next creation, which a refusal leaves to whatever the node holds after it.
     pub quarantined: BTreeSet<u64>,
+    /// The voters of `others` holding nothing of it that would hold a replica quarantined under
+    /// D-130, had their node not held a range it had split into (D-214). A split's apply on a
+    /// quarantined replica of the parent makes that replica, and beside such a range it makes
+    /// none. No later apply makes one: only the right half's leader can, by a stream. #220's
+    /// exception alone counts such a voter, as it counts that replica, with the voters that
+    /// cannot vote. The node's refusal ends it, and it is not read while the node has a replica.
+    // D-214
+    pub beside_a_part: BTreeSet<u64>,
+    /// The voters of `others` that would hold such a replica too, had their node not left the
+    /// range since it was first made (D-211). The node was brought back into the group and has
+    /// nothing of the range: a split's apply makes none from before a removal. #220's exception
+    /// alone counts such a voter, as it counts one of `beside_a_part`, and it ends as that does.
+    // D-211
+    pub had_left: BTreeSet<u64>,
     /// How many `RaftLeader`s of it were traced at or after the heal the reading was given.
     pub led_since_heal: usize,
     /// The server that became its leader and had not left office where the trace ends.
@@ -2992,10 +3007,12 @@ impl RightHalf {
     /// #220): fewer than two voters able to vote, no leader traced since the last heal and none
     /// standing at the end, and every other voter one that cannot vote: a placeholder that no
     /// apply can ever end, or, by the owner's ruling of 2026-11-15 (D-142) and until #220 is
-    /// fixed, a replica quarantined under D-130, so long as #220 is part of the wedge
-    /// ([`RightHalf::a_majority_were_220_fixed`]). Any one of them missing and the bound asks of
-    /// the range as it asks of any other.
+    /// fixed, a replica quarantined under D-130, or one that would be and that a split's apply
+    /// did not make beside a part of the range (D-214) or on a node that had left it (D-211), so
+    /// long as #220 is part of the wedge ([`RightHalf::a_majority_were_220_fixed`]). Any one of
+    /// them missing and the bound asks of the range as it asks of any other.
     // D-142: the owner's ruling of 2026-11-15, in this exception alone.
+    // D-211 and D-214: the replica that the apply did not make.
     #[must_use]
     pub fn excused(&self) -> bool {
         self.able.len() < 2
@@ -3020,19 +3037,33 @@ impl RightHalf {
 
     /// The voters of `others` that keep the range asked under condition three: all of them but
     /// the replicas quarantined under D-130, which the exception counts as unable to vote
-    /// (D-142). Only [`RightHalf::excused`] reads it this way.
+    /// (D-142), and the voters of `beside_a_part` (D-214) and `had_left` (D-211), which it counts
+    /// as such replicas. Only [`RightHalf::excused`] reads it this way.
     // D-142
+    // D-211
+    // D-214
     #[must_use]
     pub fn others_that_keep_it_asked(&self) -> BTreeSet<u64> {
-        self.others.difference(&self.quarantined).copied().collect()
+        let not_made = &self.beside_a_part | &self.had_left;
+        &(&self.others - &self.quarantined) - &not_made
     }
 
-    /// Whether the range is excused only by D-142's reading: excused, with a voter in `others`
+    /// Whether the range is excused only by D-142's reading: excused, with a replica in `others`
     /// that the exception before the owner's ruling of 2026-11-15 would have kept it asked by.
     // D-142
     #[must_use]
     pub fn excused_by_the_quarantine(&self) -> bool {
-        self.excused() && !self.others.is_empty()
+        self.excused() && !self.quarantined.is_empty()
+    }
+
+    /// Whether the range is excused only by D-214's reading: excused, with a voter in
+    /// `beside_a_part`, which D-142's reading alone would keep the range asked by. Where
+    /// `quarantined` has another voter, the exception needs both readings, and D-142's list has the
+    /// range too.
+    // D-214
+    #[must_use]
+    pub fn excused_beside_a_part(&self) -> bool {
+        self.excused() && !self.beside_a_part.is_empty()
     }
 }
 
@@ -3044,6 +3075,8 @@ impl RightHalf {
 /// since D-142 the quarantines it read for D-130's rule.
 // D-113: §6, #220.
 // D-142: the replicas quarantined under D-130, read for the exception alone.
+// D-214: and those that a split's apply did not make beside a part of the range.
+// D-211: or on a node that had left it.
 #[must_use]
 pub fn right_halves_of(
     records: &[TraceRecord],
@@ -3064,6 +3097,18 @@ pub fn right_halves_of(
     // parent in `under_quarantine`: what the exception counts. Only a creation puts one here, and
     // each creation decides it afresh.
     let mut made_quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-214: the replicas that a split's apply would have put in `made_quarantined`, and did not
+    // make, because their node held a range that the right half had split into.
+    let mut beside_a_part: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-211: and those that it did not make because their node had left them since they were
+    // first made.
+    let mut had_left: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-211: the generation at which each node left each range that it has left and has no replica
+    // of. What says so is outside the node's store, so a refusal ends none.
+    let mut left_at: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    // D-214: the voters each right half was made with, which are the parent's at the split.
+    // D-211: and the generation.
+    let mut made_with: BTreeMap<u64, (u64, &[u64])> = BTreeMap::new();
     let mut split_of: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     let mut leader: BTreeMap<u64, u64> = BTreeMap::new();
     let mut led_since: BTreeMap<u64, usize> = BTreeMap::new();
@@ -3080,6 +3125,27 @@ pub fn right_halves_of(
                 // replica it holds after it is held from a creation, which reads D-130's rule
                 // afresh.
                 under_quarantine.retain(|(_, on)| on != server);
+                beside_a_part.retain(|(_, on)| on != server);
+                had_left.retain(|(_, on)| on != server);
+            }
+            // D-211: a node's removals are told as they are done, and all of them at each start.
+            TraceEvent::RangeRemoved {
+                range,
+                kept: Some(kept),
+                ..
+            } => {
+                if let Some(node) = node {
+                    left_at.insert((*range, node), kept.excluded_at);
+                }
+            }
+            TraceEvent::RangesRestated {
+                ranges, departed, ..
+            } => {
+                if let Some(node) = node {
+                    left_at.retain(|(_, on), _| *on != node);
+                    let without = departed.iter().filter(|(range, _)| !ranges.contains(range));
+                    left_at.extend(without.map(|&(range, at)| ((range, node), at)));
+                }
             }
             TraceEvent::RaftReseeded { server, range } => {
                 quarantined.insert((*range, *server));
@@ -3118,10 +3184,18 @@ pub fn right_halves_of(
                 range,
                 cause,
                 parent,
+                generation,
+                voters,
                 ..
             } => {
+                if *cause == RangeCause::Split {
+                    made_with.entry(*range).or_insert((*generation, voters));
+                }
                 if let Some(node) = node {
                     held.insert((*range, node));
+                    // D-211
+                    left_at.remove(&(*range, node));
+                    had_left.remove(&(*range, node));
                     // D-142: a right half a split's apply makes on a quarantined replica of its
                     // parent takes the quarantine in the split's own batch (D-130), before the
                     // statement, which a crash can leave to the next start. That is D-130's rule,
@@ -3146,6 +3220,22 @@ pub fn right_halves_of(
                 split_of.entry(*right).or_insert((*range, *index));
                 if let Some(node) = node {
                     applied_the_split.insert((*right, node));
+                    // D-214: the apply makes no right half beside a part of it. On a voter of
+                    // the parent it would have made one, with the parent's quarantine (D-130).
+                    // A right half that is made here all the same, or later, is in `held`.
+                    // D-211: nor on a node that left it later than it was first made.
+                    if let Some((first, with)) = made_with.get(right)
+                        && with.contains(&node)
+                        && under_quarantine.contains(&(*range, node))
+                    {
+                        let parts = parts_of(*right, &split_of);
+                        if parts.iter().any(|part| held.contains(&(*part, node))) {
+                            beside_a_part.insert((*right, node));
+                        }
+                        if left_at.get(&(*right, node)).is_some_and(|at| at > first) {
+                            had_left.insert((*right, node));
+                        }
+                    }
                 }
             }
             TraceEvent::RaftLeader { server, range, .. } => {
@@ -3182,6 +3272,8 @@ pub fn right_halves_of(
                 stuck: BTreeMap::new(),
                 others: BTreeSet::new(),
                 quarantined: BTreeSet::new(),
+                beside_a_part: BTreeSet::new(),
+                had_left: BTreeSet::new(),
                 led_since_heal: led_since.get(&range).copied().unwrap_or(0),
                 leader_at_end: leader.get(&range).copied(),
             };
@@ -3209,11 +3301,35 @@ pub fn right_halves_of(
                     if holds && made_quarantined.contains(&(range, voter)) {
                         half.quarantined.insert(voter);
                     }
+                    // D-214
+                    if !holds && beside_a_part.contains(&(range, voter)) {
+                        half.beside_a_part.insert(voter);
+                    }
+                    // D-211
+                    if had_left.contains(&(range, voter)) {
+                        half.had_left.insert(voter);
+                    }
                 }
             }
             Some((range, half))
         })
         .collect()
+}
+
+/// The ranges that `range` has split into, however often, by `split_of`: each right half's parent
+/// and split.
+// D-214
+fn parts_of(range: u64, split_of: &BTreeMap<u64, (u64, u64)>) -> BTreeSet<u64> {
+    let mut parts = BTreeSet::new();
+    let mut split = vec![range];
+    while let Some(range) = split.pop() {
+        for (right, _) in split_of.iter().filter(|(_, (parent, _))| *parent == range) {
+            if parts.insert(*right) {
+                split.push(*right);
+            }
+        }
+    }
+    parts
 }
 
 /// How many descriptors a split made, by the first apply of each meta index, won a key meta
@@ -3615,10 +3731,15 @@ impl Report {
     // D-113: §6, #220.
     #[must_use]
     pub fn meta_lags_excused(&self) -> Vec<MetaLag> {
+        self.meta_lags_that(RightHalf::excused)
+    }
+
+    /// The lags of the live ranges that are right halves for which `reading` holds.
+    fn meta_lags_that(&self, reading: impl Fn(&RightHalf) -> bool) -> Vec<MetaLag> {
         let halves = self.right_halves();
         self.meta_lags_of_live_ranges()
             .into_iter()
-            .filter(|lag| halves.get(&lag.range).is_some_and(RightHalf::excused))
+            .filter(|lag| halves.get(&lag.range).is_some_and(&reading))
             .collect()
     }
 
@@ -3629,15 +3750,16 @@ impl Report {
     // D-142
     #[must_use]
     pub fn meta_lags_excused_by_the_quarantine(&self) -> Vec<MetaLag> {
-        let halves = self.right_halves();
-        self.meta_lags_of_live_ranges()
-            .into_iter()
-            .filter(|lag| {
-                halves
-                    .get(&lag.range)
-                    .is_some_and(RightHalf::excused_by_the_quarantine)
-            })
-            .collect()
+        self.meta_lags_that(RightHalf::excused_by_the_quarantine)
+    }
+
+    /// The lags of [`Report::meta_lags_excused`] that only D-214's reading excuses: a right half
+    /// with a voter whose split's apply made no replica of it beside a part of it
+    /// ([`RightHalf::excused_beside_a_part`]). What the sweep prints of that reading.
+    // D-214
+    #[must_use]
+    pub fn meta_lags_excused_beside_a_part(&self) -> Vec<MetaLag> {
+        self.meta_lags_that(RightHalf::excused_beside_a_part)
     }
 
     /// The meta convergence bound (SHARD.md §8): after the last fault's heal (PROPOSED D-150),
@@ -3968,7 +4090,8 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
+    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -3980,7 +4103,8 @@ impl Report {
             self.meta_converges()?;
             self.retries_take_effect()?;
         }
-        self.losses_are_named()
+        self.losses_are_named()?;
+        self.checked.no_vote_after_a_loss()
     }
 }
 
@@ -3988,7 +4112,7 @@ impl Report {
 mod tests {
     //! The readings' reasoning on records written by hand, one shape each.
 
-    use ananke_env::{MetaDescriptor, RangeRemovedCause};
+    use ananke_env::{MetaDescriptor, RangeRemovedCause, RemovalKept};
 
     use super::*;
 
@@ -4063,7 +4187,7 @@ mod tests {
                 learners: Vec::new(),
             });
         };
-        let mut watch = Watch::new(true);
+        let mut watch = Watch::new(Variants::default(), true);
         holds(&[1, 2, 3]);
         env.trace(TraceEvent::RaftLeader {
             server: 1,
@@ -4735,6 +4859,17 @@ mod tests {
         made
     }
 
+    /// `range` as an install makes it on `node`, which was re-seeded: quarantined by its own
+    /// statement (D-109 §2).
+    // D-214
+    fn given(ms: u64, node: u32, range: u64) -> [TraceRecord; 2] {
+        let mut made = created(ms, node, range);
+        if let TraceEvent::RangeCreated { cause, .. } = &mut made.event {
+            *cause = RangeCause::Snapshot;
+        }
+        [made, reseeded(ms, node, range)]
+    }
+
     /// D-130's shape on `node`: its replica of the parent re-seeded and so quarantined, the
     /// split's apply making the right half on it, and the right half stated quarantined after.
     // D-142
@@ -5069,6 +5204,7 @@ mod tests {
                 generation: 2,
                 incarnation: 1,
                 cause: RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         records.extend(installed_quarantined(40));
@@ -5389,6 +5525,248 @@ mod tests {
             "made on a right half the rule quarantined, before either statement"
         );
         assert!(half.excused());
+    }
+
+    /// A voter that lost its store, and whose parent's log brought the split after a part of the
+    /// right half had come (D-214). The apply made no right half there. Before D-214 it made one,
+    /// quarantined under D-130, and the exception counts the voter as it counted that replica: with
+    /// a placeholder beside it the range is excused, and with none it is asked, since then #220 is
+    /// no part of the wedge. What a part has split into is a part too. The voter counts on after
+    /// its node has started again, and the range is told apart from one that D-142's reading alone
+    /// excuses.
+    ///
+    /// The range stays asked where the apply would have made no such replica, and where the state
+    /// that it left has ended: the node's range is no part of the right half, the parent is not
+    /// quarantined or no longer is, the node was no voter of the parent at the split, the node was
+    /// refused again, or an install gave it the right half since, which D-142 leaves asked.
+    // D-214
+    #[test]
+    fn a_voter_whose_split_made_nothing_beside_a_part_counts_as_one_that_cannot_vote() {
+        const PART: u64 = 20;
+        const DEEPER: u64 = 21;
+        const APART: u64 = 30;
+        let splits = |ms, range, right| {
+            let event = TraceEvent::RangeSplit {
+                range,
+                right,
+                key: Bytes::from_static(b"t"),
+                index: 70,
+            };
+            record(ms, 2, event)
+        };
+        // `node` lost its store. It is given `here`, and then its parent applies the split.
+        let applies_beside = |node, here| {
+            let mut records = vec![refused(21, node), reseeded(22, node, PARENT)];
+            records.extend(given(25, node, here));
+            records.push(applied_the_split(30, node));
+            records
+        };
+        // Node 2 alone can vote, node 1 is a placeholder that no apply ends, and node 3 is the
+        // one that lost its store.
+        let mut start = wedged();
+        start.remove(6);
+        start.extend([splits(20, RIGHT, PART), splits(20, PART, DEEPER)]);
+        let of_node_3 = |records: Vec<TraceRecord>| [start.clone(), records].concat();
+        let one = BTreeSet::from([3]);
+        let none = BTreeSet::new();
+
+        let beside = applies_beside(3, PART);
+        // The list that the sweep prints of each reading goes by that reading alone.
+        let report = report_over(beside.clone(), 0);
+        let has = |lags: Vec<MetaLag>| lags.iter().any(|lag| lag.range == RIGHT);
+        assert!(has(report.meta_lags_excused()));
+        assert!(has(report.meta_lags_excused_beside_a_part()));
+        assert!(!has(report.meta_lags_excused_by_the_quarantine()));
+        let since = |records: &[TraceRecord]| [&beside[..], records].concat();
+        let node = NodeId::new(3);
+        let starts_again = [
+            record(40, 3, TraceEvent::NodeCrashed { node }),
+            recovered(41, 3, PARENT, RecoveredAs::Quarantined),
+            recovered(41, 3, PART, RecoveredAs::Quarantined),
+        ];
+        for (what, records) in [
+            ("beside a part", beside.clone()),
+            ("beside a part of a part", applies_beside(3, DEEPER)),
+            ("and its node started again", since(&starts_again)),
+        ] {
+            let half = read(&of_node_3(records));
+            assert_eq!(half.able, BTreeSet::from([2]), "{what}");
+            assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!((&half.others, &half.beside_a_part), (&one, &one), "{what}");
+            assert_eq!(half.quarantined, none, "{what}: it holds no replica");
+            assert!(half.excused() && half.excused_beside_a_part(), "{what}");
+            assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
+        }
+
+        let mut unmarked = beside.clone();
+        unmarked.remove(1);
+        let mut ended = beside.clone();
+        ended.insert(2, recovered(23, 3, PARENT, RecoveredAs::Neither));
+        for (what, records) in [
+            ("its range is no part", applies_beside(3, APART)),
+            ("its parent is not quarantined", unmarked),
+            ("its parent's quarantine had ended", ended),
+            (
+                "it was refused again",
+                since(&[refused(40, 3), created(50, 3, PARENT)]),
+            ),
+            (
+                "an install gave it the right half",
+                since(&given(40, 3, RIGHT)),
+            ),
+        ] {
+            let half = read(&of_node_3(records));
+            assert_eq!(half.others, one, "{what}");
+            assert_eq!(half.beside_a_part, none, "{what}");
+            assert_eq!(half.quarantined, none, "{what}");
+            assert!(!half.excused(), "{what}");
+        }
+        // The right half was made with other voters, and node 3 joined it since.
+        let mut records = of_node_3(since(&[voters_of_the_right_half(40, &[1, 2, 3])]));
+        if let TraceEvent::RangeCreated { voters, .. } = &mut records[4].event {
+            *voters = vec![1, 2, 4];
+        }
+        let half = read(&records);
+        assert_eq!((&half.others, &half.beside_a_part), (&one, &none));
+        assert!(!half.excused(), "it was no voter at the split");
+
+        // The apply before D-214, which made the right half over the part: D-142's reading.
+        let built = [made_by_the_split(30, 3), reseeded(31, 3, RIGHT)];
+        let half = read(&of_node_3(since(&built)));
+        assert_eq!((&half.quarantined, &half.beside_a_part), (&one, &none));
+        assert!(half.excused_by_the_quarantine() && !half.excused_beside_a_part());
+
+        // Node 1 the same as node 3, so no placeholder is left.
+        let mut records = start.clone();
+        records.remove(5);
+        records.extend([applies_beside(1, PART), applies_beside(3, PART)].concat());
+        let half = read(&records);
+        assert_eq!(half.beside_a_part, BTreeSet::from([1, 3]));
+        assert!(half.others_that_keep_it_asked().is_empty());
+        assert!(!half.a_majority_were_220_fixed());
+        assert!(!half.excused(), "no placeholder");
+        assert!(!half.excused_beside_a_part(), "no placeholder");
+    }
+
+    /// A voter that left the right half, was brought back into its group, and lost its store
+    /// (D-211). Its parent's log brings the split, and the apply makes no right half from before
+    /// the removal. Before D-211 it made one, quarantined under D-130, and the exception counts
+    /// the voter as it counted that replica. The removal is read off its own record, and off the
+    /// node's next start. The node can also have left it since it lost its store.
+    ///
+    /// The range stays asked where the apply does make the right half, where it would not have
+    /// made such a replica before D-211 either, and where the state that it left has ended.
+    // D-211
+    #[test]
+    fn a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote() {
+        let left = |ms, range, excluded_at| {
+            let event = TraceEvent::RangeRemoved {
+                range,
+                generation: 2,
+                incarnation: 1,
+                cause: RangeRemovedCause::Collected,
+                kept: Some(RemovalKept {
+                    seq: 1,
+                    excluded_at,
+                    term: 2,
+                    vote: None,
+                }),
+            };
+            record(ms, 3, event)
+        };
+        let starts = |ms, node, ranges: &[u64], departed: &[(u64, u64)]| {
+            let event = TraceEvent::RangesRestated {
+                ranges: ranges.to_vec(),
+                run: 1,
+                departed: departed.to_vec(),
+            };
+            record(ms, node, event)
+        };
+        // Node 2 alone can vote, and node 1 is a placeholder that no apply ends. Node 3 loses its
+        // store after `before`, and its parent applies the split after `between`.
+        let replays = |before: &[TraceRecord], between: &[TraceRecord]| {
+            let mut records = wedged();
+            records.remove(6);
+            let lost = [refused(21, 3), reseeded(22, 3, PARENT)];
+            records.extend([before, &lost, between, &[applied_the_split(30, 3)]].concat());
+            records
+        };
+        let one = BTreeSet::from([3]);
+        let none = BTreeSet::new();
+        let removed = [left(12, RIGHT, 3)];
+        let since = |records: &[TraceRecord]| [&replays(&removed, &[])[..], records].concat();
+
+        let [made, marked] = given(24, 3, RIGHT);
+        for (what, records) in [
+            ("its removal says so", since(&[])),
+            (
+                "its start says so",
+                replays(&[], &[starts(23, 3, &[PARENT], &[(RIGHT, 3)])]),
+            ),
+            (
+                "another node starts and says that it left nothing",
+                replays(&removed, &[starts(25, 2, &[PARENT, RIGHT], &[])]),
+            ),
+            ("another node is refused", since(&[refused(40, 4)])),
+            (
+                "it was given the right half and left it since",
+                replays(&[], &[made, marked, left(26, RIGHT, 3)]),
+            ),
+        ] {
+            let half = read(&records);
+            assert_eq!(half.able, BTreeSet::from([2]), "{what}");
+            assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!((&half.others, &half.had_left), (&one, &one), "{what}");
+            assert_eq!(half.quarantined, none, "{what}: it has no replica");
+            assert!(half.excused(), "{what}");
+            assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
+        }
+
+        let mut unmarked = since(&[]);
+        unmarked.remove(unmarked.len() - 2);
+        for (what, records) in [
+            ("it left another range", replays(&[left(12, 30, 3)], &[])),
+            (
+                "it left the right half no later than that was made",
+                replays(&[left(12, RIGHT, 2)], &[]),
+            ),
+            ("its parent is not quarantined", unmarked),
+            (
+                "it was refused again",
+                since(&[refused(40, 3), created(50, 3, PARENT)]),
+            ),
+            (
+                "an install gave it the right half before the split",
+                replays(&removed, &given(25, 3, RIGHT)),
+            ),
+            (
+                "a start shows the right half that an install gave it",
+                replays(&removed, &[starts(25, 3, &[PARENT, RIGHT], &[(RIGHT, 3)])]),
+            ),
+            (
+                "an install gave it the right half after the split",
+                since(&given(40, 3, RIGHT)),
+            ),
+        ] {
+            let half = read(&records);
+            assert_eq!(half.others, one, "{what}");
+            assert_eq!(half.had_left, none, "{what}");
+            assert_eq!(half.quarantined, none, "{what}");
+            assert!(!half.excused(), "{what}");
+        }
+        // The right half was made with other voters, and node 3 joined it since.
+        let mut records = since(&[voters_of_the_right_half(40, &[1, 2, 3])]);
+        if let TraceEvent::RangeCreated { voters, .. } = &mut records[4].event {
+            *voters = vec![1, 2, 4];
+        }
+        let half = read(&records);
+        assert_eq!((&half.others, &half.had_left), (&one, &none));
+        assert!(!half.excused(), "it was no voter at the split");
+
+        // The apply before D-211, which made the right half again: D-142's reading.
+        let half = read(&since(&[made_by_the_split(30, 3), reseeded(31, 3, RIGHT)]));
+        assert_eq!((&half.quarantined, &half.had_left), (&one, &none));
+        assert!(half.excused_by_the_quarantine());
     }
 
     /// A run's report with its trace replaced by `records`: the last fault healed at [`HEAL`],
