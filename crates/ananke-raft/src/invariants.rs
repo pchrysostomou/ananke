@@ -415,6 +415,8 @@ struct Took {
     /// named last. The longest reach counts, since a leader may have heard any of them, until
     /// it has heard a later one ([`Self::heard`]).
     gone: Vec<(Option<u64>, Reach)>,
+    /// The terms whose leader has heard last from this node that it has no store.
+    no_store: BTreeSet<Term>,
 }
 
 impl Took {
@@ -470,7 +472,9 @@ impl Took {
         self.incarnation = Some(incarnation);
     }
 
-    /// A leader of `term` accepts a change. No store has answered it yet.
+    /// A leader of `term` accepts a change. No store has answered it yet. The leader's own
+    /// record of a learner begins anew here, so its first answer, whatever it says of a store,
+    /// is not traced as another one's. What the leader heard before is its last word no more.
     fn forget(&mut self, term: Term) {
         self.here.remove(&term);
         for (_, reach) in &mut self.gone {
@@ -479,11 +483,22 @@ impl Took {
         if let Some(crashed) = &mut self.crashed {
             crashed.remove(&term);
         }
+        self.no_store.remove(&term);
     }
 
     /// The leader of `term` hears the store at `incarnation`. So it knows that the server's
     /// earlier stores are gone, and what they had taken counts no more.
+    ///
+    /// The incarnation 0 is that of a server with no store (RAFT.md §1). Such an answer does not
+    /// say when that was, and it can come late: a placeholder's can arrive behind the first
+    /// answers of the store that took its place. So it takes nothing from a store that the
+    /// leader hears after it. While it is the leader's last word, no store that has ended counts.
     fn heard(&mut self, term: Term, incarnation: u64) {
+        if incarnation == 0 {
+            self.no_store.insert(term);
+            return;
+        }
+        self.no_store.remove(&term);
         let ended = self
             .gone
             .iter()
@@ -496,10 +511,13 @@ impl Took {
 
     /// How far a store of this node took the log of the leader of `term`.
     fn reach(&self, term: Term) -> Index {
-        [Some(&self.here), self.crashed.as_ref()]
+        let there = [Some(&self.here), self.crashed.as_ref()];
+        let gone = self.gone.iter().map(|(_, reach)| reach);
+        let gone = gone.filter(|_| !self.no_store.contains(&term));
+        there
             .into_iter()
             .flatten()
-            .chain(self.gone.iter().map(|(_, reach)| reach))
+            .chain(gone)
             .filter_map(|reach| reach.get(&term))
             .fold(0, |longest, &index| index.max(longest))
     }
@@ -564,7 +582,8 @@ struct Accepted {
 ///
 /// The leader hears of another store by its first answer, and traces that it forgets what it
 /// knew of the voter (`RaftProgressReset`, D-042). From then on the earlier stores count for
-/// nothing.
+/// nothing. If the voter answers that it has no store, no store that has ended counts until the
+/// leader hears one again.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began.
 #[derive(Default)]

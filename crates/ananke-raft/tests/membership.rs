@@ -61,10 +61,10 @@ struct Group {
     inbox: Vec<(ServerId, ServerId, Message)>,
     events: Vec<TraceEvent>,
     /// The store incarnation each server's AppendEntries answers carry, stamped at
-    /// the send (D-042). The harness numbers a server's stores 0, 1, ...: 0 for its
-    /// first store, and the next number from each [`Group::reseed`]. A server
-    /// numbers its first store 1 (`FIRST_INCARNATION`), but the core reads only
-    /// whether the number changed (D-087), so the harness's numbers serve.
+    /// the send (D-042). A server's first store has the number 1, as a server numbers
+    /// it (`FIRST_INCARNATION`), and each [`Group::reseed`] gives the next number. The
+    /// core reads only whether the number changed (D-087). Check 13 reads 0 as a
+    /// server that has no store (D-216).
     incarnations: BTreeMap<ServerId, u64>,
 }
 
@@ -138,13 +138,13 @@ impl Group {
             vec![],
         );
         self.cores.insert(id, fresh);
-        *self.incarnations.entry(id).or_insert(0) += 1;
+        *self.incarnations.entry(id).or_insert(1) += 1;
     }
 
     /// The incarnation of `id`'s current store, as [`Group::incarnations`]
     /// numbers it: what its AppendEntries answers carry from here.
     fn incarnation(&self, id: ServerId) -> u64 {
-        self.incarnations.get(&id).copied().unwrap_or(0)
+        self.incarnations.get(&id).copied().unwrap_or(1)
     }
 
     /// `id`'s node refuses its store and gives it another one, which is empty
@@ -1100,6 +1100,84 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
         0,
         "the third holds nothing"
     );
+    assert_eq!(group.check_13(), Ok(()));
+}
+
+/// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused
+/// server.
+fn without_a_store(group: &Group) -> Input {
+    Input::Message {
+        from: s(4),
+        message: Message::AppendEntriesResponse {
+            term: group.cores[&s(1)].term(),
+            success: false,
+            prev_index: 0,
+            match_index: 0,
+            hint: 1,
+            echo: 0,
+            local: 0,
+            incarnation: 0,
+            refused: true,
+        },
+        now: 0,
+    }
+}
+
+/// Two servers join in one change, and server 4 loses its store after it has ended its round.
+/// It has no other one yet, and says so. The leader keeps the round all the same, and names 4
+/// once 5 has ended its own. The check names the entry.
+// D-216
+#[test]
+fn a_new_voter_that_has_said_that_it_has_no_store_fails_check_13() {
+    let (mut group, target) = adding(&[4, 5], &config(Variant::Correct));
+    let of = |id: ServerId, from: ServerId, to: ServerId| from == id || to == id;
+    group.settle_where(|from, to, _| !of(s(5), from, to));
+    assert_eq!(group.rounds(4), [(0, target, true)], "4 has caught up");
+
+    group.lose_store(s(4));
+    let answer = without_a_store(&group);
+    group.step(s(1), answer);
+    assert_eq!(group.resets(4), 1, "the leader has heard that 4 has none");
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, _| !of(s(4), from, to));
+
+    assert!(group.takes_on(4));
+    let why = format!("before the learner's log reached its round target {target}");
+    assert!(group.check_13().unwrap_err().ends_with(&why));
+}
+
+/// Server 4 joins alone, and an answer from before it had a store comes late: behind the first
+/// answer of the store that it has now, and before the one that ends the round. That store is
+/// lost by then, and the leader has not heard so. Its joint entry rests on what it knows, and
+/// the check passes it.
+// D-216
+#[test]
+fn a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13() {
+    let whole = RaftConfig {
+        max_batch: 8,
+        ..config(Variant::Correct)
+    };
+    let (mut group, target) = adding(&[4], &whole);
+    // The trace names the store that takes the first one's place. It refuses the no-op, which
+    // does not fit an empty log. The leader hears that, and sends the whole log.
+    group.lose_store(s(4));
+    for _ in 0..2 {
+        group.deliver_where(&|_, _, _| true);
+    }
+    group.settle_where(|from, _, _| from != s(4));
+    assert_eq!(group.cores[&s(4)].last_index(), target, "4 took the no-op");
+    group.lose_store(s(4));
+
+    let answer = without_a_store(&group);
+    group.step(s(1), answer);
+    assert_eq!(group.resets(4), 1, "the leader has heard that 4 has none");
+    assert_eq!(group.rounds(4), [], "and no answer has ended the round");
+    group.settle_where(|_, to, _| to != s(4));
+
+    assert_eq!(group.resets(4), 2, "then it has heard the store");
+    assert_eq!(group.rounds(4), [(0, target, true)]);
+    assert!(group.takes_on(4));
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
     assert_eq!(group.check_13(), Ok(()));
 }
 
