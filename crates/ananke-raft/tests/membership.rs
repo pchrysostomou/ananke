@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use ananke_env::TraceEvent;
+use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::Message;
@@ -145,6 +145,63 @@ impl Group {
     /// numbers it: what its AppendEntries answers carry from here.
     fn incarnation(&self, id: ServerId) -> u64 {
         self.incarnations.get(&id).copied().unwrap_or(0)
+    }
+
+    /// `id`'s node refuses its store and gives it another one, which is empty
+    /// ([`Group::reseed`]). The trace says so as the node's next start does.
+    fn lose_store(&mut self, id: ServerId) {
+        self.reseed(id);
+        let (server, range) = (id.0, self.cores[&id].config().range);
+        self.events.extend([
+            TraceEvent::RaftRefused {
+                server,
+                reason: "lost".into(),
+            },
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index: 1,
+            },
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                term: 0,
+                applied: 0,
+                last_index: 0,
+                incarnation: self.incarnation(id),
+                state: RecoveredAs::Refused,
+            },
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term: 0,
+                role: "follower",
+                received: None,
+            },
+        ]);
+    }
+
+    /// How often leader 1 heard that `follower` answers from another store than before.
+    fn resets(&self, follower: u64) -> usize {
+        let of_it = |event: &&TraceEvent| matches!(event, TraceEvent::RaftProgressReset { server: 1, follower: of, .. } if *of == follower);
+        self.events.iter().filter(of_it).count()
+    }
+
+    /// Whether a joint entry of leader 1 takes `voter` on.
+    fn takes_on(&self, voter: u64) -> bool {
+        self.events.iter().any(|event| {
+            matches!(event, TraceEvent::RaftConfig { server: 1, joint: true, new, .. }
+                if new.contains(&voter))
+        })
+    }
+
+    /// What check 13 says of the trace. The records that name no server are leader 1's.
+    fn check_13(&self) -> Result<(), String> {
+        let minimum = self.cores[&s(1)].config().election_ticks.0;
+        let mut checker = invariants::Checker::for_membership(3, minimum);
+        let traced = |event| invariants::Traced::new(Some(1), event);
+        checker.extend(self.events.iter().map(traced));
+        checker.incoming_voters()
     }
 
     /// The catch-up rounds the trace shows ending for `learner`: each round's
@@ -929,6 +986,121 @@ fn check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change(
             }
         }
     }
+}
+
+/// Leader 1 of servers 1, 2 and 3, once it has accepted a change that adds `learners`, and the
+/// index of the change's no-op. That is the target of their first rounds.
+fn adding(learners: &[u64], config: &RaftConfig) -> (Group, Index) {
+    let voters: &[u64] = &[1, 2, 3];
+    let mut members = vec![(1, voters), (2, voters), (3, voters)];
+    members.extend(learners.iter().map(|id| (*id, &[][..])));
+    let mut group = Group::with_config(&members, config);
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    let outputs = group.step(s(1), Input::Change(ids(&[voters, learners].concat())));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let target = group.cores[&s(1)].last_index();
+    (group, target)
+}
+
+/// Whether the message carries entries to server 4.
+fn fills_4(to: ServerId, message: &Message) -> bool {
+    to == s(4) && matches!(message, Message::AppendEntries { entries, .. } if !entries.is_empty())
+}
+
+/// Two servers join in one change. Server 4 ends its round, and then its store is lost. The
+/// leader hears the next one, which is empty, and forgets the server's progress (D-042). It
+/// keeps the round. So once 5 has ended its own, the joint entry names 4 too, whose leader
+/// knows that it holds nothing. The check names the entry. A leader that takes back the round
+/// is D-212's.
+// D-216
+#[test]
+fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
+    let (mut group, target) = adding(&[4, 5], &config(Variant::Correct));
+    let of_5 = |from: ServerId, to: ServerId| from == s(5) || to == s(5);
+    group.settle_where(|from, to, _| !of_5(from, to));
+    assert_eq!(group.rounds(4), [(0, target, true)], "4 has caught up");
+
+    group.lose_store(s(4));
+    // What the leader sends to fill the next store stays on its way.
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, message| !of_5(from, to) && !fills_4(to, message));
+    assert_eq!(group.resets(4), 1, "the leader has heard the next store");
+    assert_eq!(group.check_13(), Ok(()), "no joint entry yet");
+    group.settle_where(|_, to, message| !fills_4(to, message));
+
+    assert!(group.takes_on(4));
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
+    let why = format!("before the learner's log reached its round target {target}");
+    assert!(group.check_13().unwrap_err().ends_with(&why));
+}
+
+/// Server 4 joins alone. Its first store takes the change's no-op, and the answer is held on
+/// the wire. The store is lost, and the leader hears the next one, which is empty. Then the held
+/// answer comes and ends the round, and the joint entry names 4. The check names the entry.
+// D-216
+#[test]
+fn a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13() {
+    let (mut group, target) = adding(&[4], &config(Variant::Correct));
+    let answers = |from: ServerId, message: &Message| {
+        from == s(4)
+            && matches!(message, Message::AppendEntriesResponse { success: true, match_index, .. }
+                if *match_index >= target)
+    };
+    group.settle_where(|from, _, message| !answers(from, message));
+    assert_eq!(group.cores[&s(4)].last_index(), target, "4 took the no-op");
+
+    group.lose_store(s(4));
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, message| !answers(from, message) && !fills_4(to, message));
+    assert_eq!(group.resets(4), 1, "the leader has heard the next store");
+    assert_eq!(group.rounds(4), [], "and no answer has ended the round");
+    group.settle_where(|_, to, message| !fills_4(to, message));
+
+    assert_eq!(group.rounds(4), [(0, target, true)]);
+    assert!(group.takes_on(4));
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
+    let why = format!("before the learner's log reached its round target {target}");
+    assert!(group.check_13().unwrap_err().ends_with(&why));
+}
+
+/// The same leader after server 4 has lost two stores. It heard the first one, which was empty.
+/// The second took the change's no-op, and is lost too before the leader hears it. By its
+/// answers the leader learns that the first is gone, and nothing of what came after. So the
+/// joint entry rests on what the leader knows, and the check passes it.
+// D-216
+#[test]
+fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
+    let whole = RaftConfig {
+        max_batch: 8,
+        ..config(Variant::Correct)
+    };
+    let (mut group, target) = adding(&[4], &whole);
+    // The first store refuses the no-op, which does not fit an empty log. The leader hears that,
+    // and the whole log that it sends then comes to the second store.
+    for _ in 0..2 {
+        group.deliver_where(&|_, _, _| true);
+    }
+    group.lose_store(s(4));
+    group.settle_where(|from, _, _| from != s(4));
+    assert_eq!(
+        group.cores[&s(4)].last_index(),
+        target,
+        "the second took the no-op"
+    );
+
+    group.lose_store(s(4));
+    group.settle_where(|_, to, _| to != s(4));
+    assert_eq!(group.resets(4), 1, "the leader has heard the second");
+    assert_eq!(group.rounds(4), [(0, target, true)]);
+    assert!(group.takes_on(4));
+    assert_eq!(
+        group.cores[&s(4)].last_index(),
+        0,
+        "the third holds nothing"
+    );
+    assert_eq!(group.check_13(), Ok(()));
 }
 
 /// A success from a removed replica's old store, held on the wire while the replica

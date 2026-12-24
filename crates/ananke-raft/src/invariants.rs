@@ -388,14 +388,6 @@ struct Verdicts {
 /// Per term, how far a log reached with entries of that term.
 type Reach = BTreeMap<Term, Index>;
 
-/// Keeps the longer reach of each term.
-fn keep_longest(kept: &mut Reach, reach: Reach) {
-    for (term, index) in reach {
-        let longest = kept.entry(term).or_default();
-        *longest = index.max(*longest);
-    }
-}
-
 /// What one node's replicas of one group took into their logs, by the term of the entries. The
 /// node can have several, one after the other: each is a store of its own, with its own
 /// incarnation.
@@ -419,9 +411,10 @@ struct Took {
     /// are durable. The start then states the shorter log first and the later term after it. A
     /// crash can cut a removal too, and then the start states another store.
     crashed: Option<Reach>,
-    /// The stores that have ended. Of two the longer reach counts, since a leader may have
-    /// heard either.
-    gone: Reach,
+    /// The stores that have ended, in their order, each with the incarnation that the trace
+    /// named last. The longest reach counts, since a leader may have heard any of them, until
+    /// it has heard a later one ([`Self::heard`]).
+    gone: Vec<(Option<u64>, Reach)>,
 }
 
 impl Took {
@@ -453,7 +446,8 @@ impl Took {
     /// The store is gone: the node refuses it, or removes the replica, or speaks of another one.
     fn ended(&mut self) {
         let here = std::mem::take(&mut self.here);
-        keep_longest(&mut self.gone, self.crashed.take().unwrap_or(here));
+        let took = self.crashed.take().unwrap_or(here);
+        self.gone.push((self.incarnation, took));
         self.now = None;
     }
 
@@ -466,7 +460,7 @@ impl Took {
         }
         if let Some(crashed) = self.crashed.take() {
             if self.incarnation.is_some_and(|last| last != incarnation) {
-                keep_longest(&mut self.gone, crashed);
+                self.gone.push((self.incarnation, crashed));
             } else {
                 let left = crashed.into_iter().filter(|(of, _)| *of < term);
                 self.here.extend(left);
@@ -479,17 +473,33 @@ impl Took {
     /// A leader of `term` accepts a change. No store has answered it yet.
     fn forget(&mut self, term: Term) {
         self.here.remove(&term);
-        self.gone.remove(&term);
+        for (_, reach) in &mut self.gone {
+            reach.remove(&term);
+        }
         if let Some(crashed) = &mut self.crashed {
             crashed.remove(&term);
         }
     }
 
+    /// The leader of `term` hears the store at `incarnation`. So it knows that the server's
+    /// earlier stores are gone, and what they had taken counts no more.
+    fn heard(&mut self, term: Term, incarnation: u64) {
+        let ended = self
+            .gone
+            .iter()
+            .position(|(store, _)| *store == Some(incarnation));
+        let earlier = ended.unwrap_or(self.gone.len());
+        for (_, reach) in &mut self.gone[..earlier] {
+            reach.remove(&term);
+        }
+    }
+
     /// How far a store of this node took the log of the leader of `term`.
     fn reach(&self, term: Term) -> Index {
-        [Some(&self.here), self.crashed.as_ref(), Some(&self.gone)]
+        [Some(&self.here), self.crashed.as_ref()]
             .into_iter()
             .flatten()
+            .chain(self.gone.iter().map(|(_, reach)| reach))
             .filter_map(|reach| reach.get(&term))
             .fold(0, |longest, &index| index.max(longest))
     }
@@ -547,10 +557,14 @@ struct Accepted {
 /// So a store that was gone before the leader accepted the change counts for nothing, whatever it
 /// had answered. Neither does a log that reaches the target with another leader's entries.
 ///
-/// What happens to the voter after its answer takes nothing back, because the leader has not
+/// What happens to the voter after its answer takes nothing back, as long as the leader has not
 /// heard of it. The voter can go on to a later term, whose leader cuts the log (#354). Its node
 /// can refuse the store, or remove the replica and make another one. Only a cut at the leader's
 /// own term counts, since no leader cuts what it has matched.
+///
+/// The leader hears of another store by its first answer, and traces that it forgets what it
+/// knew of the voter (`RaftProgressReset`, D-042). From then on the earlier stores count for
+/// nothing.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began.
 #[derive(Default)]
@@ -705,6 +719,17 @@ impl IncomingVoters {
                     && leaders.get(&(*range, leader)) == Some(&change.term)
                 {
                     change.rounds.insert(*learner, *to_index);
+                }
+            }
+            TraceEvent::RaftProgressReset {
+                server,
+                range,
+                follower,
+                incarnation,
+            } => {
+                if let Some(change) = self.changes.get(&(*range, *server)) {
+                    let term = change.term;
+                    self.replica(*range, *follower).heard(term, *incarnation);
                 }
             }
             TraceEvent::RaftConfig {
