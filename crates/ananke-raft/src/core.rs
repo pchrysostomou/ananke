@@ -423,6 +423,13 @@ pub struct RaftConfig {
     /// [`Variants`], whose bits are Phase 2's (SHARD.md, Q37).
     // D-169
     pub joint_before_caught_up: bool,
+    /// Whether the first round of a server that a change adds runs to the entry before the
+    /// change's no-op. That was the leader's last index as it took the request, the target
+    /// before D-196. An answer that a store sent before the change can then end the round, and
+    /// the joint entry can name a server whose store is gone since. No correct server sets
+    /// this. It is for check 13 of SHARD.md §8, which has to name such an entry.
+    // D-216
+    pub round_before_the_noop: bool,
 }
 
 impl Default for RaftConfig {
@@ -441,6 +448,7 @@ impl Default for RaftConfig {
             variants: Variants::correct(),
             range: crate::node::SINGLE_GROUP,
             joint_before_caught_up: false,
+            round_before_the_noop: false,
         }
     }
 }
@@ -2407,6 +2415,7 @@ impl Raft {
                 // collected and now re-added, acknowledges at most the index before
                 // the no-op.
                 let noop = self.last_index() + 1;
+                let runs_to = noop - Index::from(self.config.round_before_the_noop);
                 let mut tracked = BTreeMap::new();
                 for &learner in &learners {
                     tracked.insert(
@@ -2414,7 +2423,7 @@ impl Raft {
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target: noop,
+                            target: runs_to,
                             caught_up: false,
                         },
                     );
