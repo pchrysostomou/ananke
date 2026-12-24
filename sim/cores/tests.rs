@@ -682,6 +682,65 @@ fn a_change_to_fewer_voters_beside_an_open_fence_may_stop_the_group() {
     }
 }
 
+/// What it costs that a leader remembers no fence for a server that it brings back. Server 3 has
+/// lost its store, and leader 1 has settled the loss and told it so. Leader 1 then takes it out
+/// and brings it in again, all in one term, and one answer with the mark from before the word is
+/// under way all that time. If it arrives before the joint entry that brings server 3 back, that
+/// entry waits for one more fence, which the voters in force commit. If it arrives later, the
+/// fence stands behind a server that has been told, and it needs server 2. The group waits for
+/// server 2 if that is away, and stops for good with every server up if server 2 loses its store
+/// as well. No range comes to this: a replica that comes back gives the mark again.
+#[test]
+fn a_late_mark_of_a_server_that_was_brought_back_may_stop_the_group() {
+    for arrives in ["never", "before the joint entry", "after it"] {
+        for loses in [false, true] {
+            let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+            group.lose(3);
+            group.clock += TICK * HEARTBEAT;
+            group.tick(1, HEARTBEAT);
+            group.settle_where(|from, to, _| (from, to) == (1, 3));
+            let late = group.hold(3, 1);
+            for _ in 0..4 {
+                group.beat(1, &[1, 2, 3]);
+            }
+            assert_eq!((late.len(), group.fences(), group.words()), (1, 1, 1));
+            group.change(1, &[1, 2, 4], &[1, 2, 3, 4]);
+
+            let arrive = |group: &mut Group| {
+                for (from, to, message) in late.clone() {
+                    group.deliver(from, to, message);
+                }
+            };
+            if arrives == "before the joint entry" {
+                group.step(1, Input::Change(ids(&[1, 2, 3])));
+                arrive(&mut group);
+            }
+            // Server 2 hears nothing of the second change.
+            group.change(1, &[1, 2, 3], &[1, 3, 4]);
+            group.drop_all_of(2);
+            if arrives == "after it" {
+                arrive(&mut group);
+            }
+            assert_eq!(group.core(1).term(), 1, "one term");
+            let fences = if arrives == "never" { 1 } else { 2 };
+            assert_eq!(group.fences(), fences, "{}", group.show());
+
+            let goes_on = arrives != "after it";
+            let case = format!("the answer arrives {arrives}, server 2 loses its store: {loses}");
+            if loses {
+                group.lose(2);
+                let on = group.comes_back(&[1, 2, 3, 4]);
+                assert_eq!(on, goes_on, "{case}\n{}", group.show());
+            } else {
+                let on = group.goes_on(1, &[1, 3, 4]);
+                assert_eq!(on, goes_on, "{case}\n{}", group.show());
+                assert!(group.comes_back(&[1, 2, 3, 4]), "{case}\n{}", group.show());
+            }
+            group.verdict().unwrap();
+        }
+    }
+}
+
 /// A restart keeps the word, and a later leader raises no fence. The next loss begins without
 /// it, and the next answer raises one.
 #[test]
