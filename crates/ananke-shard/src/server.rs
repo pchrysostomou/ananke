@@ -3872,6 +3872,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         node: node_variants,
         range_variants,
     } = config;
+    let node_variants = crate::variant::forced_node(node_variants);
+    let range_variants = crate::range_variant::forced_range(range_variants);
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);

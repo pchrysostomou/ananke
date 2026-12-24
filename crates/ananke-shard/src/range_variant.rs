@@ -492,6 +492,16 @@ impl fmt::Display for RangeVariants {
     }
 }
 
+/// Temporary, never committed: `variants` with those of the parts that this process has off.
+#[must_use]
+pub fn forced_range(variants: RangeVariants) -> RangeVariants {
+    let forced: &[(u64, RangeVariant)] = &[
+    ];
+    forced.iter().fold(variants, |set, (part, variant)| {
+        if ananke_raft::forced::off(*part) { set.with(*variant) } else { set }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
