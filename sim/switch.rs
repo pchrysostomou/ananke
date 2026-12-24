@@ -49,7 +49,8 @@ impl fmt::Display for Waited {
 pub struct SwitchWaits {
     /// The installs that switched a range on a node that was up.
     pub installs: usize,
-    /// The jobs that waited for an install of their range: an entry, a take or a record.
+    /// The jobs that waited for an install or a collection of their range: an entry, a take or a
+    /// record.
     pub jobs: Waited,
     /// The installs that waited for a job of their range.
     pub for_jobs: Waited,

@@ -503,8 +503,10 @@ pub enum NodeVariant {
     /// did on D-126's own tree, failing on #225's window on the correct node too, and on the
     /// Stage C integration's tree reaches it on neither schedule, so it is not pinned and
     /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7). Since D-220 such a job waits
-    /// for the host's `Switched`, so the correct node has nothing to forget, and the unit pair
-    /// puts the job's entries into the store past the hold.
+    /// for the host's `Switched`, so the restatements have nothing to forget on the correct
+    /// node, and the unit pair puts the job's entries into the store past the hold. The
+    /// watermark still has: a record behind an entry past the snapshot runs after `Switched`,
+    /// and the replica the switch built compacts past the watermark by it.
     // PROPOSED(D-126)
     // D-220
     SwitchForgetsLateApplies,

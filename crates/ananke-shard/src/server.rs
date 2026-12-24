@@ -2294,9 +2294,10 @@ impl<E: Environment> Host for ServerHost<E> {
                     None => self.released(*range, *decided),
                 };
                 // The range's applied index is restated, in the store and in the `apply`
-                // task's state: the switch's hold against the range's jobs is let go here and
-                // not at the switch, or an entry past the snapshot applied in between would be
-                // applied again after the restate (PROPOSED D-133, D-220).
+                // task's state, and the switch's hold against the range's jobs is let go here and
+                // not at the switch. An entry past the snapshot applied in between would be
+                // applied again after the restate, were it not for D-126, which keeps its index
+                // (PROPOSED D-133, D-220).
                 self.switching.switched(*range);
                 work
             }

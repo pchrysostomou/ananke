@@ -766,21 +766,24 @@ fn switched_spans(
 /// next start opens the store by.
 ///
 /// **The switch's hold ends at `Switched`, not at the switch.** The host restates the
-/// range's applied index, in the store and in the `apply` task's state, to the snapshot's
-/// when it steps `Switched` (`ServerHost::installed`), so an entry past the snapshot that
-/// the `apply` task applies between the switch and that step is applied again after it.
-/// Let go at the switch, seed 13283's split waited out the switch, was the install's, and
-/// the job's next entry, 168, applied before the host stepped `Switched` and again after it:
-/// "applied index 168 of group 44 after 166". Held to `Switched`, every entry of the job waits
-/// until the range's applied index is the installed one.
+/// range's applied index, in the store and in the `apply` task's state, when it steps
+/// `Switched` (`ServerHost::installed`). Without D-126 it took the index back to the snapshot's
+/// there, and an entry past the snapshot that the `apply` task applied between the switch and
+/// that step was applied again after it. Let go at the switch, seed 13283's split waited out
+/// the switch, was the install's, and the job's next entry, 168, applied before the host
+/// stepped `Switched` and again after it: "applied index 168 of group 44 after 166". Held to
+/// `Switched`, every entry of the job waits until the range's applied index is the installed
+/// one.
 ///
 /// Each side asks again every `INSTALL_RETRY` (`server.rs`, a millisecond) while the
 /// other holds the range, as a non-voter's split waits out another install
 /// (`apply_removing_unless_installed`). Nothing awaits where the range is free, so a run in
-/// which the two never meet is the run it was. One that waited says so in the trace
-/// (`RaftSwitchWaited`). While a job waits, the node's other jobs wait behind it, those of its
-/// other ranges too, since one task runs them all in order (Q14). The `apply` task takes one
-/// job at a time and the `snapshot` task one switch, so a range is never held twice by one side.
+/// which the two never meet is the run it was. A job that waited says so in the trace, and so
+/// does an install onto a replica that is there (`RaftSwitchWaited`). What waits in
+/// `enter_to_make` waits in silence. While a job waits, the node's other jobs wait behind it,
+/// those of its other ranges too, since one task runs them all in order (Q14). The `apply` task
+/// takes one job at a time and the `snapshot` task one switch, so a range is never held twice by
+/// one side.
 /// [`NodeVariant::SplitAppliesInsideTheSwitch`] takes neither side's hold of the range that is
 /// installed, and [`RangeVariant::SplitIgnoresHeldRightHalf`] neither side's hold of the right
 /// half. [`NodeVariant::JobsRunInsideTheSwitch`] holds a range for a split, a change of voters
