@@ -498,6 +498,11 @@ struct Collected {
 /// Moves [`FIRST_RANGE`] off a follower that is cut off, heals, and runs until that node
 /// has collected its replica.
 fn collect() -> Collected {
+    collect_led_by(None)
+}
+
+/// [`collect`], where the range is handed to node `leader` before the heal, if one is named.
+fn collect_led_by(leader: Option<u64>) -> Collected {
     use ananke_env::{RangeRemovedCause, RebalancePhase};
     use ananke_shard::descriptor::RangeDescriptor;
     let mut cluster = Cluster::new((1..=4).map(|id| {
@@ -528,8 +533,8 @@ fn collect() -> Collected {
         panic!("no placement")
     };
     let initial = RangeDescriptor::decode(bytes).unwrap();
-    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
-    let departing = (1..=3).find(|n| *n != leader).unwrap();
+    let first_leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    let departing = (1..=3).find(|n| *n != first_leader).unwrap();
     let mut commit_to_collection = None;
     let (victim, cfg) = cluster.nodes[departing as usize - 1].clone();
     let peers: Vec<_> = cluster
@@ -579,6 +584,14 @@ fn collect() -> Collected {
     let committed = trace.iter().find(|r| matches!(r.event,
         TraceEvent::RaftCommit { range: FIRST_RANGE, index: through, .. } if through >= index
     )).expect("the final configuration committed").at;
+    if let Some(to) = leader {
+        assert_eq!(
+            cluster.call(FIRST_RANGE, Command::Transfer { to }),
+            Reply::Outcome(Outcome::Done)
+        );
+        cluster.sim.run_for(Duration::from_secs(1));
+        assert_eq!(raft::leader_of_range(&cluster.sim, FIRST_RANGE), to);
+    }
     cluster.sim.heal();
     let mut cursor = cluster.sim.trace_len();
     let mut collected = None;
@@ -639,6 +652,58 @@ fn a_node_that_collected_its_replica_refuses_a_request_as_one_that_holds_none() 
     );
     // D-168: the operator changes voters, so check 15 is asked.
     ananke_shard::invariants::all_for_moves(&cluster.sim.trace()).unwrap();
+}
+
+/// A collector asks a voter where a frame to it would go: at the address in the node's
+/// configuration, or else at the one that range 0 registered (D-159). Node 4 joined later, so
+/// no configuration names it, and here it leads the range. The dropped node's first read goes
+/// to the other two voters, which prove nothing, and asks range 0 for node 4's address. Its
+/// second one reaches node 4. A collector that knew its configuration alone would keep the
+/// replica for as long as node 4 leads.
+// D-166: a collection read takes the route of every other frame.
+#[test]
+fn a_dropped_node_collects_on_the_read_of_a_leader_that_only_range_0_knows() {
+    use ananke_shard::client::CollectionRead;
+    let Collected {
+        cluster, departing, ..
+    } = collect_led_by(Some(4));
+    let configured = &cluster.nodes[departing as usize - 1].1.servers;
+    assert!(configured.iter().all(|(id, _)| *id != ServerId(4)));
+    let trace = cluster.sim.trace();
+    let mut reads: BTreeMap<u64, BTreeSet<_>> = BTreeMap::new();
+    let mut answered = BTreeSet::new();
+    for record in &trace {
+        match &record.event {
+            TraceEvent::MessageSent { to, payload, .. } => {
+                if let Ok(read) = CollectionRead::decode(payload.clone())
+                    && read.proving() == Some(ServerId(departing))
+                {
+                    reads.entry(read.request.seq).or_default().insert(*to);
+                }
+            }
+            TraceEvent::RangeCollectionAnswered {
+                server,
+                range: FIRST_RANGE,
+                asker,
+                ..
+            } if *asker == departing => {
+                answered.insert(*server);
+            }
+            _ => {}
+        }
+    }
+    let others = (1..=3).filter(|node| *node != departing).map(server_addr);
+    let configured: BTreeSet<_> = others.collect();
+    let mut all = configured.clone();
+    all.insert(server_addr(4));
+    assert_eq!(
+        reads.into_values().collect::<Vec<_>>(),
+        [configured, all],
+        "the first read had no address of node 4, and the second had"
+    );
+    assert_eq!(answered, BTreeSet::from([4]), "node 4 alone answered");
+    // D-168: the operator changes voters, so check 15 is asked.
+    ananke_shard::invariants::all_for_moves(&trace).unwrap();
 }
 
 /// A node that has left a range and finds its engine's directory empty is fresh again (#43), and

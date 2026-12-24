@@ -9831,6 +9831,9 @@ struct NodeMembershipCoverage {
     longest_run: f64,
     /// The ranges that nodes left and came back to (D-211).
     returns: collection::Returns,
+    /// What the timer check and the majority rule had to judge.
+    // D-166
+    judged: raft::Judged,
 }
 
 impl NodeMembershipCoverage {
@@ -9903,6 +9906,7 @@ impl NodeMembershipCoverage {
 
     fn merge(&mut self, other: Self) {
         self.returns.add(other.returns);
+        self.judged.add(other.judged);
         self.seeds += other.seeds;
         self.uniform_seeds += other.uniform_seeds;
         self.grows_completed += other.grows_completed;
@@ -10263,6 +10267,20 @@ impl NodeMembershipCoverage {
                 );
             }
         }
+        // The shrink drops nodes 4 and 5 from every range, and their collectors delete what
+        // they held. A node may never have heard that it was dropped, so its replica was a
+        // voter to the end, and a timer check that does not know of the removal calls it silent.
+        // D-166
+        assert_eq!(
+            (self.judged.runs as u64, self.judged.uniform as u64),
+            (self.seeds, self.uniform_seeds),
+            "the timer check and the majority rule were not asked of every run: {self:?}"
+        );
+        assert!(
+            self.judged.silent > 0,
+            "no node removed a voter that was then silent past the timer's bound, so the timer \
+             check had no removal to judge: {self:?}"
+        );
         // An election while joint needs the partition to cut a leader off inside the
         // joint phase itself, and the one-group control asserts it from the
         // thousand-seed tier under D-061 (3.4 % of its seeds). On the node it is 13
@@ -10314,10 +10332,14 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
         *tally(&judged) += invariants::judged(&report.records);
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
-        let checked = membership_checked(&report);
-        if let Ok((count, voters)) = &checked {
+        // The timer check and the majority rule, which this scenario's report does not have.
+        // D-166
+        let checked = membership_checked(&report)
+            .and_then(|(count, voters)| Ok((count, voters, report.judged()?)));
+        if let Ok((count, voters, judged)) = &checked {
             mine.replicas_stating_a_live_install = *count;
             *tally(&incoming) += *voters;
+            mine.judged = *judged;
         }
         tally(&coverage).merge(mine);
         checked
@@ -10335,6 +10357,7 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     );
     eprintln!("node membership: {}", incoming.into_inner().unwrap());
     eprintln!("node membership: {}", judged.into_inner().unwrap());
+    eprintln!("node membership: {}", coverage.judged);
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }

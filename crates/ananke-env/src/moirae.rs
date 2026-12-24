@@ -54,6 +54,7 @@
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
+//! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -1002,6 +1003,20 @@ fn convert(
                 ("range", int(*range)),
                 ("asker", int(*asker)),
                 ("cause", Json::str(cause.as_str())),
+            ])),
+        ),
+        TraceEvent::RangeCollectionHeld { server, range } => log(
+            "ananke.range.collection-held",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+            ])),
+        ),
+        TraceEvent::RangeCollectionReleased { server, range } => log(
+            "ananke.range.collection-released",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
             ])),
         ),
         TraceEvent::RaftLeaseRevoked {
@@ -2264,12 +2279,13 @@ mod tests {
         early.verify_moirae(&jsonl, &export).unwrap();
     }
 
-    /// A collection's two records are exported field by field. The number of an answered read
+    /// A collection's records are exported field by field. The number of an answered read
     /// starts at a nonce, so one past what an integer line holds goes out as text; a version
-    /// with no descriptor has no generation; and a refusal says why.
+    /// with no descriptor has no generation; and a refusal says why. The hold that a collection
+    /// takes, and the one it lets go with nothing deleted, name the replica.
     // D-166
     #[test]
-    fn a_collectors_answer_and_its_refusal_are_exported_by_name() {
+    fn a_collectors_answer_its_refusal_and_its_hold_are_exported_by_name() {
         let mut sim = Sim::new(SimConfig::new(5));
         let node = sim.add_node();
         let env = sim.env(node);
@@ -2299,6 +2315,9 @@ mod tests {
                 cause,
             });
         }
+        let (server, range) = (3, 2);
+        env.trace(TraceEvent::RangeCollectionHeld { server, range });
+        env.trace(TraceEvent::RangeCollectionReleased { server, range });
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
         let lines: Vec<&str> = jsonl
             .lines()
@@ -2316,6 +2335,8 @@ mod tests {
                 "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"in-change\"}}",
                 "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"voided\"}}",
                 "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"mismatch\"}}",
+                "collection-held\",\"data\":{\"server\":3,\"range\":2}}",
+                "collection-released\",\"data\":{\"server\":3,\"range\":2}}",
             ]
         );
     }

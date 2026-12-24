@@ -2230,6 +2230,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
                 return CoreWork::Remove;
             }
+            // Untraced, the core would read as one that has run since it was held.
+            // D-166
+            self.env.trace(TraceEvent::RangeCollectionReleased {
+                server: self.id.0,
+                range: range.get(),
+            });
             return CoreWork::Release;
         }
         if let Local::RemovalVerified(proof) = local {
@@ -2258,6 +2264,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 self.jobs.push(ApplyJob {
                     range,
                     work: ApplyWork::Collect(proof.clone()),
+                });
+                // The core takes no tick from here, and nothing else in the trace says so.
+                // D-166
+                self.env.trace(TraceEvent::RangeCollectionHeld {
+                    server: self.id.0,
+                    range: range.get(),
                 });
                 return CoreWork::Hold;
             }

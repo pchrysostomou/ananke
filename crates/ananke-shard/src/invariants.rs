@@ -19,10 +19,10 @@
 //! before an index" off this map: the latest value strictly below it.
 //!
 //! **Check 8**, [`OneOwnerPerKey`], Stage C's four clauses: no two of a node's spans
-//! overlap, and a voter of P at a split that applied it holds R at every restatement
-//! after, until it removes R (D-107, D-218), under the owner's reading R of 2026-11-14
-//! (PROPOSED D-141), but for one that found a part of R there and no R (D-214), and one
-//! whose node had left R since it was first made (D-211);
+//! overlap, and a voter of P at a split that applied it, or that had R in any other way,
+//! holds R at every restatement after, until it removes R (D-107, D-218), under the owner's
+//! reading R of 2026-11-14 (PROPOSED D-141), but for one that found a part of R there and
+//! no R (D-214), and one whose node had left R since it was first made (D-211);
 //! no install replaces another replica's span (D-128);
 //! and no node creates a replica it already holds initialised
 //! (D-116), SHARD.md §5's "R already initialised here" asked of the trace. The
@@ -122,9 +122,12 @@
 // D-107: check 7's restatement clause, and check 8.
 // D-116: check 8's created-twice clause.
 // PROPOSED(D-140): check 19.
+// D-166: check 14.
 // D-168: check 15.
-// D-211: check 23.
+// D-211: check 23, and a right half that its node has left, in check 8.
+// D-214: a part of a right half, in check 8.
 // D-216: check 21 by the incarnation, and check 24.
+// D-218: check 8's right halves, owed until their node removes them.
 
 mod durable;
 mod factor;
@@ -6258,17 +6261,21 @@ mod tests {
     }
 
     /// A split known late is asked of every start closed before it, each as it stood. A right
-    /// half a start had lost stays lost where its parent then moves off the node, and where
-    /// another move puts it back. One that moved off before the start was not lost in it.
+    /// half a start had lost stays lost where its parent then moves off the node, where the
+    /// node's store is refused, and where another move puts it back. One that moved off before
+    /// the start was not lost in it, and neither was one that went with the store.
     // D-218
     #[test]
     fn a_split_known_late_is_asked_of_each_restatement_as_it_stood() {
         let whole = || node_1_restarts(12, true);
         let without = || node_1_restarts(12, false);
         let off = |range: u64| vec![removed(1, range)];
+        let emptied = || vec![crashed(1), refused(1), restated(1, &[])];
         let back = || vec![installed_as_created(1, 6, 24, b"m", b"z", 6)];
         for (case, node_1, lost) in [
             ("its parent moved off", vec![without(), off(2)], true),
+            ("its store refused", vec![without(), emptied()], true),
+            ("gone with its store", vec![whole(), emptied()], false),
             (
                 "put back and stated",
                 vec![without(), back(), whole()],
@@ -6577,10 +6584,12 @@ mod tests {
     }
 
     /// The right half's clause fails exactly the traces no correct node leaves. Every trace
-    /// of up to five steps of node 1 is asked, the split known from the first step that traces
-    /// it: from then on the clause fails if a start lost a right half, however long before,
-    /// and holds if none did. A start that names the right half as left has lost none, and a node
-    /// that left it makes none when it applies the split again.
+    /// of up to five [`Step`]s of node 1 is asked, the split known from the first step that
+    /// traces it: from then on the clause fails if a start lost a right half, however long
+    /// before, and holds if none did. A start that names the right half as left has lost none,
+    /// and a node that left it makes none when it applies the split again. Two things that can
+    /// befall a node are no step here: a refused store, and an install of the right half that a
+    /// crash cuts.
     ///
     /// Where no start lost it, node 1 waits for the right half once at most, whatever range 2
     /// is split into later, and waits for none that it has while it is up.

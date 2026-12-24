@@ -106,7 +106,7 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variant};
 use ananke_raft::invariants;
-use ananke_raft::message::{self, Message};
+use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::Fold;
@@ -115,7 +115,7 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use bytes::Bytes;
 
-use crate::raft::{self, ClientStats, admin_addr, election_max, server_addr, spread_addr};
+use crate::raft::{self, ClientStats, Judged, admin_addr, election_max, server_addr, spread_addr};
 use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
 use crate::split;
 
@@ -243,7 +243,8 @@ pub enum Shape {
     Dropped(Dropped),
     /// The blocked leader.
     Blocked,
-    /// A replayed removal (R1).
+    /// A replayed removal (R1). A node that asks no mark replays it, and the correct node comes
+    /// back past it (D-211).
     Replayed,
     /// A learner restarted behind its log (#312's review).
     Restarted,
@@ -542,7 +543,7 @@ impl Report {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(&ananke_shard::frame::studio))
             .expect("the collection trace exports to moirae v2")
     }
 
@@ -790,6 +791,18 @@ impl Report {
             }
             folded.meta().ended()
         })
+    }
+
+    /// The timer check and the majority rule, asked of this run ([`Judged`]), and what the two
+    /// had to judge. A node whose store the schedule lost may be left with no vote.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn judged(&self) -> Result<Judged, String> {
+        let lost = self.shape.loses_the_store().then_some(self.asker);
+        raft::Report::over_the_trace(self.seed, self.run.clone(), self.records.clone())
+            .judged(&lost.into_iter().collect())
     }
 
     fn checked_by(&self, ranges: fn(&[TraceRecord]) -> Result<(), String>) -> Result<(), String> {
@@ -1171,7 +1184,7 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
 /// The fixture: the cluster, the operator and what the driver waits for.
 impl Bench {
     fn new(seed: u64, shape: Shape, range_variants: RangeVariants) -> Self {
-        let mut sim = Sim::with_panic_decoder(config(seed), &message::studio);
+        let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
         let nodes: Vec<NodeId> = (1..=NODES)
             .map(|id| match shape {
                 Shape::Back(Back::SlowLeader) if id == back::SLOW => {

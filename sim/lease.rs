@@ -192,7 +192,7 @@ impl Stage {
         config.net.delay_max = Duration::from_millis(5);
         // No task starves, so a shape takes as long as its messages do.
         config.policy = Some(Policy::Uniform);
-        let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
+        let mut sim = Sim::with_panic_decoder(config, cluster.decoder());
         let mut dice = moirae_sched::stream(seed, "lease");
         let mut within = |bound: u64| {
             let magnitude = i64::try_from(dice.below(bound + 1)).expect("small");

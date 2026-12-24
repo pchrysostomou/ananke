@@ -82,7 +82,9 @@ fn the_shapes_of_a_lease_inside_the_driver(cluster: Cluster) {
 
 /// A scenario's seed 42 run alone and the same seed inside the driver beside its
 /// neighbours give one trace, for `trace`, the scenario's trace as text. A panic after the
-/// report then leaves a trace that reads like it (D-198).
+/// report then leaves a trace that reads like it (D-198), in which every packet is shown as
+/// what it is (D-166). The correct system sends nothing that a receiver cannot read, so a
+/// packet that shows as malformed was given to the wrong decoder.
 fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Send) {
     let alone = trace(42);
     let together = sweep(4, |seed| match 40 + seed {
@@ -95,6 +97,8 @@ fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Sen
         reads_like(name, left, own),
         "{name}: a panic after the report leaves a trace that reads otherwise"
     );
+    let unread = left.lines().find(|line| line.contains(r#"malformed""#));
+    assert_eq!(unread, None, "{name}: its decoder does not know a packet");
 }
 
 /// `trace`'s text, and the trace that a panic leaves once it is read.

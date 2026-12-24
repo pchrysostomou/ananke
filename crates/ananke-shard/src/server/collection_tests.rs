@@ -1300,6 +1300,118 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
     });
 }
 
+/// What the node knew when it asked, it asks again of the proof before it holds the replica's
+/// core (SHARD.md §7, step 5). The replica may lead by now or have heard a leader, and it may have
+/// another descriptor or be another incarnation, which the proof is not of. Then the core goes on,
+/// and nothing is to be deleted.
+// D-166
+#[test]
+fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Since {
+        Nothing,
+        ItLeads,
+        ItHeardALeader,
+        AnotherDescriptor,
+        AnotherIncarnation,
+    }
+    for since in [
+        Since::Nothing,
+        Since::ItLeads,
+        Since::ItHeardALeader,
+        Since::AnotherDescriptor,
+        Since::AnotherIncarnation,
+    ] {
+        on_a_node(move |env| async move {
+            let (mut host, _) = server_one(&env, &described(1, &[1, 2, 3]), &Queue::new()).await;
+            let mut proof = silent(&env, &mut host);
+            let mut core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+            match since {
+                Since::Nothing => {}
+                Since::ItLeads => core = leading(&[1, 2, 3]),
+                Since::ItHeardALeader => {
+                    let later = env.clock().now().checked_add(Duration::from_millis(1));
+                    let quiet = host.quiet.clone().expect("the host has a collector");
+                    lock(&quiet).heard(X, later.expect("a time"));
+                }
+                Since::AnotherDescriptor => {
+                    lock(&host.descriptors).insert(X, described(2, &[1, 2, 3]));
+                }
+                Since::AnotherIncarnation => proof.candidate.incarnation += 1,
+            }
+            let proof = Local::RemovalVerified(proof);
+            let holds = matches!(host.local_core(&proof, &core), CoreWork::Hold);
+            let told = host
+                .jobs
+                .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
+            let asked = since == Since::Nothing;
+            assert_eq!((holds, told.is_some()), (asked, asked), "{since:?}");
+        });
+    }
+}
+
+/// The host traces where it holds its replica's core to delete it, and where it lets the core
+/// go on with nothing deleted. A core that takes no tick owes no election, so the timer check
+/// reads both. A proof it does not act on, since the leader was heard after it, holds nothing.
+/// A deletion has a record of its own. One whose switch failed stops the node, and has none.
+#[test]
+fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
+    let ((), trace) = on_a_node(|env| async move {
+        let descriptor = described(1, &[1, 2, 3]);
+        let (mut host, _) = server_one(&env, &descriptor, &Queue::new()).await;
+        let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+        let finished = |removed| Local::CollectionFinished {
+            range: X,
+            result: Ok(removed),
+        };
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&finished(false), &core),
+            CoreWork::Release
+        ));
+
+        let later = env.clock().now().checked_add(Duration::from_millis(1));
+        let quiet = host.quiet.clone().expect("the host has a collector");
+        lock(&quiet).heard(X, later.expect("a time"));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        let failed = Local::CollectionFinished {
+            range: X,
+            result: Err(std::io::Error::other("the switch failed")),
+        };
+        assert!(matches!(
+            host.local_core(&failed, &core),
+            CoreWork::Failed(_)
+        ));
+
+        let proof = Local::RemovalVerified(silent(&env, &mut host));
+        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&finished(true), &core),
+            CoreWork::Remove
+        ));
+    });
+    let holds: Vec<&str> = trace
+        .iter()
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeCollectionHeld {
+                server: 1,
+                range: 2,
+            } => Some("held"),
+            TraceEvent::RangeCollectionReleased {
+                server: 1,
+                range: 2,
+            } => Some("let go"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(holds, ["held", "let go", "held", "held"]);
+}
+
 /// Once its replica is collected, server 1 answers for X as a node that never held it. A
 /// request that waited behind the hold while the deletion ran and one that comes after it both
 /// hear `RangeMismatch`, naming nothing. `NotLeader` would say that a replica is being created

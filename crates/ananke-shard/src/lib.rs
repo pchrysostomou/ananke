@@ -60,6 +60,9 @@
 //!   held a store never opening fresh, D-066's start looking at the newest directory, and
 //!   D-212's directory of a re-seed opening only when the re-seed finished — decided over
 //!   a listing rather than over a disk.
+//! - [`mod@collection`], how a node deletes its replica of a range that dropped it: whom it
+//!   asks, whom the leader refuses, which answer is proof, and what the node keeps of the
+//!   replica (SHARD.md §7, step 5; D-166, D-211).
 //! - [`mod@variant`], the node's known-buggy variants, each a plausible way to get
 //!   the round or the snapshot task wrong, built beside the correct code (CLAUDE.md's
 //!   pair rule).
@@ -67,7 +70,9 @@
 //!   build them, and the test instruments the range layer's checks need, carried
 //!   beside the node's and `ananke-raft`'s unchanged set (Q37).
 //!
-//! Descriptors, split, merge and the rebalancer are each a later slice's.
+//! What the node holds a range by is in modules that say so themselves: [`mod@descriptor`],
+//! [`mod@meta`], [`mod@ids`], [`mod@registry`], [`mod@movement`] and [`mod@system`]. A split
+//! is applied in [`mod@server`]. Merge and the rebalancer are each a later slice's.
 
 pub mod client;
 pub mod collection;
