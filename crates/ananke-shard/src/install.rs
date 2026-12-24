@@ -4482,6 +4482,8 @@ pub(crate) mod tests {
                 .filter(|record| matches!(record.event, TraceEvent::RangeRemoved { .. }))
                 .count();
             assert_eq!(removed, usize::from(collects), "{since:?}");
+        }
+    }
 
     /// Under `RemovalNotDurable` a node says that its replica is gone, and a crash can bring the
     /// replica back. Its mark is beside it then.
