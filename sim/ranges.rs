@@ -47,12 +47,12 @@ use ananke_env::{ClientOp, ClientResult, FileSystem};
 use ananke_env::{
     Clock, Either, Environment, Instant, Network, NodeId, Rng, Socket, TraceEvent, race,
 };
+use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::store::{KeyPrefix, is_marked_lost, mark_store_lost};
-use ananke_raft::{ServerId, invariants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
@@ -1028,9 +1028,9 @@ pub fn refused_whole_dirs(
 /// of directory is made in the run above and read off the names it leaves; which
 /// directory a later start then opens is a second decision, made in `server::run`
 /// before any store opens, and until a node here is restarted nothing in the simulator
-/// asked it — `newest_not_lost` was exercised only by `reseed::tests` calling it
-/// directly, so a `run` that ignored it and opened the configured directory every time
-/// passed the whole tree. A restart is what binds the two: the configured directory is
+/// asked it — the choice (`start_dir` since D-212) was exercised only by `reseed::tests`
+/// calling it directly, so a `run` that ignored it and opened the configured directory every
+/// time passed the whole tree. A restart is what binds the two: the configured directory is
 /// marked lost, so a node that opens it is refused a second time and re-seeds again,
 /// and both the second refusal and the third generation it would build are visible
 /// here.
@@ -1574,19 +1574,13 @@ pub fn run_with_of(
     }
 }
 
-/// The checker's verdict on a run, for a test that wants it apart from the rest.
-///
-/// # Errors
-///
-/// The first violation of checks 1 to 4, keyed by range.
-pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
-    invariants::all(crate::traced(records))?;
-    invariants::commit_majority(crate::traced(records), NODES as usize)
-}
-
 pub(crate) mod fixture;
+pub mod held;
+pub mod left;
 pub mod placeholder;
 
+#[cfg(test)]
+mod meta_task;
 #[cfg(test)]
 mod registration;
 
@@ -1633,6 +1627,7 @@ mod tests {
                         entries: Vec::new(),
                         commit: 0,
                         sent: 0,
+                        settled: false,
                     },
                 };
                 let mut batch = ananke_shard::frame::Builder::new(1024);
@@ -1691,6 +1686,106 @@ mod tests {
                 "the datagram waited in the inbox during startup"
             );
         }
+    }
+
+    /// A node knows by the directory it opens that a re-seed built its engine, so every later
+    /// start knows it, and so does every placeholder made there (SHARD.md §5). Server 2 sends
+    /// the node appends of a range that the node holds no replica of, through three lives of
+    /// the node. In the first nothing was lost, and the answers carry no re-seeded mark. The
+    /// second start is refused and re-seeds, and the third opens what the re-seed built. The
+    /// answers of both carry the mark: the engine that is gone may have held a replica of the
+    /// range, and that one may have voted.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn a_placeholder_keeps_the_mark_of_its_nodes_loss_over_a_restart() {
+        const UNHELD: u64 = FIRST_RANGE + RANGES;
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let peer = sim.add_node();
+        let env = sim.env(peer);
+        env.clone().spawn("server 2", async move {
+            let socket = env
+                .net()
+                .bind(server_addr(2))
+                .await
+                .expect("the peer binds");
+            loop {
+                env.clock().sleep(Duration::from_millis(20)).await;
+                let frame = ananke_raft::Frame {
+                    from: ServerId(2),
+                    message: ananke_raft::Message::AppendEntries {
+                        term: 3,
+                        prev_index: 11,
+                        prev_term: 2,
+                        entries: Vec::new(),
+                        commit: 11,
+                        sent: 0,
+                        settled: false,
+                    },
+                };
+                let mut batch = ananke_shard::frame::Builder::new(1024);
+                batch.push(RangeId(UNHELD), &frame.encode());
+                // The node is down between its lives, and nothing hears it then.
+                let _ = socket.send(server_addr(1), batch.finish()).await;
+            }
+        });
+        let mut lives = Vec::new();
+        for lost in [false, true, false] {
+            let from = sim.trace_len();
+            let env = sim.env(node);
+            env.clone().spawn("node", async move {
+                if lost {
+                    mark_store_lost(&env, Path::new(DIR), "the test lost this store")
+                        .await
+                        .expect("the mark is written");
+                }
+                let config = server_config(
+                    1,
+                    Variants::default(),
+                    NodeVariants::correct(),
+                    RangeVariants::correct(),
+                );
+                let _ = ananke_shard::server::run(env, config).await;
+            });
+            sim.run_for(Duration::from_millis(600));
+            let records = sim.trace_from(from);
+            let marks: BTreeSet<bool> = records
+                .iter()
+                .filter_map(|record| match &record.event {
+                    TraceEvent::MessageSent {
+                        from, to, payload, ..
+                    } if (*from, *to) == (server_addr(1), server_addr(2)) => {
+                        Some(raft::messages_of(payload))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|(range, message)| match message {
+                    ananke_raft::Message::AppendEntriesResponse {
+                        success: false,
+                        refused: true,
+                        reseeded,
+                        ..
+                    } if range == UNHELD => Some(reseeded),
+                    _ => None,
+                })
+                .collect();
+            lives.push((refusal(&records).refusals, marks));
+            sim.crash(node);
+            sim.restart(node);
+        }
+        assert_eq!(
+            lives,
+            [
+                (0, BTreeSet::from([false])),
+                (1, BTreeSet::from([true])),
+                (0, BTreeSet::from([true])),
+            ]
+        );
+        let records = sim.trace();
+        crate::raft_checks(&records, NODES, Variants::default()).expect("checks 1 to 4");
+        ananke_raft::invariants::no_vote_after_a_loss(crate::traced(&records))
+            .expect("no vote after the loss");
     }
 
     #[test]

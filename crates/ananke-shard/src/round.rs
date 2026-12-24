@@ -374,6 +374,23 @@ impl Cores {
         self.slots.keys().copied()
     }
 
+    /// Retire the held core after the storage switch. Its outstanding inputs
+    /// and applied watermark belong to the old incarnation.
+    ///
+    /// A peer's message held across the switch goes with the core, unanswered, as a lost
+    /// packet does. It keeps no sender ([`Receipt`]), so a rejection of it could not go back
+    /// to a leader the node has no route to (D-180). That leader's next append finds no core
+    /// here and is the placeholder's to answer ([`Unheld`]).
+    pub(crate) fn remove(&mut self, range: RangeId) {
+        if let Some(slot) = self.slots.remove(&range) {
+            debug_assert!(slot.installing && !slot.persisting);
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
+        }
+        self.applied.remove(&range);
+    }
+
     /// How many cores the node holds.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -911,6 +928,7 @@ mod tests {
                 }],
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
             now: 0,
         }
@@ -1078,6 +1096,7 @@ mod tests {
                     entries: Vec::new(),
                     commit: 389,
                     sent: 0,
+                    settled: false,
                 },
                 now: 0,
             };
