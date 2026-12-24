@@ -49,12 +49,12 @@ machines runs inside a deterministic simulator, which injects the faults under a
 
 | | |
 |---|---|
-| **Code** | About 128 000 lines of Rust: 72 000 in the crates, 56 000 in the simulation and its checks |
+| **Code** | About 207 000 lines of Rust: 109 000 in the crates, 98 000 in the simulation and its checks |
 | **Released** | Phase 0 (the runtime and simulator), Phase 1 (the storage engine) and Phase 2 (Raft), tagged `v0.1.0` to `v0.3.0` |
-| **In progress** | Phase 3, multi-raft sharding. Stages A and B are done (tag `phase-3-stage-b`). Stage C (descriptors, routing, the meta range and split) is nearly done |
+| **In progress** | Phase 3, multi-raft sharding. Stages A, B and C are done (tag `phase-3-stage-c`): descriptors, routing, the meta range and split among them. Stage D (moves by joint consensus, and the collection of removed replicas) is under way |
 | **Seeds per change** | 20 at the gate, 100 in CI, 1 000 before a merge (100 for the released phases' sweeps, D-094), 10 000 every night, in parallel jobs divided by measured time (D-206). A variant caught at a high rate runs a tenth of the tier, never under 20 (D-061), and a few costly sweeps run a capped or fixed count (D-081, D-083) |
-| **Known-buggy variants** | 20 in the Raft core, 56 in the node and 14 in the range layer, plus 4 in the WAL and 12 in the engine |
-| **Checks read off the trace** | 15 of the 22 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 16 to 20, the tiling check (19) among them since S7. The move and merge checks (11 to 15, 21, 22) come with Stages D and E |
+| **Known-buggy variants** | 33 in the Raft core, 62 in the node and 29 in the range layer, plus 4 in the WAL and 12 in the engine |
+| **Checks read off the trace** | 22 of the 24 numbered checks of [SHARD.md §8](docs/SHARD.md): Raft's five invariants, the first four keyed by range and the fifth, linearizability, per key across every split, and lease safety under drift (checks 1 to 6); and the range layer's checks 7 to 10 and 13 to 24, the tiling check (19) among them since S7. The two merge checks (11 and 12) come with Stage E |
 
 ---
 
@@ -234,9 +234,9 @@ flowchart LR
 | `ananke-env` | **Released.** The `Environment` trait (`Clock`, `FileSystem` with explicit `sync` and `sync_dir`, a message-oriented `Network`, `Rng`, `spawn`); `RealEnv` on tokio; `Sim` / `SimEnv` with the disk and network fault models, per-node clock skew and drift, and a poll budget; the moirae format v2 export | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
 | `ananke-storage` | **Released.** WAL, memtable, SSTables under a manifest, log truncation, versions, snapshots, scans, leveled compaction, write batches and checkpoints (D-018 to D-024, D-027, D-044) | 0.2.0 on crates.io; 0.3.0 tagged here, not yet published |
 | `ananke-raft` | **Done and tagged.** A pure protocol core with pre-vote, read-index and lease reads with a drift guard, check quorum, leadership transfer, joint-consensus membership with learners, and snapshots streamed as resumable chunks of an engine checkpoint; its state in the storage engine; the server as `raft`, `net`, `apply` and `snapshot` tasks; lost-state refusal and re-seeding (D-025 to D-049). It runs under the simulator; no binary runs it on real sockets yet | Tagged `v0.3.0`; **never published**, so `cargo add ananke-raft` finds nothing |
-| `ananke-shard` | **Phase 3, in progress (Stage C).** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits. Merge, moves and the rebalancer are Stages D and E | Not released |
+| `ananke-shard` | **Phase 3, in progress (Stage D).** Many Raft groups per node over one socket, one ticker and one engine: range-tagged batch frames, the per-peer outbox, a bounded inbox; descriptors, the root and meta ranges, routing with a client cache; splits, with placeholders for right halves a replica has not made yet and range ids leased in blocks from the root; per-range snapshot streams and installs; lost-state refusal, re-seeding and quarantine across splits. Merge, moves and the rebalancer are Stages D and E | Not released |
 | `ananke-server` | The node binary, Phase 0 protocol only: `ananke-server echo` runs the echo protocol on `RealEnv`, the same code the simulator runs | `publish = false` |
-| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
+| `ananke-sim` (`sim/`) | The scenarios (`echo`, `wal`, `engine`, `raft`, `membership`, `install`, `ranges`, `reseed`, `split`, `quorum`, `shard`, `move`, `left_out`, `cores`, `far_behind`, `reseed_cut_short`, `lease`, `collection`, `returning`), the linearizability checker `lin.rs`, the trace folds and the parallel sweep driver | `publish = false` |
 | `ananke` | A placeholder reserving the name | 0.1.0 and 0.2.0 on crates.io |
 | `ananke-txn`, `ananke-sql` | Planned for Phases 4 and 5. No code yet | None |
 
@@ -279,11 +279,14 @@ asserts its mechanism.
   the new right half's keys. The span is now read at the switch, and the applied index
   is checked again there. A split applied after the install was numbered could still
   remove those keys (seed 13283, past the nightly's range); D-133
-  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) now holds a range's switch and
-  its split's apply against each other. The routes D-133 §5 names stay open, and
-  [#225](https://github.com/pchrysostomou/ananke/issues/225) records them. A commit of
-  #239 says "Closes #225", so the merge closes that issue, and it must then be reopened
-  (or its open routes moved to an issue of their own).
+  ([#239](https://github.com/pchrysostomou/ananke/pull/239)) held a range's switch and
+  its split's apply against each other.
+- **A delete that outlived the snapshot** (seed 2047 of the node sweep,
+  [#225](https://github.com/pchrysostomou/ananke/issues/225), D-220). Any other entry of the
+  range could still run between an install's numbering and its switch. A new check compared
+  what an install left with what its take had held, and one key was missing. A delete that the
+  snapshot covered had been applied in between, and its later number put it on top of the
+  snapshot. The node now holds a range for every job of it, so none runs inside its install.
 - **A leader that could never confirm a read** (seeds 128 and 643, D-129). With two of
   a range's three voters quarantined, the leader kept committing but could never confirm
   a read, and its outstanding reads grew without bound. By the owner's ruling, a leader
