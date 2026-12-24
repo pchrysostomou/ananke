@@ -40528,6 +40528,10 @@ by that count. A switch that replaces the installed span alone leaves such keys,
 ([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's
 run on D-216's branch).
 
+On the tree that has both entries, check 24 also names every run of `JobsRunInsideTheSwitch` on whole nodes in
+which the node leads its range on with a key gone. This entry was built without that check, and only a client's
+read showed the loss there. The run's verdict asks for it now (`sim/ranges/queued.rs`).
+
 **Each line taken out.** Thirty-six plants on one tree, beside green controls
 ([51602507938](https://github.com/pchrysostomou/ananke/actions/runs/51602507938)).
 

@@ -426,8 +426,9 @@ impl Queued {
     /// lost are those of the late deletes. The first of these may be a write from before the
     /// numbering that the trace has after it, and that one takes nothing. A client that reads
     /// there finds each lost key missing, and the history is not linearizable where it finds
-    /// one. No fold over the log sees any of it. The run is sound but where the node's store
-    /// refused an entry, and no client reads there.
+    /// one. Check 24 names the install that holds fewer keys than its take did (D-216). So the run
+    /// is sound where no key was lost and the node's store refused no entry. Where it refused
+    /// one, no client reads there.
     ///
     /// # Errors
     ///
@@ -435,8 +436,13 @@ impl Queued {
     pub fn caught(&self) -> Result<Found, String> {
         let found = self.found()?;
         let mut wrong = Vec::new();
-        if sound(self.seed, &self.records).is_err() != found.refused {
-            wrong.push(format!("{:?}", sound(self.seed, &self.records)));
+        let told = sound(self.seed, &self.records);
+        let expected = match &told {
+            Ok(()) => !found.refused && found.lost == 0,
+            Err(words) => found.refused || (found.lost > 0 && words.contains("installed state")),
+        };
+        if !expected {
+            wrong.push(format!("{told:?}"));
         }
         if !(found.lost..=found.lost + 1).contains(&found.late) {
             wrong.push(String::from(

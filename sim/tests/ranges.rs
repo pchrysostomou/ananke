@@ -1470,8 +1470,9 @@ fn an_install_keeps_the_keys_whose_deletes_wait_on_its_node() {
 /// The pair, `JobsRunInsideTheSwitch`, the hold before D-220. The deletes that run once the
 /// engine has numbered the switch stay on top of the snapshot's keys, and those keys are gone: on
 /// 977 of a thousand seeds. On 248 of them the node leads, and a client that reads the keys there
-/// finds them missing, which breaks linearizability and which no fold over the log sees. On the
-/// other 729 a delete still runs when the install ends, and the range fails on that node.
+/// finds them missing, which breaks linearizability, and check 24 names the install that left them
+/// out (D-216). On the other 729 a delete still runs when the install ends, and the range fails on
+/// that node.
 // D-220
 #[test]
 fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
