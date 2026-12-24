@@ -228,9 +228,13 @@ pub enum NodeVariant {
     /// the one past the highest present: a node refused twice hands back its first
     /// refusal's directory (D-041).
     ReuseLostGeneration,
-    /// A start opening the newest directory whatever its marker says, instead of the
-    /// newest not marked lost (D-066). A node refused into a new directory that
-    /// crashed before that directory held anything then reopens the refused one.
+    /// A start opening the newest directory whatever its marker says, instead of a later
+    /// one only where its re-seed finished (D-066, D-212). A node that crashed inside its
+    /// re-seed then opens the half-built directory as a store. The replicas whose refused
+    /// mark the crash forestalled come back as first starts, and vote and lead on state the
+    /// node lost. The re-seed itself still marks its directory whole at its end, so this is
+    /// the question alone left out. Caught by `reseed::tests` here and by
+    /// `sim/reseed_cut_short.rs`'s crashes inside a re-seed.
     OpenNewestEvenIfLost,
     /// A replica of a re-seeded node answering before its durable refused mark is
     /// written into the new engine. Every replica in a fresh engine would otherwise
@@ -551,6 +555,15 @@ pub enum NodeVariant {
     /// by `sim/ranges/placeholder.rs`'s three streams.
     // D-180
     UnanswerableStreamTakesASlot,
+    /// The re-seed and the start as they were before D-212: a re-seed ends without marking
+    /// its directory whole, and a start opens the newest directory not marked lost without
+    /// asking whether its re-seed finished (#99). A crash inside the re-seed is then opened
+    /// as a store, as under [`OpenNewestEvenIfLost`](Self::OpenNewestEvenIfLost); and this
+    /// one writes and reads no more than the node before D-212 did, so a run under it is
+    /// that node's run. Caught by `reseed::tests` here and by `sim/reseed_cut_short.rs`'s
+    /// crashes inside a re-seed.
+    // D-212: a re-seed is whole or it is not opened.
+    UnfinishedReseedOpened,
 }
 
 impl NodeVariant {
@@ -615,9 +628,10 @@ impl NodeVariant {
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
         NodeVariant::UnanswerableStreamTakesASlot,
+        NodeVariant::UnfinishedReseedOpened,
     ];
 
-    /// Q15's whole-node refusal and re-seed, in order: the six ways to get a node's
+    /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
     /// refusal wrong (SHARD.md §11, storage 8; D-077). Three of D-077's five are
     /// mutations a single-range world could not catch at all — with one range on a node,
     /// refusing only that range *is* refusing the node — and the two about directories
@@ -628,9 +642,12 @@ impl NodeVariant {
     /// `RangeVariant::IncarnationPerRangeStream` since PROPOSED D-108. The sixth here is
     /// D-117's, [`TasksOnTheRefusedDir`](Self::TasksOnTheRefusedDir): a third about
     /// directories, which needs a node that is re-seeded and runs on, streams arriving,
-    /// with no start between.
+    /// with no start between. The seventh is D-212's,
+    /// [`UnfinishedReseedOpened`](Self::UnfinishedReseedOpened): a fourth about
+    /// directories, which needs a crash inside the re-seed itself.
     // PROPOSED(D-108): D-077's sixth moved to the range layer's set.
     // D-117: the start's tasks on the refused directory.
+    // D-212: a re-seed is whole or it is not opened.
     pub const RESEED: &'static [NodeVariant] = &[
         NodeVariant::RefuseOneRangeOnly,
         NodeVariant::ReseedIntoRefusedDir,
@@ -638,6 +655,7 @@ impl NodeVariant {
         NodeVariant::OpenNewestEvenIfLost,
         NodeVariant::ServeBeforeRefusedMark,
         NodeVariant::TasksOnTheRefusedDir,
+        NodeVariant::UnfinishedReseedOpened,
     ];
 
     /// The `snapshot` task's own, in order: the fifteen ways to get a snapshot keyed by
@@ -699,7 +717,7 @@ impl NodeVariant {
 
     /// The directed re-seed shape's own, outside §10's count of range-layer variants:
     /// D-067's [`ReseedMarkNotSynced`](Self::ReseedMarkNotSynced), the one way to get
-    /// Q15's *durability* wrong as against the six ways to get the refusal itself wrong
+    /// Q15's *durability* wrong as against the seven ways to get the refusal itself wrong
     /// ([`RESEED`](Self::RESEED)), and the four holes the shape found in the node when
     /// a refusal and the wiring first met on one tree — the applied index an install
     /// makes durable — no, that one is D-083's — the watermark a start begins at, a
@@ -854,9 +872,11 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // D-180: a slot taken by a stream the node has no route to answer. Five bits
-            // are left.
+            // D-180: a slot taken by a stream the node has no route to answer.
             NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // D-212: a re-seed that ends with no marker and is opened without one. Four bits
+            // are left.
+            NodeVariant::UnfinishedReseedOpened => 1 << 59,
         }
     }
 
@@ -923,6 +943,7 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
             NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
+            NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
         }
     }
 }
@@ -1028,7 +1049,8 @@ mod tests {
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
         // request for a range with no core dropped instead of answered. D-180's two are a
         // placeholder's rejection dropped where the node has no route to its leader, and a
-        // receive slot taken by a stream the node has no route to answer.
+        // receive slot taken by a stream the node has no route to answer. D-212's one is
+        // Q15's seventh, a directory opened whose re-seed never finished.
         // PROPOSED(D-108)
         // D-110
         // D-117
@@ -1041,7 +1063,8 @@ mod tests {
         // PROPOSED(D-127)
         // D-195
         // D-180
-        assert_eq!(NodeVariant::BUGS.len(), 59);
+        // D-212
+        assert_eq!(NodeVariant::BUGS.len(), 60);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
@@ -1056,7 +1079,7 @@ mod tests {
         }
         assert_eq!(NodeVariant::SNAPSHOT.len(), 15);
         assert_eq!(NodeVariant::WIRING.len(), 10);
-        assert_eq!(NodeVariant::RESEED.len(), 6);
+        assert_eq!(NodeVariant::RESEED.len(), 7);
         assert_eq!(NodeVariant::SHAPE.len(), 4);
         assert_eq!(NodeVariant::BOUNDS.len(), 3);
         // The discipline, the wiring, the re-seed, the shape and the bounds are pairwise

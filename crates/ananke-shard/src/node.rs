@@ -1795,6 +1795,7 @@ mod tests {
             }],
             commit: 0,
             sent: 0,
+            settled: false,
         }
     }
 
@@ -3373,6 +3374,7 @@ mod tests {
                     entries: vec![entry(1), entry(2)],
                     commit: 1,
                     sent: 0,
+                    settled: false,
                 },
             )
         }
@@ -3388,6 +3390,7 @@ mod tests {
                     entries: Vec::new(),
                     commit: 2,
                     sent: 0,
+                    settled: false,
                 },
             )
         }
@@ -3691,6 +3694,7 @@ mod tests {
             entries: Vec::new(),
             commit: 0,
             sent: 0,
+            settled: false,
         }
     }
 
@@ -3707,6 +3711,7 @@ mod tests {
             local,
             incarnation: 0,
             refused: true,
+            reseeded: false,
         }
     }
 
