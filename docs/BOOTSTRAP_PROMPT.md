@@ -105,9 +105,10 @@ _Update this section at the end of every session._
 has no lease for the rest of its term, unless it is the only voter, and the mark on a
 vote request is for the one election that the leader asked for (#361). A server that
 starts keeps the longest promise it can have made for one minimum election timeout
-(#362), and no answer in a later term lifts a promise. An append waits for the ticks of
-a late loop, so they do not count against its promise (#367). A leader takes nothing
-from an answer to an append of an earlier term (#374). `sim/lease.rs` builds the six
+(#362), and no answer in a later term lifts a promise. An append of its core's own term or
+of a later one waits for the ticks of a late loop, so they do not count against its
+promise (#367). A leader takes nothing from an answer to an append of an earlier term
+(#374). `sim/lease.rs` builds the six
 shapes that show what a system without these rules does, and the sweeps of the correct
 system ask on every seed whether promises are kept. The decision moves the sweeps'
 schedules, from a read at a leader that has handed over or from a start, and on a few

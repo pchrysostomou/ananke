@@ -202,13 +202,14 @@ promise: that leader has been elected already, so the lease of the earlier one i
 
 A core counts its promise in ticks, from the step that took the leader's append. The loop
 that steps it can be late, because it waited for its disk or because its process did not
-run. Then ticks are due and appends wait. An append waits until the ticks that were due
-when the loop took it are stepped, all but the last. If older ticks came after it they
-would count against its promise, which would end while the lease still runs. One may, since
-the lease is short of the promise by a tick for that, its margin.
-`crates/ananke-raft/src/ticker.rs` has the sum. The loop draws nothing for this. Nothing
-but an append waits, since a leader needs the answers of its followers to stay in office.
-On the node an append's whole round waits (§3).
+run. Then ticks are due and appends wait. An append of the core's own term or of a later
+one waits until the ticks that were due when the loop took it are stepped, all but the last.
+If older ticks came after it they would count against its promise, which would end while the
+lease still runs. One may, since the lease is short of the promise by a tick for that, its
+margin. `crates/ananke-raft/src/ticker.rs` has the sum. The loop draws nothing for this.
+Nothing else waits, since a leader needs the answers of its followers to stay in office. An
+append of an earlier term does not, since the core refuses it whatever comes first, and that
+promises nothing. On the node the whole round waits if an append in it does (§3).
 
 A leader counts the answers to its present office only. If it led before, one of its old
 appends can reach a follower that is in the new term already. The follower refuses it in
@@ -891,10 +892,10 @@ waits in the inbox for the next:
 
 - `raft`: owns the core and the timers; one loop over a `race` of the inbox, the tick,
   proposals and completions; executes every output in order, awaiting each `Persist`
-  before the `Send`s that follow it. If the loop is late, an append waits for the ticks
-  that were due when the loop took it, all but the last (§1, D-215). It stamps a decision
-  time before each step of the core and traces the step's events with it once they are
-  durable (§2, D-047).
+  before the `Send`s that follow it. If the loop is late, an append of the core's own term or
+  of a later one waits for the ticks that were due when the loop took it, all but the last
+  (§1, D-215). It stamps a decision time before each step of the core and traces the step's
+  events with it once they are durable (§2, D-047).
 
   On the node (SHARD.md §4, Q41) one `raft` task holds *every* core, keyed by range, on
   one ticker, and keeps that order per core rather than for the task: the outputs that
@@ -1120,7 +1121,7 @@ no known-buggy variant: its crash test,
 | `HandOverMarkKept` | §1: the mark on a vote request is for the one election that the leader asked for (D-215); the variant's candidate keeps it until it is elected or follows again | promises are kept (§2): a vote request in a later term has a mark that no leader asked for. Caught on 975 of 1 000 seeds on one group and on 965 on the node, which are the seeds on which that server stands again. A stale read needs five servers and requests that are held while a new leader's guard comes to trust its followers, which is a test of the cores, `the_mark_of_a_hand_over_holds_for_one_election` | the server that the leader asked cut off as it stands, so that it loses, and later no leader, so that it stands again: `lease::lost_hand_over` |
 | `PromiseForgottenAtStart` | §1: a server that starts keeps the longest promise it can have made (D-215); the variant votes at once | linearizability, on 968 of 1 000 seeds on one group and on 961 on the node; and promises are kept, on every seed of both. The raft sweep's own schedules break a promise on 15 of 1 000 | a follower that starts again within its promise, while another one's question is under way to it and the leader is cut off with a reading client: `lease::restart` |
 | `PromiseForgottenAtAnswer` | §1: a follower within its promise takes no later term from an answer (D-215); the variant takes it, and forgets its leader | a test of the cores, `an_answer_in_a_later_term_lifts_no_promise`: the lease holds against a commit that its leader lacks | an answer to a request of an earlier term, under way for longer than a new leader's guard takes to trust its followers, about 800 ms |
-| `LateTicksAfterMessages` | §1: an append waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 477 and 346 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
+| `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 477 and 346 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
