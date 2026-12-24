@@ -15,8 +15,8 @@ use ananke_shard::variant::NodeVariants;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::placeholder::{self, Arm};
 use ananke_sim::{
-    echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep,
-    wal,
+    collection, echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard,
+    split, sweep, wal,
 };
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
@@ -106,9 +106,8 @@ fn reads_like(name: &str, left: &str, own: &str) -> bool {
 
 /// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
 /// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs` and `sim/ranges/placeholder.rs` keep no
-/// moirae header in their reports, so theirs is the records themselves, which is the moirae
-/// export's whole input but for the header.
+/// `sim/reseed.rs` and `sim/install.rs` keep no moirae header in their reports, so theirs
+/// is the records themselves, which is the moirae export's whole input but for the header.
 ///
 /// A scenario's directed runs join it beside its sweep, each on the correct system. Each
 /// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
@@ -202,6 +201,12 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("split's late copy", |seed| {
         split::run_late_copy(seed, range).jsonl()
     });
+    // D-166: the collector's directed runs, one shape for each case. They share one fixture.
+    for shape in collection::Shape::ALL {
+        same_inside_the_driver(shape.name(), |seed| {
+            collection::run(seed, shape, range).jsonl()
+        });
+    }
     // D-195: the directed client runs, one shape for each case.
     for (name, case) in [
         (

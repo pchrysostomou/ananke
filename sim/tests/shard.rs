@@ -4168,7 +4168,9 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// unable to vote, since D-130's rule quarantined it, and nodes 1 and 2 could elect were #220
 /// fixed. With the same replica made by an install instead, quarantined by another route, and with
 /// its quarantine ended, by a restatement saying the disk carries no mark, the bound trips on
-/// range 51 again.
+/// range 51 again. With Q27's wire reads, the drawn final crash loses a table on node 2.
+/// Both impaired voters are pinned there. Delaying that same crash by 100 ms restores
+/// the one-impaired-voter case above and makes the update due at 8.257 s.
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
 /// replica of, the clients' traffic and the schedule changed. So the pin runs the seed as it was
@@ -4187,9 +4189,35 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
     let (seed, range, parent, split) = (1137, 51, 2, 215);
-    let mut report = run_as_found(seed);
+    // Q27's extra reads move the final crash onto a lost table on node 2.
+    // The drawn run therefore ends with two impaired voters. Keep that finding
+    // and repeat the same faults with the final crash 100 ms later to isolate
+    // the original case, in which node 2 can still vote.
+    let drawn = run_as_found(seed);
+    drawn.check().unwrap();
+    assert_eq!(
+        drawn.checked.impaired_voters().get(&range),
+        Some(&BTreeSet::from([2, 3]))
+    );
+    let mut schedule = drawn.schedule.clone();
+    assert!(matches!(
+        schedule.faults.last(),
+        Some(shard::Fault::CrashLeader { .. })
+    ));
+    let before_last = schedule.gaps.len() - 2;
+    schedule.gaps[before_last] += Duration::from_millis(100);
+    let run = |node| {
+        shard::run_with(
+            seed,
+            schedule.clone(),
+            Variants::correct(),
+            node,
+            RangeVariants::correct(),
+        )
+    };
+    let mut report = run(as_found(NodeVariants::correct()));
     // D-195: the situation, absent from the correct node's run.
-    let now = shard::run(seed);
+    let now = run(NodeVariants::correct());
     now.check().unwrap();
     now.meta_converges().unwrap();
     moved_by_d195(

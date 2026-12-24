@@ -17,7 +17,8 @@
 //!
 //! A closure that panics never gets that far, so [`sweep`] reports it (D-198). It lets
 //! the other inputs finish, names every input that panicked, with the panic's text, and
-//! writes the traces of the first five. What it prints does not depend on the workers.
+//! writes the traces of the first five. What it prints does not depend on the workers,
+//! except the order in which nested sweeps print.
 //!
 //! A closure that has a line to print gives it to [`say`] and does not print it itself
 //! (D-204). The workers finish in no fixed order, and libtest gives what a worker prints
