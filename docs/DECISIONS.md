@@ -35370,8 +35370,15 @@ not taken office yet.
   away. The range waits for that voter: no write commits and nobody leads. No lost vote can elect
   anybody there without the old set, so a finer rule could go on. It would need a second kind of
   majority for this one case. A loss that the leader hears of before the joint entry does not come
-  to this, whoever leads afterwards. The voters in force commit that fence alone, and the joint
-  entry waits until the arriving server has been told (point 3).
+  to this, whoever leads afterwards, but for one case. The voters in force commit that fence alone,
+  and the joint entry waits until the arriving server has been told (point 3). The one case is a
+  server that a leader brings in, takes out and brings in again within its term. The leader has
+  forgotten its fence (point 6). If an answer with the mark from before the word arrives only after
+  that, the leader puts another fence behind a store that has been told, and this one needs the
+  voter that stays. If that voter loses its store as well, the group stops for good with every
+  server up ([51599112964](https://github.com/pchrysostomou/ananke/actions/runs/51599112964)).
+  No range comes to it: a move is refused while the node still holds a replica, and a rebuilt node
+  without one gives the mark again. An operator of the one-group server can.
 - **A change brings in a server on a rebuilt store.** The joint entry waits for the word and for one
   more no-op. After the commit of the fence that is a heartbeat at most and two round trips, and it
   needs no server that the change did not need before. A range was moved onto a node whose engine a
@@ -35489,9 +35496,15 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
   rule by the store's number is no way out: each answer of a server without a store has the number
   0.
 - **To hold the joint entry for the fence of a voter that stays as well.** The servers that a change
-  brings in count by then, for this leader and for every later one. In a change from {1, 2, 3} to
-  {1, 2, 4} server 4 and the leader commit the fence of server 2 for the new set. Only a change to
-  fewer voters can lack a majority there (Cost), and no range makes one.
+  brings in count by then, for this leader and for every later one, as long as they keep their stores
+  and but for the late answer under Cost. In a change from {1, 2, 3} to {1, 2, 4} server 4 and the
+  leader commit the fence of server 2 for the new set. A change to fewer voters can lack a majority
+  there (Cost), and no range makes one. A move can too, if the arriving server loses its store as
+  well and the leader hears of that before the fence is committed
+  ([51600176368](https://github.com/pchrysostomou/ananke/actions/runs/51600176368)). That
+  takes two losses while the third voter is away, and it is then the stop of two lost stores with no
+  fence committed (Cost). The wait would end both stops and costs one round trip at most. It is left
+  to #377.
 - **Never to count a re-seeded store.** From a loss until a move replaces the replica, the range
   would then stand no other failure. The danger lasts one round trip.
 - **To read the loss off what an answer says already.** A changed incarnation tells nothing to a
@@ -35544,7 +35557,10 @@ of the rule and none broke
 Each run is also asked that no joint entry brings in a server beside its open fence, or one that
 gave its leader the mark and has not been told since. Where that entry waits for no fence, 743 of
 12,000 schedules with changes of the voters have one, and 388 where it waits for the commit alone
-([51462518265](https://github.com/pchrysostomou/ananke/actions/runs/51462518265)). The reviews wrote
+([51462518265](https://github.com/pchrysostomou/ananke/actions/runs/51462518265)). The correct leader
+makes none, so one test gives the question such an entry by hand, and fails where it asks for no
+fence, for no word or for nothing
+([51605176919](https://github.com/pchrysostomou/ananke/actions/runs/51605176919)). The reviews wrote
 a harness of their own, whose servers also take and stream snapshots, compact their logs and answer
 as placeholders. 1,200,000 of its schedules broke nothing, and no group that lost a minority of its
 stores stopped for good but 16 at the change of #349
