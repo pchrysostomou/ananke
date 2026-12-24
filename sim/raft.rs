@@ -2576,6 +2576,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftVote { server, .. }
         | TraceEvent::RaftRead { server, .. }
         | TraceEvent::RangeDescriptorRead { server, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { server, .. }
+        | TraceEvent::RangeCollectionRefused { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
@@ -2593,7 +2596,9 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotOverlapped { server, .. }
         | TraceEvent::RaftSnapshotRestream { server, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
-        | TraceEvent::RaftSnapshotGaveUp { server, .. } => Some(*server),
+        | TraceEvent::RaftSnapshotGaveUp { server, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { server, .. } => Some(*server),
         _ => None,
     }
 }
@@ -3334,6 +3339,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftRead { range, .. }
         | TraceEvent::RangeDescriptorRead { range, .. }
+        // D-166: a collector's descriptor read, answered or refused.
+        | TraceEvent::RangeCollectionAnswered { range, .. }
+        | TraceEvent::RangeCollectionRefused { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
@@ -3352,6 +3360,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotRestream { range, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
         | TraceEvent::RaftSnapshotGaveUp { range, .. }
+        // D-220: a job and an install of one range, one of which waited.
+        | TraceEvent::RaftSwitchWaited { range, .. }
         | TraceEvent::RaftMatchStarted { range, .. }
         | TraceEvent::RaftLearnerRound { range, .. }
         | TraceEvent::RaftChangeAccepted { range, .. } => Some(*range),
@@ -3396,7 +3406,9 @@ pub fn range_of_key(_key: &Bytes) -> u64 {
 ///   the index come from one engine version, so a record saying otherwise says the
 ///   read was served from a state older than the index it claims.
 /// - a [`TraceEvent::RangeDescriptorRead`] also requires the serving engine version's
-///   applied index to reach the confirmed read index, for both lease and read-index reads.
+///   applied index to reach the confirmed read index, for both lease and read-index reads,
+///   and so does a [`TraceEvent::RangeCollectionAnswered`], the same read served to a
+///   collector (D-166).
 ///
 /// # Errors
 ///
@@ -3481,6 +3493,13 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
                 }
             },
             TraceEvent::RangeDescriptorRead {
+                server,
+                range,
+                index,
+                applied,
+                ..
+            }
+            | TraceEvent::RangeCollectionAnswered {
                 server,
                 range,
                 index,
@@ -4146,7 +4165,7 @@ impl Report {
     /// yet, and is read under the range's latest descriptor. It counts as able, as it did
     /// before, unless a re-seed built its engine. It has a placeholder at most, which grants
     /// nothing, until the split's apply or an install makes the replica there. Where neither
-    /// can come, it is still counted: that is the first exception below. While a configuration is
+    /// can come, it is still counted: that is the exception below. While a configuration is
     /// joint an election needs a majority on each side (thesis §4.3), and so does this rule.
     /// The descriptor alone will not do: it changes where `C_new` applies, so through the whole
     /// joint phase it names the old side only.
@@ -4160,20 +4179,17 @@ impl Report {
     /// majority. The second is the leader of a change that leaves it out. It has appended the
     /// configuration the change ends in and not yet committed it.
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. A voter it
+    /// - It never calls a range live that could elect nobody, with one exception. A voter it
     ///   finds wins: its timer fires, and each of those voters grants, since a vote looks at
     ///   the log and never at who is a member. The same voters then acknowledge its entries. A
     ///   leader it finds outside its own configuration sends that entry to the voter it still
-    ///   leads, and with the entry that voter wins. The first exception is a right half that needs
+    ///   leads, and with the entry that voter wins. The exception is a right half that needs
     ///   the vote of a placeholder, which grants nothing (Q22). SHARD.md §5 says where no apply
     ///   ends it: an install put that voter's replica of the parent past the split, or it has
     ///   no replica of the parent (#220), or the parent left its node first. Only a leader of
     ///   the right half could then install it there, and nobody is elected. The range is called
     ///   live all the same, as it was before. [`crate::shard::RightHalf::excused`] answers for
-    ///   #220's shape in the meta convergence bound alone (D-113, D-142). The second is a voter
-    ///   that has no address of another one while range 0 has no leader to give it (#320). The
-    ///   rule reads no routes, so it counts the two as able to elect each other. No sweep on
-    ///   main reaches that: every node there has every address in its configuration.
+    ///   #220's shape in the meta convergence bound alone (D-113, D-142).
     /// - It never excuses a range that a majority could serve. Nobody else can win: a replica
     ///   that is down or removed does not answer, a quarantined one refuses, one with a more
     ///   up-to-date log refuses, and a server that is no voter of its own configuration never
@@ -4957,7 +4973,7 @@ impl Report {
         {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 22, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 23, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
@@ -5862,6 +5878,11 @@ impl Report {
     /// the switch's decision, and nothing reaches a node once it is cut off; a split's is
     /// its floor's. A raise after the creation is still a raise, from that term.
     ///
+    /// On a node that has left the range and comes back, an install starts the replica in the
+    /// term of the one before it, where that is above the stream's (SHARD.md §7, D-211). The
+    /// term cannot be read from the stream then, and the window is read as before: from the
+    /// last term of the replica before, which is the one the new replica starts in.
+    ///
     /// Without it the decided reading compared two replicas. Shard seed 2147 on the plain
     /// schedule: node 3's refusal at 5.487 s left its range 30 a placeholder with no core;
     /// the install of a term-5 stream, delivered before the isolation from 6.088 s to
@@ -6033,7 +6054,8 @@ impl Report {
     /// the term of the replica's restatement after the creation at `created` in
     /// `records`, when that restatement is the term the install's stream carried.
     ///
-    /// The switch writes the replica's whole state, its term the stream's, durably and
+    /// The switch writes the replica's whole state, its term the stream's or the later one
+    /// that its node kept of the replica before it (D-211), durably and
     /// before anything is awaited, and traces `RangeCreated { cause: snapshot }` there.
     /// The term itself is first traced at the replica's restatement, when its core
     /// starts: `RaftRecovered` and then `RaftTerm` with role `follower` and no receipt
@@ -6099,7 +6121,8 @@ impl Report {
     /// traced, which is later: a chunk delivered between the two cannot be the one the
     /// switch installed; #184's review, N1). Last means delivered last.
     /// That chunk's term is the stream's identity's, which the switch writes as the
-    /// replica's term (`Identity`, the repair's `term`). Keyed by (server, range, when
+    /// replica's term (`Identity`, the repair's `term`), unless its node kept a later one
+    /// (D-211). Keyed by (server, range, when
     /// the creation was traced). A creation no delivered chunk matches is absent, and
     /// the pre-vote fold then takes nothing from it (`Report::installed_term`).
     ///
@@ -11250,7 +11273,7 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 22, of them 15 only in a
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 23, of them 15 only in a
     /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
     /// Inactive on one group.
     // D-097
@@ -12100,6 +12123,7 @@ mod tests {
                     TraceEvent::RangesRestated {
                         ranges: vec![SINGLE_GROUP],
                         run: 1,
+                        departed: Vec::new(),
                     },
                 ),
                 record(
@@ -13409,6 +13433,7 @@ mod tests {
             generation: 1,
             incarnation: 2,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         }
     }
 
@@ -13614,7 +13639,14 @@ mod tests {
                 ),
                 states(800),
                 follows(800),
-                on_1(800, TraceEvent::RangesRestated { ranges, run: 2 }),
+                on_1(
+                    800,
+                    TraceEvent::RangesRestated {
+                        ranges,
+                        run: 2,
+                        departed: Vec::new(),
+                    },
+                ),
                 time(1_300),
             ])
         };
@@ -14503,6 +14535,7 @@ mod tests {
             generation: 2,
             incarnation: 7,
             cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
         };
         let mut held = vec![(4, created(SINGLE_GROUP))];
         held.extend(a_rise_a_zero_and_a_rise(7));
@@ -15234,28 +15267,78 @@ mod tests {
         );
     }
 
+    /// Server 4's answer to node 2's collector: `range`'s descriptor, confirmed at 9 and read
+    /// from an engine version at `applied`.
+    // D-166
+    fn answered_a_collector(range: u64, lease: bool, applied: u64) -> TraceEvent {
+        TraceEvent::RangeCollectionAnswered {
+            server: 4,
+            range,
+            asker: 2,
+            seq: 18,
+            index: 9,
+            lease,
+            applied,
+            generation: Some(3),
+            voters: vec![1, 4, 5],
+        }
+    }
+
+    /// Whoever asked: an operator's descriptor read and a collector's are one read, and the
+    /// engine version either was served from has reached the index the read was confirmed at.
     #[test]
     fn the_payload_oracle_checks_the_serving_index_of_a_descriptor_read() {
         let range = crate::ranges::FIRST_RANGE;
         for lease in [true, false] {
-            let check = |applied| {
-                let read = TraceEvent::RangeDescriptorRead {
-                    server: 4,
-                    range,
-                    index: 9,
-                    applied,
-                    lease,
-                    generation: Some(3),
-                    voters: vec![1, 4, 5],
-                };
-                payload_is_well_formed(&[record(ms(1), ms(1), Some(4), read)], &[range])
+            let operators = |applied| TraceEvent::RangeDescriptorRead {
+                server: 4,
+                range,
+                index: 9,
+                applied,
+                lease,
+                generation: Some(3),
+                voters: vec![1, 4, 5],
             };
-            check(9).expect("the engine reached the confirmed index");
-            assert_eq!(
-                check(8).unwrap_err(),
-                format!(
-                    "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
-                )
+            let collectors = |applied| answered_a_collector(range, lease, applied);
+            for read in [&operators as &dyn Fn(u64) -> TraceEvent, &collectors] {
+                let check = |applied| {
+                    let read = record(ms(1), ms(1), Some(4), read(applied));
+                    payload_is_well_formed(&[read], &[range])
+                };
+                check(9).expect("the engine reached the confirmed index");
+                assert_eq!(
+                    check(8).unwrap_err(),
+                    format!(
+                        "the trace's payload: server 4 served range {range}'s descriptor at index 9 from applied index 8"
+                    )
+                );
+            }
+        }
+    }
+
+    /// What a leader answers a collector and what it refuses one are records of its own
+    /// replica, so the two lists that read a record's replica hold both. [`Restating::saw`]
+    /// reads the record's node beside the first, so no count shows a kind missing there.
+    // D-166
+    #[test]
+    fn a_collectors_answer_and_its_refusal_are_records_of_the_replica_that_gave_them() {
+        let range = crate::ranges::FIRST_RANGE;
+        let refused = TraceEvent::RangeCollectionRefused {
+            server: 4,
+            range,
+            asker: 2,
+            cause: ananke_env::CollectionRefusal::Voided,
+        };
+        for event in [answered_a_collector(range, false, 9), refused] {
+            assert_eq!(replica_of(&event), Some(4), "{event:?}");
+            assert_eq!(range_of(&event), Some(range), "{event:?}");
+            let named_nowhere = payload_is_well_formed(
+                &[record(ms(1), ms(1), Some(4), event.clone())],
+                &[range + 1],
+            );
+            assert!(
+                named_nowhere.is_err_and(|why| why.contains(&format!("carries range {range}"))),
+                "{event:?}: a range the run does not host is a stamp from nowhere"
             );
         }
     }
