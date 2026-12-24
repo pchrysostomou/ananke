@@ -35226,44 +35226,81 @@ it, node 3 leads term 1, node 1 leads term 2, and node 4 is the learner:
 3. The answer reaches node 3, which still leads term 1. Node 3 ends the round at 14 and appends its
    joint entry.
 
-Every server is right, and the check failed. Now:
+Every server is right, and the check failed. So the check now asks for what a joint entry rests
+on, and for no more.
 
-- While the learner is at the leader's term or at an earlier one, its log is read as it is.
-- Once the learner is at a later term, the log read is the one it had when it left the leader's
-  term. A cut under the later term says nothing against the leader. An entry that came under the
-  later term says nothing for it.
-- A learner's store can end after it has answered: its node refuses the store, or removes the
-  replica. A store that ends leaves its term as one that goes on to a later term does. Where two
-  stores of a node left the same term, the longer log counts, since the leader may have heard
-  either.
-- A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
-  removal and the creation after it. So how far the log reached at the crash is kept until the
-  trace says what became of the replica. A creation speaks of another store, and so does a recovery
-  at another incarnation than the last one named (Q26).
+**What a joint entry rests on.** A leader of term T accepts a change, and in the same step it
+appends a no-op of its term. The first round of a server that the change adds runs to that no-op,
+and a later round to an entry behind it (D-196). The leader names the server once an answer has
+ended a short round. That answer is a success in term T, and it says that the server's log holds
+the leader's log through the round's target. So a store of the server
 
-**This is stricter than the ruling.** The ruling asked whether the log had reached the target "at
-some moment while the learner was at no later term than the leader's". A learner that cuts its log
-under the leader's own term would pass that. No leader cuts what it has matched, so such a cut is
-a fault, and the check saw it before. A learner would pass too that held the target at an earlier
-term and then went to a later one without the leader's, though that leader cannot have heard it.
-Of the 71,502 histories below, 11,664 hold the target at such a moment and fail here.
+- was at term T when it answered;
+- held the leader's entry at the target. That entry is of term T, since it lies at the no-op or
+  behind it. Or the store stood on a snapshot that ends there or later, in an entry of term T;
+- and had taken that entry, or that snapshot, after the leader accepted the change. There was no
+  such entry before.
+
+The leader knows no more than that, and the trace shows all of it. A server traces an entry once it
+is durable, and that is before its answer goes. So the check asks for a short round of the change
+that the leader has under way, and for a store of the new voter that took the leader's log through
+the round's target since that change was accepted, while it was at no later term. An entry is the
+leader's if it is of the leader's term, since nobody else makes one.
+
+**What counts for nothing.**
+
+- What a store took before the change. This is the schedule of D-196. Leader L removes node 3 and
+  adds it back. A success of the first store is still on its way, node 3 has another store by then,
+  and that one is empty. If the round ran to L's last index, as it did before D-196, the late
+  answer would end it, and L's joint entry would name an empty server. The check names that entry,
+  whether or not the trace says that the first store went.
+- Entries of another leader. An old log can reach past the target and hold nothing of L there.
+- What came under a later term. L did not send it.
+- A round of another change that L made in the same term.
+
+**What takes nothing back.** L has not heard of what happens after the answer. The server can go on
+to a later term, whose leader cuts the log, as on seed 822. Its node can refuse the store, or remove
+the replica and make another one. So a store that goes on, or ends, leaves behind how far it had
+taken L's log. Where two stores took it since the change began, the longer log counts, since L may
+have heard either.
+
+A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
+removal and the creation after it. So how far the log reached at the crash is kept until the next
+start has said which store the node has, and at which term. A start states the store's whole log
+again. A recovery at another incarnation than the last one named speaks of another store (Q26).
+
+**A cut under the leader's own term counts.** Here the check asks for more than the answer says. No
+leader cuts what it has matched, so such a cut is a fault, and the check saw it before. The ruling
+asked whether the log had reached the target "at some moment while the learner was at no later term
+than the leader's", and a learner that cuts its log under the leader's own term would pass that.
+
+**The second form of this change let too much go.** It counted how far any store had taken its log
+in the leader's term, at any time of the run. Then the schedule of D-196 passed: the first store had
+reached the old target before the change began. The check before this entry failed that run. A
+proposal of the review counted a store that has ended only if it ended after the change began. That
+names the schedule too. But it passes a store that went a moment later, though the answer is from
+before the change as well, and it passes a log that reaches the target with another leader's
+entries.
 
 **A learner can be removed after it has answered.** Its answer is still on the way to leader A.
 A later leader B has the replica removed, and B's next change puts another one on the same node.
 Then the answer arrives. A has heard nothing of B, and it appends its joint entry on a true answer.
 The learner's log is another one by then, at B's term. The first form of this change failed that
-run: the creation took the learner's term away, and nothing had kept how far its log had reached
-under A. So a removal leaves the term as a refusal does.
+run, and this one passes it. No node on this tree removes a replica. Once nodes do, a replica goes
+only after ten maximum election timeouts with no word from a leader (Q27), and a leader that hears
+no majority steps down within one. So such a run needs a leader that stands still for as long, and
+the simulator suspends no node. The walks of D-211 run real cores whose servers leave and come back,
+and the reviews of this change had leaders stand still there while an answer was on its way. Of
+40,000 such walks the first form failed 17, and the check before this entry one
+([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)). This form fails
+none of 200,000, with leaders that stand still in half of them. On the core before D-196 it fails 55
+of 200,000. There a server came back with its first store, and had held the old target since before
+the change. Those joint entries did no harm, but nothing in the trace says that the answer was not
+an old one ([51604693828](https://github.com/pchrysostomou/ananke/actions/runs/51604693828)).
 
-No node on this tree removes a replica. Once nodes do, a replica goes only after ten maximum
-election timeouts with no word from a leader (Q27), and a leader that hears no majority steps down
-within one. So such a run needs a leader that stands still for as long, and the simulator suspends
-no node. The walks of D-211 run real cores whose servers leave and come back. The review of this
-change had leaders stand still there while an answer was on its way. Of 40,000 such walks the first
-form failed 17, and the check before this entry one
-([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)).
-This form fails none
-([51460629711](https://github.com/pchrysostomou/ananke/actions/runs/51460629711)).
+**D-212 changes nothing here.** With it the leader takes back the round of a server that lost its
+store, and starts another one behind a no-op that it appends then. That target too is an entry of
+the leader's term from after the acceptance, so the check reads the same.
 
 ### 2. Check 21 reads the incarnation (#359)
 
@@ -35456,10 +35493,12 @@ It is the owner's text, edited under the delegation. Seven places of §8 change,
   own has named, until a `RangeRemoved` of it or a `RaftRefused` on that node. A `RangesRestated`
   that leaves one out is a violation, asked at the run's end (D-216)."
 - *Check 13.* "Fold `RaftLearnerRound`, the leader's `RaftConfig` and check 2's replayed logs"
-  names "each learner's terms" too. Before "A violation otherwise." it gains: "The log is the one
-  `d` had under that leader: as it stands while `d` is at the leader's term or an earlier one, and
-  otherwise as it was when `d` left the leader's term. `d` leaves a term when it goes on to a later
-  one, and when its node refuses its store or removes its replica (D-216)."
+  is: "Fold `RaftChangeAccepted`, `RaftLearnerRound`, the leader's `RaftConfig` and what each
+  learner takes into its log, by its terms". The round is one that the leader ended "since it
+  accepted the change". "and `d`'s replayed log, entries or floor, reaches that round's `to_index`"
+  is: "and since then a store of `d` took the leader's log through that round's `to_index`, while
+  `d` was at no later term". Four sentences are new behind it, from "An entry is the leader's" to
+  "takes it back (D-216)."
 - *Check 21.* It was: "A restatement or a `RaftRecovered` of range X on node `n` after `n`'s
   `RangeRemoved` of X, with no `RangeCreated` of X on `n` between, is a violation: the deletion did
   not survive the crash." It is: "After `n`'s `RangeRemoved` of X, a `RaftRecovered` of X on `n` at
