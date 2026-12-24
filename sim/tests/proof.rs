@@ -19,6 +19,7 @@ use ananke_raft::forced;
 use ananke_shard::range_variant::{RangeVariants, forced_range};
 use ananke_shard::variant::{NodeVariants, forced_node};
 use ananke_sim::raft::Cluster;
+use ananke_storage::Variant as WalVariant;
 use ananke_sim::ranges::placeholder;
 use ananke_sim::{echo, engine, install, membership, r#move, quorum, raft, ranges, reseed, shard, split, sweep, wal};
 
@@ -225,7 +226,7 @@ fn first(name: &str, off: u64) {
     });
     go(name, "echo", 100, |seed| Ok(echo::run(seed, echo::Variant::Correct).records));
     go(name, "engine", 100, |seed| Ok(engine::run(seed, engine::Variant::Correct).records));
-    go(name, "wal", 100, |seed| Ok(wal::run(seed, wal::Variant::Correct).records));
+    go(name, "wal", 100, |seed| Ok(wal::run(seed, WalVariant::Correct).records));
 }
 
 /// The scenarios that main has beside them.
