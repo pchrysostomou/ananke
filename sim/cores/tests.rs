@@ -94,6 +94,16 @@ impl Group {
         }
     }
 
+    /// Takes what is under way from one server to another off the wire, to arrive late.
+    fn hold(&mut self, from: u64, to: u64) -> Vec<(u64, u64, Message)> {
+        let between = |sent: &(u64, u64, Message)| (sent.0, sent.1) == (from, to);
+        let (held, rest) = std::mem::take(&mut self.wire)
+            .into_iter()
+            .partition(between);
+        self.wire = rest;
+        held
+    }
+
     /// Everything under way to or from `id` is lost.
     fn drop_all_of(&mut self, id: u64) {
         self.wire.retain(|&(from, to, _)| from != id && to != id);
@@ -339,6 +349,33 @@ fn two_losses_stop_a_group_of_three_only_if_neither_is_settled() {
     group.verdict().unwrap();
 }
 
+/// The third case between the two: the fence of the first loss is committed, and the store has
+/// no word of it when the second one is lost. The leader that committed it counts the first
+/// store and goes on. A later leader finds both marks and no fence. It counts nobody, and the
+/// group stops for good with every server up.
+#[test]
+fn between_the_commit_and_the_word_two_losses_stop_a_group_under_a_later_leader() {
+    for took_over in [false, true] {
+        let mut group = Group::begin(&[1, 2, 3], &[], Variants::default());
+        group.lose(3);
+        group.beat(1, &[1, 3]);
+        group.settle(&[1, 2]);
+        assert!(group.has_committed_all(1), "the fence is committed");
+        assert_eq!((group.fences(), group.words()), (1, 0));
+        group.wire.clear();
+        if took_over {
+            group.restart(1);
+            group.elect_by_votes_alone(1, &[2]);
+            group.wire.clear();
+        }
+        group.lose(2);
+        let on = group.goes_on(1, &[1, 2, 3]) || group.comes_back(&[1, 2, 3]);
+        assert_eq!(on, !took_over, "took over: {took_over}\n{}", group.show());
+        assert_eq!(group.fences(), if took_over { 3 } else { 2 });
+        group.verdict().unwrap();
+    }
+}
+
 /// Fourth case: a group of two stops for good when one of the two loses its store. The other
 /// never voted for anyone but itself, so no lost vote can elect a rival, and a rule that
 /// counted half of an even set would go on. Every range has three voters (SHARD.md §5).
@@ -361,7 +398,9 @@ fn a_group_of_two_stops_when_one_loses_its_store() {
 /// No write commits, the leader leaves office and nobody can take it: the range waits for
 /// server 2, and the change with it, whether the leader appended the joint entry itself or an
 /// older leader did. No lost vote can elect anybody without the old set, so a finer rule could
-/// go on (D-212 says why it was not taken).
+/// go on (D-212 says why it was not taken). A loss that the leader hears of before the joint
+/// entry does not come to this
+/// ([`a_later_leader_needs_no_fence_for_a_server_that_was_brought_in`]).
 #[test]
 fn a_joint_change_waits_for_an_absent_voter_when_the_arriving_one_loses_its_store() {
     let configures = |message: &Message| {
@@ -475,6 +514,231 @@ fn a_change_settles_the_losses_of_a_voter_and_a_learner_among_the_old_voters() {
     group.pass(&[1, 2, 3, 4], 10 * WINDOW);
     assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
     group.verdict().unwrap();
+}
+
+/// {1, 2, 3} to {1, 2, 4}, and server 4 comes on a store that a re-seed built. It holds the
+/// whole log, and its answers reach leader 1 when servers 2 and 3 have committed the fence.
+/// They have the mark still. The joint entry goes in once server 4 has the word, and reaches
+/// servers 2 and 3.
+fn brought_in_on_a_reseeded_store() -> Group {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    let joint = |group: &Group, id: u64| group.core(id).membership().new_voters.is_some();
+    group.lose(4);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle_where(|from, to, message| {
+        let took = matches!(
+            message,
+            Message::AppendEntriesResponse { success: true, .. }
+        );
+        (from, to) == (1, 4) || ((from, to) == (4, 1) && !took)
+    });
+    assert_eq!(group.core(4).log(), group.core(1).log());
+    group.settle(&[1, 2, 3]);
+    assert!(group.has_committed_all(1), "the fence is committed");
+    group.settle(&[1, 4]);
+    assert!(!joint(&group, 1), "server 4 has not been told");
+    group.beat(1, &[1, 4]);
+    assert!(group.core(4).settled() && joint(&group, 1));
+    group.settle_where(|from, to, _| from == 1 && (to == 2 || to == 3));
+    group.wire.clear();
+    assert!(joint(&group, 2) && joint(&group, 3), "{}", group.show());
+    group
+}
+
+/// The joint entry waits for the word, and not only for the commit of the fence. A leader that
+/// is elected later knows of no fence. If the arriving server still gave it the mark, it would
+/// put one behind it with the new voters in force, and need the voter that stays. So a loss
+/// that a leader heard of before its joint entry costs nothing after it, as long as the leader
+/// does not take the server out and bring it in again: whoever leads, whether server 2 is away
+/// or server 1 is, and where server 2 loses its store in its turn.
+#[test]
+fn a_later_leader_needs_no_fence_for_a_server_that_was_brought_in() {
+    let mut group = brought_in_on_a_reseeded_store();
+    group.restart(1);
+    group.elect_by_votes_alone(1, &[2, 3]);
+    group.drop_all_of(2);
+    assert!(group.goes_on(1, &[1, 3, 4]), "{}", group.show());
+    assert_eq!(group.fences(), 1);
+    group.verdict().unwrap();
+
+    let mut group = brought_in_on_a_reseeded_store();
+    group.step(1, Input::Transfer(ServerId(2)));
+    group.clock += TICK * HEARTBEAT;
+    group.tick(1, HEARTBEAT);
+    group.settle_where(|from, to, message| {
+        let leads = from == 2 && matches!(message, Message::AppendEntries { .. });
+        from != 4 && to != 4 && !leads
+    });
+    assert!(group.leads(2), "server 2 took over\n{}", group.show());
+    group.drop_all_of(1);
+    assert!(group.goes_on(2, &[2, 3, 4]), "{}", group.show());
+    assert_eq!(group.fences(), 1);
+    group.verdict().unwrap();
+
+    let mut group = brought_in_on_a_reseeded_store();
+    group.restart(1);
+    group.elect_by_votes_alone(1, &[2, 3]);
+    group.wire.clear();
+    group.lose(2);
+    assert!(group.goes_on(1, &[1, 2, 3, 4]), "{}", group.show());
+    assert_eq!(group.fences(), 2);
+    group.verdict().unwrap();
+}
+
+/// An answer without the mark says that the store which gave it has the word. It does not say
+/// that the server still runs on that store. Server 4 is told, its answer is late, and it loses
+/// the store. The next store answers an append from before the word, with the mark, and leader 1
+/// has that answer first. The late one then brings no joint entry, not even when it comes twice:
+/// it does not reach the no-op that leader 1 appends on it, and the next store has to be told
+/// first.
+#[test]
+fn a_late_answer_of_a_learners_lost_store_brings_no_joint_entry() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    let to_server_4 = |from: u64, to: u64, _: &Message| (from, to) == (1, 4);
+    let to_leader_1 = |from: u64, to: u64, _: &Message| (from, to) == (4, 1);
+    group.lose(4);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle(&[1, 4]);
+    group.clock += TICK * HEARTBEAT;
+    group.tick(1, HEARTBEAT);
+    let without_the_word = group.hold(1, 4);
+    group.settle(&[1, 2, 3]);
+    assert!(group.has_committed_all(1), "the fence is committed");
+    group.clock += TICK * HEARTBEAT;
+    group.tick(1, HEARTBEAT);
+    group.settle_where(to_server_4);
+    assert!(group.core(4).settled());
+    let late = group.hold(4, 1);
+    assert_eq!((without_the_word.len(), late.len()), (1, 1));
+
+    group.lose(4);
+    group.wire = without_the_word;
+    group.settle_where(to_server_4);
+    group.settle_where(to_leader_1);
+    let twice = [late.clone(), late].concat();
+    let next = std::mem::replace(&mut group.wire, twice);
+    group.settle_where(to_leader_1);
+    assert!(!group.core(4).settled());
+    assert!(
+        group.core(1).membership().new_voters.is_none(),
+        "{}",
+        group.show()
+    );
+    group.verdict().unwrap();
+
+    group.wire.extend(next);
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
+    assert_eq!((group.fences(), group.words()), (1, 2));
+    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Sixth case: a change to fewer voters, beside the open fence of a voter that stays. The joint
+/// entry does not wait for that fence, and where nobody has to catch up it goes in at once. The
+/// fence then needs a majority of the new voters as well. Where too few of them count, the group
+/// stops for good with every server up, though the voters before the change could have settled
+/// the loss. The leader before D-212 goes on. No range makes such a change: a move brings a
+/// server in for the one that it takes out (SHARD.md §7). A change to as many voters has enough
+/// that count, where only a minority lost a store.
+#[test]
+fn a_change_to_fewer_voters_beside_an_open_fence_may_stop_the_group() {
+    // The voters before the change and after it, and those whose store is lost.
+    type Case = [&'static [u64]; 3];
+    let run = |variants, [from, to, lost]: Case| {
+        let arriving: Vec<u64> = to.iter().copied().filter(|id| !from.contains(id)).collect();
+        let mut group = Group::begin(from, &arriving, variants);
+        for &id in lost {
+            group.lose(id);
+        }
+        // Leader 1 hears of the losses, and then of those alone that arrive.
+        group.beat(1, &[&[1][..], lost].concat());
+        group.step(1, Input::Change(ids(to)));
+        group.beat(1, &[&[1][..], &arriving].concat());
+        let joint = group.core(1).membership().new_voters.is_some();
+        assert!(joint, "{from:?} to {to:?}\n{}", group.show());
+        let all = [from, &arriving].concat();
+        let on = group.goes_on(1, &all) || group.comes_back(&all);
+        (group, on)
+    };
+    let fewer: [Case; 3] = [
+        [&[1, 2, 3], &[1, 3], &[3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3], &[2, 3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3, 6], &[2, 3]],
+    ];
+    for case in fewer {
+        let (group, on) = run(Variants::default(), case);
+        assert!(!on, "{case:?}\n{}", group.show());
+        group.verdict().unwrap();
+        assert!(run(before(), case).1, "{case:?}");
+    }
+    let as_many: [Case; 2] = [
+        [&[1, 2, 3], &[1, 3, 4], &[3]],
+        [&[1, 2, 3, 4, 5], &[1, 2, 3, 6, 7], &[2, 3]],
+    ];
+    for case in as_many {
+        let (group, on) = run(Variants::default(), case);
+        assert!(on, "{case:?}\n{}", group.show());
+        group.verdict().unwrap();
+    }
+}
+
+/// What it costs that a leader remembers no fence for a server that it brings back. Server 3 has
+/// lost its store, and leader 1 has settled the loss and told it so. Leader 1 then takes it out
+/// and brings it in again, all in one term, and one answer with the mark from before the word is
+/// under way all that time. If it arrives before the joint entry that brings server 3 back, that
+/// entry waits for one more fence, which the voters in force commit. If it arrives later, the
+/// fence stands behind a server that has been told, and it needs server 2. The group waits for
+/// server 2 if that is away, and stops for good with every server up if server 2 loses its store
+/// as well. No range comes to this: a replica that comes back gives the mark again.
+#[test]
+fn a_late_mark_of_a_server_that_was_brought_back_may_stop_the_group() {
+    for arrives in ["never", "before the joint entry", "after it"] {
+        for loses in [false, true] {
+            let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+            group.lose(3);
+            group.clock += TICK * HEARTBEAT;
+            group.tick(1, HEARTBEAT);
+            group.settle_where(|from, to, _| (from, to) == (1, 3));
+            let late = group.hold(3, 1);
+            for _ in 0..4 {
+                group.beat(1, &[1, 2, 3]);
+            }
+            assert_eq!((late.len(), group.fences(), group.words()), (1, 1, 1));
+            group.change(1, &[1, 2, 4], &[1, 2, 3, 4]);
+
+            let arrive = |group: &mut Group| {
+                for (from, to, message) in late.clone() {
+                    group.deliver(from, to, message);
+                }
+            };
+            if arrives == "before the joint entry" {
+                group.step(1, Input::Change(ids(&[1, 2, 3])));
+                arrive(&mut group);
+            }
+            // Server 2 hears nothing of the second change.
+            group.change(1, &[1, 2, 3], &[1, 3, 4]);
+            group.drop_all_of(2);
+            if arrives == "after it" {
+                arrive(&mut group);
+            }
+            assert_eq!(group.core(1).term(), 1, "one term");
+            let fences = if arrives == "never" { 1 } else { 2 };
+            assert_eq!(group.fences(), fences, "{}", group.show());
+
+            let goes_on = arrives != "after it";
+            let case = format!("the answer arrives {arrives}, server 2 loses its store: {loses}");
+            if loses {
+                group.lose(2);
+                let on = group.comes_back(&[1, 2, 3, 4]);
+                assert_eq!(on, goes_on, "{case}\n{}", group.show());
+            } else {
+                let on = group.goes_on(1, &[1, 3, 4]);
+                assert_eq!(on, goes_on, "{case}\n{}", group.show());
+                assert!(group.comes_back(&[1, 2, 3, 4]), "{case}\n{}", group.show());
+            }
+            group.verdict().unwrap();
+        }
+    }
 }
 
 /// A restart keeps the word, and a later leader raises no fence. The next loss begins without
@@ -738,5 +1002,48 @@ fn a_crash_before_a_batch_undoes_the_step() {
         "{traced:?}"
     );
     assert!(group.comes_back(&[1, 2, 3]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// What each run is asked of a joint entry ([`Group::look_at_a_joint_entry`]), by hand, since the
+/// correct leader makes no hasty one. Server 4 has given leader 1 the mark. An entry that brings
+/// it in is hasty while its fence is open, hasty still when the fence is committed and server 4
+/// has not been told, and none once it has been.
+// D-212
+#[test]
+fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(4);
+    let joint = TraceEvent::RaftConfig {
+        server: 1,
+        range: 0,
+        index: 0,
+        old: vec![1, 2, 3],
+        new: vec![1, 2, 4],
+        joint: true,
+        learners: Vec::new(),
+    };
+    let hasty = |group: &mut Group| {
+        group.look_at_a_joint_entry(1, &joint);
+        group.hasty.take()
+    };
+    assert_eq!(hasty(&mut group), None, "leader 1 has heard of no loss");
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle(&[1, 4]);
+    let why = hasty(&mut group).expect("the fence is open");
+    assert!(
+        why.ends_with("and its fence at 4 is not committed"),
+        "{why}"
+    );
+    group.settle(&[1, 2, 3]);
+    assert_eq!(group.core(1).commit(), 4, "{}", group.show());
+    let why = hasty(&mut group).expect("server 4 was not told");
+    assert!(
+        why.ends_with("server 4 has not been told that its loss is settled"),
+        "{why}"
+    );
+    group.beat(1, &[1, 2, 3, 4]);
+    assert!(group.core(4).settled(), "{}", group.show());
+    assert_eq!(hasty(&mut group), None);
     group.verdict().unwrap();
 }

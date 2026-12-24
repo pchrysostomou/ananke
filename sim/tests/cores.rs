@@ -8,13 +8,14 @@
 //! seven hundred commits two entries at one index under the leader before D-212.
 //!
 //! - no schedule commits two entries at one index, serves a read that misses a commit, fails a
-//!   check that every trace is asked, or has a joint entry bring in a server whose fence is not
-//!   committed;
+//!   check that every trace is asked, or has a joint entry bring in a server whose loss is not
+//!   settled, or which has not been told so;
 //! - a leader that counts a re-seeded follower at once ([`Variant::ReseededCountsAtOnce`], the
 //!   leader before D-212) is caught, and so is one that tells the follower before its fence is
 //!   committed ([`Variant::ReseededToldAtOnce`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
-//!   other: the fence leaves no group stuck.
+//!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
+//!   to fewer voters can stop a group, and has a directed schedule.
 
 use std::ops::Range;
 
@@ -144,10 +145,10 @@ fn a_leader_that_tells_a_follower_before_its_fence_is_committed_is_caught() {
     is_caught(Variant::ReseededToldAtOnce);
 }
 
-/// The fence leaves no group stuck. After each schedule everybody hears everybody again, and a
-/// group in which a minority of the voters lost a store commits a new write. That holds too
-/// where a change that is not committed leaves out the server with the longest log: that server
-/// stands (D-213).
+/// The fence leaves no group stuck where a change of voters keeps their number, as each does
+/// here. After each schedule everybody hears everybody again, and a group in which a minority of
+/// the voters lost a store commits a new write. That holds too where a change that is not
+/// committed leaves out the server with the longest log: that server stands (D-213).
 #[test]
 fn a_group_that_lost_a_minority_of_its_stores_goes_on() {
     let run = seeds().min(CORES_CAP);

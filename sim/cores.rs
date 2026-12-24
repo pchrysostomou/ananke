@@ -12,7 +12,7 @@
 //!
 //! A run is asked whether two entries were committed at one index, whether a read missed a
 //! commit that came before it, what every scenario's trace is asked, and whether a joint entry
-//! brought in a server that its leader did not count (`Group::verdict`).
+//! brought in a server whose loss was not settled, or that did not know so (`Group::verdict`).
 //!
 //! The directed schedules are this module's tests. [`schedules`] draws schedules from a
 //! number, and `sim/tests/cores.rs` sweeps them.
@@ -113,8 +113,11 @@ struct Group {
     /// was asked.
     asked: Vec<Index>,
     served: Vec<Served>,
-    /// The first joint entry by which a leader brought in a server whose fence was not
-    /// committed.
+    /// For a leader, its term and a server: the last store of that server whose answer with
+    /// the re-seeded mark the leader has had in that term.
+    marked: BTreeMap<(u64, Term, u64), u64>,
+    /// The first joint entry by which a leader brought in a server whose loss it had heard
+    /// of, and whose fence was not committed or had not been told of.
     hasty: Option<String>,
     clock: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
@@ -139,6 +142,7 @@ impl Group {
             compared: BTreeMap::new(),
             asked: Vec::new(),
             served: Vec::new(),
+            marked: BTreeMap::new(),
             hasty: None,
             clock: 1_000_000_000,
             numbers,
@@ -316,7 +320,9 @@ impl Group {
     }
 
     /// The joint entry that a leader appends brings in no server whose fence is not committed:
-    /// from then on that fence would need a majority of the new voters too (RAFT.md §1).
+    /// from then on that fence would need a majority of the new voters too (RAFT.md §1). Nor
+    /// does it bring in a store that gave this leader the mark and has not been told since: a
+    /// later leader would need a fence of its own for that one.
     fn look_at_a_joint_entry(&mut self, id: u64, event: &TraceEvent) {
         let TraceEvent::RaftConfig {
             old,
@@ -350,14 +356,38 @@ impl Group {
                 _ => None,
             })
         };
+        let untold = |arriving: u64| {
+            let store = &self.stores[&arriving];
+            let term = core.term();
+            let marked = self.marked.get(&(id, term, arriving));
+            (marked == Some(&store.incarnation) && !store.settled).then(|| {
+                format!(
+                    "a hasty joint entry: server {id} brings in server {arriving} in term {term}, \
+                     and server {arriving} has not been told that its loss is settled"
+                )
+            })
+        };
         let hasty = new
             .iter()
             .filter(|server| !old.contains(server))
-            .find_map(|&arriving| open(arriving));
+            .find_map(|&arriving| open(arriving).or_else(|| untold(arriving)));
         self.hasty = hasty;
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
+        if let Message::AppendEntriesResponse {
+            term,
+            incarnation,
+            reseeded: true,
+            ..
+        } = message
+            && self.leads(to)
+            && self.core(to).term() == term
+        {
+            // The stores of a server are numbered in their order.
+            let last = self.marked.entry((to, term, from)).or_default();
+            *last = (*last).max(incarnation);
+        }
         let now = self.clock;
         self.step(
             to,
@@ -397,8 +427,8 @@ impl Group {
 
     /// The first thing that is wrong with the run: two entries committed at one index, a read
     /// served without a commit that came before it, a violation of a check that every
-    /// scenario's trace is asked, or a joint entry that brought in a server behind an open
-    /// fence.
+    /// scenario's trace is asked, or a joint entry that came too early for a server that it
+    /// brought in.
     fn verdict(&self) -> Result<(), String> {
         if let Some(twice) = &self.twice {
             return Err(twice.clone());

@@ -909,6 +909,37 @@ fn the_word_and_its_term_are_durable_together_and_the_next_mark_ends_the_word() 
     );
 }
 
+/// The quarantine is the presence of its key, and one value of the key alone says that the loss
+/// is settled (D-212). A store that holds a value no build writes opens quarantined and with
+/// the mark on. That costs its next leader one entry. The other reading could cost a commit.
+// D-212: a re-seeded follower counts behind a fence.
+#[test]
+fn a_quarantine_value_that_no_build_writes_is_not_the_word() {
+    use ananke_raft::store::PURPOSE_META;
+    use ananke_storage::WriteBatch;
+
+    let mut sim = Sim::new(SimConfig::new(33));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (mut store, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+            store.mark_reseeded(7, true).await.unwrap();
+            store.persist(&told(4)).await.unwrap();
+            let key = prefix().key(PURPOSE_META, b"reseeded");
+            let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+            assert!(recovered.quarantined && recovered.settled);
+            let word = store.engine().get(&key).await.unwrap();
+            assert_eq!(word.as_deref(), Some(&[2][..]), "the word's value");
+
+            let mut batch = WriteBatch::new();
+            batch.put(key, Bytes::from_static(&[3]));
+            store.engine().write(batch, true).await.unwrap();
+            let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+            assert!(recovered.quarantined && !recovered.settled);
+        })
+    });
+}
+
 /// **Issue #139**: a split's apply on a node that is not a voter of the parent at the
 /// split writes the parent's shrunk descriptor and removes the right span's keys in
 /// **one** atomic step (SHARD.md §5): after a crash at any point the store holds the

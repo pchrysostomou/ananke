@@ -323,8 +323,104 @@ fn write_panic_trace(name: &str, jsonl: String) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{deep_seeds, parse_seed_count, released_seeds, seeds};
+    use super::{deep_seeds, parse_seed_count, raft_checks, released_seeds, seeds};
     use std::ffi::OsStr;
+
+    use ananke_env::sim::TraceRecord;
+    use ananke_env::{Instant, NodeId, TraceEvent};
+    use ananke_raft::core::{Variant, Variants};
+    use ananke_raft::node::SINGLE_GROUP;
+
+    const GROUP: u64 = SINGLE_GROUP;
+
+    /// A run by hand: what each of these servers traced, in this order.
+    fn records(events: Vec<(u32, TraceEvent)>) -> Vec<TraceRecord> {
+        let at = Instant::from_nanos(1);
+        let record = |(server, event)| TraceRecord {
+            at,
+            decided: at,
+            node: Some(NodeId::new(server)),
+            event,
+        };
+        events.into_iter().map(record).collect()
+    }
+
+    /// Server 3 finds that its store lost state, and refuses it.
+    fn lost() -> TraceEvent {
+        TraceEvent::RaftRefused {
+            server: 3,
+            reason: "a table the manifest names is gone".to_owned(),
+        }
+    }
+
+    /// Every scenario asks its run which stores hold an entry that a leader commits. Only a run
+    /// of the leader before D-212 is asked which servers do. Here leader 1 commits entry 2 with
+    /// server 3, which holds it in the store that its re-seed built, and nothing of after the
+    /// loss was committed without server 3 before.
+    // D-212
+    #[test]
+    fn a_run_is_asked_which_stores_hold_a_commit_unless_its_leader_counts_servers() {
+        let append = |server: u32, index: u64| {
+            let entry = TraceEvent::RaftAppend {
+                server: u64::from(server),
+                range: GROUP,
+                index,
+                entry_term: 1,
+                hash: index,
+            };
+            (server, entry)
+        };
+        let commit = |index: u64| {
+            let commit = TraceEvent::RaftCommit {
+                server: 1,
+                range: GROUP,
+                term: 1,
+                index,
+            };
+            (1, commit)
+        };
+        let leads = TraceEvent::RaftLeader {
+            server: 1,
+            range: GROUP,
+            term: 1,
+            last_index: 0,
+        };
+        let mut events = vec![(1, leads), append(1, 1), append(3, 1), commit(1)];
+        events.extend([(3, lost()), append(3, 1), append(1, 2), append(3, 2)]);
+        let correct = Variants::default();
+        raft_checks(&records(events.clone()), 3, correct).unwrap();
+        events.push(commit(2));
+        let run = records(events);
+        let why = raft_checks(&run, 3, correct).unwrap_err();
+        assert!(
+            why.starts_with("commit majority: leader 1 committed index 2 of group"),
+            "{why}"
+        );
+        let before = Variants::of(&[Variant::ReseededCountsAtOnce]);
+        raft_checks(&run, 3, before).unwrap();
+    }
+
+    /// Every scenario asks its run that no store is told twice that its loss is settled.
+    // D-212
+    #[test]
+    fn a_run_is_asked_that_no_store_is_told_twice() {
+        let told = |term: u64| {
+            let settled = TraceEvent::RaftReseedSettled {
+                server: 3,
+                range: GROUP,
+                term,
+            };
+            (3, settled)
+        };
+        let two_stores = records(vec![(3, lost()), told(1), (3, lost()), told(1)]);
+        raft_checks(&two_stores, 3, Variants::default()).unwrap();
+        let one_store = records(vec![(3, lost()), told(1), told(4)]);
+        let why = raft_checks(&one_store, 3, Variants::default()).unwrap_err();
+        assert!(
+            why.starts_with("a lost store: server 3 was told in term 1"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn seed_counts_keep_the_full_unsigned_range() {
