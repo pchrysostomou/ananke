@@ -38542,7 +38542,7 @@ The node was searched for a list or a record that is older than what it decides 
   file that was longer keeps its old end, and one that the new stream lacks stays. Seed 3478 of
   D-216 needs it.
 
-The last two are not repaired here. Each needs an issue of its own.
+The last two are not repaired here. They are points 1 and 2 of [#373](https://github.com/pchrysostomou/ananke/issues/373).
 
 ### With D-211
 
