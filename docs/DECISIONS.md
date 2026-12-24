@@ -35454,8 +35454,8 @@ whose logs are not ahead of its own. Then some able server that may stand can wi
 6. So the latest configuration of `w` is that of `s`, and `w` is a voter in it. It may stand, and
    every voter that `s` counts grants it.
 
-The condition asks for just the votes that a winner needs. Where no server meets it, nobody can win,
-under any rule. So D-186's check can use it word for word, and it does now.
+The condition asks for just the votes that a winner needs. Where no server meets it and no vote is on
+its way, nobody can win, under any rule. So D-186's check can use it word for word, and it does now.
 
 **In time.** Every server that may stand does so within one maximum timeout. A voter refuses its
 pre-vote for one of three reasons. Its own log is better, which the claim is about. Or it has heard
@@ -35510,10 +35510,11 @@ and the leader sends one only where its log has something new. So often nobody t
 the membership scenario, 1,000 seeds on each cluster, 2,103 voters that a change removed got the entry
 on one group and 4,882 on the node. 382 and 580 of them were told that it has committed before they
 won an election or started again
-([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664)). A server that is
-not told sends about four requests for a pre-vote in a maximum election timeout, as one that had the
-joint entry alone did before. A request that is refused changes nothing on the others. On a node the
-collection of replicas will end this (#312). On the one-group server nothing does (#370).
+([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664); its page is red for a
+case that D-219 names, and these counts passed). A server that is not told sends about four requests
+for a pre-vote in a maximum election timeout, as one that had the joint entry alone did before. A
+request that is refused changes nothing on the others. On a node the collection of replicas will end
+this (#312). On the one-group server nothing does (#370).
 
 **It can win one term.** It moves no leader that a majority still hears. But where a majority has not
 heard its leader for one minimum timeout, it wins if none of that majority has a better log than its
@@ -35525,8 +35526,13 @@ all that is new in its log, so a removed server can hold entries after the last 
 those 2,103 did, and 632 of the 4,882. It can then win after they have committed. Of the 297 elections
 that removed servers won in that run two were such, on seed 791 of one group (range 2, server 4) and
 on seed 921 of the node (range 4, server 4). The first entry that commits while it is neither in the
-log of the removed server nor on its way there ends this for good. Every later leader has that entry,
-and an append that is sent to the removed server after that says that its removal is committed.
+log of the removed server nor on its way there ends this for as long as the server stays up. Every
+leader of a later term has that entry, and what brings it to the server also says that its removal is
+committed. A server that starts again before it has applied that has forgotten it, and can win again
+(above, "A restart"). In 40,000 random worlds with restarts, removed servers won a later term 89 times
+after such an entry, each time after such a start. In 40,000 worlds without restarts none did
+([51470696955](https://github.com/pchrysostomou/ananke/actions/runs/51470696955)). Votes that were on
+their way can still give the server an older term, in which it commits nothing.
 
 Two tables show what this costs where the removed server has the last configuration, was not told that
 it has committed, and nobody writes. On real cores, 4,000 worlds a row, with a leader that is silent
@@ -35846,10 +35852,20 @@ back, and a leader that check quorum removes, stay as they are.
   raft sweep and of membership on one group, and up to 200 of the same two on the node, of the sharded
   sweep, of ranges and of installs, 2,346 leaders were deposed by a vote request, 521 by the answer to
   an append, 103 by an append, and none by anything else
-  ([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664)). A `TimeoutNow` is
-  under the rule too, but it brings no newer term: it goes only to a server that has answered its
-  sender in that term. The messages of a snapshot go to the snapshot task, on both servers, and no
-  core sees their terms.
+  ([51450732664](https://github.com/pchrysostomou/ananke/actions/runs/51450732664)). The page of that
+  run is red for one case beside the count: it was to show that the assertion on the messages of a
+  snapshot can fire, and it brought no such message to a core.
+  [51452637745](https://github.com/pchrysostomou/ananke/actions/runs/51452637745) shows that the
+  assertion fires where one comes.
+- **`TimeoutNow` is under the rule too.** It goes to a server whose log its sender counts as complete.
+  That server has answered it in that term, or it has just taken the sender's checkpoint, and that
+  answer brings the core no term. So the message can bring a newer term, to a server that has just
+  started again and follows. A directed run on whole servers shows it on 286 of 300 seeds
+  ([51469223777](https://github.com/pchrysostomou/ananke/actions/runs/51469223777)). In the sweeps
+  none of 2,153 such messages went to a server in an older term
+  ([51467731318](https://github.com/pchrysostomou/ananke/actions/runs/51467731318)).
+- **The messages of a snapshot** go to the snapshot task, on both servers, and no core that is up sees
+  their terms.
 - **Why a vote request is different.** If the old leader grants it, the vote starts its timer. If it
   refuses, its own log is the better one, and the range can need it at once. That is so after one
   hand-over in eight, because the leader goes on taking writes and the server that it asked is an
