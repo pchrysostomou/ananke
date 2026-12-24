@@ -35241,11 +35241,12 @@ the leader's log through the round's target. So a store of the server
 - and had taken that entry, or that snapshot, after the leader accepted the change. There was no
   such entry before.
 
-The leader knows no more than that, and the trace shows all of it. A server traces an entry once it
-is durable, and that is before its answer goes. So the check asks for a short round of the change
-that the leader has under way, and for a store of the new voter that took the leader's log through
-the round's target since that change was accepted, while it was at no later term. An entry is the
-leader's if it is of the leader's term, since nobody else makes one.
+The leader knows no more than that, until it hears from another store of the server. The trace shows
+all of it. A server traces an entry once it is durable, and that is before its answer goes. So the
+check asks for a short round of the change that the leader has under way, and for a store of the new
+voter that took the leader's log through the round's target since that change was accepted, while it
+was at no later term. An entry is the leader's if it is of the leader's term, since nobody else
+makes one.
 
 **What counts for nothing.**
 
@@ -35258,11 +35259,36 @@ leader's if it is of the leader's term, since nobody else makes one.
 - What came under a later term. L did not send it.
 - A round of another change that L made in the same term.
 
-**What takes nothing back.** L has not heard of what happens after the answer. The server can go on
-to a later term, whose leader cuts the log, as on seed 822. Its node can refuse the store, or remove
-the replica and make another one. So a store that goes on, or ends, leaves behind how far it had
-taken L's log. Where two stores took it since the change began, the longer log counts, since L may
-have heard either.
+**What takes nothing back:** all that L has not heard of. The server can go on to a later term,
+whose leader cuts the log, as on seed 822. Its node can refuse the store, or remove the replica and
+make another one. So a store that goes on, or ends, leaves behind how far it had taken L's log.
+Where several stores took it since the change began, the longest log counts, since L may have heard
+any of them.
+
+**What L has heard does.** An answer can come from another store than the one that L heard last. L
+then forgets the server's progress, and traces `RaftProgressReset`, which names the store that
+answered (D-042). The stores before that one are gone, and what they had taken counts no more. What
+the store itself had taken counts, even if it is lost too and L has not heard so. The core before
+D-212 forgets the progress and keeps the round. So it can name a server that it knows to be empty.
+The check fails that run, as the check before this entry did. The third form of this change passed
+it, and its last review found that, with two schedules of the cores
+([51616702068](https://github.com/pchrysostomou/ananke/actions/runs/51616702068),
+[51617307954](https://github.com/pchrysostomou/ananke/actions/runs/51617307954)).
+
+**An answer can say that there is no store.** A server without one answers with the number 0
+(RAFT.md §1). That does not say when it had none, and the answer can come late, after the first one
+of the store that the server has made since. So it takes nothing from a store that L hears after it.
+While it is the last that L has heard, no store that has ended counts. The store that is there
+does, since its own answer can have come before the late one. The first form of this rule read the 0
+as the word of a later store. It failed 7 of the 200,000 walks named below, and L was right in each
+([51620383643](https://github.com/pchrysostomou/ananke/actions/runs/51620383643)).
+
+What L heard before it accepted the change says nothing. Its record of a learner begins anew with
+each change.
+
+The first answer that L gets of a server leaves no `RaftProgressReset`. If that one is the new
+store's, and an answer of the lost one comes behind it, the record names the lost one. What that
+store had taken counts then, although L has heard the new one.
 
 A crash can take what is on the disk by then out of the trace: a later term and its cut, or a
 removal and the creation after it. So how far the log reached at the crash is kept until the next
@@ -35296,11 +35322,11 @@ and the reviews of this change had leaders stand still there while an answer was
 none of 200,000, with leaders that stand still in half of them. On the core before D-196 it fails 55
 of 200,000. There a server came back with its first store, and had held the old target since before
 the change. Those joint entries did no harm, but nothing in the trace says that the answer was not
-an old one ([51604693828](https://github.com/pchrysostomou/ananke/actions/runs/51604693828)).
+an old one ([51623519033](https://github.com/pchrysostomou/ananke/actions/runs/51623519033)).
 
-**D-212 changes nothing here.** With it the leader takes back the round of a server that lost its
-store, and starts another one behind a no-op that it appends then. That target too is an entry of
-the leader's term from after the acceptance, so the check reads the same.
+**D-212 repairs the leader there.** With it the leader takes back the round of a server that lost
+its store, and starts another one behind a no-op that it appends then. That target too is an entry
+of the leader's term from after the acceptance, so the check reads the same.
 
 ### 2. Check 21 reads the incarnation (#359)
 
@@ -35465,6 +35491,12 @@ that sweeps the correct node folds the three a second time, to print what they h
 - **Check 13 without the terms: a log that ever reached the target counts.** It is the ruling's
   first form, and it lets go what section 1 names. So do the entry's second form and the proposal
   of its review, both of which section 1 describes.
+- **Dropping every store that has ended once the leader hears another one**, for check 13. The last
+  review proposed it. The answer can be of a store that is lost too by then. The leader has not heard
+  of that, and its joint entry is right.
+  `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` runs this on the cores.
+- **An answer that there is no store as the word of a later one**, for check 13. It fails a leader
+  that is right (section 1).
 - **A `SpanInstalled` after a removal as the sign of a new replica**, for check 21. Section 2 says
   why.
 - **A record of its own at a removal's switch**, for the start's clause. It can only be traced before
@@ -35494,12 +35526,12 @@ It is the owner's text, edited under the delegation. Seven places of §8 change,
   own has named, until a `RangeRemoved` of it or a `RaftRefused` on that node. A `RangesRestated`
   that leaves one out is a violation, asked at the run's end (D-216)."
 - *Check 13.* "Fold `RaftLearnerRound`, the leader's `RaftConfig` and check 2's replayed logs"
-  is: "Fold `RaftChangeAccepted`, `RaftLearnerRound`, the leader's `RaftConfig` and what each
-  learner takes into its log, by its terms". The round is one that the leader ended "since it
-  accepted the change". "and `d`'s replayed log, entries or floor, reaches that round's `to_index`"
-  is: "and since then a store of `d` took the leader's log through that round's `to_index`, while
-  `d` was at no later term". Four sentences are new behind it, from "An entry is the leader's" to
-  "takes it back (D-216)."
+  is: "Fold `RaftChangeAccepted`, `RaftLearnerRound`, the leader's `RaftProgressReset` and
+  `RaftConfig`, and what each learner takes into its log, by its terms". The round is one that the
+  leader ended "since it accepted the change". "and `d`'s replayed log, entries or floor, reaches
+  that round's `to_index`" is: "and since then a store of `d` took the leader's log through that
+  round's `to_index`, while `d` was at no later term". Six sentences are new behind it, from "An
+  entry is the leader's" to "takes it back too (D-216)."
 - *Check 21.* It was: "A restatement or a `RaftRecovered` of range X on node `n` after `n`'s
   `RangeRemoved` of X, with no `RangeCreated` of X on `n` between, is a violation: the deletion did
   not survive the crash." It is: "After `n`'s `RangeRemoved` of X, a `RaftRecovered` of X on `n` at
@@ -35550,21 +35582,37 @@ creations on another node and of another range, which end no removal, are among 
   traces of what it did once the leader had accepted the change, and 10 that begin before that.
 - `a_round_counts_for_the_change_that_its_leader_accepted_last` has the lines on the round and its
   change, in 10 traces.
+- `check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one` has the lines on what the
+  leader has heard, in 21 traces of up to three stores. In eight of them it hears that there is none.
+  In two more it heard that before the change. In four the word is another leader's, or about
+  another range.
 - `check_13_agrees_with_the_learners_own_history_on_every_short_one` takes a learner through every
   short history. It has up to four steps, and the leader's acceptance of the change is one of them.
   Where that comes first, four more follow. A step is a later term, a log that grows or is cut, or a
   restart with any term and log that the disk can hold. Or the learner's store ends, removed or
   refused, and the next step puts another one in its place, at any term and from any snapshot. The
-  trace says so, or a crash has cut it. The entries have terms, so a log can also reach the target
-  with those of another leader. Of 219,232 histories 182,562 fail. 13,590 pass whose log is short at
-  the joint entry, or gone, and 62,130 fail whose log is long enough. The check before this entry
-  went by the log at the joint entry, so it had both wrong. 3,712 fail where the learner had reached
-  the target before the change and not since.
+  trace says so, or a crash has cut it. Or the leader hears one of the learner's stores, another
+  than the one it heard last, or that there is none. The entries have terms, so a log can also reach
+  the target with those of another leader. Of 292,884 histories 247,998 fail. 14,751 pass whose log
+  is short at the joint entry, or gone, and 84,161 fail whose log is long enough. The check before
+  this entry went by the log at the joint entry, so it had both wrong. 4,288 fail where the learner
+  had reached the target before the change and not since. 1,230 fail where it had reached it since,
+  and the leader has heard a later store, or last that there is none.
 - `check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change`
   (`tests/membership.rs`) runs the schedule of D-196 on real cores. A setting of the core that only
   tests use, `round_before_the_noop`, gives a round the target it had before D-196. The leader then
   names an empty server, and the check fails the run. Without the setting the leader waits, and it
   passes.
+- `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` and
+  `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` (the same file) are the
+  two schedules of the last review, on the core before D-212. In the first two servers join, and one
+  loses its store after its round. In the second one server joins, and the lost store's answer comes
+  last. `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` has a server that loses
+  two stores, and its leader hears the second one after that is lost.
+- `a_new_voter_that_has_said_that_it_has_no_store_fails_check_13` and
+  `a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13` have the same core and
+  a server that answers with the number 0. In the first it has lost the store that ended the round.
+  In the second it had none yet, and the store that ends the round is lost before the joint entry.
 - `a_voter_that_went_on_is_judged_by_the_log_it_had_under_the_leader_that_names_it`
   (`sim/ranges/deposed.rs`) has on the correct node what no sweep comes to. A leader is cut off, the
   others elect the next one, and both take the same server on. Every message takes 1 ms, and the next
@@ -35574,10 +35622,10 @@ creations on another node and of another range, which end no removal, are among 
 - The walks of section 1, on real cores whose servers leave and come back, 40,000 of them with
   leaders that stand still and 40,000 without: none fails. Of the 490,134 voters that they take on,
   75 were at a later term by then, and 130 had lost their replica after it held the target
-  ([51607879453](https://github.com/pchrysostomou/ananke/actions/runs/51607879453)).
+  ([51623541648](https://github.com/pchrysostomou/ananke/actions/runs/51623541648)).
 - The 20,000 runs of the review that found #354, with a deposed leader on real cores: none fails.
   43,277 logs were compared, and 452 of them were read as they were before a later term
-  ([51606217551](https://github.com/pchrysostomou/ananke/actions/runs/51606217551)). With the old
+  ([51623564354](https://github.com/pchrysostomou/ananke/actions/runs/51623564354)). With the old
   check the same 15 seeds fail as in the review
   ([51398556721](https://github.com/pchrysostomou/ananke/actions/runs/51398556721)).
 - `JointBeforeCaughtUp` and `PlaceholderAcknowledges` are caught on every one of 1,000 seeds of their
@@ -35620,9 +35668,14 @@ creations on another node and of another range, which end no removal, are among 
   (`sim/tests/node.rs`) is the pin. It asserts the older table and that every other fold passes.
 
 **Each line taken out**, one at a time, beside controls that passed. Every plant was caught. The
-tables give the tests by their first words. The runs for check 13:
-[51610566903](https://github.com/pchrysostomou/ananke/actions/runs/51610566903) and
-[51610591414](https://github.com/pchrysostomou/ananke/actions/runs/51610591414).
+tables give the tests by their first words. Five begin with `a_new_voter_`. In three of them check
+13 fails the run, and the first two of these are the last review's. In two it passes. The runs for
+check 13:
+[51623612955](https://github.com/pchrysostomou/ananke/actions/runs/51623612955),
+[51623638074](https://github.com/pchrysostomou/ananke/actions/runs/51623638074) and
+[51624990965](https://github.com/pchrysostomou/ananke/actions/runs/51624990965). The last one
+has the line that keeps an answer before the change from counting. No test in the first caught it,
+so the test on what the leader has heard has a trace more.
 Its last four rows are from
 [51611473272](https://github.com/pchrysostomou/ananke/actions/runs/51611473272).
 For whose records count in the other three:
@@ -35641,9 +35694,11 @@ The older runs had the tests without the records put in, and the tests have only
 | Check 13 | Tests that failed |
 |---|---|
 | an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_agrees_…` |
-| it does not forget the stores that ended | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
+| it does not forget the first of them | `check_13_agrees_…` |
 | it does not forget the log at a crash | `check_13_reads_…`, `check_13_agrees_…` |
-| it forgets every term, or the earlier ones too, or in every range | `check_13_reads_…` |
+| it does not forget that the leader heard of no store | `check_13_counts_…` |
+| it forgets every term, or the earlier ones too, or in every range | `check_13_reads_…`, `check_13_counts_…` |
 | the same request again forgets, or is another change | `a_round_counts_…` |
 | a request of another term, or for other voters, is the same one | `a_round_counts_…` |
 | a new change keeps the rounds of the last one | `a_round_counts_…` |
@@ -35658,32 +35713,53 @@ The older runs had the tests without the records put in, and the tests have only
 | what a start states is measured by the term from before the crash | `check_13_agrees_…` |
 | a creation's snapshot does not count | `check_13_reads_…`, `check_13_agrees_…` |
 | one that ends in an entry of any term does | `check_13_agrees_…` |
-| a cut at a later term counts | `check_13_reads_…`, `check_13_agrees_…`, `a_cut_under_…` |
+| a cut at a later term counts | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, `a_cut_under_…` |
 | a cut at the leader's own term does not | `check_13_reads_…`, `check_13_agrees_…`, `an_incoming_…` |
 | a snapshot below the log's end ends the log there | `check_13_reads_…` |
-| a crash leaves nothing, or of two crashes the second one counts | `check_13_reads_…`, `check_13_agrees_…` |
+| a crash leaves nothing | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| of two crashes the second one counts | `check_13_reads_…`, `check_13_agrees_…` |
 | what a start states of a term that the store has left counts | `check_13_reads_…`, `check_13_agrees_…` |
 | the log at a crash is dropped at the start, or kept for the term of now too | `check_13_reads_…`, `check_13_agrees_…` |
-| every recovery is another store's, or none is, or its incarnation is not kept | `check_13_reads_…`, `check_13_agrees_…` |
+| every recovery is another store's | `check_13_reads_…`, `check_13_agrees_…` |
+| none is | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
 | a recovery is another store's where no incarnation was named before | `check_13_reads_…` |
+| a recovery's incarnation is not kept | `check_13_reads_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
 | a recovery's term is not kept | `check_13_reads_…` |
-| a store's end leaves nothing, or the log of now and not the one at the crash, or it keeps the term | `check_13_reads_…`, `check_13_agrees_…` |
+| a store's end leaves nothing | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| it leaves the log of now and not the one at the crash, or it keeps the term | `check_13_reads_…`, `check_13_agrees_…` |
 | of two stores the last one counts | `check_13_agrees_…` |
-| how far a log reached leaves out the store that is there | all seven |
-| it leaves out the log at a crash | `check_13_agrees_…` |
-| it leaves out the stores that ended | `check_13_reads_…`, `check_13_agrees_…` |
-| a refusal ends nothing, or a creation does not | `check_13_agrees_…` |
-| a removal ends nothing | `check_13_reads_…` |
-| a creation names no incarnation | `check_13_reads_…`, `check_13_agrees_…` |
-| the entry of another node is the learner's | `check_13_names_…`, `check_13_reads_…` |
-| the entry of another range is | `check_13_reads_…` |
-| the snapshot, cut, term, recovery, removal or creation of another node is, or of another range (12 plants) | `check_13_reads_…` |
-| the crash or the refusal of another node is | `check_13_reads_…` |
+| how far a log reached leaves out the store that is there | the seven of `tests/invariants.rs`, and `check_13_names_…` |
+| it leaves out the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it leaves out the stores that ended | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a refusal ends nothing | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a removal ends nothing | `check_13_reads_…`, `check_13_agrees_…` |
+| a creation does not | `check_13_agrees_…` |
+| a creation names no incarnation | `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
+| no word of another store is heard | `check_13_counts_…`, `check_13_agrees_…`, the three of `a_new_voter_…` that fail |
+| the word of any leader is, or the word about any server | `check_13_reads_…`, `check_13_counts_…` |
+| the word about any range is, or a word takes every term back | `check_13_counts_…` |
+| a word takes back every store that ended, or the one that answered too | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| the word of the store that is there takes nothing back | `check_13_counts_…`, `check_13_agrees_…`, the first two of `a_new_voter_…` |
+| a word takes back all but the first store | the first two of `a_new_voter_…` |
+| it takes back the first alone, or the store that is there, or the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it takes back the later stores, and not the earlier ones | `check_13_counts_…`, `check_13_agrees_…`, the first two of `a_new_voter_…`, the two of `a_new_voter_…` that pass |
+| of two stores with one incarnation the last one has answered | `check_13_counts_…` |
+| a store that ends has no incarnation | `check_13_counts_…`, `check_13_agrees_…`, the two of `a_new_voter_…` that pass |
+| a store that a start ends has the next one's | `check_13_counts_…`, `check_13_agrees_…` |
+| it has none | `check_13_counts_…` |
+| an answer that there is no store says nothing | `check_13_counts_…`, `check_13_agrees_…`, `a_new_voter_that_has_said_…` |
+| it is the word of a later store, or it stands when the leader has heard a store again, or it takes back the store that ended last for good | `check_13_counts_…`, `check_13_agrees_…`, `a_new_voter_whose_answer_…` |
+| it takes back the store that is there, or the log at a crash | `check_13_counts_…`, `check_13_agrees_…` |
+| it stands for every leader | `check_13_counts_…` |
+| the entry of another node is the learner's | `check_13_names_…`, `check_13_reads_…`, `check_13_counts_…`, the three of `a_new_voter_…` that fail |
+| the entry of another range is | `check_13_reads_…`, `check_13_counts_…` |
+| the snapshot, cut, term, recovery, removal or creation of another node is, or of another range (12 plants) | `check_13_reads_…`, `check_13_counts_…` |
+| the crash or the refusal of another node is | `check_13_reads_…`, `check_13_counts_…` |
 | the logs compared are not counted | `check_13_names_…`, `a_cut_under_…` |
 | those of a learner at a later term are not, or every one is | `a_cut_under_…` |
 | `round_before_the_noop` does nothing | `check_13_names_…` |
-| it is always on | `check_13_names_…` and 9 tests of the core |
-| a line or a step of the enumeration (40 plants) | `check_13_agrees_…` |
+| it is always on | `check_13_names_…`, the five of `a_new_voter_…` and 9 tests of the core |
+| a line or a step of the enumeration (55 plants) | `check_13_agrees_…` |
 | **in the simulator:** the runs of D-180 ask check 13 nothing, or owe one voter more | the eight tests that count the voters |
 | those runs do not ask for the count | `a_runs_verdict_asks_for_every_voter_…` |
 | the logs compared are not counted | the eight, `a_voter_that_went_on_…` and 2 more |
@@ -35769,7 +35845,7 @@ The older runs had the tests without the records put in, and the tests have only
 
 **The correct server** passes all four at 1,000 seeds of every sweep and scenario that asks them, on
 the tree with D-217
-([51611306692](https://github.com/pchrysostomou/ananke/actions/runs/51611306692)).
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
 That run's two failures are the pins that D-217 moves. Three scenarios run fewer at every tier: 200
 for the re-seed shape and for the joiner's re-seed, and 32 for the install scenario. They ran 1,000
 too, with the caps lifted
@@ -35854,7 +35930,7 @@ Both runs are from before the review of this entry. The suite prints after it
 printed before it ([51434724084](https://github.com/pchrysostomou/ananke/actions/runs/51434724084)),
 and 28 lines of counts more. The later repair of check 13 and of the clean-up adds the lines of its
 new tests and changes some of `SharedSnapshotDir`'s (D-217), and none of the correct server's
-([51611306692](https://github.com/pchrysostomou/ananke/actions/runs/51611306692)).
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
 
 **The two new rows** of `scripts/nightly-shards.txt` are weighed by the table's recipe, on two machines
 ([51412848229](https://github.com/pchrysostomou/ananke/actions/runs/51412848229)). The move took
@@ -36097,7 +36173,7 @@ runs under Cost). The suite at 1,000 seeds prints the same lines too, but for wh
 D-216 add (listed there).
 
 **What moves.** At 1,000 seeds two tests of the suite fail for it, and 1,105 pass
-([51611306692](https://github.com/pchrysostomou/ananke/actions/runs/51611306692)).
+([51623660634](https://github.com/pchrysostomou/ananke/actions/runs/51623660634)).
 The batch audits its pins once, so neither is repaired here:
 
 | Test in `sim/tests/node.rs` | What it finds now |
