@@ -13,7 +13,7 @@ use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant, Variants};
 use ananke_raft::invariants;
 use ananke_raft::message::{Message, SnapshotStatus};
-use ananke_raft::types::{Configuration, Entry, Index, ServerId, Term};
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
 /// How many ticks a follower keeps its promise: the shortest election timeout.
@@ -634,6 +634,75 @@ fn nobody_is_elected_beside_the_only_voter() {
         assert!(!group.leads(1) && !group.leads(2));
         assert_eq!(group.verdict(), Ok(()));
     }
+}
+
+/// Server 1 hands over to server 3, and `TimeoutNow` is late. Then server 4 takes the place of
+/// server 3 among the voters. Server 3 has the joint entry, and the others do not have the last
+/// one yet when it is asked at last: both of them vote for it.
+fn the_asked_server_is_replaced(variants: impl Into<Variants>) -> Group {
+    let config = RaftConfig {
+        election_ticks: (PROMISE, 2 * PROMISE),
+        tick_nanos: TICK,
+        variants: variants.into(),
+        ..RaftConfig::default()
+    };
+    let all = [1, 2, 3];
+    let mut group = Group::with(config, &all, &[4]);
+    group.elect(1, &all);
+    group.write(1, &all);
+    group.trust(1, &all);
+    group.step(1, Input::Transfer(ServerId(3)));
+    let late = group.take(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+    assert_eq!(late.len(), 1);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    let last = |message: &Message| {
+        matches!(message, Message::AppendEntries { entries, .. }
+            if entries.iter().any(|entry| matches!(&entry.payload,
+                Payload::Config(config) if config.new_voters.is_none())))
+    };
+    group.settle(|_, _, message| !last(message));
+    assert_eq!(
+        group.core(1).membership(),
+        &Configuration::of(&ids(&[1, 2, 4]))
+    );
+    assert!(group.core(3).membership().is_voter(ServerId(3)));
+    group.wire = late;
+    group.settle(|_, to, message| to != 1 && !matches!(message, Message::AppendEntries { .. }));
+    assert!(group.leads(3), "servers 2 and 4 vote for it");
+    assert!(group.leads(1), "nobody has told it");
+    // Its write is committed, and so is the change, after which it steps down.
+    group.write(3, &[2, 3, 4]);
+    group.read(1, 7);
+    group
+}
+
+/// A hand-over ends the lease for the term, and not only for as long as the server that was
+/// asked is a voter.
+// D-215
+#[test]
+fn a_change_without_the_asked_server_brings_no_lease_back() {
+    let group = the_asked_server_is_replaced(Variant::Correct);
+    assert_eq!(group.core(1).lease_end(), 0);
+    assert!(group.served.is_empty(), "{:?}", group.served);
+    assert_eq!(group.verdict(), Ok(()));
+    let group = the_asked_server_is_replaced(Variant::LeaseOutlivesHandOver);
+    assert!(group.verdict().is_err(), "read 7 is stale");
+}
+
+/// The lease of the only voter rests on this: the voters in which a change ends come into force
+/// once the joint entry is committed, and not at the commit of a write before it.
+// D-215
+#[test]
+fn the_last_voters_wait_for_the_joint_entry() {
+    let mut group = led_by_one(&[1, 2, 3], Variant::Correct);
+    group.step(1, Input::Propose(Bytes::from_static(b"w")));
+    let write = group.take(|_, to, _| to == 3);
+    group.step(1, Input::Change(ids(&[1])));
+    group.wire = write;
+    group.settle(|_, _, _| true);
+    let core = group.core(1);
+    assert_eq!((core.commit(), core.last_index()), (3, 4));
+    assert_eq!(core.membership().new_voters, Some(ids(&[1])));
 }
 
 /// Five servers. Server 1 hands over to server 3, whose election is lost with its requests.
