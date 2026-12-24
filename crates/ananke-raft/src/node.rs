@@ -18,7 +18,11 @@
 //!   tick, stepping the core once per event and executing every output in order,
 //!   awaiting a [`Output::Persist`] before the sends that follow it. That order is
 //!   the persistence discipline of Figure 2; [`Variant::SendBeforePersist`] is the
-//!   server that breaks it.
+//!   server that breaks it. If the loop is late, after a persist that took long or a time
+//!   in which the process did not run, an append of the core's own term or of a later one
+//!   waits until the ticks that were due when the loop took it are stepped, all but one
+//!   ([`crate::ticker`], D-215); [`Variant::LateTicksAfterMessages`] is the server that lets
+//!   no append wait.
 //! - `net` receives frames, decodes, and puts messages on the inbox, which is bounded:
 //!   a full inbox drops the oldest heartbeat first, then the oldest message of the
 //!   same kind from the same sender as the one arriving, which a newer one
@@ -122,6 +126,7 @@ use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
     mark_store, mark_store_lost, refuse_lost_store,
 };
+use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// What one server needs to run.
@@ -1067,16 +1072,33 @@ async fn incarnation<E: Environment>(
         take_in_flight: false,
         fresh_take: false,
     };
-    let mut next_tick = env.clock().now() + tick;
+    let mut ticker = Ticker::new(env.clock().now(), tick, variants);
+    // What the loop has taken from its inbox and steps next.
+    let mut taken = None;
     let next = loop {
-        let event = {
+        let event = if ticker.goes_first() {
+            ticker.step();
+            None
+        } else if let Some(event) = taken.take() {
+            Some(event)
+        } else {
             let pop = pin!(inbox.pop());
-            let timer = pin!(env.clock().sleep_until(next_tick));
+            let timer = pin!(env.clock().sleep_until(ticker.due()));
             match race(env, pop, timer).await {
-                Either::Left(Some(event)) => Some(event),
+                Either::Left(Some(event)) => {
+                    // D-215: an append of the core's own term or of a later one waits for the
+                    // ticks of a late loop.
+                    if let Event::Message { message, .. } = &event
+                        && Ticker::waits(message, core.term())
+                    {
+                        ticker.took_append(env.clock().now());
+                    }
+                    taken = Some(event);
+                    continue;
+                }
                 Either::Left(None) => break Next::Closed,
                 Either::Right(()) => {
-                    next_tick += tick;
+                    ticker.step();
                     None
                 }
             }

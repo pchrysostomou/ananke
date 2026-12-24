@@ -934,10 +934,9 @@ impl fmt::Display for NodeVariant {
 }
 
 /// A set of [`NodeVariant`]s, shaped like [`ananke_raft::core::Variants`] so the two
-/// read alike where a scenario configures both. The word is 64 bits and Raft's is 32:
-/// the node's variants outgrew a `u32` when the snapshot wiring's ten, Q15's six and
-/// the re-seed shape's three met on one tree, and nothing but this module reads the
-/// bits.
+/// read alike where a scenario configures both. The word is 64 bits, as Raft's is: the
+/// node's variants outgrew a `u32` when the snapshot wiring's ten, Q15's six and the
+/// re-seed shape's three met on one tree, and nothing but this module reads the bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeVariants(u64);
 
@@ -996,6 +995,16 @@ impl fmt::Display for NodeVariants {
         }
         Ok(())
     }
+}
+
+/// Temporary, never committed: `variants` with those of the parts that this process has off.
+#[must_use]
+pub fn forced_node(variants: NodeVariants) -> NodeVariants {
+    let forced: &[(u64, NodeVariant)] = &[
+    ];
+    forced.iter().fold(variants, |set, (part, variant)| {
+        if ananke_raft::forced::off(*part) { set.with(*variant) } else { set }
+    })
 }
 
 #[cfg(test)]

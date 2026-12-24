@@ -57,7 +57,7 @@
 //!   write's number past such a refusal whatever its earlier sends were answered, the
 //!   instrument of D-195's T6 and of the trace check of K3 on the sharded sweep.
 //!
-//! The set is a `u64` where Raft's is a `u32` (D-105): twenty-four of §10's
+//! The set is a `u64` (D-105), as Raft's is since D-215: twenty-four of §10's
 //! and the four instruments built or proposed beside them, two of each, would leave a
 //! `u32` four bits for every variant the stages' reviews add, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
@@ -490,6 +490,16 @@ impl fmt::Display for RangeVariants {
         }
         Ok(())
     }
+}
+
+/// Temporary, never committed: `variants` with those of the parts that this process has off.
+#[must_use]
+pub fn forced_range(variants: RangeVariants) -> RangeVariants {
+    let forced: &[(u64, RangeVariant)] = &[
+    ];
+    forced.iter().fold(variants, |set, (part, variant)| {
+        if ananke_raft::forced::off(*part) { set.with(*variant) } else { set }
+    })
 }
 
 #[cfg(test)]
