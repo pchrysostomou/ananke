@@ -801,11 +801,9 @@ fn a_slow_catch_up_round_starts_another_and_a_fast_one_promotes() {
 /// leader takes 3 on as a learner behind a no-op of its term, the round's target.
 /// Returns the group, with the no-op's appends in flight, the held success and
 /// `C_new`'s index.
-fn re_added_behind_a_held_success() -> (Group, Message, Index) {
-    let mut group = Group::new(
-        &[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])],
-        Variant::Correct,
-    );
+fn re_added_behind_a_held_success(config: &RaftConfig) -> (Group, Message, Index) {
+    let mut group =
+        Group::with_config(&[(1, &[1, 2, 3]), (2, &[1, 2, 3]), (3, &[1, 2, 3])], config);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
@@ -846,6 +844,93 @@ fn re_added_behind_a_held_success() -> (Group, Message, Index) {
     (group, success, c_new)
 }
 
+/// Check 13 on [`re_added_behind_a_held_success`]'s schedule, where the held success arrives
+/// before the new store has answered. A leader whose first round runs to the entry before the
+/// no-op, as every round did before D-196, takes that success for the end of its round. Its joint
+/// entry names 3, whose store is empty. The check names the entry, whether the trace says that
+/// 3's first store went and another one came, as a node's does, or says nothing of it, as the
+/// cores alone. The correct core waits until the new store has taken the no-op, and the check
+/// passes its joint entry.
+// D-216
+#[test]
+fn check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change() {
+    for early in [false, true] {
+        let config = RaftConfig {
+            round_before_the_noop: early,
+            ..config(Variant::Correct)
+        };
+        let (mut group, success, c_new) = re_added_behind_a_held_success(&config);
+        group.step(
+            s(1),
+            Input::Message {
+                from: s(3),
+                message: success,
+                now: 0,
+            },
+        );
+        let named = group.membership(s(1)).new_voters.is_some();
+        assert_eq!(named, early, "the held success ends the early round alone");
+        assert_eq!(group.cores[&s(3)].last_index(), 0, "3 holds nothing yet");
+        if !early {
+            group.settle();
+        }
+
+        // The cores' trace, and the same one with what node 3 says of its two stores.
+        let quiet = group.events.clone();
+        let accepting = quiet
+            .iter()
+            .position(|event| {
+                matches!(event, TraceEvent::RaftAppend { server: 1, index, .. }
+                    if *index == c_new + 1)
+            })
+            .expect("the leader appended the no-op");
+        let range = config.range;
+        let mut said = quiet.clone();
+        said.splice(
+            accepting..accepting,
+            [
+                TraceEvent::RangeRemoved {
+                    range,
+                    generation: 1,
+                    incarnation: 1,
+                    cause: ananke_env::RangeRemovedCause::Collected,
+                },
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: ananke_env::RangeCause::Snapshot,
+                    parent: None,
+                    start: Bytes::new(),
+                    end: Bytes::new(),
+                    generation: 1,
+                    voters: vec![1, 2, 3],
+                    floor_index: 0,
+                    floor_term: 0,
+                    incarnation: 2,
+                },
+            ],
+        );
+        for events in [quiet, said] {
+            let mut checker = invariants::Checker::for_membership(3, config.election_ticks.0);
+            checker.extend(events.iter().map(|event| {
+                // The records that name no server are the leader's, but for node 3's two.
+                let of_node_3 = matches!(
+                    event,
+                    TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCreated { .. }
+                );
+                invariants::Traced::new(Some(if of_node_3 { 3 } else { 1 }), event)
+            }));
+            assert_eq!(checker.incoming_judged().voters, 1);
+            let verdict = checker.incoming_voters();
+            if early {
+                let why = format!("before the learner's log reached its round target {c_new}");
+                assert!(verdict.unwrap_err().ends_with(&why));
+            } else {
+                assert_eq!(verdict, Ok(()));
+            }
+        }
+    }
+}
+
 /// A success from a removed replica's old store, held on the wire while the replica
 /// is collected, re-seeded and added back, ends no catch-up round of the new store
 /// (D-196): [`re_added_behind_a_held_success`]'s schedule, with the held success
@@ -861,7 +946,7 @@ fn re_added_behind_a_held_success() -> (Group, Message, Index) {
 // D-196
 #[test]
 fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
-    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let (mut group, success, c_new) = re_added_behind_a_held_success(&config(Variant::Correct));
     let term = group.cores[&s(1)].term();
     let range = group.cores[&s(1)].config().range;
     let Message::AppendEntriesResponse {
@@ -999,7 +1084,7 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
 // D-196
 #[test]
 fn a_success_held_past_the_new_stores_first_answer_ends_no_round() {
-    let (mut group, success, c_new) = re_added_behind_a_held_success();
+    let (mut group, success, c_new) = re_added_behind_a_held_success(&config(Variant::Correct));
     let range = group.cores[&s(1)].config().range;
     let Message::AppendEntriesResponse {
         incarnation: collected,
