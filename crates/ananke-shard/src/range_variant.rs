@@ -49,7 +49,7 @@
 //!   check 19's instrument under the per-fold equivalence test, as the owner ruled on
 //!   D-093 (PROPOSED D-140).
 //!   [`RangeVariant::RestartDropsRightHalves`] is check 8's right half's clause's,
-//!   under the owner's reading R of D-107 (PROPOSED D-141).
+//!   under the owner's reading R of D-107 (PROPOSED D-141), and its start's clause's (D-216).
 //!   [`RangeVariant::IncarnationFromRangeStream`] repeats a collected incarnation
 //!   (D-165), and [`RangeVariant::ClientRetriesRefuser`] keeps the client as built for
 //!   a refusal from a node with no replica of the range, the instrument of D-195's
@@ -226,10 +226,13 @@ pub enum RangeVariant {
     /// engine and no `RangeRemoved` traced, where SHARD.md §5 has a crash after the split's
     /// batch restart "both replicas from their keys". Check 8's right half's clause sees it
     /// at the restatement after the drop: R is owed from node 1's apply of the split and
-    /// kept across its restarts, the owner's reading R of D-107. A test instrument outside
+    /// kept across its restarts, the owner's reading R of D-107. A node that is no bootstrap
+    /// node drops every replica at its restart, one that a move put there too. No clause but
+    /// check 8's start's clause sees that (D-216). A test instrument outside
     /// §10's count: §10's variant for the clause, `SplitNotAtomicWithDescriptor`, is
     /// Stage D's, and the clause is asserted from Stage C (PROPOSED D-141).
     // PROPOSED(D-141)
+    // D-216: and on a node that is no bootstrap node.
     RestartDropsRightHalves,
     /// At each creation, derive this node and range's protocol stream anew.
     /// Re-creating a replica then repeats its collected incarnation (Q26).
