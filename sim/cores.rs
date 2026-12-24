@@ -1,0 +1,503 @@
+//! One group's Raft cores, stepped by hand (RAFT.md §1; #348, D-212).
+//!
+//! Every other scenario here runs whole servers, and a seed draws what happens to them. Here
+//! the test says what happens, message by message. The defect of #348 takes two leaders, a
+//! lost store and a late append in one order, and no sweep of the servers has met it.
+//!
+//! The cores are the real ones. What stands around them does what a server does with a core:
+//! a step's batch is durable before anything after it leaves, an answer carries the
+//! incarnation of the store that gives it (D-042), and a restart restores the core from its
+//! store. A tick passes when the test says so. No log is compacted here, so no snapshot is
+//! streamed: the scenarios with servers have those.
+//!
+//! A run is asked whether two entries were committed at one index, whether a read missed a
+//! commit that came before it, what every scenario's trace is asked, and whether a joint entry
+//! brought in a server whose loss was not settled, or that did not know so (`Group::verdict`).
+//!
+//! The directed schedules are this module's tests. [`schedules`] draws schedules from a
+//! number, and `sim/tests/cores.rs` sweeps them.
+// D-212: a re-seeded follower counts behind a fence.
+
+use std::collections::BTreeMap;
+
+use ananke_env::TraceEvent;
+use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variants};
+use ananke_raft::invariants;
+use ananke_raft::message::Message;
+use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
+use bytes::Bytes;
+
+pub mod schedules;
+#[cfg(test)]
+mod tests;
+
+/// Check quorum looks every this many ticks of a leader, and for as many after it heard its
+/// leader a server votes for nobody else.
+const WINDOW: u64 = 10;
+/// A tick, in nanoseconds of the clock that every message is stamped with.
+const TICK: u64 = 10_000_000;
+
+fn ids(servers: &[u64]) -> Vec<ServerId> {
+    servers.iter().copied().map(ServerId).collect()
+}
+
+/// What a server's disk holds of the group.
+#[derive(Clone, Debug)]
+struct Store {
+    term: Term,
+    vote: Option<ServerId>,
+    log: Vec<Entry>,
+    /// Whether a re-seed built it (D-035).
+    quarantined: bool,
+    /// Whether a leader has told it that its loss is settled.
+    settled: bool,
+    /// Its incarnation (D-042). A store that was made fresh has the first.
+    incarnation: u64,
+    /// The voters that a server starts with where its log names none.
+    initial: Vec<u64>,
+}
+
+impl Store {
+    fn fresh(initial: &[u64]) -> Self {
+        Self {
+            term: 0,
+            vote: None,
+            log: Vec::new(),
+            quarantined: false,
+            settled: false,
+            incarnation: 1,
+            initial: initial.to_vec(),
+        }
+    }
+
+    fn persist(&mut self, persist: &Persist) {
+        self.term = persist.term;
+        self.vote = persist.vote;
+        self.settled |= persist.settled;
+        assert!(persist.compact_to.is_none(), "no log here is compacted");
+        if let Some(from) = persist.truncate_from {
+            self.log.retain(|entry| entry.index < from);
+        }
+        self.log.extend(persist.append.iter().cloned());
+    }
+}
+
+/// A read that a server answered.
+#[derive(Clone, Copy, Debug)]
+struct Served {
+    server: u64,
+    read: u64,
+    /// The index it was served at.
+    index: Index,
+    /// Whether the lease confirmed it, and not a round of the followers.
+    lease: bool,
+}
+
+/// The servers of one group and what is under way between them.
+struct Group {
+    variants: Variants,
+    /// How many voters the group starts with: servers 1 to this.
+    voters: usize,
+    cores: BTreeMap<u64, Raft>,
+    stores: BTreeMap<u64, Store>,
+    /// Sent and not arrived: from whom, to whom, and what.
+    wire: Vec<(u64, u64, Message)>,
+    events: Vec<TraceEvent>,
+    /// The entry at each index that a server learned first to be committed, with the server.
+    committed: BTreeMap<Index, (u64, Entry)>,
+    /// The first index at which another server learned of another entry.
+    twice: Option<String>,
+    /// How far each server's commits have been compared with the others'.
+    compared: BTreeMap<u64, Index>,
+    /// For each read, by its number, the last index that anyone knew to be committed when it
+    /// was asked.
+    asked: Vec<Index>,
+    served: Vec<Served>,
+    /// For a leader, its term and a server: the last store of that server whose answer with
+    /// the re-seeded mark the leader has had in that term.
+    marked: BTreeMap<(u64, Term, u64), u64>,
+    /// The first joint entry by which a leader brought in a server whose loss it had heard
+    /// of, and whose fence was not committed or had not been told of.
+    hasty: Option<String>,
+    clock: u64,
+    /// Counts the starts and the rebuilt stores, which gives each a number of its own.
+    numbers: u64,
+    /// A server that crashes before its next batch is durable.
+    crashes: Option<u64>,
+}
+
+impl Group {
+    /// A group of voters 1 to n on fresh stores, and `spares`, which run and belong to no
+    /// configuration yet. The election timeouts follow from `numbers`.
+    fn numbered(voters: &[u64], spares: &[u64], variants: Variants, numbers: u64) -> Self {
+        let mut group = Self {
+            variants,
+            voters: voters.len(),
+            cores: BTreeMap::new(),
+            stores: BTreeMap::new(),
+            wire: Vec::new(),
+            events: Vec::new(),
+            committed: BTreeMap::new(),
+            twice: None,
+            compared: BTreeMap::new(),
+            asked: Vec::new(),
+            served: Vec::new(),
+            marked: BTreeMap::new(),
+            hasty: None,
+            clock: 1_000_000_000,
+            numbers,
+            crashes: None,
+        };
+        for &id in voters {
+            group.stores.insert(id, Store::fresh(voters));
+        }
+        for &id in spares {
+            group.stores.insert(id, Store::fresh(&[]));
+        }
+        for &id in voters.iter().chain(spares) {
+            group.start(id);
+        }
+        group
+    }
+
+    /// A core over what the disk of `id` holds.
+    fn start(&mut self, id: u64) {
+        let store = self.stores[&id].clone();
+        self.numbers += 1;
+        let mut core = Raft::restore_compacted(
+            ServerId(id),
+            Configuration::of(&ids(&store.initial)),
+            RaftConfig {
+                variants: self.variants,
+                ..RaftConfig::default()
+            },
+            id * 7919 + self.numbers,
+            store.term,
+            store.vote,
+            0,
+            0,
+            None,
+            store.log,
+            store.quarantined,
+        );
+        if store.settled {
+            core.settle();
+        }
+        self.cores.insert(id, core);
+        self.compared.insert(id, 0);
+    }
+
+    /// The process of `id` ends and starts again on its store. What was under way to it is
+    /// lost.
+    fn restart(&mut self, id: u64) {
+        self.wire.retain(|&(_, to, _)| to != id);
+        self.start(id);
+    }
+
+    /// The store of `id` is lost: the server is refused and runs on a store that its re-seed
+    /// built, empty, marked, and with an incarnation of its own. What it sent before stays
+    /// under way.
+    fn lose(&mut self, id: u64) {
+        self.numbers += 1;
+        let initial = self.stores[&id].initial.clone();
+        self.stores.insert(
+            id,
+            Store {
+                quarantined: true,
+                incarnation: 1_000 + self.numbers,
+                ..Store::fresh(&initial)
+            },
+        );
+        self.restart(id);
+        let range = self.core(id).config().range;
+        self.events.push(TraceEvent::RaftRefused {
+            server: id,
+            reason: "the store lost its state".to_owned(),
+        });
+        self.emptied(id);
+        self.events
+            .push(TraceEvent::RaftReseeded { server: id, range });
+    }
+
+    /// What the trace says of a log that is gone.
+    fn emptied(&mut self, id: u64) {
+        self.events.push(TraceEvent::RaftTruncate {
+            server: id,
+            range: self.core(id).config().range,
+            from_index: 1,
+        });
+    }
+
+    fn core(&self, id: u64) -> &Raft {
+        &self.cores[&id]
+    }
+
+    fn leads(&self, id: u64) -> bool {
+        self.core(id).role() == Role::Leader
+    }
+
+    /// One step of `id`'s core and what its server does with the outputs, in their order.
+    fn step(&mut self, id: u64, input: Input) {
+        let outputs = self.cores.get_mut(&id).expect("a server").step(input);
+        let persists = |output: &Output| matches!(output, Output::Persist(_));
+        if self.crashes == Some(id) && outputs.iter().any(persists) {
+            // The batch is a step's first output, so nothing of this step has happened.
+            self.crashes = None;
+            self.restart(id);
+            return;
+        }
+        let mut applied = Vec::new();
+        for output in outputs {
+            match output {
+                Output::Persist(persist) => {
+                    self.stores.get_mut(&id).expect("a store").persist(&persist);
+                }
+                Output::Send { to, message } => self.send(id, to.0, message),
+                Output::Apply { through } => {
+                    self.compare(id, through);
+                    applied.push(through);
+                }
+                Output::Trace(event) => {
+                    self.look_at_a_joint_entry(id, &event);
+                    self.events.push(event);
+                }
+                Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
+                Output::Snapshot(SnapshotAction::Install { .. }) => {
+                    panic!("no log here is compacted, so none is streamed")
+                }
+                Output::ReadReady {
+                    id: read,
+                    index,
+                    lease,
+                } => self.served.push(Served {
+                    server: id,
+                    read,
+                    index,
+                    lease,
+                }),
+                Output::ReadDropped { .. } | Output::Rejected { .. } => {}
+            }
+        }
+        for through in applied {
+            self.step(id, Input::Applied(through));
+        }
+    }
+
+    /// Puts a message on the wire with the stamps that a server gives it.
+    fn send(&mut self, from: u64, to: u64, mut message: Message) {
+        match &mut message {
+            Message::AppendEntries { sent, .. } => *sent = self.clock,
+            Message::AppendEntriesResponse {
+                incarnation, local, ..
+            } => {
+                *incarnation = self.stores[&from].incarnation;
+                *local = self.clock;
+            }
+            _ => {}
+        }
+        self.wire.push((from, to, message));
+    }
+
+    /// Compares what `id` learned to be committed with what anyone learned before.
+    fn compare(&mut self, id: u64, through: Index) {
+        for index in self.compared[&id] + 1..=through {
+            let entry = self.core(id).entry(index).expect("a committed entry");
+            let Some((first, known)) = self.committed.get(&index) else {
+                self.committed.insert(index, (id, entry.clone()));
+                continue;
+            };
+            if known != entry && self.twice.is_none() {
+                self.twice = Some(format!(
+                    "index {index} is committed twice: {} by server {first} and {} by server \
+                     {id}",
+                    brief(known),
+                    brief(entry)
+                ));
+            }
+        }
+        let compared = self.compared.get_mut(&id).expect("a server");
+        *compared = (*compared).max(through);
+    }
+
+    /// The joint entry that a leader appends brings in no server whose fence is not committed:
+    /// from then on that fence would need a majority of the new voters too (RAFT.md §1). Nor
+    /// does it bring in a store that gave this leader the mark and has not been told since: a
+    /// later leader would need a fence of its own for that one.
+    fn look_at_a_joint_entry(&mut self, id: u64, event: &TraceEvent) {
+        let TraceEvent::RaftConfig {
+            old,
+            new,
+            joint: true,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let core = self.core(id);
+        if core.role() != Role::Leader || self.hasty.is_some() {
+            return;
+        }
+        let open = |arriving: u64| {
+            self.events.iter().find_map(|event| match event {
+                TraceEvent::RaftFenced {
+                    server,
+                    term,
+                    follower,
+                    index,
+                    ..
+                } if (*server, *term, *follower) == (id, core.term(), arriving)
+                    && *index > core.commit() =>
+                {
+                    Some(format!(
+                        "a hasty joint entry: server {id} brings in server {arriving} in term \
+                         {term}, and its fence at {index} is not committed"
+                    ))
+                }
+                _ => None,
+            })
+        };
+        let untold = |arriving: u64| {
+            let store = &self.stores[&arriving];
+            let term = core.term();
+            let marked = self.marked.get(&(id, term, arriving));
+            (marked == Some(&store.incarnation) && !store.settled).then(|| {
+                format!(
+                    "a hasty joint entry: server {id} brings in server {arriving} in term {term}, \
+                     and server {arriving} has not been told that its loss is settled"
+                )
+            })
+        };
+        let hasty = new
+            .iter()
+            .filter(|server| !old.contains(server))
+            .find_map(|&arriving| open(arriving).or_else(|| untold(arriving)));
+        self.hasty = hasty;
+    }
+
+    fn deliver(&mut self, from: u64, to: u64, message: Message) {
+        if let Message::AppendEntriesResponse {
+            term,
+            incarnation,
+            reseeded: true,
+            ..
+        } = message
+            && self.leads(to)
+            && self.core(to).term() == term
+        {
+            // The stores of a server are numbered in their order.
+            let last = self.marked.entry((to, term, from)).or_default();
+            *last = (*last).max(incarnation);
+        }
+        let now = self.clock;
+        self.step(
+            to,
+            Input::Message {
+                from: ServerId(from),
+                message,
+                now,
+            },
+        );
+    }
+
+    fn tick(&mut self, id: u64, ticks: u64) {
+        for _ in 0..ticks {
+            self.step(id, Input::Tick);
+        }
+    }
+
+    fn propose(&mut self, id: u64, command: &str) {
+        self.step(id, Input::Propose(Bytes::from(command.to_owned())));
+    }
+
+    /// Asks `id` for a read, with what is known to be committed at that moment.
+    fn read(&mut self, id: u64) {
+        let read = self.asked.len() as u64;
+        self.asked
+            .push(self.committed.keys().next_back().copied().unwrap_or(0));
+        let now = self.clock;
+        self.step(
+            id,
+            Input::Read {
+                id: read,
+                now,
+                by_lease: true,
+            },
+        );
+    }
+
+    /// The first thing that is wrong with the run: two entries committed at one index, a read
+    /// served without a commit that came before it, a violation of a check that every
+    /// scenario's trace is asked, or a joint entry that came too early for a server that it
+    /// brought in.
+    fn verdict(&self) -> Result<(), String> {
+        if let Some(twice) = &self.twice {
+            return Err(twice.clone());
+        }
+        for served in &self.served {
+            let floor = self.asked[usize::try_from(served.read).expect("small")];
+            if served.index < floor {
+                return Err(format!(
+                    "a stale read: server {} served read {} at index {}, by the lease: {}, and \
+                     index {floor} was committed when it was asked",
+                    served.server, served.read, served.index, served.lease
+                ));
+            }
+        }
+        invariants::all(&self.events)?;
+        invariants::commit_majority(&self.events, self.voters)?;
+        invariants::settled_once(&self.events)?;
+        invariants::no_vote_after_a_loss(&self.events)?;
+        self.hasty.clone().map_or(Ok(()), Err)
+    }
+
+    /// How many fences the leaders raised.
+    fn fences(&self) -> usize {
+        let fenced = |event: &&TraceEvent| matches!(event, TraceEvent::RaftFenced { .. });
+        self.events.iter().filter(fenced).count()
+    }
+
+    /// How many times a store was told that its loss is settled.
+    fn words(&self) -> usize {
+        let told = |event: &&TraceEvent| matches!(event, TraceEvent::RaftReseedSettled { .. });
+        self.events.iter().filter(told).count()
+    }
+
+    /// Every server on a line, for a failure's output.
+    fn show(&self) -> String {
+        self.cores
+            .iter()
+            .map(|(id, core)| {
+                let log: Vec<String> = core.log().iter().map(brief).collect();
+                format!(
+                    "server {id}: {:?} in term {}, vote {:?}, quarantined {}, told {}, commit \
+                     {}, log {}\n",
+                    core.role(),
+                    core.term(),
+                    core.vote().map(|vote| vote.0),
+                    core.quarantined(),
+                    core.settled(),
+                    core.commit(),
+                    log.join(" ")
+                )
+            })
+            .collect()
+    }
+}
+
+/// An entry as index, payload and term: `3:old@1`, or `4:123>124@2` for a joint
+/// configuration.
+fn brief(entry: &Entry) -> String {
+    let what = match &entry.payload {
+        Payload::Noop => "noop".to_owned(),
+        Payload::Command(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Payload::Config(config) => {
+            let list =
+                |set: &[ServerId]| -> String { set.iter().map(|id| id.0.to_string()).collect() };
+            match &config.new_voters {
+                Some(new) => format!("{}>{}", list(&config.voters), list(new)),
+                None => list(&config.voters),
+            }
+        }
+    };
+    format!("{}:{what}@{}", entry.index, entry.term)
+}
