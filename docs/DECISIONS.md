@@ -39364,11 +39364,12 @@ vote elected a leader
 **Decided 2026-12-23** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), by the
 ruling on #348
-([8001084906](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8001084906)) and a
-line added to it
-([8010179055](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8010179055)): a change
-of the voters waits for its learners' fences. The first review of this change found that. The second
-found, after the ruling, that it has to wait for the word as well (point 3).
+([8001084906](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8001084906)) and two
+lines added to it. A change of the voters waits for its learners' fences
+([8010179055](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8010179055)). It waits
+until each learner has the word as well
+([8013845359](https://github.com/pchrysostomou/ananke/issues/348#issuecomment-8013845359); point 3).
+The first review of this change found the one, and the second the other.
 
 ### The rule
 

@@ -1,5 +1,5 @@
 //! The directed schedules of [`super::Group`] (#348, D-212). Each is asserted on the correct
-//! core and, where the rule decides it, on the variant that leaves that part of the rule out.
+//! core, and some also on the variant that leaves out the part of the rule that they are about.
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Variant, Variants};
