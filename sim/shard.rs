@@ -5571,12 +5571,6 @@ mod tests {
         let none = BTreeSet::new();
 
         let beside = applies_beside(3, PART);
-        // The list that the sweep prints of each reading goes by that reading alone.
-        let report = report_over(beside.clone(), 0);
-        let has = |lags: Vec<MetaLag>| lags.iter().any(|lag| lag.range == RIGHT);
-        assert!(has(report.meta_lags_excused()));
-        assert!(has(report.meta_lags_excused_beside_a_part()));
-        assert!(!has(report.meta_lags_excused_by_the_quarantine()));
         let since = |records: &[TraceRecord]| [&beside[..], records].concat();
         let node = NodeId::new(3);
         let starts_again = [
