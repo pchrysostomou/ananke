@@ -2247,6 +2247,9 @@ impl<E: Environment> Task<E> {
         // restated the range's applied index. A job that waits on the range goes on after that.
         // An entry at or below the snapshot's index is the install's, and one past it applies
         // once, after the restate (PROPOSED D-133, D-220).
+        let had = before
+            .as_ref()
+            .map(|before| before.start.clone()..before.end.clone());
         inside.until_switched();
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
@@ -2287,14 +2290,20 @@ impl<E: Environment> Task<E> {
             .flatten()
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok())
             .map(Box::new);
-        // The state, over the span of the descriptor that the switch put in place, which is
-        // the snapshot's (D-083). Under `JobsRunInsideTheSwitch` the host puts it in the table
-        // at `Switched`, after this: the span is that of the descriptor from before the switch
-        // there, and the snapshot's where the host holds none.
+        // The state, over the span that the switch replaced: the one that the range had in the
+        // table until then, and the snapshot's where it had none (D-083). So a key that the
+        // switch left in a part that the range gave up shows here. No one else can have one there
+        // yet on the correct node, since the range is held until `Switched`. Under
+        // `JobsRunInsideTheSwitch` the table still has the descriptor from before the switch.
         // D-128: the creation's read-back reads the streamed span.
         // D-220
-        let read = self.user_span(range).unwrap_or(span);
-        self.state_of(range, install.at, &store, read).await;
+        let read = if self.variants.contains(NodeVariant::JobsRunInsideTheSwitch) {
+            self.user_span(range)
+        } else {
+            had
+        };
+        self.state_of(range, install.at, &store, read.unwrap_or(span))
+            .await;
         self.env.trace_decided(
             installing,
             TraceEvent::RaftSnapshot {
@@ -6741,6 +6750,46 @@ pub(crate) mod tests {
                 && why.contains("its replica of range 9"),
             "B's switch, and not R9's creation: {why}"
         );
+    }
+
+    /// What an install read back is what stands in the span that its switch replaced, and not in
+    /// the installed span alone. A write that lands between the numbering and the switch, in the
+    /// part that the range gave up, leaves a key there, and the read-back has it: that is how a
+    /// check that compares the install with its take sees it.
+    // D-220
+    #[test]
+    fn an_installs_read_back_covers_the_span_that_its_switch_replaced() {
+        for variants in [
+            NodeVariants::correct(),
+            NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]),
+        ] {
+            let (there, trace) = on_a_node_with_a_disk(move |env| async move {
+                let wide = described(R2, "k0", "k9", 1);
+                let (mut task, store, _local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&wide)).await;
+                task.variants = variants;
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                };
+                let staged = completed(&mut task, R2, at);
+                let left = described(R2, "k0", "k5", 2);
+                checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &staged).await;
+                let late = store.clone();
+                *lock(&task.at_the_numbering) =
+                    Some(Box::pin(async move { one_key(&late, "k7x").await }));
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                let left_there = store.engine().get(&key("k7x")).await.expect("a read");
+                left_there.is_some()
+            });
+            assert!(there, "{variants}: the switch leaves a later write");
+            let read = trace.iter().filter_map(|record| match record.event {
+                TraceEvent::RaftSnapshotState { user_keys, .. } => Some(user_keys),
+                _ => None,
+            });
+            assert_eq!(read.collect::<Vec<u64>>(), [2], "{variants}");
+        }
     }
 
     /// An install onto a replica the host holds a descriptor of replaces that descriptor's
