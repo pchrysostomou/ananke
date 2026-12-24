@@ -436,26 +436,25 @@ impl Beside {
     /// opens, and the node refuses each entry that the range commits from there on.
     // D-214
     fn given_up(&self, range: u64) -> Vec<String> {
-        let on_node = || {
-            self.records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| on(record, self.node))
+        // The node has applied the split before, in the store that it lost.
+        let from = self.installed[&range];
+        let since = || {
+            let records = self.records.iter().enumerate().skip(from);
+            records.filter(|(_, record)| on(record, self.node))
         };
-        let (at, split) = on_node()
+        let (at, split) = since()
             .find_map(|(at, record)| match record.event {
                 TraceEvent::RangeSplit { right, index, .. } if right == range => Some((at, index)),
                 _ => None,
             })
             .expect("the node applied the split that made it");
-        let has_a_log = on_node().any(|(here, record)| {
-            (self.installed[&range]..at).contains(&here)
-                && matches!(record.event, TraceEvent::RaftAppend { range: of, .. } if of == range)
+        let has_a_log = since().take_while(|(here, _)| *here < at).any(|(_, record)| {
+            matches!(record.event, TraceEvent::RaftAppend { range: of, .. } if of == range)
         });
         if has_a_log {
             return vec!["log indices not consecutive".into()];
         }
-        let committed = on_node().filter_map(|(_, record)| match record.event {
+        let committed = since().filter_map(|(_, record)| match record.event {
             TraceEvent::RaftCommit {
                 range: of, index, ..
             } if of == range => Some(index),
