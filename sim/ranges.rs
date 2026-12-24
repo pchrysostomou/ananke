@@ -1576,6 +1576,7 @@ pub fn run_with_of(
 
 pub(crate) mod fixture;
 pub mod held;
+pub mod left;
 pub mod placeholder;
 
 #[cfg(test)]

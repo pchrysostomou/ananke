@@ -5956,8 +5956,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Where a split's apply meets a switch of its range inside the switch (#225), or the
-    /// switch that makes its right half (D-214).
+    /// Where a split's apply meets a switch of its range inside the switch (#225).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Meets {
         /// The apply begins once the switch is numbered, at `Engine::install_spans`'s call,
@@ -6287,6 +6286,21 @@ pub(crate) mod tests {
         matches!(event, TraceEvent::TaskSpawned { name, .. } if *name == "span-install")
     }
 
+    /// Where the split of R2 lands against the install into a placeholder in its right span.
+    // D-214
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Lands {
+        /// It is over between the install's two questions of the overlap rule.
+        BetweenTheQuestions,
+        /// Its batch is being written when the install comes to its second question.
+        AtTheSecond,
+        /// It begins once the engine has numbered the install's switch, and before the switch.
+        AfterTheNumbering,
+        /// It begins once the engine has refused the install's switch, since a removal somewhere
+        /// else has the engine, which makes one switch at a time.
+        AfterTheRefusal,
+    }
+
     /// An install into a placeholder and the split of R2 that makes the right half R9 meet on
     /// one node (D-214). The node lost its store, and R2 came back by its log. It holds no
     /// descriptor, so the host's table does not name it, and the overlap rule lets the install
@@ -6299,17 +6313,19 @@ pub(crate) mod tests {
     /// On the correct node each waits for the other, whichever is first, and one range is made
     /// in R9's span, once. A split that begins once the install is numbered waits until the
     /// range is in the table, and leaves it as the snapshot made it. An install that finds the
-    /// split in flight waits for it. On node 1, a voter, the split has made R9, and the install
-    /// is refused as an overlap. On node 4, which is no voter, the split has removed R9's span,
-    /// and the install goes in.
+    /// split in flight waits for it, and one that comes later sees what it left. On node 1, a
+    /// voter, the split has made R9, and the install is refused as an overlap. On node 4, which
+    /// is no voter, the split has removed R9's span, and the install goes in. An install whose
+    /// switch the engine refuses starts over, and lets go of its span at once: the split then
+    /// applies as on a node that has nothing there.
     ///
-    /// Under `SplitIgnoresHeldRightHalf` neither waits. On node 1 the split and the install both
-    /// make a range. If that is R9 twice, check 8's created-twice clause names it, and if the
-    /// split came second, its state of R9 lies over the installed one. If it is R9 and R12, the
-    /// overlap clause names them, and the install clause the switch, which replaced keys of R9.
-    /// On node 4 a split that begins after the numbering waits for the engine alone, and then
-    /// deletes the installed key. The install clause names it. An install that finds node 4's
-    /// split in flight does not get the engine and starts over.
+    /// Under `SplitIgnoresHeldRightHalf` neither waits, and the install asks once. On node 1 the
+    /// split and the install both make a range. If that is R9 twice, check 8's created-twice
+    /// clause names it, and if the split came second, its state of R9 lies over the installed
+    /// one. If it is R9 and R12, the overlap clause names them, and the install clause the
+    /// switch, which replaced keys of R9. On node 4 a split that begins after the numbering waits
+    /// for the engine alone, and then deletes the installed key. The install clause names it. An
+    /// install that finds node 4's split in flight does not get the engine and starts over.
     // D-214
     #[test]
     fn an_install_and_a_split_that_meet_in_one_span_make_one_range_there() {
@@ -6321,7 +6337,7 @@ pub(crate) mod tests {
         /// the applied index and term its store opens at.
         type Stored = Option<(u64, Index, Term)>;
         struct Case {
-            meets: Meets,
+            lands: Lands,
             id: ServerId,
             buggy: bool,
             sent: SnapshotStatus,
@@ -6335,8 +6351,8 @@ pub(crate) mod tests {
         }
         let installed: Stored = Some((4, 40, 2));
         let split: Stored = Some((2, SPLIT, 1));
-        let case = |meets, id, buggy, sent, created, key, stored, in_table| Case {
-            meets,
+        let case = |lands, id, buggy, sent, created, key, stored, in_table| Case {
+            lands,
             id: ServerId(id),
             buggy,
             sent,
@@ -6345,37 +6361,44 @@ pub(crate) mod tests {
             stored,
             in_table,
         };
-        let (after, in_flight) = (Meets::AfterTheNumbering, Meets::InFlightAtTheSwitch);
+        let (between, second) = (Lands::BetweenTheQuestions, Lands::AtTheSecond);
+        let (after, refused) = (Lands::AfterTheNumbering, Lands::AfterTheRefusal);
         let (once, by_split): (&[RangeCause], &[RangeCause]) =
             (&[RangeCause::Snapshot], &[RangeCause::Split]);
         let twice: &[RangeCause] = &[RangeCause::Split, RangeCause::Snapshot];
         let (done, overlaps) = (SnapshotStatus::Installed, SnapshotStatus::Overlaps);
         let restart = SnapshotStatus::Restart;
         // Where the split makes R9, what the node has of the installed range at the end: `alone`
-        // after an install that was refused, and `over` after a split that came second. The
-        // split makes no R12.
+        // and `named` after an install that was refused, and `over` after a split that came
+        // second. The split makes no R12.
         let cases_of = |of: RangeId| {
-            let (alone, over) = if of == R9 {
-                ((split, Some(2)), split)
+            let (alone, named, over) = if of == R9 {
+                (split, Some(2), split)
             } else {
-                ((None, None), installed)
+                (None, None, installed)
             };
             [
+                case(between, 1, false, overlaps, by_split, false, alone, named),
+                case(between, 4, false, done, once, true, installed, Some(4)),
+                case(second, 1, false, overlaps, by_split, false, alone, named),
+                case(second, 4, false, done, once, true, installed, Some(4)),
                 case(after, 1, false, done, once, true, installed, Some(4)),
                 case(after, 4, false, done, once, true, installed, Some(4)),
-                case(
-                    in_flight, 1, false, overlaps, by_split, false, alone.0, alone.1,
-                ),
-                case(in_flight, 4, false, done, once, true, installed, Some(4)),
+                case(refused, 1, false, restart, by_split, false, alone, named),
+                case(refused, 4, false, restart, &[], false, None, None),
+                case(between, 1, true, done, twice, true, installed, Some(4)),
+                case(between, 4, true, done, once, true, installed, Some(4)),
+                case(second, 1, true, done, twice, true, installed, Some(4)),
+                case(second, 4, true, restart, &[], false, None, None),
                 case(after, 1, true, done, twice, true, over, Some(4)),
                 case(after, 4, true, done, once, false, installed, Some(4)),
-                case(in_flight, 1, true, done, twice, true, installed, Some(4)),
-                case(in_flight, 4, true, restart, &[], false, None, None),
+                case(refused, 1, true, restart, by_split, false, alone, named),
+                case(refused, 4, true, restart, &[], false, None, None),
             ]
         };
         let cases = [R9, R12].map(|of| cases_of(of).map(|case| (of, case)));
         for (of, case) in cases.into_iter().flatten() {
-            let (meets, id, buggy) = (case.meets, case.id, case.buggy);
+            let (lands, id, buggy) = (case.lands, case.id, case.buggy);
             let range_variants = if buggy {
                 RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf])
             } else {
@@ -6438,11 +6461,11 @@ pub(crate) mod tests {
                         }
                     };
                     let held_in_flight: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
-                    match meets {
-                        Meets::AfterTheNumbering => {
-                            *lock(&task.at_the_numbering) = Some(Box::pin(split));
+                    match lands {
+                        Lands::BetweenTheQuestions => {
+                            *lock(&task.at_the_switch) = Some(Box::pin(split));
                         }
-                        Meets::InFlightAtTheSwitch => {
+                        Lands::AtTheSecond => {
                             let (env, switching, held_in_flight) =
                                 (env.clone(), task.switching.clone(), held_in_flight.clone());
                             *lock(&task.at_the_switch) = Some(Box::pin(async move {
@@ -6452,6 +6475,16 @@ pub(crate) mod tests {
                                 env.clock().sleep(Duration::from_micros(100)).await;
                                 *lock(&held_in_flight) = Some(switching.holds(R9));
                             }));
+                        }
+                        Lands::AfterTheNumbering => {
+                            *lock(&task.at_the_numbering) = Some(Box::pin(split));
+                        }
+                        Lands::AfterTheRefusal => {
+                            let store = store.clone();
+                            *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                                drop(store.engine().delete_range(key("x")..key("y")));
+                            }));
+                            *lock(&task.at_the_numbering) = Some(Box::pin(split));
                         }
                     }
                     task.install_placeholder(of, FOLLOWER, placeholder).await;
@@ -6482,7 +6515,7 @@ pub(crate) mod tests {
                     let held_in_flight = lock(&held_in_flight).take();
                     (sent, held_in_flight, key_there, stored, in_table, free)
                 });
-            let name = format!("{of:?}, {meets:?}, node {}, buggy: {buggy}", id.0);
+            let name = format!("{of:?}, {lands:?}, node {}, buggy: {buggy}", id.0);
             let created: Vec<RangeCause> = trace
                 .iter()
                 .filter_map(|record| match &record.event {
@@ -6506,28 +6539,39 @@ pub(crate) mod tests {
             let split = first(&splits);
             assert!(split.is_some(), "{name}: the split is traced");
             // The meeting itself, before what it left.
-            match (meets, buggy) {
-                (Meets::AfterTheNumbering, false) => assert!(
+            let installs = created.contains(&RangeCause::Snapshot);
+            match (lands, buggy) {
+                (Lands::BetweenTheQuestions, _) => assert!(
+                    !installs || split < last(&numbers_a_switch),
+                    "{name}: the split is over when the install gets its number"
+                ),
+                (Lands::AtTheSecond, _) => {
+                    assert_eq!(
+                        held_in_flight,
+                        Some(!buggy),
+                        "{name}: whether the split in flight holds R9"
+                    );
+                    assert!(
+                        !installs || (split < last(&numbers_a_switch)) != buggy,
+                        "{name}: whether the install waits for the split"
+                    );
+                }
+                (Lands::AfterTheNumbering, false) => assert!(
                     first(&makes) < split,
                     "{name}: the split waits until the range is made"
                 ),
-                (Meets::AfterTheNumbering, true) if id == ServerId(1) => assert!(
+                (Lands::AfterTheNumbering, true) if id == ServerId(1) => assert!(
                     first(&numbers_a_switch) < split && split < first(&switches),
                     "{name}: the split lands between the numbering and the switch"
                 ),
-                (Meets::AfterTheNumbering, true) => {}
-                (Meets::InFlightAtTheSwitch, _) => assert_eq!(
-                    held_in_flight,
-                    Some(!buggy),
-                    "{name}: whether the split in flight holds R9"
-                ),
-            }
-            if meets == Meets::InFlightAtTheSwitch && created.contains(&RangeCause::Snapshot) {
-                assert_eq!(
-                    split < last(&numbers_a_switch),
-                    !buggy,
-                    "{name}: whether the install waits for the split"
-                );
+                (Lands::AfterTheNumbering, true) => {}
+                (Lands::AfterTheRefusal, _) => {
+                    let removal = first(&numbers_a_switch);
+                    assert!(
+                        removal.is_some() && removal < split,
+                        "{name}: the removal has the engine before the split comes"
+                    );
+                }
             }
             assert_eq!(sent, Some(case.sent), "{name}: what the sender is told");
             assert_eq!(created, case.created, "{name}: what made a range");
@@ -6551,7 +6595,7 @@ pub(crate) mod tests {
                 (both && of == R9, both && of == R12),
                 "{name}: check 8's created-twice and overlap clauses: {twice:?}, {overlap:?}"
             );
-            let deletes = buggy && meets == Meets::AfterTheNumbering && id == ServerId(4);
+            let deletes = buggy && lands == Lands::AfterTheNumbering && id == ServerId(4);
             assert_eq!(
                 removed.is_err(),
                 deletes || (both && of == R12),

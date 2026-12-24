@@ -36,9 +36,12 @@
 //! leader in between keeps the replica with the mark beside it. No record says so until the next
 //! start states the mark. A replica made from a state below it before then passes here. So does
 //! one made from below a mark, if a crash cuts its `RangeCreated` from the trace: the start then
-//! states a replica from below the mark, as it does for the node that kept one. And a replica
-//! that came back at the very generation of its removal, and has stated no later one, can be lost
-//! at a crash and pass clause 4 for one that was collected again.
+//! states a replica from below the mark, as it does for the node that kept one. A replica that
+//! came back at the very generation of its removal, and has stated no later one, can be lost at a
+//! crash and pass clause 4 for one that was collected again. And a deletion whose `RangeRemoved` a
+//! crash cut is not held to clause 2. The start says at which generation the node left, and not
+//! which answer told it so. One that a lease gave passes, and so does a generation that no leader
+//! answered. What the old replica had stated still binds the next one.
 // D-211
 // D-216: how often clause 4 had something to judge.
 
@@ -78,7 +81,8 @@ pub(super) struct Returning {
     left: BTreeMap<Replica, u64>,
     /// What the replicas that a removal ended had promised.
     promised: BTreeMap<Replica, Promised>,
-    /// What each replica stated last of its term, and of its vote in it.
+    /// What each node's replica of a range stated last of its term, and of its vote in it. The
+    /// node's next one goes on from it, so nothing but a refusal of the store ends it.
     stated: BTreeMap<Replica, Promised>,
     /// The replicas made since a removal that have not stated a term yet.
     awaited: BTreeSet<Replica>,
@@ -128,7 +132,6 @@ impl Returning {
                         .entry(node)
                         .or_default()
                         .insert(*range, *generation);
-                    self.stated.remove(&replica);
                     if let Some(&left) = self.left.get(&replica) {
                         self.awaited.insert(replica);
                         if *generation < left {
@@ -175,7 +178,6 @@ impl Returning {
                 if let Some(node) = node {
                     self.held.remove(&node);
                     self.stated.retain(|&(of, _), _| of != node);
-                    self.awaited.retain(|&(of, _)| of != node);
                 }
             }
             TraceEvent::RaftRecovered {
@@ -221,8 +223,6 @@ impl Returning {
         if let Some(held) = self.held.get_mut(&node) {
             held.remove(&range);
         }
-        self.awaited.remove(&replica);
-        let last = self.stated.remove(&replica);
         if cause != RangeRemovedCause::Collected {
             return;
         }
@@ -254,7 +254,7 @@ impl Returning {
             term: kept.term,
             vote: kept.vote,
         };
-        let last = last.unwrap_or_default();
+        let last = self.stated.get(&replica).copied().unwrap_or_default();
         if last.term > keeps.term
             || (last.term == keeps.term && last.vote.is_some() && last.vote != keeps.vote)
         {
@@ -266,10 +266,10 @@ impl Returning {
         }
         let left = self.left.entry(replica).or_default();
         *left = (*left).max(at);
-        self.promise(replica, keeps.and(last));
+        self.promise(replica, keeps);
     }
 
-    /// A replica that a removal ended had promised `last`.
+    /// `replica`, which a removal ended, had promised `last`.
     fn promise(&mut self, replica: Replica, last: Promised) {
         let promised = self.promised.entry(replica).or_default();
         *promised = promised.and(last);
@@ -295,7 +295,7 @@ impl Returning {
                 ));
             }
         }
-        let mut held = self.held.remove(&node).unwrap_or_default();
+        let held = self.held.remove(&node).unwrap_or_default();
         if self.crashed.remove(&node) {
             self.starts += 1;
             self.replicas += held.len();
@@ -310,18 +310,18 @@ impl Returning {
                 ));
             }
             // Deleted, and a crash cut its `RangeRemoved` from the trace.
-            if let Some(last) = self.stated.remove(&(node, range)) {
+            if let Some(&last) = self.stated.get(&(node, range)) {
                 self.promise((node, range), last);
             }
         }
+        // One below what is known of the node was a violation above.
         for (&range, &at) in &marks {
-            let left = self.left.entry((node, range)).or_default();
-            *left = (*left).max(at);
+            self.left.insert((node, range), at);
         }
-        held.retain(|range, _| ranges.contains(range));
-        for range in ranges {
-            held.entry(*range).or_default();
-        }
+        let held = ranges
+            .iter()
+            .map(|range| (*range, held.get(range).copied().unwrap_or_default()))
+            .collect();
         self.held.insert(node, held);
     }
 

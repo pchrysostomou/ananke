@@ -69,7 +69,7 @@ fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
 }
 
 /// The nodes, driven step by step. A step that does not come about ends the run with an error
-/// naming the seed. `super::held` drives its runs with it too.
+/// naming the seed. `super::held` and `super::left` drive their runs with it too.
 pub(super) struct Run {
     seed: u64,
     pub(super) cluster: Cluster,
