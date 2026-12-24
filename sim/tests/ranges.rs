@@ -31,12 +31,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
 use ananke_raft::core::Variants;
+use ananke_raft::invariants::IncomingJudged;
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, ranges, seeds, sweep, tally, verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -93,8 +98,11 @@ fn every_seed_passes_on_the_correct_node() {
     let mut per_range_per_second = 0.0f64;
     let mut busiest_range_per_second = 0.0f64;
     let mut multi_range_frames = 0usize;
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
+        *tally(&judged) += invariants::judged(report.records());
         let outcome = report.check();
         if outcome.is_err() {
             write_trace(&format!("ranges-{seed}"), &report.checked.jsonl());
@@ -150,6 +158,7 @@ fn every_seed_passes_on_the_correct_node() {
         multi_range_frames += several;
     }
     let bound = ranges::Report::write_bound();
+    println!("ranges: {}", judged.into_inner().unwrap());
     println!(
         "ranges: {seeds} seeds, {creations} bootstrap creations, leaders by range {leaders:?}, \
          applies by range {applies:?}, {records} records in all, at most \
@@ -1119,11 +1128,38 @@ fn spread<T>(seeds: &[T], figure: impl Fn(&T) -> u64) -> (u64, u64) {
     (figures().min().unwrap_or(0), figures().max().unwrap_or(0))
 }
 
+/// What the checks that can have nothing to judge had to judge over a sweep's runs: check
+/// 13's incoming voters, and the range layer's.
+// D-216
+#[derive(Default)]
+struct Asked(std::sync::Mutex<(IncomingJudged, Judged)>);
+
+impl Asked {
+    fn add(&self, records: &[TraceRecord]) {
+        let (incoming, judged) = (placeholder::incoming(records), invariants::judged(records));
+        let mut sums = tally(&self.0);
+        sums.0 += incoming;
+        sums.1 += judged;
+    }
+
+    fn print(self, what: &str) {
+        let (incoming, judged) = self.0.into_inner().unwrap();
+        println!("ranges: {what}: {judged}");
+        println!("ranges: {what}: {incoming}");
+    }
+}
+
 /// Runs node 5's cut from range 0 under `arm` and prints what passed between it and its
 /// leader.
 // D-180
 fn cut_off(seeds: u64, arm: Arm) {
-    let traffic = each(seeds, |seed| placeholder::cut(seed, arm)?.check());
+    let asked = Asked::default();
+    let traffic = each(seeds, |seed| {
+        let run = placeholder::cut(seed, arm)?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print(&format!("node 5 cut off from range 0, {arm:?}"));
     let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
     println!(
         "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
@@ -1196,9 +1232,13 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
 // D-180
 #[test]
 fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
+    let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        placeholder::lost_voter(seed, NodeVariants::correct())?.check()
+        let run = placeholder::lost_voter(seed, NodeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("a voter lost while range 0 has no leader, the correct node");
     reads("the correct node", &held);
 }
 
@@ -1238,9 +1278,13 @@ fn slots(what: &str, slots: &[placeholder::Slots]) {
 // D-180
 #[test]
 fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+    let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        placeholder::three_streams(seed, NodeVariants::correct())?.check()
+        let run = placeholder::three_streams(seed, NodeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("two streams no answer leaves for and one with a route, the correct node");
     slots("the correct node", &held);
 }
 
