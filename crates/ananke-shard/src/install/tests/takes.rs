@@ -1165,7 +1165,7 @@ impl Fed {
     }
 
     /// Goes on until the stream's last chunk has its answer. The steps on the way, that one last.
-    async fn to_its_last_chunk<E: Environment>(
+    async fn go_on_to_its_last_chunk<E: Environment>(
         &mut self,
         env: &E,
         (receiver, answered): (&mut Task<E>, &Follower<E>),
@@ -1207,7 +1207,7 @@ fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sen
             receiver_at(&env, 7000, Has::Placeholder).await;
         let mut fed = Fed::open(&env).await;
         let mut steps = fed
-            .to_its_last_chunk(&env, (&mut receiver, &answered), true)
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), true)
             .await;
         assert_eq!(steps.pop(), Some(Step::Restart), "the last chunk");
         let chunks = steps.len();
@@ -1216,7 +1216,7 @@ fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sen
         assert_eq!(installed(&receiver).await, None);
 
         let mut again = fed
-            .to_its_last_chunk(&env, (&mut receiver, &answered), false)
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), false)
             .await;
         assert_eq!(again.pop(), Some(Step::Done), "the last chunk, sent again");
         assert_eq!(again, vec![Step::Resume; chunks], "every chunk before that");
