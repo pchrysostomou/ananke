@@ -259,21 +259,23 @@ committed or not. A leader that is not in C_new steps down once `C_new` is commi
 and does not count itself for the majorities that commit it. Servers being added first
 catch up as non-voting learners (thesis §4.2.1): they receive entries and snapshots but
 count for nothing until a round of replication to them takes less than an election
-timeout, at which point the leader proposes the joint entry. On accepting a change that
-adds servers the leader appends a no-op of its term, and the learners' first round runs
-to it: only an answer to an append sent after the acceptance acknowledges it, so an
-answer sent before, such as one a removed server's old store sent and the wire held
-until the server was added back on a new store, ends no round; a later round runs to
-the leader's last index when it starts (D-196). Each round is judged on the match index
-of the answer itself. The no-op is the catch-up's one mark on the log, but for a learner
-that lost its store (below), and the catch-up is otherwise the leader's alone and volatile
-(D-032): the learners, their rounds and the target voters live in the core of the leader
-that accepted the change and reach neither the log nor the store, and a leader that steps
-down, or a new one taking office, starts with none.
-A leadership change before the joint entry exists therefore abandons the change, and
-the operator asks again, which a request for the same voters makes harmless (D-029);
-from the joint entry on, the change is in the log and drives itself on whichever
-leader holds it. One change is in flight at a time.
+timeout, at which point the leader proposes the joint entry. In a range the joint entry
+also waits until the leader knows where each server is that the change adds, or that
+nobody has a record of it. If it had to wait, each server that had caught up runs one
+round more (D-223). On accepting a change that adds servers the leader appends a no-op
+of its term, and the learners' first round runs to it: only an answer to an append sent
+after the acceptance acknowledges it, so an answer sent before, such as one a removed
+server's old store sent and the wire held until the server was added back on a new
+store, ends no round; a later round runs to the leader's last index when it starts
+(D-196). Each round is judged on the match index of the answer itself. The no-op is the
+catch-up's one mark on the log, but for a learner that lost its store (below), and the
+catch-up is otherwise the leader's alone and volatile (D-032): the learners, their
+rounds and the target voters live in the core of the leader that accepted the change and
+reach neither the log nor the store, and a leader that steps down, or a new one taking
+office, starts with none. A leadership change before the joint entry exists therefore
+abandons the change, and the operator asks again, which a request for the same voters
+makes harmless (D-029); from the joint entry on, the change is in the log and drives
+itself on whichever leader holds it. One change is in flight at a time.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -345,15 +347,20 @@ that take, once it has led for two minimum election timeouts (D-030); a follower
 needs a snapshot before one exists gets one taken on demand.
 
 `InstallSnapshot` streams the checkpoint's files in order, in chunks of
-`snapshot_chunk` bytes, each chunk naming the file, its offset and the total, with one
-chunk outstanding per stream (D-030). The receiver's acknowledgement names the next
+`snapshot_chunk` bytes, each chunk naming the take, the file, its offset and the total,
+with one chunk outstanding per stream (D-030, D-226). The receiver's acknowledgement names the next
 byte it wants, and a chunk unanswered for half a minimum election timeout is resent
 from there, so a resend after loss resumes from the last acknowledged offset of the
 last file rather than from zero. Eight resends give the stream up; a receiver that asks
 to start over has the stream restarted from its first byte, twice, and at the third
 such ask the leader counts the checkpoint as unusable. A stream's identity is its
-sender, the leader's term and the snapshot's last index and term, and a change of any
-of them, a new leader's stream included, starts the receiver's staging over (D-030). The
+sender, the leader's term, the snapshot's last index and term, and the number of the
+take. A change of any of them, a new leader's stream included, starts the receiver's
+staging over (D-030, D-226). The take belongs to it because two takes at one index and
+term can hold different files, and one name can stand for two contents. Each answer names
+the take of its chunk. The leader takes nothing from an answer to another take, but for
+`Installed`, which is true whichever take brought the state. A file of 2^40 bytes or more
+is not streamed, since no chunk can name its size (D-226). The
 one-group receiver holds one stream and abandons it for a chunk of another identity; the
 node holds one assembly per (range, sender), under a per-node cap on what is assembled at
 once, so a chunk that is not an assembly's own never disturbs it and the streams over the
@@ -435,7 +442,9 @@ staged bytes.
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
-left short by a crash is refused there and the stream restarts — and the range's two key
+left short by a crash is refused there and the stream restarts (an assembly begins
+in an empty directory: the node empties it in front of the first chunk, since a restart
+forgets whose files lie there, D-226) — and the range's two key
 intervals and its repair go into the engine in **one** manifest switch, with the engine
 left open and the node's other ranges untouched. The repair is the same list, built by
 the same function, with no log tombstones because no log key was streamed. The node
@@ -722,9 +731,13 @@ ends no incarnation — a live install replaces the range's replica in place and
 manifest switch, and that range's core takes no input and no tick across it (D-066;
 PROPOSED D-083). A held core has no election timer to fire, so the bound is not asked of
 that replica across the hold either, fenced at both ends by named events — it opens on the
-install's decision and closes on the restored replica's restatement — and of that replica
-alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+install's decision, where the node traces `RaftSnapshotHeld`, and closes on the restored
+replica's restatement or, where nothing was switched, on its `RaftSnapshotReleased` — and of
+that replica alone, the node's other ranges keeping their timers and being measured (PROPOSED
+D-091, seeds 272 and 516; D-134). A crash inside the hold is no gap. The hold itself is asked for
+its length instead: one that lasts longer than ten maximum election timeouts of its node's
+clock fails the check, whether the switch, a release, a crash or the end of the run ends it
+(D-NNN). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
 its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
@@ -983,8 +996,10 @@ kind 5, so no frame of a group without a re-seed changes (D-212). The wire form 
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;
 entries are `count: u32 | (term: u64 | index: u64 | payload)*`, a payload a `u8` tag
 followed, for a command, by `len: u32 | bytes` and, for a configuration, by the voters,
-a `u8` flag with the new voters when joint, and the learners, each list `count: u32 |
-ids`. Everything is little-endian like the engine's records, under `MAX_FRAME_LEN`. A
+a `u8` flag with the new voters when joint, and the learners, each list
+`count: u32 | ids`. A configuration that carries addresses has a payload tag of its own,
+and after the lists `count: u32` and for each address `id: u64 | len: u32 | bytes`
+(D-223). Everything is little-endian like the engine's records, under `MAX_FRAME_LEN`. A
 `decode` that fails is a dropped message, not a panic. The moirae bridge takes a
 `Decoder`, and `ananke-raft` provides one, `message::studio`, that turns a frame into
 `{"type": "raft.append-entries", "from": …, "term": …, "prevIndex": …, "entries": n}`
@@ -1204,7 +1219,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's thirty-three rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's thirty-four rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1247,6 +1262,7 @@ no known-buggy variant: its crash test,
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
+| `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
