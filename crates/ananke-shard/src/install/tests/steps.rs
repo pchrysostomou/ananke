@@ -68,7 +68,7 @@ fn has_nothing(chunk: &Message, asks: bool) -> Message {
 /// stream's last chunk or its end before that, in the order in which they came; and how often
 /// the leader traced that it went back.
 fn streamed(variants: NodeVariants, answers: Answers) -> (Vec<(Bytes, u64)>, usize) {
-    let (places, trace) = on_a_node(move |env| async move {
+    let (chunks, trace) = on_a_node(move |env| async move {
         let (mut leader, from, _raft, sent) =
             task_at(&env, small_tables(LEADER_DIR), 7100, R2, &[range()]).await;
         leader.variants = variants;
@@ -84,19 +84,23 @@ fn streamed(variants: NodeVariants, answers: Answers) -> (Vec<(Bytes, u64)>, usi
                     chunks.last(),
                     Some(Message::InstallSnapshot { done: true, .. })
                 ) {
-                    return chunks.iter().map(place).collect();
+                    return chunks;
                 }
                 for answer in answers(&chunks) {
                     leader.response(R2, FOLLOWER, answer).await;
                 }
             }
         }
-        chunks.iter().map(place).collect::<Vec<_>>()
+        chunks
     });
+    // The node before D-NNN numbers no chunk, so its frames are what they were.
+    let numbers = !variants.contains(NodeVariant::AnswersEveryCopy);
+    let numbered = |chunk: &Message| matches!(chunk, Message::InstallSnapshot { number: 1.., .. });
+    assert!(chunks.iter().all(|chunk| numbered(chunk) == numbers));
     let back = trace
         .iter()
         .filter(|record| matches!(record.event, TraceEvent::RaftSnapshotResumed { .. }));
-    (places, back.count())
+    (chunks.iter().map(place).collect(), back.count())
 }
 
 /// What a real leader streams to a follower that has every chunk and answers each once.
@@ -213,18 +217,13 @@ fn an_answer_that_asks_nothing_changes_nothing_of_a_stream() {
         // The third chunk goes a second time, so there is a resend that an answer could clear.
         env.clock().sleep(leader.chunk_timeout()).await;
         leader.due().await;
-        let [first, second, third, again] =
-            &arriving(&env, &sent)
-                .await
-                .into_iter()
-                .fold(chunks, |mut all, chunk| {
-                    all.push(chunk);
-                    all
-                })[..]
-        else {
+        chunks.extend(arriving(&env, &sent).await);
+        let [first, second, third, again] = &chunks[..] else {
             panic!("three chunks, and the third once more");
         };
         assert_eq!(third, again, "a chunk sent again keeps its number");
+        // The two steps onward were the stream's progress, which the core has been told (D-049).
+        while raft.remove_first(|_| true).is_some() {}
         let mut seen = Vec::new();
         for (which, answer) in [
             ("a copy of the last answer", staged(second)),
@@ -249,70 +248,103 @@ fn an_answer_that_asks_nothing_changes_nothing_of_a_stream() {
     }
 }
 
-/// A node stages a chunk only where its assembly stands. One that lies behind that place, or
-/// past it, is answered with the place, so a leader hears that its follower has started over.
-/// Each answer names the chunk that it answers. The node before it staged the chunk that lies
-/// past the place, and said that it stood behind that one: the hole came out at the stream's end.
+/// What a real follower says to each of these chunks, given as number, file and place, of 700
+/// bytes in files of 2,100: the number that it answers, its status, the file and the place that
+/// it names; and then how long the first file is in its staging directory, and how many files
+/// are there.
+fn fed(
+    variants: NodeVariants,
+    chunks: Vec<(u32, &'static [u8], u64)>,
+) -> Vec<(u32, SnapshotStatus, Bytes, u64, u64, usize)> {
+    let (seen, _) = on_a_node(move |env| async move {
+        let (mut receiver, _to, _local, answered) = task_on(&env, R2, &[range()]).await;
+        receiver.variants = variants;
+        let dir = receiver.plan.staging(R2, FOLLOWER);
+        let mut seen = Vec::new();
+        for (number, file, offset) in chunks {
+            let chunk = Message::InstallSnapshot {
+                term: AT.1,
+                last_index: AT.0,
+                last_term: AT.1,
+                take: take_mark(TAKES[0]),
+                file: Bytes::from_static(file),
+                offset,
+                total: 2100,
+                done: false,
+                data: Bytes::from(vec![b'x'; 700]),
+                number,
+            };
+            receiver.chunk(R2, FOLLOWER, chunk).await;
+            let read = OpenOptions::new().read(true);
+            let first = env.fs().open(&dir.join("000001.sst"), read).await;
+            let size = first.expect("the table").size().await.expect("its size");
+            let files = env.fs().read_dir(&dir).await.expect("the directory").len();
+            for answer in arriving(&env, &answered).await {
+                let Message::InstallSnapshotResponse {
+                    status,
+                    file,
+                    offset,
+                    answers,
+                    ..
+                } = answer
+                else {
+                    unreachable!("a follower answers chunks")
+                };
+                seen.push((answers, status, file, offset, size, files));
+            }
+        }
+        seen
+    });
+    seen
+}
+
+/// A node stages a chunk only where its assembly stands: at the next byte of the file that it is
+/// in the middle of, or, between two files, at the start of one that it does not have. It
+/// answers any other chunk with that place and stages nothing, so a leader hears where a
+/// follower is that has started over. Each answer names the chunk that it answers.
+///
+/// The node before it staged a chunk wherever it belongs, and said that it stood behind that one:
+/// the hole in front of it came out at the stream's end.
 // D-NNN: a chunk is staged only where the assembly stands.
 #[test]
 fn a_chunk_is_staged_only_where_the_assembly_stands() {
-    let [now, before] = [NodeVariants::correct(), every_copy()].map(|variants| {
-        on_a_node(move |env| async move {
-            let (mut receiver, _to, _local, answered) = task_on(&env, R2, &[range()]).await;
-            receiver.variants = variants;
-            let table = receiver.plan.staging(R2, FOLLOWER).join("000001.sst");
-            let mut seen = Vec::new();
-            // The first chunk, the third, a copy of the first, and the second. Then the start of
-            // another file, which is not at the place either.
-            for (number, name, offset) in [
-                (1, "000001.sst", 0),
-                (3, "000001.sst", 1400),
-                (1, "000001.sst", 0),
-                (2, "000001.sst", 700),
-                (4, "000002.sst", 0),
-            ] {
-                let chunk = Message::InstallSnapshot {
-                    term: AT.1,
-                    last_index: AT.0,
-                    last_term: AT.1,
-                    take: take_mark(TAKES[0]),
-                    file: Bytes::from_static(name.as_bytes()),
-                    offset,
-                    total: 4000,
-                    done: false,
-                    data: Bytes::from(vec![b'x'; 700]),
-                    number,
-                };
-                receiver.chunk(R2, FOLLOWER, chunk).await;
-                let read = OpenOptions::new().read(true);
-                let file = env.fs().open(&table, read).await.expect("the table");
-                let size = file.size().await.expect("its size");
-                for answer in arriving(&env, &answered).await {
-                    if let Message::InstallSnapshotResponse {
-                        status: SnapshotStatus::More,
-                        file,
-                        offset,
-                        answers,
-                        ..
-                    } = answer
-                    {
-                        seen.push((answers, file == name, offset, size));
-                    }
-                }
-            }
-            seen
-        })
-        .0
-    });
-    let stands = [
-        (1, true, 700, 700),
-        (3, true, 700, 700),
-        (1, true, 700, 700),
-        (2, true, 1400, 1400),
-        (4, false, 1400, 1400),
+    let (one, two, no_path) = (&b"000001.sst"[..], &b"000002.sst"[..], &b"\xff"[..]);
+    let (more, restart) = (SnapshotStatus::More, SnapshotStatus::Restart);
+    let steps = [
+        ((1, one, 0), (more, one, 700, 700, 1)),
+        // Past the place, a copy of the first, and another file in the middle of this one.
+        ((3, one, 1400), (more, one, 700, 700, 1)),
+        ((1, one, 0), (more, one, 700, 700, 1)),
+        ((4, two, 0), (more, one, 700, 700, 1)),
+        ((2, one, 700), (more, one, 1400, 1400, 1)),
+        ((3, one, 1400), (more, one, 2100, 2100, 1)),
+        // The file is whole: a copy of its first chunk, and the middle of the next file.
+        ((1, one, 0), (more, one, 2100, 2100, 1)),
+        ((5, two, 700), (more, one, 2100, 2100, 1)),
+        // A chunk that cannot be written: the stream starts over, and the leader hears that what
+        // came before is still there.
+        ((4, no_path, 0), (restart, &b""[..], 0, 2100, 1)),
+        ((5, one, 0), (more, one, 2100, 2100, 1)),
+        ((6, two, 0), (more, two, 700, 2100, 2)),
     ];
-    assert_eq!(now, stands, "the chunk answered, the place, and the bytes");
-    assert_eq!(before[1], (3, true, 2100, 2100), "a hole of 700 bytes");
+    let chunks: Vec<_> = steps.iter().map(|(chunk, _)| *chunk).collect();
+    let now = fed(NodeVariants::correct(), chunks.clone());
+    assert_eq!(now.len(), steps.len(), "one answer to a chunk: {now:?}");
+    for (((number, ..), says), got) in steps.into_iter().zip(now) {
+        let (status, file, offset, size, files) = says;
+        let says = (
+            number,
+            status,
+            Bytes::from_static(file),
+            offset,
+            size,
+            files,
+        );
+        assert_eq!(got, says, "chunk {number}");
+    }
+    let before = fed(every_copy(), chunks[..2].to_vec());
+    let hole = (3, more, Bytes::from_static(one), 2100, 2100, 1);
+    assert_eq!(before[1], hole, "700 bytes are missing in front of it");
 }
 
 /// A node that got a whole stream and refuses its install names the stream's last chunk in that

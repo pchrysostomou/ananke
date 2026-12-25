@@ -832,7 +832,10 @@ fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take(
 /// refuses what it has, and that the state is installed, now or before. So does a server that
 /// lost its store and is fed it back. A leader drops all but the last of these where they name
 /// another take, and then nobody moves the stream.
+///
+/// It names the number of that chunk too, in every answer but `Installed`.
 // D-226: a stream is known by its take as well.
+// D-NNN: an answer is known by the chunk that it answers.
 #[test]
 fn a_real_server_names_the_take_in_every_answer() {
     for lost in [false, true] {
@@ -869,11 +872,18 @@ fn a_real_server_names_the_take_in_every_answer() {
             }
             cases.push((last, SnapshotStatus::Installed));
             for (at, (chunk, says)) in cases.into_iter().enumerate() {
-                let (status, take, ..) = answer_to(&env, &sock, chunk).await;
-                let told = (status, take);
+                let (status, take, _, _, answers) = answer_to(&env, &sock, chunk).await;
+                let Message::InstallSnapshot { number, .. } = chunk else {
+                    unreachable!("a chunk")
+                };
+                let named = if says == SnapshotStatus::Installed {
+                    0
+                } else {
+                    *number
+                };
                 assert_eq!(
-                    told,
-                    (says, of_the_take),
+                    (status, take, answers),
+                    (says, of_the_take, named),
                     "chunk {at}, a lost store: {lost}"
                 );
             }
@@ -991,6 +1001,11 @@ fn streamed(variants: Variants, answers: Answers) -> Vec<(Bytes, u64)> {
             .iter()
             .position(|chunk| matches!(chunk, Message::InstallSnapshot { done: true, .. }));
         if let Some(last) = last {
+            // The server before D-NNN numbers no chunk, so its frames are what they were.
+            let numbers = !variants.contains(Variant::AnswersEveryCopy);
+            let numbered =
+                |chunk: &Message| matches!(chunk, Message::InstallSnapshot { number: 1.., .. });
+            assert!(chunks.iter().all(|chunk| numbered(chunk) == numbers));
             return chunks[..=last].iter().map(place).collect();
         }
     }
@@ -1097,45 +1112,6 @@ fn a_copy_of_an_answer_does_not_keep_a_real_leaders_stream_alive() {
     assert!(silent >= 2, "a stream is sent again first: {silent}");
     let copies = resends(2, |chunks| vec![staged(&chunks[0])]);
     assert_eq!(copies, silent, "the copies kept it");
-}
-
-/// A real server that got a whole stream and cannot install it, since a table is broken, names
-/// the stream's last chunk in that answer. So does one that waits to be fed its store back.
-// D-NNN: an answer is known by the chunk that it answers.
-#[test]
-fn a_real_server_names_the_last_chunk_where_it_refuses_an_install() {
-    for lost in [false, true] {
-        let (mut sim, _, leader) = a_real_server(Variants::correct(), lost);
-        let (said, last) = on_node(&mut sim, leader, |env| async move {
-            let sock = env.net().bind(addr(2)).await.unwrap();
-            let [take, _] = takes_around_a_compaction(&env, Path::new("/leader"), 1).await;
-            let mut sender = stream(&env, &take, Variants::correct()).await;
-            loop {
-                let mut chunk = sender.chunk(&env, CHUNK).await.unwrap();
-                let Message::InstallSnapshot {
-                    file,
-                    done,
-                    data,
-                    number,
-                    ..
-                } = &mut chunk
-                else {
-                    unreachable!("a sender's message is a chunk")
-                };
-                if file.ends_with(b".sst") {
-                    *data = data.iter().map(|byte| !byte).collect();
-                }
-                let (last, number) = (*done, *number);
-                let (status, _, file, offset, answers) = answer_to(&env, &sock, &chunk).await;
-                if last {
-                    return ((status, answers), number);
-                }
-                sender.on_more(&file, offset);
-            }
-        });
-        assert!(last > 1, "a stream of several chunks");
-        assert_eq!(said, (SnapshotStatus::Restart, last), "lost: {lost}");
-    }
 }
 
 /// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a
