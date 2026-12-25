@@ -1,0 +1,232 @@
+//! §8's bound on a move, on traces written by hand (D-NNN).
+//!
+//! Range 6 has the voters 1, 2 and 3. Node 9 is an operator, and moves it from node 3 to node 4.
+
+use std::time::Duration;
+
+use ananke_env::RebalancePhase::{self, Abandoned, Began, Done};
+use ananke_raft::core::RaftConfig;
+
+use super::*;
+use crate::movement::PATIENCE;
+
+const OPERATOR: u64 = 9;
+
+fn node(id: u64) -> NodeId {
+    NodeId::new(u32::try_from(id).expect("small"))
+}
+
+/// The records of `events`, each at so many milliseconds and on so many a node.
+fn run(events: impl IntoIterator<Item = (u64, u64, TraceEvent)>) -> Vec<TraceRecord> {
+    let start = created(1, 6, b"a", b"z", 5, &[1, 2, 3]);
+    let events = events.into_iter().map(|(ms, on, event)| {
+        let mut record = record(on, event);
+        record.at = Instant::from_nanos(ms * 1_000_000);
+        record
+    });
+    std::iter::once(start).chain(events).collect()
+}
+
+fn moved(phase: RebalancePhase) -> TraceEvent {
+    TraceEvent::RebalanceMove {
+        range: 6,
+        from: 3,
+        to: 4,
+        phase,
+    }
+}
+
+/// Something that happens to nobody here, so that the run has a record at that time.
+fn tick() -> TraceEvent {
+    TraceEvent::NodeRestarted { node: node(8) }
+}
+
+fn blocked(from: u64, to: u64) -> TraceEvent {
+    TraceEvent::LinkBlocked {
+        from: node(from),
+        to: node(to),
+    }
+}
+
+fn healed(from: u64, to: u64) -> TraceEvent {
+    TraceEvent::LinkUnblocked {
+        from: node(from),
+        to: node(to),
+    }
+}
+
+fn bound(records: &[TraceRecord]) -> Result<(), String> {
+    folded(records).verdict_of(Fold::MoveBound)
+}
+
+/// When a run of a move that nobody ends is first found out, in milliseconds after `events`, or
+/// `None` if it is not in an hour.
+fn found_out(events: &[(u64, u64, TraceEvent)]) -> Option<u64> {
+    let last = events.last().expect("an event").0;
+    let at = |ms: u64| {
+        let mut events = events.to_vec();
+        events.push((last + ms, 8, tick()));
+        bound(&run(events)).is_err()
+    };
+    let ms = u64::try_from(MOVE_BOUND.as_millis()).expect("small");
+    if !at(3_600_000) {
+        return None;
+    }
+    (0..=ms + 1).find(|&ms| at(ms))
+}
+
+const IN_TIME: Option<u64> = Some(4001);
+
+#[test]
+fn the_bound_is_the_operators_patience_and_ten_maximum_election_timeouts() {
+    let raft = RaftConfig::default();
+    let timeouts = Duration::from_nanos(raft.tick_nanos * raft.election_ticks.1 * 10);
+    assert_eq!(MOVE_BOUND, PATIENCE + timeouts);
+}
+
+/// A move that is said to have ended, either way, within the bound is right, and one that is not
+/// is found at the first record past it. A run that ends before that is not judged.
+#[test]
+fn a_move_is_said_to_have_ended_within_the_bound() {
+    let begun = (10, OPERATOR, moved(Began));
+    for phase in [Done, Abandoned] {
+        let ends = |ms| bound(&run([begun.clone(), (ms, OPERATOR, moved(phase))]));
+        assert_eq!(ends(4010), Ok(()));
+        let why = ends(4011).expect_err("a word that comes too late");
+        assert!(
+            why.starts_with("move bound: the operator Some(9) began"),
+            "{why}"
+        );
+        let (took, ended) =
+            folded(&run([begun.clone(), (3000, OPERATOR, moved(phase))])).moves_ended();
+        assert_eq!((took, ended), (Duration::from_millis(2990), 1));
+    }
+    assert_eq!(found_out(&[begun.clone()]), IN_TIME);
+    assert_eq!(bound(&run([begun.clone(), (4010, 8, tick())])), Ok(()));
+    // The checker's verdict names it.
+    let records = run([begun, (4011, 8, tick())]);
+    assert_eq!(folded(&records).verdict(), bound(&records));
+}
+
+/// The end of one move ends no other: each that was begun needs its own word, and one from another
+/// node counts where the operator of the move says none (Q29).
+#[test]
+fn each_move_that_was_begun_needs_a_word_of_its_own() {
+    let other = |from, to| TraceEvent::RebalanceMove {
+        range: 6,
+        from,
+        to,
+        phase: Done,
+    };
+    let begun = (10, OPERATOR, moved(Began));
+    for (word, found) in [
+        ((20, OPERATOR, other(3, 5)), Some(3991)),
+        ((20, OPERATOR, other(2, 4)), Some(3991)),
+        ((20, 7, moved(Done)), None),
+    ] {
+        assert_eq!(found_out(&[begun.clone(), word.clone()]), found, "{word:?}");
+    }
+    let twice = [begun.clone(), begun, (20, OPERATOR, moved(Abandoned))];
+    assert_eq!(found_out(&twice), Some(3991));
+}
+
+/// The time runs from the last fault that came or went at a voter, at the destination or at the
+/// operator. Another node's moves nothing.
+#[test]
+fn the_time_runs_from_the_last_fault_that_touched_the_move() {
+    let begun = (10, OPERATOR, moved(Began));
+    let down = |id| TraceEvent::NodeCrashed { node: node(id) };
+    let up = |id| TraceEvent::NodeRestarted { node: node(id) };
+    for id in [1, 2, 3, 4] {
+        assert_eq!(
+            found_out(&[begun.clone(), (1000, id, down(id))]),
+            IN_TIME,
+            "node {id}"
+        );
+    }
+    for (id, found) in [(1, IN_TIME), (OPERATOR, IN_TIME), (5, Some(2011))] {
+        let events = [begun.clone(), (1000, id, down(id)), (2000, id, up(id))];
+        assert_eq!(found_out(&events), found, "node {id}");
+    }
+    let cut = [
+        begun.clone(),
+        (1000, 0, blocked(1, 5)),
+        (2000, 0, healed(1, 5)),
+    ];
+    assert_eq!(found_out(&cut), IN_TIME, "a link of node 1's");
+    let cut = [begun, (1000, 0, blocked(5, 7)), (2000, 0, healed(5, 7))];
+    assert_eq!(found_out(&cut), Some(2011), "a link of nobody's");
+}
+
+/// The time stands still while the operator may be unable to reach a leader, and runs again from
+/// the end of that. Each case is a fault, and what ends it.
+#[test]
+fn the_time_stands_still_while_no_leader_can_answer() {
+    let link = |from, to| (node(from), node(to));
+    let (from, to) = link(1, 2);
+    let limited = TraceEvent::LinkLimited {
+        from,
+        to,
+        max_len: 1024,
+    };
+    let held = TraceEvent::FramesHeld {
+        from,
+        to,
+        frames: 1,
+    };
+    let down = |id| TraceEvent::NodeCrashed { node: node(id) };
+    let up = |id| TraceEvent::NodeRestarted { node: node(id) };
+    let begun = (10, OPERATOR, moved(Began));
+    let groups = vec![
+        vec![node(1), node(4), node(OPERATOR)],
+        vec![node(2), node(3)],
+    ];
+    let split = TraceEvent::PartitionStarted {
+        groups: groups.clone(),
+    };
+    let cases: [(&[TraceEvent], TraceEvent); 10] = [
+        (&[split], TraceEvent::PartitionHealed { groups }),
+        (&[down(OPERATOR)], up(OPERATOR)),
+        (
+            &[TraceEvent::NodePaused {
+                node: node(OPERATOR),
+            }],
+            TraceEvent::NodeResumed {
+                node: node(OPERATOR),
+            },
+        ),
+        (&[down(1), down(2)], up(1)),
+        // Three voters are up of four, and one of the three that the move ends with.
+        (&[down(2), down(4)], up(4)),
+        (&[blocked(1, 2)], healed(1, 2)),
+        (&[blocked(2, OPERATOR)], healed(2, OPERATOR)),
+        (&[blocked(OPERATOR, 3)], healed(OPERATOR, 3)),
+        (&[limited], TraceEvent::LinkUnlimited { from, to }),
+        (
+            &[held],
+            TraceEvent::FramesReleased {
+                from,
+                to,
+                frames: 1,
+            },
+        ),
+    ];
+    for (faults, end) in cases {
+        let mut events = vec![begun.clone()];
+        events.extend(faults.iter().map(|fault| (1000, 0, fault.clone())));
+        assert_eq!(found_out(&events), None, "{faults:?} stand");
+        events.push((9000, 0, end.clone()));
+        assert_eq!(found_out(&events), IN_TIME, "{faults:?}, and {end:?}");
+    }
+    // The destination alone keeps no leader from the operator, nor does a voter that is down.
+    for fault in [blocked(1, 4), down(4), down(1)] {
+        assert_eq!(
+            found_out(&[begun.clone(), (1000, 0, fault.clone())]),
+            IN_TIME,
+            "{fault:?}"
+        );
+    }
+    // A link to a voter that is down is no fault among those that are up.
+    let events = [begun, (1000, 0, down(1)), (1000, 0, blocked(1, 2))];
+    assert_eq!(found_out(&events), IN_TIME);
+}
