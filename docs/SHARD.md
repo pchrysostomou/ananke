@@ -1727,9 +1727,12 @@ one that its configuration in force leaves out and that knows that entry to be c
 (D-213); a placeholder, from its `RangeReplicaCreated` to its `RangeCreated`; one
 stalled at a merge, from its `RangeMergeStalled`; one whose node holds its core to delete
 it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
-its `RangeCollectionReleased`, where its clock starts again (D-166); and one after its
-`RangeRemoved`. A hold to delete a replica that neither record ends is a gap itself, once it
-has lasted longer than the bound (D-166). A removed replica that waits ten
+its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
+hold within three minimum election timeouts of its clock (D-166); and one after its
+`RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
+before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
+hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
+than the bound (D-166). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete
