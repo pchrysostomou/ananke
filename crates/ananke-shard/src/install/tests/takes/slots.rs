@@ -209,19 +209,32 @@ fn behind_a_long_install(has: Has) {
     assert_eq!(passed(&trace), [(lost, next)]);
 }
 
-/// A stream that loses its slot in the middle goes on asking. It waits as long as every slot is
-/// taken, which counts toward no bound of its leader. Once it has a slot again it is told once to
-/// start over, and installs. So its leader is one start-over from the bound at which it takes a
-/// new snapshot, and takes none.
+/// A stream that loses its slot goes on asking. It waits as long as every slot is taken, which
+/// counts toward no bound of its leader. Once it has a slot again it starts over one time, at its
+/// next chunk or, if that begins a file, when its install is refused for what is missing. Then it
+/// installs. So its leader is one start-over from the bound at which it takes a new snapshot, and
+/// takes none. It is so wherever in the stream the slot was lost.
 // D-NNN: a slot whose stream stands still goes to one that asks.
 #[test]
 fn a_stream_that_lost_its_slot_starts_over_once_and_installs() {
-    let (_, trace) = on_a_node(|env| async move {
+    let places = (1..ROUNDS)
+        .take_while(|&behind| lost_behind(behind))
+        .count();
+    assert!(places > 4, "a stream of several chunks: {places}");
+}
+
+/// The stream loses its slot behind its chunk number `behind`, and gets another one later. `false`
+/// if that chunk is its last one.
+fn lost_behind(behind: usize) -> bool {
+    let (lost, trace) = on_a_node(move |env| async move {
         let (mut receiver, answered) = capped(&env, 1, NodeVariants::correct()).await;
         let longer = receiver.slot_patience() + Duration::from_millis(1);
         let mut fed = Fed::open(&env).await;
-        for _ in 0..3 {
-            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+        for _ in 0..behind {
+            let (last, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            if last {
+                return false;
+            }
             assert_eq!(step, Step::Resume);
         }
         env.clock().sleep(longer).await;
@@ -231,15 +244,23 @@ fn a_stream_that_lost_its_slot_starts_over_once_and_installs() {
             assert_eq!((step, fed.counted), (Step::Wait, Counted::default()));
         }
         env.clock().sleep(longer).await;
-        let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
-        assert_eq!((step, fed.counted.restarts), (Step::Restart, 1));
-        let mut steps = fed
-            .to_its_last_chunk(&env, (&mut receiver, &answered), false)
-            .await;
-        assert_eq!(steps.pop(), Some(Step::Done));
-        assert_eq!(steps, vec![Step::Resume; steps.len()]);
+        let mut ended = false;
+        for _ in 0..ROUNDS {
+            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            ended = step == Step::Done;
+            if ended {
+                break;
+            }
+            assert!(matches!(step, Step::Resume | Step::Restart), "{step:?}");
+        }
+        assert!(ended, "behind chunk {behind} the stream has no end");
+        assert_eq!(fed.counted.restarts, 1, "behind chunk {behind}");
         assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
+        true
     });
-    let [one, other] = [(R2.get(), FOLLOWER.0), (OTHERS[0].get(), DEAF.0)];
-    assert_eq!(passed(&trace), [(one, other), (other, one)]);
+    if lost {
+        let [one, other] = [(R2.get(), FOLLOWER.0), (OTHERS[0].get(), DEAF.0)];
+        assert_eq!(passed(&trace), [(one, other), (other, one)]);
+    }
+    lost
 }

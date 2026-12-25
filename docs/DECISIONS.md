@@ -44927,7 +44927,8 @@ snapshot as well (40 of 40, [51834304511](https://github.com/pchrysostomou/anank
 
 A stream that lost its slot finds what one finds that never had a slot. It is told `Waiting`, which counts toward
 no bound of its leader. When it gets a slot again its next chunk is from the middle, so it is told once to start
-over (D-226). A leader takes a new snapshot at the third such answer to one stream. To lose a slot a stream must
+over (D-226). If that chunk happens to begin a file, it is told so at the stream's end, where the install lacks
+the files before. A leader takes a new snapshot at the third such answer to one stream. To lose a slot a stream must
 stand still for longer than its leader goes on unanswered, and a stream that is begun again counts from zero. So
 the loss costs a round and no data, and by itself never a new snapshot.
 
