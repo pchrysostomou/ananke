@@ -3709,6 +3709,18 @@ impl Checker {
         &self.meta
     }
 
+    /// A trial's reader.
+    #[must_use]
+    pub fn f319_waited(&self) -> [usize; 4] {
+        [0; 4]
+    }
+
+    /// A trial's reader.
+    #[must_use]
+    pub fn f319_ends(&self) -> [Option<String>; 4] {
+        [None, None, None, None]
+    }
+
     /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
     /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
     /// prefix (D-192). Then check 24 ([`Fold::InstalledState`]). An install says the same at
