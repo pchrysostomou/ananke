@@ -1,5 +1,6 @@
 //! SHARD.md §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` within
-//! [`MOVE_BOUND`].
+//! [`MOVE_BOUND`]. An operator that begins another move of a range says first how its last one there
+//! ended.
 //!
 //! The operator learns how a move stands from the range's leader alone. So its time does not run
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,
@@ -35,6 +36,8 @@ struct Open {
     voters: BTreeSet<u64>,
     /// From when its time runs. `None` while the operator may be unable to reach a leader.
     since: Option<Instant>,
+    /// Whether the operator's node has crashed since. What runs there now may not know of the move.
+    forgotten: bool,
 }
 
 /// The bound, folded over the records.
@@ -114,6 +117,20 @@ impl MoveBound {
         let operator = record.node.map(id);
         if phase == RebalancePhase::Began {
             let (range, from, to) = moved;
+            // A range makes one change at a time, so the operator has given its last move there up.
+            let unsaid = self
+                .open
+                .iter()
+                .find(|open| open.range == range && open.operator == operator && !open.forgotten);
+            if let Some(open) = unsaid {
+                self.error = Some(format!(
+                    "move bound: the operator {operator:?} began to move range {range} from node \
+                     {from} to node {to} at {:?}, and has not said how its move from node {} to \
+                     node {} ended, which it began at {:?}",
+                    record.at, open.from, open.to, open.began
+                ));
+                return;
+            }
             let voters = self.voters.get(&range).map(|(_, voters)| voters.clone());
             let mut open = Open {
                 operator,
@@ -123,15 +140,17 @@ impl MoveBound {
                 began: record.at,
                 voters: voters.unwrap_or_default(),
                 since: None,
+                forgotten: false,
             };
             open.since = self.reaches(&open).then_some(record.at);
             self.open.push(open);
             return;
         }
-        // A new rebalancer may end a move that another one began (Q29).
+        // The word is about the move that was begun last. A new rebalancer may end one that another
+        // began (Q29), and says so of each.
         let same = |open: &Open| (open.range, open.from, open.to) == moved;
         let own = |open: &Open| same(open) && open.operator == operator;
-        let ended = (self.open.iter().position(own)).or_else(|| self.open.iter().position(same));
+        let ended = (self.open.iter().rposition(own)).or_else(|| self.open.iter().rposition(same));
         if let Some(at) = ended {
             let open = self.open.remove(at);
             let took = open.since.map(|since| record.at.duration_since(since));
@@ -198,6 +217,9 @@ impl MoveBound {
         };
         let mut open = std::mem::take(&mut self.open);
         for one in &mut open {
+            if let TraceEvent::NodeCrashed { node } = event {
+                one.forgotten |= one.operator == Some(id(*node));
+            }
             let party = |node: &u64| {
                 one.voters.contains(node) || one.to == *node || one.operator == Some(*node)
             };

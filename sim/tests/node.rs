@@ -11069,7 +11069,7 @@ fn a_node_changes_two_of_its_ranges_at_once() {
 use ananke_sim::r#move::collecting::{self, Leaves, Window};
 use ananke_sim::r#move::retried::{self, Said, Stage};
 use ananke_sim::r#move::superseded::{self, Gone, Replaced};
-use ananke_sim::r#move::{self, Departed, HeldMove};
+use ananke_sim::r#move::{self, Departed, HeldMove, departures, percentiles};
 use ananke_sim::ranges::FIRST_RANGE;
 
 /// The voter sets of X that its leader accepted a change to, in the order it did.
@@ -11538,7 +11538,8 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         "move (a): how long the hold has to last for that write (Q39): {}",
         percentiles(&latencies)
     );
-    print_departed("move (a)", arms.iter().flat_map(|arm| &arm.departed));
+    let departed = arms.iter().flat_map(|arm| &arm.departed);
+    println!("{}", departures("move (a)", departed));
     let mut collected: Vec<Duration> = arms.iter().map(|arm| arm.collected).collect();
     collected.sort_unstable();
     println!(
@@ -11711,10 +11712,8 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
         spread(runs.iter().map(|((_, late, ..), _)| *late)),
     );
     let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
-    print_departed(
-        "move (b)",
-        runs.iter().flat_map(|((.., departed), _)| departed),
-    );
+    let departed = runs.iter().flat_map(|((.., departed), _)| departed);
+    println!("{}", departures("move (b)", departed));
     for ((_, _, judged_here, _), _) in &runs {
         judged += judged_here.0;
         incoming += judged_here.1;
@@ -11739,6 +11738,8 @@ struct Again {
     built: retried::Built,
     /// How often node 4 was occupied, and for how long the operator waited for it.
     occupied: Option<(usize, Duration)>,
+    /// Whether the first move left node 4 with a replica of X, in the end.
+    made: bool,
     /// How often the operator reached nobody before it began again.
     unavailable: usize,
     /// The longest that it took of the bound.
@@ -11760,11 +11761,11 @@ fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String>
     if phases != [Began, Abandoned, Began, Done] {
         return Err(format!("seed {seed}: the operator said {phases:?}"));
     }
-    let occupied = run.occupied();
-    if occupied.is_some() && run.stage != Stage::Installed {
+    let (occupied, made) = (run.occupied(), run.made_by_the_first());
+    if occupied.is_some() && !made {
         return Err(format!(
-            "seed {seed}: node 4 was {:?} at the crash, and occupied after it: {occupied:?}",
-            run.stage
+            "seed {seed}: node 4 made no replica of X from the first move, and was occupied: \
+             {occupied:?}"
         ));
     }
     let incoming = run.checked()?;
@@ -11783,6 +11784,7 @@ fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String>
         stage: run.stage,
         built,
         occupied,
+        made,
         unavailable: run.said.iter().filter(nobody).count(),
         took,
         departed: r#move::departed(&run.records),
@@ -11868,12 +11870,13 @@ fn a_move_whose_leader_crashed_is_given_up_and_begun_again() {
         waits.sort_unstable();
         println!(
             "move (retried): {stage:?} on {} seeds, the crash {} after the change was accepted, \
-             with {:?} to {:?} chunks at node 4. Node 4 was occupied on {}, for at most {:?} \
-             refusals: {}",
+             with {:?} to {:?} chunks at node 4. The first move left it a replica on {}, and it \
+             was occupied on {}, for at most {:?} refusals: {}",
             of.len(),
             spread(of.iter().map(|run| run.built.after)),
             of.iter().map(|run| run.built.chunks).min(),
             of.iter().map(|run| run.built.chunks).max(),
+            of.iter().filter(|run| run.made).count(),
             waits.len(),
             of.iter().filter_map(|run| Some(run.occupied?.0)).max(),
             percentiles(&waits)
@@ -11888,7 +11891,8 @@ fn a_move_whose_leader_crashed_is_given_up_and_begun_again() {
         invariants::MOVE_BOUND,
         runs.iter().map(|run| run.unavailable).sum::<usize>()
     );
-    print_departed("move (retried)", runs.iter().flat_map(|run| &run.departed));
+    let departed = runs.iter().flat_map(|run| &run.departed);
+    println!("{}", departures("move (retried)", departed));
     let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
     for run in &runs {
         judged += run.judged.0;
@@ -11899,17 +11903,17 @@ fn a_move_whose_leader_crashed_is_given_up_and_begun_again() {
     println!("move (retried): MoveNeverRetried: the bound on a move on all of {share} seeds");
 }
 
+/// What [`a_durable_removal_stays`] gives back.
+type Stays = (Window, (Judged, IncomingJudged), Vec<Departed>);
+
 /// Shape (c) of `sim/move.rs` on one seed, on the correct node: what the crash's window held,
 /// once every check passed to the run's end, the removal was traced at its switch and the start
 /// after the crash stated no replica of X. What the checks had to judge is with it, check 13
 /// last. With `compare` the folds are compared too, and none is in violation.
 // D-167
 // D-216: what the checks had to judge.
-fn a_durable_removal_stays(
-    seed: u64,
-    leaves: Leaves,
-    compare: bool,
-) -> Result<(Window, (Judged, IncomingJudged)), String> {
+// D-NNN: and how long after the removal had committed node 3 deleted its replica.
+fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<Stays, String> {
     let system = "the correct collection";
     let run = collecting::crash_collecting(seed, leaves, RangeVariants::correct());
     let window = run.window()?;
@@ -11924,7 +11928,8 @@ fn a_durable_removal_stays(
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
     }
-    Ok((window, (invariants::judged(&run.records), incoming)))
+    let judged = invariants::judged(&run.records);
+    Ok((window, (judged, incoming), r#move::departed(&run.records)))
 }
 
 /// The same under `RemovalNotDurable`. Where the start after the crash states X again check 21
@@ -11993,14 +11998,17 @@ fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     let compared = range_folds_compared();
     // D-216: how often the checks that can have nothing to judge had something.
     let asked = std::sync::Mutex::new((Judged::default(), IncomingJudged::default()));
+    let all_departed = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<[Option<Window>; 2], String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let (durable, (judged, incoming)) = a_durable_removal_stays(seed, leaves, compare)?;
+        let (durable, (judged, incoming), departed) =
+            a_durable_removal_stays(seed, leaves, compare)?;
         {
             let mut sums = tally(&asked);
             sums.0 += judged;
             sums.1 += incoming;
         }
+        tally(&all_departed).extend(departed);
         let unsynced =
             (seed < share).then(|| an_unsynced_removal_is_undone_or_not(seed, leaves, compare));
         Ok([Some(durable), unsynced.transpose()?])
@@ -12015,6 +12023,11 @@ fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     let (judged, incoming) = asked.into_inner().unwrap();
     println!("move (c): {leaves:?}, the correct node: {judged}");
     println!("move (c): {leaves:?}, the correct node: {incoming}");
+    let departed = all_departed.into_inner().unwrap();
+    println!(
+        "{}",
+        departures(&format!("move (c), {leaves:?}"), departed.iter())
+    );
     let windows: Vec<[Option<Window>; 2]> = outcomes.into_iter().flatten().collect();
     let starts_with_x = |arm: usize, system: &str| {
         let of: Vec<Window> = windows.iter().filter_map(|seed| seed[arm]).collect();
@@ -12058,44 +12071,6 @@ fn a_node_that_applied_its_removal_crashes_at_its_collection_and_stays_without_t
 }
 
 /// The least and the most of `times`, and their median, as text.
-/// The median, the 95th of a hundred and the longest of `times`, in order already.
-// D-NNN
-fn percentiles(times: &[Duration]) -> String {
-    let Some(last) = times.len().checked_sub(1) else {
-        return "none".to_owned();
-    };
-    format!(
-        "{:?} at the median, {:?} at the 95th of 100, {:?} at most, of {}",
-        times[last / 2],
-        times[last * 95 / 100],
-        times[last],
-        last + 1
-    )
-}
-
-/// Prints how long after the end of the change that left it out a node deleted its replica, and
-/// why leaders refused its questions before that (Q39; Q27's ten maximum election timeouts are 2 s).
-// D-NNN
-fn print_departed<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) {
-    let (later, own): (Vec<&Departed>, Vec<&Departed>) = departed.partition(|one| one.later);
-    for (what, of) in [
-        ("of a later generation", later),
-        ("of its own generation", own),
-    ] {
-        let mut times: Vec<Duration> = of.iter().map(|one| one.after).collect();
-        times.sort_unstable();
-        let mut refused: BTreeMap<String, usize> = BTreeMap::new();
-        for cause in of.iter().flat_map(|one| &one.refused) {
-            *refused.entry(format!("{cause:?}")).or_default() += 1;
-        }
-        println!(
-            "{run}: from the commit of the configuration without a node to its deletion of the \
-             replica, on an answer {what}: {}; refused before it: {refused:?}",
-            percentiles(&times)
-        );
-    }
-}
-
 fn spread(times: impl Iterator<Item = Duration>) -> String {
     let mut times: Vec<Duration> = times.collect();
     times.sort_unstable();
