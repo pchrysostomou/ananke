@@ -42008,4 +42008,271 @@ the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_on
 
 ---
 
+## D-NNN — Checks 9, 10, 18 and 19 wait for a change that only a replica's own statement holds, as check 16 does (SHARD.md §8; follows D-192, amends D-097, D-106 and D-140)
+
+The words first. A range is one Raft group that holds one span of the keys. Its descriptor names the
+span, the voters and a generation, which rises when the descriptor changes. A split at a key leaves
+the keys below it to the range and gives the rest, the right half, to a new range with a new id. The
+simulator's checks read the trace of a run and not the servers' memory. Check 7 builds the map:
+which descriptor each range has from which log index on, by the applies that were traced. Others ask
+the map:
+
+- check 9: a server serves and refuses by the descriptor in force at that index;
+- check 10: the writes of one key do not go back to a lower generation;
+- check 16: the meta range, where clients look the ranges up, names only descriptors of the map;
+- check 18: a split or a change of the voters starts from the value in force, and no id is used
+  twice;
+- check 19: the latest spans cover the keyspace and do not overlap.
+
+A plant is a fault that is put into the code to see that a test names it. A variant is a plant that
+the simulator keeps.
+
+A node traces an apply once its batch is durable (D-026). A crash between the two keeps the apply
+and loses its trace. At its start the node states the range again and acts by what it states: it
+leads, refuses a write, serves a read, splits the range again. The other voters trace the change
+later. Until one of them does, check 7's map has the value from before the change.
+
+D-192 found this for check 16 and let it wait. Checks 9, 10, 18 and 19 read the same map and
+judged at once. So each of them could fail a correct run:
+
+- **Check 9.** A node refuses a write by the split that it alone states. Seed 4126 of the sharded
+  workload that draws moves showed it, and seed 14975 under a trial simulator (#319). A right half
+  that nobody has traced yet is served, and the map has nothing for it.
+- **Check 10.** A write is durable and not traced when its node crashes. A follower traces it
+  later, behind a write at a higher index and a higher generation, and it reads as a write by an
+  older owner.
+- **Check 18.** A second split starts from a value that the map does not have. The same holds for a
+  configuration that only the crashed node applied.
+- **Check 19.** At the second split's apply, the first split's right half reads as a gap.
+
+Three other checks are safe as built. Check 22 reads only records of the server that accepted the
+change, in its own term. Check 14 reads the configuration and the descriptor that a start states,
+and check 21 the incarnation. Neither asks check 7's map for a value that nobody has traced. Checks
+8, 15, 17, 20, 23 and 24 are not given that map at all. Check
+11 is not built yet. It will read the first traces of three events, and it needs the same wait.
+
+### The rule
+
+A statement is a restatement or an install, traced by the replica itself, at the index that it had
+applied. It *lands* when an apply has put a value of its generation, or of a later one, at or below
+that index. Checks 9, 10 and 18 read a replica's last statement, until the replica is made anew or
+removed, or its node refuses its store.
+
+1. In checks 9, 10 and 18 a thing waits only where the replica that did it had stated a later
+   generation of the range than any that the map has there. In check 18 a change also waits where no
+   apply has traced the latest configuration below it, whatever was stated. In check 19 it can be
+   any statement of any replica, for a range that another replica stated can fill the gap.
+   Everything else is judged at once, as before.
+2. In checks 9, 10 and 18 what waits is judged by the map on the record with which the statement
+   lands. The statement is never the value. A value above the statement's index is not what was
+   stated, and ends no wait.
+3. **Check 9.** What the replica does must also agree with its own statement. If it does not, that
+   is a violation at once. What waited is judged again at each later value of the range, for a
+   change between the statement and the read can be traced after the statement lands.
+4. **Check 10.** The write counts at the stated generation. If it breaks the rule by that
+   generation, it is a violation at once. If the map alone does not show it to be right, it waits.
+   Whether it breaks the rule by the map is asked of the generations that the map gives to both
+   writes. A generation that only a replica stated for the first is not held against the map's for
+   the second. Without that, two writes by one statement would be a violation where the run ends
+   before anyone traces the change. The map is asked when the statement lands, and again at each
+   later value of the range or of the range that wrote the key before. That one's node may have
+   applied a change without its effect, and then only another node's trace shows how late its write
+   was. And within one range the log orders the writes, not the trace.
+5. **Check 18.** The clauses on values and on configurations wait. The clause on the right half's id
+   waits in one case. A node can have a range before any replica has traced the split that makes it:
+   by an install, or because the range splits again. Such a replica does not take the id. But it has
+   to come of the split that does. If that split lies above the replica's index, it is a violation
+   at once, or at the run's end where the split was traced first. If the map has not come to the
+   replica's generation when the run ends, it is one there. The id was taken twice.
+6. **Check 19.** A gap waits if descriptors stated past the latest values hold all of it. An overlap
+   waits if the other range was stated, past its latest value, clear of this one. The gap is over
+   when the latest spans hold it, and statements that have landed hold it too. The overlap is over
+   when the spans are apart, and a statement that had them apart has landed. Spans that come right
+   by another change excuse nothing.
+7. Where a whole run ends, a thing that still waits gives the violation that it was when it began to
+   wait. If it was none then, checks 9, 10 and 18 judge it by the map as it stands. The words end
+   "judged where the run ends, for no apply had traced the change that it waited for".
+   `Checker::ended` asks this. `Checker::ended_beside_the_readd_window` asks the same for the one
+   scenario that is built to break another assertion, the re-add window: there a leader counts an
+   answer of a replica that its node has collected since. Neither is asked of a prefix (D-192).
+   `Checker::verdict` still stops a run.
+
+### Why it hides nothing
+
+The rule can move a verdict to a later record of the same run, or to its end:
+
+- A thing waits only where the trace was behind the replica. It is judged by the same map later,
+  when the trace has caught up.
+- A wrong statement gives no pardon to what the replica did by it. If the change lands with other
+  values, check 7 fails there. If it never lands, checks 9, 10, 18 and 19 give at the run's end the
+  verdict that they would have given at once. Every scenario asks for it there.
+- A crash ends no wait. The waits belong to the checks and not to the nodes.
+- Checks 9 and 10 are stricter in one place. A replica that acts against its own statement is caught
+  at once, even where the map is behind. Check 10 also holds another replica's write to a stated
+  generation. In a correct run that replica has traced or stated the change itself.
+
+One verdict it does take away. A server applies index 7 of a range and then index 4, with a split
+between them. The old check 10 named the write at index 4. It passes now, for the log orders the
+writes of one range. Raft's check 4 asks the order of each server's applies, and names it. The test
+`a_server_that_applies_out_of_order_is_check_4s` holds both.
+
+### What it does not do
+
+1. **Check 10 across two ranges.** Two nodes crash with a split and a write below it both untraced.
+   The right half writes the key, and then the third node traces the parent's write, at the lower
+   generation. That still reads as a violation. Only within one range does the log's order help. The
+   repair would need the split's lineage. No seed has shown it.
+2. **Check 18's id clause.** Range 0 hands out the new ids in blocks, and each apply that grants one
+   traces `RangeIdsLeased`, which the clause reads. A leader of range 0 can crash between that apply
+   and its trace, and then answer the retry from its table of answers. A split can then use the
+   block before any record names it. This has the same root, and its own issue.
+3. **Check 19 and two splits.** A node can crash with two splits of one range untraced. If the
+   second right half splits before another node traces the first, check 19 still fails a correct
+   run. No seed has shown it, and it has its own issue.
+4. A true statement that no apply traces by the run's end is a violation there, as in D-192. That
+   holds too where only the first of two such changes lands.
+5. **A wrong statement that nothing follows from.** If its generation never comes and its replica
+   does nothing by it, every check passes. That is check 7's, and it was so before.
+6. **Check 18 and a right half that splits twice.** If no node has traced the split that made the
+   range, its first split waits. Once that one is traced, the map has a value of the range and the
+   history has no configuration, and a second split fails a correct run at once. So does the split
+   that made the range, if a node installed the range after that first split was traced, or if the
+   first node to trace it makes no right half, because it has one or has left one. The old check
+   fails each of these runs too, and earlier. No seed has shown it.
+7. The real node shows only the wait of check 9. For checks 10, 18 and 19 two nodes have to crash
+   so. Those waits are shown by hand.
+
+### Alternatives
+
+- **Take the statement as the value.** Then a wrong statement judges itself (D-192).
+- **Judge the four checks only where a run ends.** A run would no longer stop at its first
+  violation, and a broken system would go on until something else fails. Under `IdBlockResumed` the
+  core itself panics in such a run.
+- **Trace an apply before it is durable.** Then the trace would name applies that a crash takes back
+  (D-026).
+
+### Verification
+
+The fault, on the checks as they were (446526b2):
+
+- by hand, a trace for each check, five tests that fail there and pass here (run 51773846299);
+- on the real node, `sim/ranges/untraced.rs`. The leader crashes inside the sync of its split's
+  batch, with a put of a right half's key behind the split in its log. On 6 of 20 seeds the disk
+  keeps the batch. The node states generation 2, leads again and refuses the put before any replica
+  has traced the split. The old check 9 fails seed 3 with "server 3 refused index 5 of range 2" (run
+  51778501746). The new one waits once on each of the six seeds and passes them, and waits on none
+  of the others (run 51778264574).
+
+Both sides, by hand: 47 tests in `invariants/tests/restated.rs`, two of them for checks 14 and 21
+(run 51816200855). An independent review put eight plants of its own into the checks, and five of
+them failed no test. Each has a test now. Then the lines of the change that forget, keep or judge a
+thing that waits got 44 more. Where one failed no test, there is a test now, or the line is gone.
+All 79 plants in the checks up to there fail a test each (run 51816200855). A last review put 21
+more into the checks (run 51822127660). Six of them failed no test, and each has one now (run
+51822952456). And two plants in the callers fail one each (run 51820964384). These two put back the
+old verdict of a scenario, which asked the checks one by one and for nothing that waits. One is the
+scenario of the re-add window, which had never asked check 24 either (D-216). The other asks a split
+beside its right half, where an open overlap ends the verdict on the whole run (D-214). They ask
+each check its end now, and so do three more that say which checks fail under a variant.
+
+Six traces in three of these tests hold a wrong act that an earlier form of this change let go. The
+old checks name each at once. They also name a wrong read beside that overlap (run
+51797394886).
+
+Faults that a node states, on both trees (runs 51781407896 and 51781898013 on 446526b2, 51797715879
+here):
+
+- by hand, 24 traces. The old checks fail all of them, and one of them is right. The new checks pass
+  that one. They name 22 of the 23 faults, 12 at once and 10 at the run's end. The last is the apply
+  out of order, above;
+- on the real node, five faults at 200 seeds each. The old checks catch 177, 181, 172, 181 and 122
+  seeds, and the new ones 180, 181, 175, 181 and 124. No seed is lost.
+
+At random, with both forms of the checks on one trace (run 51808282725). A generator makes histories
+with crashes, moves, installs and splits, and puts one of twelve faults into each:
+
+- 5,000 correct histories. The old checks fail 1,456. The new ones fail 619 of these and no other.
+  An earlier form of check 10 failed 13 that the old checks pass, by the two writes above. Of 20,000
+  such histories, each ended at every record, none has an end that only the new checks fail
+  (2,203,965 ends). That earlier form failed an end of 329 of them;
+- 28,180 faulty ones. The old checks fail 24,858 and the new ones 24,481. Where the old checks pass
+  the same history without the fault, the new ones let no fault go.
+
+And with the generator of an independent review, whose nodes crash up to three times in a row and
+split at the keys that are written most (run 51816162382):
+
+- 40,000 correct histories. The old checks fail 13,548. The new ones fail 6,302 of these and no
+  other, and no end at any of the 7,879,218 records that the old ones pass;
+- 122,101 faulty ones of eleven kinds. The old checks fail 114,564 and the new ones 113,278. The
+  new ones alone fail 285 and the old ones alone 1,571. In 1,513 of these the old checks fail the
+  history without the fault too. In the other 58 the new checks do
+  let a fault go. The old ones name another deed there, and each time it is a right one: a crash had
+  put its node ahead of the map (runs 51812602697 and 51815516628).
+
+These nodes crash far more often than the simulator's. What the new checks still fail in a correct
+history is what "What it does not do" lists, or a change that no apply had traced by the end.
+
+No schedule moves, because no server's code changes. At 1,000 seeds the correct sweeps give the same
+trace hash on both trees, and nothing waited:
+
+| correct sweep | seeds | records | trace hash, both trees | failed | waited |
+|---|---|---|---|---|---|
+| sharded | 1,000 | 123,479,241 | `3e28874d0a243f8b` | 0 | none |
+| ranges | 1,000 | 43,476,119 | `ae7b4de34c4ecea0` | 0 | none |
+| split, the vote shape | 1,000 | 72,897,030 | `093c3ab965f427b3` | 0 | none |
+| split, the overlap shape | 1,000 | 101,227,921 | `d89523a224428630` | 0 | none |
+| split, the overlap shape split again | 1,000 | 112,475,003 | `92552039f863d14c` | 0 | none |
+| split, cut from the start | 1,000 | 44,747,410 | `0cfda18d3abff34b` | 0 | none |
+| split, the late copy | 1,000 | 20,463,992 | `1b7544e6c13425f2` | 0 | none |
+| re-seed | 1,000 | 288,179,608 | `e70e4233628a6440` | 0 | none |
+| re-seed, restarted again | 1,000 | 331,776,375 | `5535b04a6c319dce` | 3 | none |
+| re-seed after a split | 1,000 | 106,714,382 | `62644fe686d6c3aa` | 0 | none |
+| split after a re-seed | 1,000 | 196,386,025 | `8d041f00d415f8b4` | 0 | none |
+| split of a replayed range | 1,000 | 112,447,508 | `78b33c468c46a2f0` | 0 | none |
+| re-seed cut short | 1,000 | 257,254,301 | `87580f7282576465` | 0 | none |
+| node | 1,000 | 169,488,441 | `590544d908558930` | 0 | none |
+| membership on the node | 1,000 | 82,313,201 | `b19fbddcb4739a10` | 0 | none |
+| the 29 shapes of the collection scenario | 100 each | 89,624,047 | the same on each | 100 | none |
+
+The failures are the same on both trees and are not of these checks. The re-seed that restarts
+again passes the cap of 400,000 trace records on seeds 768, 874 and 932; the tree runs it on pinned
+seeds only. `collection-held-success` is built to trip the check of the re-add window, and does on
+each of its 100 seeds.
+
+The variants that these checks catch, at 1,000 seeds each on both trees (runs 51820987057 here, and
+51825946470 for the node; 51777477862 on 446526b2). Both pages are red for one job. Its last sweep
+takes `IdBlockResumed` on past the first violation, and a core panics there on the same 44 seeds of
+both trees, which is #389. "Same" in the table says that every seed has the same trace, the same
+violation at the same record, and the same words:
+
+| variant | runs caught, before and after | the checks on their own, before and after | |
+|---|---|---|---|
+| membership AnyFreshNodeBootstraps | 1000 and 1000 of 1,000 | check 18, granted ids: 20 and 20 | same |
+| node ApplyIgnoresSpan | 86 and 86 of 1,000 | check 9: 86 and 86; check 10: 28 and 28 | same |
+| node IdBlockResumed | 818 and 818 of 1,000 | check 9: 25 and 25; check 18, the split clause: 818 and 818; check 19: 349 and 349 | same |
+| node SplitLeavesGap | 999 and 999 of 1,000 | check 18, the split clause: 999 and 999; check 19: 999 and 999 | same |
+| node TrustStaleDescriptor | 998 and 998 of 1,000 | check 9: 998 and 998 | same |
+| node TrustStaleDescriptor+ApplyIgnoresSpan | 1000 and 1000 of 1,000 | check 9: 1000 and 1000; check 10: 218 and 218 | same |
+| sharded ApplyIgnoresSpan | 843 and 843 of 1,000 | check 9: 843 and 843; check 10: 180 and 180 | same |
+| sharded IdBlockResumed | 529 and 529 of 1,000 | check 9: 73 and 72 + 1 at the run's end; check 18, the split clause: 529 and 529; check 19: 292 and 282 + 10 at the run's end | same |
+| sharded ReadCheckAtReceiptOnly | 608 and 608 of 1,000 | check 9: 608 and 608 | same |
+| sharded SplitLeavesGap | 997 and 997 of 1,000 | check 18, the split clause: 997 and 997; check 19: 997 and 997 | same |
+| sharded TrustStaleDescriptor | 993 and 993 of 1,000 | check 9: 993 and 993 | same |
+| sharded to the end ApplyIgnoresSpan | 843 and 843 of 1,000 | check 9: 843 and 843; check 10: 803 and 803 | same |
+| sharded to the end ReadCheckAtReceiptOnly | 608 and 608 of 1,000 | check 9: 608 and 608 | same |
+| sharded to the end SplitLeavesGap | 997 and 997 of 1,000 | check 18, the split clause: 997 and 997; check 19: 997 and 997 | same |
+| sharded to the end TrustStaleDescriptor | 993 and 993 of 1,000 | check 9: 993 and 993 | same |
+| split, the late copy, TrustStaleDescriptor+ApplyIgnoresSpan | 1000 and 1000 of 1,000 | check 9: 1000 and 1000 | same |
+
+No rate falls. The one difference is on the sharded sweep under `IdBlockResumed`, the variant in
+which a restarted node goes on with the id block of its run before. It is in two checks that do not
+stop these runs, because check 18 or a check of Raft had stopped them before. On one seed check 9
+waits (87), and on ten seeds check 19 does (111, 126, 373, 386, 523, 621, 696, 726, 767, 966). There
+two ranges have one id, so a replica's statement is of the other range. The run is stopped before
+anything lands, and both checks give the old violation at the run's end, in the same words.
+
+Replay: `cargo test --profile sweep -p ananke-sim --lib ranges::untraced -- --nocapture`
+
+---
+
 _Next entry: D-223. Add one before implementing anything not covered above._

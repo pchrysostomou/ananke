@@ -283,7 +283,7 @@ fn folds(n: &Named) -> String { n.iter().map(|x| x.0).collect::<Vec<_>>().join("
 
 fn seeds() -> (u64, u64) {
     let of = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-    (7_310_000, of("ANANKE_SEEDS", 2000))
+    (of("ANANKE_SEED_BASE", 0), of("ANANKE_SEEDS", 2000))
 }
 #[test]
 fn main_and_new_on_the_same_histories() {
@@ -466,7 +466,7 @@ fn a_correct_history_may_end_at_any_record() {
 /// The histories that 19d74e55 fails, the repaired form passes and main fails: what main names there, and in the correct twin.
 #[test]
 fn let_go_where_main_fails() {
-    for seed in 36_550_000..36_555_000 {
+    for seed in 0..5000 {
         let (right, _) = gen_run(seed, None);
         for kind in std::iter::once(None).chain((0..KINDS.len()).map(Some)) {
             let (r, _) = gen_run(seed, kind);
