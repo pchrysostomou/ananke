@@ -45553,7 +45553,7 @@ failed.
 The write itself took 47 ms and 33 ms.
 
 **The rule.** A range that completes its first write more than 2 s after the heal still fails, unless all
-three of these hold:
+four of these hold:
 
 1. No server *heard* a write of the range that was asked for in the first 1.5 s after the heal, three
    quarters of the time. A write that the network lost says nothing of the range, as D-222 decided for the
@@ -45562,6 +45562,9 @@ three of these hold:
 2. The range completed a write within 2 s of the first one that a server heard.
 3. From the heal until then the range was never silent for more than 2 s: between two of its answers,
    reads or writes, there was never more. So it did come back in time.
+4. The clients did as they should: none sent an operation again as a range had refused it (check 17). One
+   that does is busy with that operation and asks the other ranges for less, so the delay is its fault and
+   stays a finding.
 
 Nothing else moves. Each run that passed still passes, and the 2 s are the same. What was asked for and
 heard is read off the clients' own records and not off the history, which leaves out a write that no
@@ -45577,9 +45580,12 @@ one sooner is judged from the heal, as before. #397 named two traps:
 - *A wedged range beside a live one must still be named.* It is. Its clients ask it for writes, and one of
   them is heard.
 
-*Not chosen:* the first form of the rule, without its first point. It gave every range as much more than
+*Not chosen:* two earlier forms of the rule. Without its first point it gave every range as much more than
 the 2 s as its clients took to ask it. A range that heard a write 0.2 s after the heal, never answered it,
-and completed one at 2.14 s would have passed.
+and completed one at 2.14 s would have passed. Without its fourth point it lost a catch. The liveness bound
+is the second thing that finds `ClientIgnoresMismatch` (SHARD.md §10), a client that sends an operation
+again to the range that refused it. The rule let 2 of 1,000 such runs go, seeds 309 and 540
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51861782751)). The fourth point names both again.
 
 The node's sweep prints the ranges that are judged so and fails if there are more than two and one in
 2,000 seeds. Over seeds 0 to 9,999 of the tree of D-231 there is one, on seed 4377. Five more ranges
@@ -45592,8 +45598,9 @@ asked for no sooner than 1.47 s after the heal and answered within 35 ms
 
 | Test | What it shows | Broken on purpose |
 |---|---|---|
-| `a_first_write_that_is_asked_for_late_is_not_the_ranges_delay` | eleven runs written by hand. No write is asked for in time, or the network loses the only one, or one read goes unanswered: the range is not at fault. A server hears a write in the first 1.5 s and nobody answers it, the range answers nothing, it answers once and then falls silent, nobody asks it for anything, the write itself takes over 2 s: it fails as before | the time runs from the heal again; a silent range is let go; so is one that was asked early, and one whose write takes too long; a lost write counts as asked; a heard write does not; the time runs from the start of the run |
+| `a_first_write_that_is_asked_for_late_is_not_the_ranges_delay` | thirteen runs written by hand. No write is asked for in time, or the network loses the only one, or one read goes unanswered: the range is not at fault. A server hears a write in the first 1.5 s and nobody answers it, the range answers nothing, it answers once and then falls silent, nobody asks it for anything, the write itself takes over 2 s: it fails as before. So it does if another client sends again what a range refused, and not if that client learned from the refusal | the time runs from the heal again; a silent range is let go; so is one that was asked early, and one whose write takes too long; a lost write counts as asked; a heard write does not; the time runs from the start of the run; such a client is let go |
 | `seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal` | the run above: 15 reads and one write, all answered | the time runs from the heal again |
+| `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep` | as before: the bound finds that client, by each of its two arms on a pinned seed (264 and 309) | such a client is let go |
 
 RUNS
 
