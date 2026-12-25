@@ -370,7 +370,7 @@ impl HeldMove {
 
 /// Every check over `records`, one seed's whole run of a move ([`HeldMove::check`]), and how
 /// often check 13 had an incoming voter to judge.
-fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String> {
+pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String> {
     invariants::all_for_moves(records)
         .and_then(|()| {
             let raft = raft_checks(records);
@@ -383,9 +383,7 @@ fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String>
 
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut raft = raft_checker();
-    raft.extend(traced(records));
-    raft
+    crate::answers::judged(raft_checker(), records)
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
