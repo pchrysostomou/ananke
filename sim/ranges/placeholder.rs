@@ -1623,6 +1623,26 @@ pub fn three_streams(
     ranges: RangeVariants,
     third: Third,
 ) -> Result<ThreeStreams, String> {
+    streams(seed, (node, ranges), third, RECEIVE_CAP)
+}
+
+/// The same on the correct node with one receive slot, for the two streams of node 4 to share.
+///
+/// # Errors
+///
+/// What of this did not come about, with the seed.
+// D-NNN
+pub fn three_streams_at_one_slot(seed: u64) -> Result<ThreeStreams, String> {
+    let correct = (NodeVariants::correct(), RangeVariants::correct());
+    streams(seed, correct, Third::NamesAnother, 1)
+}
+
+fn streams(
+    seed: u64,
+    (node, ranges): (NodeVariants, RangeVariants),
+    third: Third,
+    cap: usize,
+) -> Result<ThreeStreams, String> {
     let (last, beside) = match third {
         Third::NamesAnother => (BESIDE, BESIDE),
         Third::NamesTheLeader => (HOLDER, LEADER),
@@ -1643,7 +1663,7 @@ pub fn three_streams(
     let from = run.restart(HOLDER, true, |config| {
         config.node = node;
         config.range_variants = ranges;
-        config.snapshot_cap = RECEIVE_CAP;
+        config.snapshot_cap = cap;
     });
     let mut sent = BTreeMap::new();
     let mut fed = BTreeSet::new();
@@ -1766,6 +1786,40 @@ impl ThreeStreams {
         }
         if answered == 0 {
             return Err(format!("seed {seed}: no answer to a chunk went back"));
+        }
+        Ok(slots)
+    }
+
+    /// The verdict on the run at one slot: [`check`](Self::check)'s, and some stream was told to
+    /// wait for the slot. The first to be fed is one of node 4's, by answers that all went back,
+    /// so it held the slot with no route to its sender. The two after it are fed too. So it gave
+    /// the slot back when it ended, since a slot that is kept would leave both empty.
+    ///
+    /// # Errors
+    ///
+    /// Every clause that does not hold, with the seed.
+    // D-NNN
+    pub fn one_after_the_other(&self) -> Result<Slots, String> {
+        let slots = self.check()?;
+        let waited = self.records[self.from..].iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::RaftSnapshotStartOver {
+                    server: HOLDER,
+                    reason: StartOver::Cap,
+                    ..
+                }
+            )
+        });
+        let records = &self.records[self.from..];
+        let of_the_two = UNROUTED.map(|range| installed(records, range));
+        let first = installed(records, ROUTED) > of_the_two[0].min(of_the_two[1]);
+        if !waited || !first {
+            return Err(format!(
+                "seed {}: a stream waited for the slot: {waited}; one of node 4's was fed first: \
+                 {first}: {slots:?}",
+                self.seed
+            ));
         }
         Ok(slots)
     }

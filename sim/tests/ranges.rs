@@ -1339,7 +1339,7 @@ fn a_lost_voters_leader_that_is_told_nothing_keeps_every_read() {
 // D-180
 fn slots(what: &str, slots: &[placeholder::Slots]) {
     println!(
-        "ranges: two streams without a route and one with, at two receive slots, {what}, on {} \
+        "ranges: two streams without a route and one with, {what}, on {} \
          seeds, least and most a seed: {:?} chunks of the two and {:?} answers to them sent back, \
          {:?} waits of the third, fed after {:?} ms",
         slots.len(),
@@ -1369,6 +1369,17 @@ fn streams_without_a_route_are_answered_and_leave_their_receive_slots() {
     });
     asked.print("two streams without a route and one with, the correct node");
     slots("the correct node", &held);
+}
+
+/// The same at a receive cap of one. A stream without a route holds the only slot first, and
+/// another waits for it. All three are fed, so it gives the slot back when it ends. On every seed.
+// D-NNN
+#[test]
+fn a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends() {
+    let held = each(share(), |seed| {
+        placeholder::three_streams_at_one_slot(seed)?.one_after_the_other()
+    });
+    slots("the correct node at one slot", &held);
 }
 
 /// The pair, `UnroutedAnswerDropped`, the node before D-NNN: no answer to a chunk of the two leaves,
