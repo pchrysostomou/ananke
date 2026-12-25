@@ -277,11 +277,12 @@
 15	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
 15	node	145.4	a_server_that_applies_before_commit_is_caught_on_the_node	3
 15	collection	63.5	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
-# shard 16: 7433.0 cpu s
+# shard 16: 8180.0 cpu s
 16	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 16	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
 16	ranges	1027.2	every_seed_passes_on_the_correct_node	5
 16	lease	768.8	a_server_that_keeps_the_mark_of_a_lost_hand_over_is_caught_on_the_node	6
+16	split	747.0	a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range	6
 16	split	432.9	a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once	4
 16	engine	358.8	a_checkpoint_that_copies_each_span_at_its_own_version_is_caught	2
 16	cores	210.1	a_group_that_lost_a_minority_of_its_stores_goes_on	2
