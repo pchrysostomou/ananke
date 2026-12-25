@@ -1752,6 +1752,35 @@ mod tests {
         }
     }
 
+    /// Every answer to a chunk echoes the identity of the chunk's stream.
+    // D-NNN: a stream is known by its take as well.
+    #[test]
+    fn every_answer_echoes_its_streams_identity() {
+        let at: Echoed = (30, 2, 7);
+        let place = (Bytes::from_static(b"000001.sst"), 512);
+        for (answer, says) in [
+            (ack(4, at, place.0, place.1), SnapshotStatus::More),
+            (installed(4, at), SnapshotStatus::Installed),
+            (start_over(4, at), SnapshotStatus::Restart),
+            (waiting(4, at), SnapshotStatus::Waiting),
+            (overlaps(4, at), SnapshotStatus::Overlaps),
+        ] {
+            let Message::InstallSnapshotResponse {
+                term,
+                last_index,
+                last_term,
+                take,
+                status,
+                ..
+            } = answer
+            else {
+                unreachable!("an answer to a chunk")
+            };
+            assert_eq!((term, status), (4, says));
+            assert_eq!((last_index, last_term, take), at, "{says:?}");
+        }
+    }
+
     /// Writes `tables` into `dir` as a checkpoint directory: each a table of its own,
     /// numbered from 1, one manifest listing them oldest first, and `CURRENT` last.
     async fn write_checkpoint<E: Environment>(env: &E, dir: &Path, tables: &[Table]) {

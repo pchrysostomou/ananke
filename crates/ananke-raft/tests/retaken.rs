@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use ananke_env::real::RealEnv;
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Either, Environment, FileSystem, Network, Socket, race};
+use ananke_env::{Clock, Either, Environment, FileSystem, Network, NodeId, Socket, race};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_format};
@@ -26,7 +26,7 @@ use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{
     Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
 };
-use ananke_raft::store::{KeyPrefix, RaftStore};
+use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{NodeConfig, RaftConfig, run};
 use ananke_storage::EngineConfig;
@@ -522,21 +522,16 @@ fn file_of(chunk: &Message) -> &Bytes {
     file
 }
 
-/// Streams the take at `dir` to server 1 as a leader does, until server 1 says that it is
-/// installed or has given `most` answers. A chunk without an answer is sent again.
-/// Whether it was installed.
-async fn lead<S: Socket>(
+/// Sends `chunk` to server 1 as its leader does, again each second until server 1 answers.
+/// The answer's status, its take, and the place that it names. Nothing is lost or late on
+/// this wire, so the next answer is to this chunk.
+async fn answer_to<S: Socket>(
     env: &SimEnv,
     sock: &S,
-    dir: &Path,
-    variants: Variants,
-    most: usize,
-) -> bool {
-    let mut sender = stream(env, dir, variants).await;
-    let mut answers = 0;
-    while answers < most {
-        let message = sender.chunk(env, CHUNK).await.unwrap();
-        let from = ServerId(2);
+    chunk: &Message,
+) -> (SnapshotStatus, u32, Bytes, u64) {
+    for _ in 0..60 {
+        let (from, message) = (ServerId(2), chunk.clone());
         let frame = Frame { from, message };
         sock.send(addr(1), frame.encode()).await.unwrap();
         let until = env.clock().now() + Duration::from_secs(1);
@@ -546,34 +541,94 @@ async fn lead<S: Socket>(
             let Either::Left(got) = race(env, recv, timer).await else {
                 break;
             };
-            let Ok(frame) = Frame::decode(got.unwrap().1) else {
-                continue;
-            };
-            let Message::InstallSnapshotResponse {
-                take,
-                file,
-                offset,
-                status,
+            if let Ok(Frame {
+                message:
+                    Message::InstallSnapshotResponse {
+                        take,
+                        file,
+                        offset,
+                        status,
+                        ..
+                    },
                 ..
-            } = frame.message
-            else {
-                continue;
-            };
-            // Nothing is lost or late on this wire, so this answers the last chunk.
-            assert_eq!(take, sender.take, "{status:?} names the take of its chunk");
-            match status {
-                SnapshotStatus::Installed => return true,
-                SnapshotStatus::Restart => sender.restart(),
-                SnapshotStatus::More => {
-                    sender.on_more(&file, offset);
-                }
-                other => panic!("{other:?} from a server with one stream"),
+            }) = Frame::decode(got.unwrap().1)
+            {
+                return (status, take, file, offset);
             }
-            answers += 1;
-            break;
+        }
+    }
+    panic!("server 1 says nothing to {chunk:?}");
+}
+
+/// Streams the take at `dir` to server 1 as a leader does, until server 1 says that it is
+/// installed or has given `most` answers. Whether it was installed.
+async fn lead<S: Socket>(
+    env: &SimEnv,
+    sock: &S,
+    dir: &Path,
+    variants: Variants,
+    most: usize,
+) -> bool {
+    let mut sender = stream(env, dir, variants).await;
+    for _ in 0..most {
+        let chunk = sender.chunk(env, CHUNK).await.unwrap();
+        let (status, take, file, offset) = answer_to(env, sock, &chunk).await;
+        assert_eq!(take, sender.take, "{status:?} names the take of its chunk");
+        match status {
+            SnapshotStatus::Installed => return true,
+            SnapshotStatus::Restart => sender.restart(),
+            SnapshotStatus::More => {
+                sender.on_more(&file, offset);
+            }
+            other => panic!("{other:?} from a server with one stream"),
         }
     }
     false
+}
+
+/// A real server on a node of its own, and the node of a leader that is written by hand,
+/// with a wire between them that loses nothing. Where the server `lost` its store, it waits
+/// to be fed it back.
+fn a_real_server(variants: Variants, lost: bool) -> (Sim, NodeId, NodeId) {
+    let mut config = SimConfig::new(381);
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    let mut sim = Sim::new(config);
+    let (server, leader) = (sim.add_node(), sim.add_node());
+    let dir = Path::new("/server");
+    let start = |sim: &Sim| {
+        let raft = RaftConfig {
+            variants,
+            ..RaftConfig::default()
+        };
+        let config = NodeConfig {
+            id: ServerId(1),
+            listen: addr(1),
+            servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
+            initial_voters: (1..=3).map(ServerId).collect(),
+            raft,
+            engine: engine_config(dir),
+            inbox_capacity: 64,
+        };
+        let env = sim.env(server);
+        let inner = env.clone();
+        env.spawn("raft", async move {
+            let _ = run(inner, config).await;
+        });
+    };
+    start(&sim);
+    if lost {
+        sim.run_for(Duration::from_secs(1));
+        sim.crash(server);
+        sim.restart(server);
+        on_node(&mut sim, server, move |env| async move {
+            mark_store_lost(&env, dir, "its disk lost writes")
+                .await
+                .unwrap();
+        });
+        start(&sim);
+    }
+    (sim, server, leader)
 }
 
 /// A real server is fed by a leader that is written by hand: first as many chunks of an
@@ -581,30 +636,7 @@ async fn lead<S: Socket>(
 /// term. The two hold one name for two tables, and the older table is not the shorter one.
 /// How the second stream ended, read from the store that the server left on its disk.
 fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> End {
-    let mut config = SimConfig::new(381);
-    config.net.p_drop = 0.0;
-    config.net.p_duplicate = 0.0;
-    let mut sim = Sim::new(config);
-    let (server, leader) = (sim.add_node(), sim.add_node());
-    let dir = Path::new("/server");
-    let raft = RaftConfig {
-        variants,
-        ..RaftConfig::default()
-    };
-    let config = NodeConfig {
-        id: ServerId(1),
-        listen: addr(1),
-        servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
-        initial_voters: (1..=3).map(ServerId).collect(),
-        raft,
-        engine: engine_config(dir),
-        inbox_capacity: 64,
-    };
-    let env = sim.env(server);
-    let inner = env.clone();
-    env.spawn("raft", async move {
-        let _ = run(inner, config).await;
-    });
+    let (mut sim, server, leader) = a_real_server(variants, false);
     let installed = on_node(&mut sim, leader, move |env| async move {
         let sock = env.net().bind(addr(2)).await.unwrap();
         for more in 1..=10 {
@@ -657,8 +689,8 @@ fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole(
 }
 
 /// A real server that holds a part of a table of an older take, whose name the newer take
-/// does not have, is streamed the newer take from its first byte. Without the take in the stream it
-/// asks for the rest of its table for ever.
+/// does not have, is streamed the newer take from its first byte. Without the take in the
+/// stream it asks for the rest of its table for ever.
 // D-NNN: a stream is known by its take as well.
 #[test]
 fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take() {
@@ -675,6 +707,60 @@ fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take(
         a_real_server_is_fed(Variant::StreamOfNoTake.into(), a_part),
         End::Never
     );
+}
+
+/// A real server names the take of the chunk that it answers, whatever it says: that it wants
+/// the next bytes, that the stream has to start over, because the server has nothing of it or
+/// refuses what it has, and that the state is installed, now or before. So does a server that
+/// lost its store and is fed it back. A leader drops all but the last of these where they name
+/// another take, and then nobody moves the stream.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn a_real_server_names_the_take_in_every_answer() {
+    for lost in [false, true] {
+        let (mut sim, _, leader) = a_real_server(Variants::correct(), lost);
+        on_node(&mut sim, leader, move |env| async move {
+            let sock = env.net().bind(addr(2)).await.unwrap();
+            let [take, _] = takes_around_a_compaction(&env, Path::new("/leader"), 1).await;
+            let of_the_take = stream(&env, &take, Variants::correct()).await.take;
+            assert_ne!(of_the_take, 0, "a take has a number");
+            let whole = chunks(&env, &take, Variants::correct()).await;
+            // The same stream, with one byte of its first table changed.
+            let mut damaged = whole.clone();
+            let table = damaged.iter_mut().find_map(|chunk| match chunk {
+                Message::InstallSnapshot { file, data, .. } => {
+                    file.ends_with(b".sst").then_some(data)
+                }
+                _ => None,
+            });
+            let table = table.expect("a table");
+            let mut bytes = table.to_vec();
+            bytes[0] ^= 1;
+            *table = Bytes::from(bytes);
+            let begun =
+                |chunk: &&Message| matches!(chunk, Message::InstallSnapshot { offset: 1.., .. });
+            let middle = whole.iter().find(begun).expect("a file of two chunks");
+            let last = whole.last().expect("a chunk");
+            let mut cases = vec![(middle, SnapshotStatus::Restart)];
+            for (chunks, end) in [
+                (&damaged, SnapshotStatus::Restart),
+                (&whole, SnapshotStatus::Installed),
+            ] {
+                cases.extend(chunks.iter().map(|chunk| (chunk, SnapshotStatus::More)));
+                cases.last_mut().expect("a chunk").1 = end;
+            }
+            cases.push((last, SnapshotStatus::Installed));
+            for (at, (chunk, says)) in cases.into_iter().enumerate() {
+                let (status, take, ..) = answer_to(&env, &sock, chunk).await;
+                let told = (status, take);
+                assert_eq!(
+                    told,
+                    (says, of_the_take),
+                    "chunk {at}, a lost store: {lost}"
+                );
+            }
+        });
+    }
 }
 
 /// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a

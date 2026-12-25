@@ -324,6 +324,30 @@ fn every_place(
     (cases, wrong)
 }
 
+/// That a follower has the snapshot is true whichever take brought it. So the leader's stream
+/// ends at an `Installed` that names another take, or none, which is how a server from before
+/// D-NNN answers.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
+    let (ended, _) = on_a_node(|env| async move {
+        let (mut leader, from, _raft, _sent) =
+            task_at(&env, small_tables(LEADER_DIR), 7100, R2, &[range()]).await;
+        fill(&from, 1).await;
+        take(&env, &from, LEADER_DIR, TAKES[1]).await;
+        let mut ended = Vec::new();
+        for named in TAKES.map(take_mark).into_iter().chain([0]) {
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            assert!(leader.sending.contains_key(&(R2, FOLLOWER)), "a stream");
+            let answer = snapshot::installed(AT.1, (AT.0, AT.1, named));
+            leader.response(R2, FOLLOWER, answer).await;
+            ended.push(!leader.sending.contains_key(&(R2, FOLLOWER)));
+        }
+        ended
+    });
+    assert_eq!(ended, [true; 3]);
+}
+
 /// How many of `wrong` ended so.
 fn count(wrong: &[(String, End)], ended: impl Fn(&End) -> bool) -> usize {
     wrong.iter().filter(|(_, end)| ended(end)).count()

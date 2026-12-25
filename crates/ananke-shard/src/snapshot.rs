@@ -1545,6 +1545,13 @@ mod tests {
         // And it is only running where one is: not at another identity, not to a
         // follower nothing was started to, and not after the stream ends.
         assert!(!correct.is_streaming(R1, S3, LATER), "another identity");
+        // D-NNN: a stream stays with the take it opened, and a newer take of its snapshot is
+        // no reason for a second stream beside it.
+        let anew = Identity { take: 1, ..AT };
+        assert!(
+            correct.is_streaming(R1, S3, anew),
+            "the snapshot taken anew"
+        );
         assert!(!correct.is_streaming(R2, S3, AT), "no stream to R2's S3");
         correct.sent(R1, S3);
         assert!(!correct.is_streaming(R1, S3, AT), "the stream ended");
