@@ -81,7 +81,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ananke_env::{Environment, File, FileSystem, OpenOptions};
+use ananke_env::{Clock as _, Environment, File, FileSystem, OpenOptions};
 use ananke_storage::manifest::{self, Manifest, SstMeta};
 use ananke_storage::sst::{SstReader, SstWriter};
 use ananke_storage::{Value, WriteBatch, ikey};
@@ -694,6 +694,35 @@ async fn take_numbered<E: Environment>(
     Ok(())
 }
 
+/// Trial: what a run says of its streams. One thread runs one seed.
+pub mod trial {
+    use std::cell::{Cell, RefCell};
+    /// Answers that name a file the sender does not have: server, to, last index, first, last, count.
+    pub type Unknown = (u64, u64, u64, u64, u64, u64);
+    thread_local! {
+        /// See [`Unknown`].
+        pub static UNKNOWN: RefCell<Vec<Unknown>> = const { RefCell::new(Vec::new()) };
+        /// Whether to say each stream's files, refusals and restarts.
+        pub static SAY: Cell<bool> = const { Cell::new(false) };
+        /// From this instant on a receiver drops an assembly that nine chunks in a row do not fit (0: never).
+        pub static CURE: Cell<u64> = const { Cell::new(0) };
+        /// The chunks in a row that did not fit.
+        pub static STRIKES: Cell<u64> = const { Cell::new(0) };
+    }
+    /// One more such answer.
+    pub fn unknown(server: u64, to: u64, last_index: u64, now: u64) {
+        UNKNOWN.with(|all| {
+            let mut all = all.borrow_mut();
+            if let Some(one) = all.iter_mut().rev().find(|o| (o.0, o.1, o.2) == (server, to, last_index)) {
+                one.4 = now;
+                one.5 += 1;
+            } else {
+                all.push((server, to, last_index, now, now, 1));
+            }
+        });
+    }
+}
+
 /// The leader's side of one stream (RAFT.md §1): which follower, which snapshot,
 /// which files, and the next byte to send. One chunk is outstanding at a time;
 /// the driver resends it on a timeout and moves wherever an acknowledgement says.
@@ -759,6 +788,10 @@ impl Sender {
         if files.is_empty() {
             return Err(bad("the checkpoint directory is empty"));
         }
+        if trial::SAY.with(std::cell::Cell::get) {
+            let names: Vec<String> = files.iter().map(|(n, s)| format!("{}:{s}", String::from_utf8_lossy(n))).collect();
+            println!("OPENED|to {}|index {}|{}|{}", to.0, last_index, dir.display(), names.join(" "));
+        }
         Ok(Self {
             to,
             last_index,
@@ -819,6 +852,12 @@ impl Sender {
             (total - 1) / chunk_bytes as u64 * chunk_bytes as u64
         };
         (index, last)
+    }
+
+    /// Trial: whether the stream has a file of that name.
+    #[must_use]
+    pub fn knows(&self, file: &[u8]) -> bool {
+        file.is_empty() || self.files.iter().any(|(name, _)| name == file)
     }
 
     /// Whether every byte was sent and only the final answer is owed.
@@ -896,6 +935,13 @@ pub struct Repair {
     /// then grants no vote, no pre-vote and no lease promise on it, for good.
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told the receiver's store that its loss is settled. An install
+    /// into a live store keeps the word: it changes what the store holds of the log, and the
+    /// word speaks of a vote. The caller takes it from the live core together with `term`,
+    /// so the staged store never holds it without the term it came in. A re-seed starts
+    /// without it. It means nothing where `quarantined` is false.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
     /// The incarnation number the staged store carries (RAFT.md §3): the
     /// receiver's own on an install into a live store, and a fresh one on a
     /// re-seed, so a leader that recorded a match index against the lost store
@@ -1165,7 +1211,7 @@ pub fn repair_writes(
     if repair.quarantined {
         writes.insert(
             prefix.quarantine_key(),
-            Value::Live(Bytes::from_static(&[1])),
+            Value::Live(store::quarantine_value(repair.settled)),
         );
     } else {
         writes.insert(prefix.quarantine_key(), Value::Tombstone);
@@ -1336,6 +1382,21 @@ impl<E: Environment> Assembler<E> {
             Some((name, have, _)) => *name == file && *have == offset,
             None => offset == 0 && !stream.done.contains_key(&file),
         };
+        if acceptable {
+            trial::STRIKES.with(|it| it.set(0));
+        } else {
+            let cure = trial::CURE.with(std::cell::Cell::get);
+            let strikes = trial::STRIKES.with(|it| {
+                it.set(it.get() + 1);
+                it.get()
+            });
+            if cure > 0 && strikes > 8 && self.env.clock().now().as_nanos() >= cure {
+                trial::STRIKES.with(|it| it.set(0));
+                self.abandon().await;
+                return Ok(Feed::Restart);
+            }
+        }
+        let stream = self.stream.as_mut().expect("a stream");
         if !acceptable {
             // A duplicate, or the sender ran ahead: say where the stream stands.
             let (file, offset) = match &stream.current {
@@ -1652,11 +1713,13 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 
 /// The receiver's answer that the stream completed and its snapshot was not installed,
 /// because its span overlaps another initialised replica on the receiving node (the
-/// range layer's overlap rule, SHARD.md §5, Q27). Nothing is wrong with the checkpoint,
+/// range layer's overlap rule, SHARD.md §5, Q27), or because the node has left the range
+/// since the checkpoint (SHARD.md §7). Nothing is wrong with the checkpoint,
 /// so this is not a [`start_over`] and RAFT.md:210-212's restart bound does not count
 /// it (#177). Only a node's receiver sends it; the one-group server holds one group and
 /// never does.
 // D-110: the overlap rule's refusal is its own status.
+// D-211: the same answer to a node that comes back.
 #[must_use]
 pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
