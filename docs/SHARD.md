@@ -1850,7 +1850,8 @@ exception on a quarantined P, D-214 and D-211); a move the rebalancer began is t
 done or abandoned within a bound: the operator's patience and ten maximum election
 timeouts. It runs from the last fault that came or went at a voter, at `d` or at the
 operator, and only while the operator is in contact with a majority of the voters, each
-of them up and able to vote. One on a refused store or in quarantine is not. An operator
+of them up and able to vote, and with `d` where `d` may lead them. A replica in
+quarantine, on a refused store or removed by its node is not able to vote. An operator
 that begins a move of a range has said how its last one there ended (D-NNN); a subsumed
 range is merged or unfrozen within a bound (each bound measured on the correct system
 before it is asserted, Q39).

@@ -356,8 +356,8 @@ fn the_time_stands_still_while_too_few_can_vote() {
     ];
     assert_eq!(found_out(&events), None);
 
-    // The time runs again from when enough can vote: a node has removed the replica, or has made
-    // it on its new store.
+    // Nor does a replica vote that its node has removed. The time runs again from when enough can
+    // vote: the node holds the replica anew, on a new store or after it had removed the last one.
     let gone = TraceEvent::RangeRemoved {
         range: 6,
         generation: 5,
@@ -366,14 +366,71 @@ fn the_time_stands_still_while_too_few_can_vote() {
         kept: None,
     };
     let made = created(2, 6, b"a", b"z", 5, &[1, 2, 3]).event;
-    for (first, then) in [(silent(2), gone), (refused(2), made)] {
-        let events = [
-            (10, OPERATOR, moved(Began)),
-            (1000, 1, silent(1)),
-            (1000, 2, first),
-            (9000, 2, then.clone()),
-        ];
-        assert_eq!(found_out(&events[..3]), None, "before {then:?}");
-        assert_eq!(found_out(&events), IN_TIME, "after {then:?}");
+    let recovered = TraceEvent::RaftRecovered {
+        server: 2,
+        range: 6,
+        term: 1,
+        applied: 1,
+        last_index: 1,
+        incarnation: 1,
+    };
+    let cases: [(&[TraceEvent], TraceEvent); 4] = [
+        (&[refused(2)], made.clone()),
+        (&[silent(2), gone.clone()], made.clone()),
+        (std::slice::from_ref(&gone), made),
+        (std::slice::from_ref(&gone), recovered),
+    ];
+    for (faults, end) in cases {
+        let mut events = vec![(10, OPERATOR, moved(Began)), (1000, 1, silent(1))];
+        events.extend(faults.iter().map(|fault| (1000, 2, fault.clone())));
+        assert_eq!(found_out(&events), None, "{faults:?} stand");
+        events.push((9000, 2, end.clone()));
+        assert_eq!(found_out(&events), IN_TIME, "{faults:?}, and {end:?}");
     }
+    // On another node, or of another range, the record says nothing of node 2's replica.
+    for (on, range) in [(3, 6), (2, 7)] {
+        let mut other = gone.clone();
+        if let TraceEvent::RangeRemoved { range: of, .. } = &mut other {
+            *of = range;
+        }
+        let events = [(10, OPERATOR, moved(Began)), (1000, on, other)];
+        assert_eq!(found_out(&events), RUNS_ON, "node {on} and range {range}");
+    }
+}
+
+/// Once the change is made the destination may lead, and only its word says how the move stands. So
+/// the time stands still while the operator cannot hear it, as long as a voter that stays is in
+/// contact with it. That it leads is not asked: no node's word about that counts here.
+#[test]
+fn the_time_stands_still_while_a_destination_that_may_lead_is_not_heard() {
+    let down = TraceEvent::NodeCrashed { node: node(4) };
+    let silent = TraceEvent::RaftReseeded {
+        server: 4,
+        range: 6,
+    };
+    let unheard = blocked(4, OPERATOR);
+    let cases: [(&[TraceEvent], Option<u64>); 8] = [
+        (std::slice::from_ref(&unheard), None),
+        (&[blocked(OPERATOR, 4)], None),
+        (&[unheard.clone(), blocked(1, 4)], None),
+        (&[unheard.clone(), blocked(4, 1), blocked(3, 4)], None),
+        // Node 3 is the one that the range moves away from, so it is none that would follow node 4.
+        (&[unheard.clone(), blocked(1, 4), blocked(4, 2)], IN_TIME),
+        (&[unheard.clone(), down], IN_TIME),
+        (&[unheard.clone(), silent], IN_TIME),
+        (&[blocked(1, 4), blocked(2, 4)], IN_TIME),
+    ];
+    let change = created(4, 6, b"a", b"z", 6, &[1, 2, 4]).event;
+    for (faults, found) in cases {
+        let mut events = vec![(10, OPERATOR, moved(Began)), (500, 4, change.clone())];
+        events.extend(faults.iter().map(|fault| (1000, 0, fault.clone())));
+        assert_eq!(found_out(&events), found, "{faults:?}");
+    }
+    let events = [
+        (10, OPERATOR, moved(Began)),
+        (500, 4, change),
+        (1000, 0, unheard),
+        (9000, 0, healed(4, OPERATOR)),
+    ];
+    assert_eq!(found_out(&events), IN_TIME, "from when it is heard again");
 }
