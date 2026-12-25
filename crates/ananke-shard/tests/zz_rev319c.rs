@@ -418,7 +418,7 @@ fn d_by_hand() {
     show("node 1 applies the split without its effect and writes p in range 2; node 3's right half writes p by its statement; node 2 traces the split", true, &without(false, true));
     show("its twin: node 1 applies the split and refuses p", false, &without(true, true));
     show("the fault again, and node 3 does not crash", true, &without(false, false));
-    println!("raft on the fault: {:?}; the repaired form: {:.230}; on its twin: {:?}", ananke_raft::invariants::all(&without(false, true)), format!("{:?}", fix::all(&without(false, true))), fix::all(&without(true, true)));
+    println!("raft on the fault: {:?}; the repaired form: {:.230}; on its twin: {:?}", { let t = without(false, true); ananke_raft::invariants::all(t.iter().map(|r| ananke_raft::invariants::Traced::new(r.node.map(|n| u64::from(n.get())), &r.event))) }, format!("{:?}", fix::all(&without(false, true))), fix::all(&without(true, true)));
     // Only one of two statements lands. Node 3 comes back twice, the second time past a change that nobody traces.
     let l3 = val(b'a', b'g', 3);
     let second = |last: &Val| join(&[begun(), back(5, &l, Some(&x)), vec![w(3, 2, 6, b'b')], back(8, last, Some(&x)), vec![w(3, 2, 9, b'b')], split(1)]);
