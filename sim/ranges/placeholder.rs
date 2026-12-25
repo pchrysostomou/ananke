@@ -1366,11 +1366,13 @@ pub struct Slots {
 // D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToldBy {
-    /// The one that made the replica: node 5 answered node 4 before it installed another.
+    /// The one that made the replica: node 5 answered a chunk of node 4 before it installed
+    /// another.
     TheFirst,
     /// One of two. Node 1 compacted its log again while it sent the first, so it sent a second,
-    /// and node 5 had installed both when it first answered node 4. The second goes onto a
-    /// replica that is there, and the node reads the addresses of that one in another place.
+    /// and node 5 had installed both when it first answered a chunk of node 4. The second goes
+    /// onto a replica that is there, and the node reads the addresses of that one in another
+    /// place.
     OneOfTwo,
 }
 
@@ -1428,6 +1430,21 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
         from,
         joined,
     })
+}
+
+/// Whether `record` is node 5's answer to a snapshot chunk of node 4, which only a route takes
+/// there. A placeholder's rejection is no sign of one: it goes back to where the append came
+/// from (D-180).
+// D-NNN
+fn answers_a_chunk_of_the_leader(record: &TraceRecord) -> bool {
+    match &record.event {
+        TraceEvent::MessageSent {
+            from, to, payload, ..
+        } if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)) => messages_of(payload)
+            .iter()
+            .any(|(_, message)| matches!(message, Message::InstallSnapshotResponse { .. })),
+        _ => false,
+    }
 }
 
 /// The range of the snapshot chunk each frame carries.
@@ -1498,8 +1515,8 @@ impl ThreeStreams {
     /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
     /// has told it nothing. The other two follow.
     ///
-    /// Node 5 sends node 4 nothing until that snapshot is there. Which one its first answer
-    /// followed comes back too, since only [`ToldBy::TheFirst`] is about a new replica.
+    /// Node 5 answers no chunk of node 4 until that snapshot is there. Which one its first
+    /// answer followed comes back too, since only [`ToldBy::TheFirst`] is about a new replica.
     ///
     /// # Errors
     ///
@@ -1518,12 +1535,20 @@ impl ThreeStreams {
         }
         told_by_a_snapshot_alone(&self.records, self.from, (STAYS, HOLDER), ROUTED)
             .map_err(|why| format!("seed {seed}: {why}"))?;
-        let routed = installed(records, ROUTED);
-        let answered = records.iter().position(|record| {
-            matches!(&record.event, TraceEvent::MessageSent { from, to, .. }
-                if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)))
-        });
-        if answered.is_some_and(|at| routed.is_none_or(|made| at < made)) {
+        let [first, second] = UNROUTED.map(|range| installed(records, range));
+        let made = match (installed(records, ROUTED), first, second) {
+            (Some(made), Some(first), Some(second)) if made < first.min(second) => made,
+            fed => {
+                return Err(format!(
+                    "seed {seed}: node 5 was not fed range {ROUTED} and then the other two: {fed:?}"
+                ));
+            }
+        };
+        let answered = records.iter().position(answers_a_chunk_of_the_leader);
+        let Some(answered) = answered else {
+            return Err(format!("seed {seed}: node 5 answered no chunk of node 4"));
+        };
+        if answered < made {
             return Err(format!(
                 "seed {seed}: node 5 had a route to node 4 before a snapshot gave it one"
             ));
@@ -1543,17 +1568,11 @@ impl ThreeStreams {
                 )
             })
             .nth(1);
-        let by = match (answered, again) {
-            (Some(answered), Some((again, _))) if again < answered => ToldBy::OneOfTwo,
+        let by = match again {
+            Some((again, _)) if again < answered => ToldBy::OneOfTwo,
             _ => ToldBy::TheFirst,
         };
-        let [first, second] = UNROUTED.map(|range| installed(records, range));
-        match (routed, first, second) {
-            (Some(from), Some(first), Some(second)) if from < first.min(second) => Ok((slots, by)),
-            fed => Err(format!(
-                "seed {seed}: node 5 was not fed range {ROUTED} and then the other two: {fed:?}"
-            )),
-        }
+        Ok((slots, by))
     }
 
     /// That node 5 was fed neither range whose leader it has no route to.
