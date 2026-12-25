@@ -40344,11 +40344,14 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 25 directed schedules hold the schedule of #348, also under a leader that its own configuration
+Its 26 directed schedules hold the schedule of #348, also under a leader that its own configuration
 leaves out (D-213), each stop under "Cost", a learner that is quicker than its fence or than the
 word, a late answer of a learner's lost store, two rounds that such an answer ends all the same ("A
-round that is still open"), the word said too early, a crash that takes the word, and what a leader
-may not remember. `sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six
+round that is still open"), the word said too early, a crash that takes the word, what a leader may
+not remember, and a mark in an answer to an append of an earlier office. A leader takes nothing from
+such an answer (D-215), so the harness does not hold that mark against it
+([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
+`sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six
 worlds, of three and five voters, with changes to as many voters and with reads. Losses, restarts,
 crashes before a batch, and messages held, lost, doubled and overtaken fall anywhere. The variants run
 on 20 seeds and the correct cores on up to 300
