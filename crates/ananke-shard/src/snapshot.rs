@@ -382,7 +382,7 @@ pub struct Install {
     /// D-068). A copy, and the correct node's switch reads it nowhere: a replica the node
     /// holds a descriptor of replaces that descriptor's span as the host holds it at the
     /// switch, and one with none the snapshot's (`install::switched_spans`, D-128,
-    /// D-132). `InstallReplacesHostedSpan` and `InstallReplacesCopiedSpan` read it.
+    /// D-132). `InstallReplacesCopiedSpan` reads it.
     pub spans: Vec<KeyRange<Bytes>>,
     /// Whether the range's repair — term, vote, applied index, snapshot record, log
     /// tail, configuration, quarantine and incarnation, with tombstones for the log
