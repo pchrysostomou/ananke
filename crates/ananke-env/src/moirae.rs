@@ -114,7 +114,9 @@ use std::net::SocketAddr;
 use moirae_trace::{Cause, Collect, Error, Event, Header, Json, Sink, TimeUnit, Verify, Writer};
 
 use crate::sim::{RunHeader, Sim, TraceRecord};
-use crate::{ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, TraceEvent, WalStopReason};
+use crate::{
+    ClientOp, ClientResult, DirEntryOp, DropReason, NodeId, RangeState, TraceEvent, WalStopReason,
+};
 
 /// Turns a message payload into the `msg` object of a `send` line: an object whose
 /// `type` is a string, which is what the studio labels and filters by.
@@ -1553,9 +1555,8 @@ fn convert(
             generation,
             voters,
             state,
-        } => log(
-            "ananke.range.descriptor",
-            Some(Json::obj(vec![
+        } => {
+            let mut fields = vec![
                 ("range", int(*range)),
                 ("index", int(*index)),
                 ("applied", int(*applied)),
@@ -1564,8 +1565,34 @@ fn convert(
                 ("generation", int(*generation)),
                 ("voters", ids(voters)),
                 ("state", Json::str(state.as_str())),
-            ])),
-        ),
+            ];
+            // D-NNN: a merge's attempt, named as its own events name it. A live range has
+            // none, so its line is what it was.
+            match state {
+                RangeState::Live => {}
+                RangeState::Merging {
+                    right,
+                    right_generation,
+                    begun,
+                } => fields.extend([
+                    ("right", int(*right)),
+                    ("rightGeneration", int(*right_generation)),
+                    ("begun", int(*begun)),
+                ]),
+                RangeState::Subsumed {
+                    into,
+                    into_start,
+                    begun,
+                    index,
+                } => fields.extend([
+                    ("into", int(*into)),
+                    ("intoStart", Json::str(&hex(into_start))),
+                    ("begun", int(*begun)),
+                    ("subsumed", int(*index)),
+                ]),
+            }
+            log("ananke.range.descriptor", Some(Json::obj(fields)))
+        }
         // PROPOSED(D-137): the run stated at the node's start.
         TraceEvent::RangesRestated {
             ranges,
@@ -2491,6 +2518,60 @@ mod tests {
                 "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"mismatch\"}}",
                 "collection-held\",\"data\":{\"server\":3,\"range\":2}}",
                 "collection-released\",\"data\":{\"server\":3,\"range\":2}}",
+            ]
+        );
+    }
+
+    /// A descriptor's line names the state, and the attempt where the state is a merge's. The
+    /// line of a live range is byte for byte what it was before the states had fields.
+    // D-NNN
+    #[test]
+    fn a_descriptors_line_names_the_merge_its_range_is_in() {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        for state in [
+            RangeState::Live,
+            RangeState::Merging {
+                right: 3,
+                right_generation: 6,
+                begun: 40,
+            },
+            RangeState::Subsumed {
+                into: 2,
+                into_start: Bytes::from_static(b"\x02a"),
+                begun: 40,
+                index: 17,
+            },
+        ] {
+            env.trace(TraceEvent::RangeDescriptor {
+                range: 4,
+                index: 9,
+                applied: 9,
+                start: Bytes::from_static(b"\x02k"),
+                end: Bytes::from_static(b"\x03"),
+                generation: 5,
+                voters: vec![1, 2, 3],
+                state,
+            });
+        }
+        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        let lines: Vec<&str> = jsonl
+            .lines()
+            .filter_map(|line| {
+                line.split_once("\"event\":\"ananke.range.descriptor\",\"data\":")
+                    .map(|cut| cut.1)
+            })
+            .collect();
+        let shared = "{\"range\":4,\"index\":9,\"applied\":9,\"start\":\"026b\",\"end\":\"03\",\"generation\":5,\"voters\":[1,2,3],\"state\":";
+        assert_eq!(
+            lines,
+            [
+                format!("{shared}\"live\"}}}}"),
+                format!("{shared}\"merging\",\"right\":3,\"rightGeneration\":6,\"begun\":40}}}}"),
+                format!(
+                    "{shared}\"subsumed\",\"into\":2,\"intoStart\":\"0261\",\"begun\":40,\"subsumed\":17}}}}"
+                ),
             ]
         );
     }
