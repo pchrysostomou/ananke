@@ -1058,6 +1058,7 @@ pub(super) fn running(
         tick: Duration::from_secs(60),
         variants: host.node,
         cores: ananke_raft::core::Variants::correct(),
+        ranges: RangeVariants::correct(),
     };
     Node::new(env.clone(), task, cores, Outbox::new(), host)
 }
