@@ -22719,9 +22719,10 @@ than bootstrapped; and `sim/split.rs` (ii) without linearizability, which needs 
 history this shape's writer does not keep and which SPEC §4's exit asks of `sim/split.rs`
 in Stage E (SHARD.md §12).
 
-**Amended by D-211 and D-214.** A placeholder takes no snapshot from before its node's removal, and the
-replica starts with the last term and vote of the one that was removed (D-211). An install into a
-placeholder asks the overlap rule once more before its switch (D-214).
+**Amended by D-211 and D-214.** A placeholder takes no snapshot from before its node's removal. The
+replica starts in no term below the last one of the replica that was removed, and with that one's vote
+if it is the same term (D-211). An install into a placeholder asks the overlap rule once more before
+its switch (D-214).
 
 ---
 
@@ -31157,7 +31158,8 @@ a mean of 8.10 on main and 8.32 here, and are above 0 on every seed of both.
 The pinned traces do not move. The seed 42 trace and the echo trace make no membership
 change, and both pins pass, with the workspace's tests at 20 seeds.
 
-**Amended by D-212.** A learner that loses its store starts its catch-up over.
+**Amended by D-212.** A learner that loses its store starts its catch-up over, but for one case that is
+open (D-212, "A round that is still open").
 
 ---
 
@@ -39305,7 +39307,8 @@ that has the change needs it.
    knows that when its latest configuration names it on no side, and it knows two entries of its log
    to be committed: the one of that configuration, and one of the last term in its log. What it knows
    is what the larger of its commit index and its applied index covers. A restart forgets the first
-   and keeps the second.
+   and keeps the second. (D-215 adds one case: a server that still keeps the promise of its start
+   does not stand.)
 2. **What counts.** Its own vote counts only in a set of voters that names it (thesis §4.2.2).
    `TimeoutNow` and a transfer stay with voters. A leader that is left out does what it did before: it
    ends the change that its log holds, and leaves office when the last configuration commits.
@@ -39561,8 +39564,8 @@ s before, and 6 s are allowed
 - **D-187** stays. The rule no longer reads a replica's term, so there is none to end at a removal.
 
 Two sweeps that land with this decision excused a group that stands still for #349 on their own
-branches: the ones of D-212 and of D-211. The excuses went when the branches were joined. A group that
-stands still is wrong now, whatever the reason.
+branches: the ones of D-212 and of D-211. The excuses went when the branches were joined. Where no more
+than a minority lost a store, a group that stands still is wrong now, whatever the reason.
 
 ### SHARD.md
 
@@ -40100,17 +40103,25 @@ On a node it takes more. This is by reading the code, and no run has it.
   replica cannot have acknowledged the no-op of a change whose joint entry commits. A leader that
   has been replaced, and does not know it yet, can still name such a server, in an entry that never
   commits.
-- *The two others.* The next store of a server that is being brought in belongs to a placeholder
-  first. A re-seed makes only the replicas that configuration names, without those that the node has
-  left (D-211). A placeholder on a rebuilt engine gives the mark whatever it is told, for it has no
-  store to keep the word in. So the leader hears the mark before a replica is there that can take
-  the word, but for two ways. A leader that has been replaced can have streamed to the placeholder,
-  and told the replica that came of it. Or the leader streams to a server that it has not heard for
-  a while (D-037), and every answer of the placeholder is lost while the stream gets through. In both
-  the late answer has to outlast all of that.
+- *The two others.* A move brings a server in only where its node holds no replica (SHARD.md §7), so
+  the next store of that server belongs to a placeholder first. A re-seed makes only the replicas
+  that configuration names, without those that the node has left (D-211). A placeholder on a rebuilt
+  engine gives the mark whatever it is told, for it has no store to keep the word in. So the leader
+  hears the mark before a replica is there that can take the word, but for three ways. A leader that
+  has been replaced can have streamed to the placeholder, and told the replica that came of it. Or
+  the leader streams to a server that it has not heard for a while (D-037), and every answer of the
+  placeholder is lost while the stream gets through. Or the range is the right half of a split: the
+  parent comes back by its log, and the split's apply makes the replica before the leader's next
+  append. That takes a node that was left out of the range while it held no replica of it, since
+  otherwise the node has a mark of its removal and makes none (D-211). In all three the late answer
+  has to outlast all of that.
 
 No sweep moves replicas so far. The random schedules of the cores do not ask check 13, and the walks
-of D-211 lose no store, so neither says anything of this case.
+of D-211 lose no store, so neither says anything of this case. A trial that is not in this tree does
+ask it, of six cores in random worlds, and one of 2,500,000 worlds has the case
+([51759823342](https://github.com/pchrysostomou/ananke/actions/runs/51759823342), told event by event
+in [51765967126](https://github.com/pchrysostomou/ananke/actions/runs/51765967126)). The next store
+took the word there from an append that was meant for the lost one. The joint entry did not commit.
 [#377](https://github.com/pchrysostomou/ananke/issues/377) is to close it before a sweep moves one.
 
 A wider rule closes it: an answer from another store than the one heard before takes the open round
@@ -40241,7 +40252,8 @@ not taken office yet.
   with it before. So "the no-op is the catch-up's one mark on the log" holds where no learner lost a
   store, and D-196's test of a quarantined learner runs to the second no-op. What the no-op does not
   exclude is as it was: a late success of a store that was lost ends a round if the leader has not
-  heard of the loss yet. For the fence that loss is then one under a joint configuration (Cost).
+  heard of the loss yet, or has heard only an answer without the mark ("A round that is still open").
+  For the fence that loss is then one under a joint configuration (Cost).
 
 ### The sentences changed in SHARD.md
 
@@ -40515,9 +40527,9 @@ Replay with `cargo test -p ananke-raft --test fence --test invariants`,
 
 - The quarantine lasts until the replica is moved, as before (#44, #23).
 - Nothing in a cluster sees that a disk was emptied (#43). Point 7 is the operator's.
-- Three scenarios of whole servers bring a server in on a rebuilt store, and none has a fault but its
-  own: the move above, and a range and a right half that come back to a node which lost its store in
-  between (D-211). No sweep does before the sharded one moves replicas.
+- Four scenarios of whole servers bring a server in on a rebuilt store, and none has a fault but its
+  own: the move above, and three in which a range or a right half comes back to a node which lost its
+  store in between (D-211). No sweep does before the sharded one moves replicas.
 - Found on the way, and decided apart (D-215; #361, #362): a leader that had handed over could still
   serve a read by its lease, a follower that restarted forgot the promise which a lease rests on,
   and the mark of a hand-over outlived the election it was made for.
