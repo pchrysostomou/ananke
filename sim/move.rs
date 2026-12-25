@@ -23,13 +23,15 @@
 //! starts again. Its start states X, whose replica it has from the move alone and not from its
 //! configuration: check 23's fourth clause asks for it, and no other check does (D-211, D-216).
 //!
-//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
-//! X's leader cut off with the last configuration uncommitted, is not built here yet.
+//! **Shape (b)**, X's leader cut off with the last configuration uncommitted, is in [`superseded`],
+//! and **shape (c)**, a crash at the collection of node 3's replica, in [`collecting`].
 // D-168
 // D-216: the receiver's restart.
 // D-167: shape (c).
+// D-NNN: shape (b).
 
 pub mod collecting;
+pub mod superseded;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -370,7 +372,7 @@ impl HeldMove {
 
 /// Every check over `records`, one seed's whole run of a move ([`HeldMove::check`]), and how
 /// often check 13 had an incoming voter to judge.
-fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String> {
+pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudged, String> {
     invariants::all_for_moves(records)
         .and_then(|()| {
             let raft = raft_checks(records);
