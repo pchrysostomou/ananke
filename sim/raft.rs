@@ -9485,12 +9485,10 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// [`NODE_SNAPSHOT_THRESHOLD`], the one-group sweep's 12, so that every seed reaches
 /// the path — the takes, the records and the streams §10's four stream variants are
 /// measured on (PROPOSED D-086). `sim/quorum.rs` passes its own
-/// [`crate::quorum::NODE_SNAPSHOT_THRESHOLD`], `1 << 30`, which keeps the path
-/// unreached under that scenario's configuration: not because the `snapshot` task is
-/// not wired — it is, since PROPOSED D-083 — but because PROPOSED D-085's four answers
-/// and D-087's figures were measured with no stream toward the victim, and a threshold
-/// that opened one would move every one of their rates and tiers. That scenario
-/// asserts the absence its own threshold produces, with this reason, and the stream
+/// [`crate::quorum::NODE_SNAPSHOT_THRESHOLD`], `1 << 30`, so that no leader there compacts of
+/// itself: ranges 0 and 1 of its refused node are filled from the log, as PROPOSED D-085 and
+/// D-087 measured them, and the only streams are the ones that the placeholders of the node's
+/// user ranges ask for (D-225). That scenario asserts both, and the stream
 /// path is this sweep's to measure (D-082, D-086).
 ///
 /// The disk does not rot on this cluster ([`Cluster::bitrot`]), which is the other
@@ -12694,6 +12692,7 @@ mod tests {
                     term: stream,
                     last_index: 72,
                     last_term: 2,
+                    take: 0,
                     file: bytes::Bytes::from_static(b"snapshot"),
                     offset: 0,
                     total: 1,
@@ -12834,6 +12833,7 @@ mod tests {
             term: stream,
             last_index,
             last_term: 2,
+            take: 0,
             file: bytes::Bytes::from_static(b"snapshot"),
             offset: 0,
             total: 1,
@@ -13034,6 +13034,7 @@ mod tests {
                 term: 5,
                 last_index: 72,
                 last_term: 2,
+                take: 0,
                 file: bytes::Bytes::from_static(b"snapshot"),
                 offset: 0,
                 total: 1,

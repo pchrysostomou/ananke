@@ -232,6 +232,7 @@ mod tests {
                 term: 3,
                 last_index: 11,
                 last_term: 2,
+                take: 0,
                 file: Bytes::from_static(b"f"),
                 offset: 0,
                 total: 1,
@@ -248,7 +249,7 @@ mod tests {
                 granted: true,
             },
             refusal(),
-            installed(3, (11, 2)),
+            installed(3, (11, 2, 0)),
         ]
     }
 
@@ -298,7 +299,7 @@ mod tests {
                 assert!(!fits(ServerId(1)), "to another server");
             }
         }
-        let waits = waiting(3, (11, 2));
+        let waits = waiting(3, (11, 2, 0));
         let chunk = Asked::of(LEADER, Some(address(4)), &messages[3]);
         assert!(chunk.is_some_and(|chunk| chunk.is_answered_by(LEADER, &waits)));
     }

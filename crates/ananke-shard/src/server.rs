@@ -2826,11 +2826,10 @@ struct ServerApplier<E: Environment> {
     /// and a split asks before it makes a right half (SHARD.md §7).
     // D-211
     marks: Marks,
-    /// The descriptor each range configuration names starts with on a bootstrap node, its
-    /// index-0 state's (SHARD.md §2, [`bootstrap_descriptor`]); empty on a node that joins,
-    /// which holds no such replica (D-109). A split's apply reads it on a replica
-    /// that holds no descriptor of its own, a re-seeded user range its log brought back.
-    // PROPOSED(D-138)
+    /// Empty but under `ReseedMakesUserRanges`: the descriptor that each range of configuration
+    /// starts with on a bootstrap node (SHARD.md §2, [`bootstrap_descriptor`]). Under that
+    /// variant a split's apply reads it on a user range that the re-seed made without one.
+    // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
 }
 
@@ -2895,7 +2894,8 @@ impl<E: Environment> ServerApplier<E> {
         let key = store.prefix().descriptor_key();
         let mut descriptor = match store.engine().get(&key).await? {
             Some(bytes) => RangeDescriptor::decode(bytes)?,
-            // A re-seeded configured range can replay its log from index zero.
+            // `ReseedMakesUserRanges` alone has a replica without one, and then its first.
+            // D-225
             None => self.configured.get(&range).cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -3030,29 +3030,12 @@ impl<E: Environment> ServerApplier<E> {
             .await?
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok());
         let refuse = |reason: SplitRefusal| (ApplyEffect::Refused, Outcome::Refused(reason));
-        // A replica that holds no descriptor is a re-seeded replica of a range
-        // configuration names that its log brought back from the first entry: a bootstrap,
-        // a split's batch and an install each write one, and the re-seed writes none for a
-        // user range (it writes a system range's index-0 state, D-098). Its state machine
-        // started from index 0, whose state is configuration's alone (SHARD.md §2), and it
-        // has applied no split since, the first having written one. So the descriptor in
-        // force before `index` is the one configuration names, which every replica that
-        // was never re-seeded holds from its bootstrap, and the split is applied here as it
-        // is there. Refused here, `NotLive`, the entry took everywhere else and state
-        // machine safety saw it (#199). `ReplayedRangeRefusesItsSplit` keeps the refusal.
-        // A range configuration does not name has no replica without a descriptor, and is
-        // refused as before.
-        // PROPOSED(D-138)
-        let held = held.or_else(|| {
-            if self
-                .node_variants
-                .contains(NodeVariant::ReplayedRangeRefusesItsSplit)
-            {
-                None
-            } else {
-                self.configured.get(&range).cloned()
-            }
-        });
+        // A bootstrap, a split's batch and an install each write a descriptor, and the re-seed
+        // makes no user range (D-225), so every replica of the correct node holds one.
+        // `ReseedMakesUserRanges` makes user ranges without one, and their first split applies
+        // from the one that configuration names (D-138). A replica with neither refuses.
+        // D-225
+        let held = held.or_else(|| self.configured.get(&range).cloned());
         let Some(parent) = held else {
             store.apply(index, WriteBatch::new()).await?;
             return Ok(Some(refuse(SplitRefusal::NotLive)));
@@ -3163,7 +3146,18 @@ impl<E: Environment> ServerApplier<E> {
                 quarantined,
                 &mut batch,
             );
-            store.apply(index, batch).await?;
+            if self
+                .range_variants
+                .contains(RangeVariant::SplitNotAtomicWithDescriptor)
+            {
+                // The applied index first, and all that the split writes after it: a crash
+                // between the two leaves P past the split with its old span, and no R.
+                // D-181
+                store.apply(index, WriteBatch::new()).await?;
+                store.engine().write(batch, true).await?;
+            } else {
+                store.apply(index, batch).await?;
+            }
         } else {
             // Not a voter of the parent's configuration at the split, or a node that has left
             // a later R (D-211): no right half here, and the right span's keys go, so this
@@ -4684,12 +4678,14 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     } else {
         Vec::new()
     };
-    // The descriptors those ranges start with, for the `apply` task: a split of a replica
-    // its re-seed left without one applies from these (SHARD.md §2).
-    // PROPOSED(D-138)
+    // For `ReseedMakesUserRanges` alone: the descriptors those ranges start with. Its re-seed
+    // makes a user range without one, and the first split that the range's log brings applies
+    // from these, as D-138 had it. Every replica of the correct node has a descriptor from the
+    // moment it is made (D-225).
     let configured: Arc<BTreeMap<RangeId, RangeDescriptor>> = Arc::new(
         hosted
             .iter()
+            .filter(|_| node_variants.contains(NodeVariant::ReseedMakesUserRanges))
             .map(|range| (range.id, bootstrap_descriptor(range, &bootstrap)))
             .collect(),
     );
@@ -4904,6 +4900,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         path: dir,
         unfinished,
     } = start_dir(&base_dir, &present, node_variants);
+    // D-225: on an engine that a re-seed built, configuration makes the system ranges alone. A
+    // user range is there once an install has made it, and `discover_ranges` finds its keys. Made
+    // from configuration here it would open as a first start, with no refused mark, and vote on
+    // the store that the node lost. A refusal of this start still names every range that
+    // configuration places here.
+    let placed = hosted.clone();
+    if dir != base_dir
+        && !node_variants.contains(NodeVariant::LaterStartMakesUserRanges)
+        && !node_variants.contains(NodeVariant::ReseedMakesUserRanges)
+    {
+        hosted.retain(|range| range.id.is_system());
+    }
     let mut engine = EngineConfig { dir, ..engine };
     // The store the engine is opened through: the first hosted range's, or the node's
     // anchor on a node that hosts none (`ANCHOR_GROUP`).
@@ -4953,7 +4961,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 &base_dir,
                 &engine,
                 &present,
-                &hosted,
+                &placed,
                 &bootstrap_ranges,
                 &bootstrap,
                 &servers,
@@ -4964,6 +4972,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             )
             .await?;
             reseeded_meta = reseeded.meta;
+            // The node hosts what the re-seed made, and no more (D-225). It would do the same with
+            // the longer list: whoever reads it below asks a range's mark or its descriptor first.
+            hosted = reseeded
+                .opened
+                .iter()
+                .map(|(range, _, _)| range.clone())
+                .collect();
             // D-041: the refused directory is marked lost and never written again, and
             // the node now runs on the one the re-seed built. The rest of this start
             // hands its tasks `engine.dir` — the `apply` task's takes, the `snapshot`
@@ -5389,8 +5404,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         // without a descriptor — a node not named at bootstrap, or a re-seeded user
         // range, before its install — is hosted at configuration's span, which its
         // install does not replace (`install::switched_spans`, D-128): the
-        // plan's copy is what `InstallReplacesHostedSpan` and `InstallReplacesCopiedSpan`
-        // read, and a chunk's check that the range is hosted here (D-132).
+        // plan's copy is what `InstallReplacesCopiedSpan`
+        // reads, and a chunk's check that the range is hosted here (D-132).
         let span = lock(&descriptors)
             .get(&range.id)
             .map_or_else(|| range.span(), |d| d.start.clone()..d.end.clone());
@@ -5531,8 +5546,9 @@ async fn generations<E: Environment>(
 ///    one**, whose generation steps over every generation present (D-041): the refused
 ///    directory stays marked lost and quiesced for the rest of the run, and no range's
 ///    re-seed can install into it.
-/// 4. **Each range's store is created in the new engine, and its durable refused mark
-///    is written before that replica serves anything.** A store created in a fresh
+/// 4. **The stores of ranges 0 and 1 are created in the new engine, and the durable refused
+///    mark of each is written before that replica serves anything.** The user ranges are not
+///    made here: each comes back through a placeholder (D-225). A store created in a fresh
 ///    engine opens as a first start — quarantine clear, incarnation 1 — and a replica
 ///    that serves in that state votes again on state its node lost (D-035) and lets
 ///    its leader keep a `matched` the rebuilt log cannot honour (D-042). The mark is
@@ -5603,6 +5619,23 @@ async fn reseed<E: Environment>(
             range: range.id.get(),
         });
     }
+
+    // D-225: of the refused ranges only the system ones are made here, from configuration's
+    // index-0 state, which is in no log. A user range comes back through a placeholder, by a
+    // snapshot that brings its descriptor, and never by its log: a replica that replays has no
+    // descriptor at first, so the overlap rule lets its right half in beside it, and the replay
+    // then writes over that right half's keys. `on_a_reseed` quarantines what the placeholder's
+    // install makes. `ReseedMakesUserRanges` makes every range, and `RefuseOneRangeOnly` those
+    // that it does not refuse.
+    let makes_all = node_variants.contains(NodeVariant::ReseedMakesUserRanges);
+    let ranges: Vec<&Range> = ranges
+        .iter()
+        .filter(|range| {
+            makes_all
+                || range.id.is_system()
+                || !refused_ranges.iter().any(|refused| refused.id == range.id)
+        })
+        .collect();
 
     // 3. A fresh engine in a NEW directory beside the refused one, opened at once.
     let fresh_dir = reseed_dir(base_dir, &refused.dir, present, node_variants);
@@ -7066,6 +7099,7 @@ mod tests {
                         term: 2,
                         last_index: 30,
                         last_term: 2,
+                        take: 0,
                     };
                     let switched = host.installed(
                         R2,
@@ -7131,6 +7165,7 @@ mod tests {
                             term: 2,
                             last_index: 30,
                             last_term: 2,
+                            take: 0,
                         },
                         config: Box::new(config.clone()),
                         descriptor: descriptor.clone(),
@@ -7305,6 +7340,7 @@ mod tests {
                                 term: 2,
                                 last_index: 30,
                                 last_term: 2,
+                                take: 0,
                             },
                             config: Box::new(Configuration::of(&host.initial)),
                             descriptor: Some(Box::new(narrow.clone())),
@@ -7361,6 +7397,7 @@ mod tests {
             term: 2,
             last_index: 30,
             last_term: 2,
+            take: 0,
         };
         for finish in [Finish::Restored, Finish::NoSpan, Finish::Abandoned] {
             let mut sim = Sim::new(SimConfig::new(7));
@@ -7639,6 +7676,7 @@ mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: 0,
                 };
                 for told in [false, true] {
                     let mut core = Raft::restore_compacted(
@@ -9027,14 +9065,12 @@ mod tests {
         lock(&found).take().expect("the split's apply finished")
     }
 
-    /// #199: a replica of P that holds no descriptor, a re-seeded user range its log brought
-    /// back from the first entry, applies P's split from the descriptor configuration names
-    /// for P, as a replica holding that descriptor from its bootstrap does: it takes it,
-    /// writes P's left half and R at the next generation, and puts both in the host's table.
-    /// Under `ReplayedRangeRefusesItsSplit` it refuses it, `NotLive`, and writes nothing but
-    /// the applied index, which is the effect state machine safety saw differ. A range
-    /// configuration does not name has no descriptor to fall back on, and is refused as before.
-    // PROPOSED(D-138)
+    /// A replica of P that holds no descriptor, as `ReseedMakesUserRanges` makes one, applies
+    /// P's split from the descriptor that configuration names for P (#199, D-138): it takes it,
+    /// writes P's left half and R at the next generation, and puts both in the host's table. The
+    /// correct node has no such replica, and names nothing here: a replica with neither
+    /// descriptor refuses the split, `NotLive`, and writes nothing but the applied index.
+    // D-225
     #[test]
     fn a_replica_with_no_descriptor_takes_a_split_from_the_descriptor_configuration_names() {
         let case = split_case();
@@ -9062,19 +9098,6 @@ mod tests {
             ApplyEffect::Refused,
             Outcome::Refused(SplitRefusal::NotLive),
         ));
-        let (answered, held_left, held_right, table, applied) = split_with_no_descriptor(
-            configured,
-            NodeVariants::of(&[NodeVariant::ReplayedRangeRefusesItsSplit]),
-        );
-        assert_eq!(answered, expected, "the variant refuses the split");
-        assert_eq!(
-            (held_left, held_right),
-            (None, None),
-            "and writes neither half"
-        );
-        assert!(table.is_empty(), "and puts nothing in the host's table");
-        assert_eq!(applied, 9, "and applies the entry as nothing");
-
         let (answered, held_left, held_right, table, applied) =
             split_with_no_descriptor(BTreeMap::new(), NodeVariants::correct());
         assert_eq!(
