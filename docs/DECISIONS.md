@@ -35629,57 +35629,51 @@ but nothing said that a node let one go. So there are two new records, each trac
 `RangeCollectionHeld`, and `RangeCollectionReleased` where the core goes on with nothing deleted. One record
 with both ends, as D-134 has for an install, would say nothing of a hold that a crash or the run's end cuts.
 
-The check measures a silence without the hold in it: from its `RangeCollectionHeld` to its `RangeRemoved` or
-its `RangeCollectionReleased`, if one of the two comes within 300 ms and no other hold is in that silence. A
-silence begins where the replica last campaigned, voted or heard its leader. A correct core needs no more than
-that. It counts the hold: as the hold ends, it steps all the ticks that it missed, and campaigns at once if
-its timeout ran out meanwhile (`Cores::release_install`). In 20,000 membership seeds no run of a correct node
-needs the excuse. With clocks that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's clocks are
-at most 333 parts per million off, so in the suite only traces written by hand hold the excuse. There is one
-for each part of it, and one has a real gap that it must not hide.
+From its `RangeCollectionHeld` on, that one replica owes no election, if the node ends the hold within 300 ms.
+`RangeRemoved` ends that for good, as before. A `RangeCollectionReleased` puts the replica back, and its clock goes
+on without the time of the hold. A correct core needs no longer than that. It counts the hold: as the hold ends, it
+steps all the ticks that it missed, and campaigns at once if its timeout ran out meanwhile
+(`Cores::release_install`). The node's other ranges are measured all through, and a silence that was past the bound
+before the hold is still a gap. In 10,000 membership seeds no run of a correct node needs the excuse. With clocks
+that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's clocks are at most 333 parts per million off,
+so in the suite only traces written by hand hold the excuse. There is one for each part of it, and one has a real
+gap that it must not hide.
 
 **Any other hold excuses nothing:** a longer one, one that a crash or the end of the run cuts, and two in one
-silence. The bound is three minimum election timeouts by the clock of the node (`COLLECTION_HOLD_WINDOWS`). A
-leader checks its quorum once in each. So a node cannot put the check off by letting the core go and holding
-it again, nor by a crash in each hold: every silence is longer by one short hold at the most. A correct node
-asks for a proof once in two seconds, and by then its replica has campaigned, voted or heard its leader.
+silence. The replica is then asked as one that its node never held. Its silence counts from when it last campaigned,
+voted or heard its leader, so from before the first of its holds. The bound is three minimum election timeouts by the
+clock of the node (`COLLECTION_HOLD_WINDOWS`). A leader checks its quorum once in each. So a node cannot put the check
+off by letting the core go and holding it again, nor by a crash in each hold. A correct node asks for a proof once in
+two seconds, and by then its replica has campaigned, voted or heard its leader.
 
-**One place leaves the hold out.** The check replays the trace, and no step of that replay knows of these
-holds. A term, a vote, an append, an install or a crash means in a hold what it means outside. The hold is
-taken off where a silence is measured, and nowhere else (`CollectionHolds::left_out`). So what the check names
-without the excuse and not with it, one short hold explains. A hold is read as the node took it and ended it,
-also if the node wrote either down later (D-047), and it was as long as up to where its end was durable. A
-second reading of the trace, written apart from the check, agrees with it at every record of 30 million random
-traces, of four to ten records of every kind that the replay reads ([51814305346](https://github.com/pchrysostomou/ananke/actions/runs/51814305346)).
+A term that the node states of a follower while it holds it is none of these signs. It is no start of the replica
+either, which would give it a new clock. A node would state one that builds the core again before it gives it back,
+or that makes the core a follower as it holds it. A correct node does neither, and none of the 39,579 holds of its
+uniform runs has a term in it ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771); the run is red, because a third broken node in it, whose held core
+takes messages, stops at an assertion of its own).
 
-At first the replay took a held replica out at the one record and put it back at the other. So each kind of
-record had to be right in a hold too, and four reviews found one that was not. Each time a node that the check
-names without the excuse passed, in many of 500 uniform membership runs or in all:
-
-| what counted as an excuse | the node | passed | named without the excuse |
-|---|---|---|---|
-| a hold of any length that ended | ends its hold 1 s late ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)) | 209 | 500 ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)) |
-| the release, as a sign of life, and a hold that a crash cut | lets the core go after 0.25 s and holds it again, for 0.2 s longer than the deletion takes ([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)) | 500 | 500 |
-| a term stated in the hold, as a new start | lets the core go after 0.25 s, states its term as it does, and holds it again until the deletion ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771)) | 500 | 457 |
-| a long hold that was written down late, as a short one | ends its hold 1 s late, and writes only then that it took it ([51808623610](https://github.com/pchrysostomou/ananke/actions/runs/51808623610)) | 214 | 500 |
-
-The node as built does none of the four. It traces a hold as it takes it, and none of the 39,579 holds of its
-uniform runs has a term in it (the third of these runs, which is red because another broken node in it, whose
-held core takes messages, stops at an assertion of its own).
+Three reviews found the check looser than this. At first a hold that ended excused its replica however long it
+lasted ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)). So of the 500 membership runs whose deletions ended one second late, 209 passed, and the
+check without the excuse names all 500 ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)). Then the bound was there, but a release started the clock
+anew, and a hold that a crash cut was excused. A node that let its core go after 250 ms and held it again, for 0.2 s
+longer than the deletion took, passed in all 500 ([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)). Last, a term stated in a hold was taken for a
+start. A node that let its core go after 250 ms, stated its term as it did, and held it again until the deletion
+passed in all 500, and the check without the excuse names 457 of them ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771)).
 
 *How the bound was measured.* It has to be above every correct hold, and as low as that allows. The longest correct
 hold of any run is 206 ms (below), so 300 ms is about one and a half times that. On this tree the longest are:
 
 | | seeds | holds | the longest |
 |---|---|---|---|
-| the membership sweep on the correct node ([51813528783](https://github.com/pchrysostomou/ananke/actions/runs/51813528783)) | 20,000 | 174,562 | 196 ms |
+| the membership sweep on the correct node ([51799636770](https://github.com/pchrysostomou/ananke/actions/runs/51799636770)) | 10,000 | 87,388 | 196 ms |
 | every test of the suite that runs a node and collects, those of broken nodes too ([51786578815](https://github.com/pchrysostomou/ananke/actions/runs/51786578815)) | 1,000 | 36,776 | 202 ms |
 
 The check without any excuse names no run of the first row. The excuse is there all the same: a correct replica
 can be silent for one election timeout, up to 200 ms, and be held after that.
 
 *What it sees of a node that is late.* The runs that the check names, in 1,000 membership seeds of each kind, of which
-500 are uniform ([51813528783](https://github.com/pchrysostomou/ananke/actions/runs/51813528783)):
+500 are uniform ([51799636770](https://github.com/pchrysostomou/ananke/actions/runs/51799636770), and
+[51805792038](https://github.com/pchrysostomou/ananke/actions/runs/51805792038) for the rows with a stated term):
 
 | the node | the check without the excuse | the check |
 |---|---|---|
@@ -35706,21 +35700,16 @@ can be silent for one election timeout, up to 200 ms, and be held after that.
 | the same, five times after 0.1 s each, and the last hold ends 0.1 s late | 499 | 499 |
 | the same, twenty times after 0.25 s each, and deletes at once | 496 | 496 |
 | the same, two hundred times, so that its run ends before it deletes | 496 | 496 |
-| ends its hold 0.275 s late, and writes only then that it took it | 484 | 484 |
-| the same, 0.4 s late | 499 | 499 |
-| the same, 1 s late | 500 | 500 |
 | ends no hold, and is started again 0.15 s after each begins | 0 | 0 |
 | the same, 0.25 s after | 136 | 136 |
 | the same, 0.28 s after | 302 | 302 |
 
-The excuse costs something where a hold ends 0.1 to 0.25 s late. In the runs that the check misses there, each
-hold that hides a silence ends within 300 ms, and a correct node on a slower disk can look like that. From
-0.275 s on it names every run that it names without the excuse, and five more in which the hold itself is a
-gap. The 29 shapes of `collection` say the same, at 100 seeds of each. Both forms name 546 runs where a hold
-ends 0.3 s late, and 835 where the core is held again as well. Where it ends 0.2 s late, they name 53 and 3.
-Where it ends 1 s late and is written down only then, they name 835 and 885: in the 50 more the hold itself is
-a gap. Where a term is stated in each of twenty holds of 0.25 s, both name 783, whether it is stated as a hold
-begins or as it ends.
+The excuse costs something where a hold ends 0.1 to 0.25 s late. In the runs that the check misses there, each hold
+that hides a silence ends within 300 ms, and a correct node on a slower disk can look like that. From 0.275 s on it
+names every run that it names without the excuse, and five more in which the hold itself is a gap. The 29 shapes of
+`collection` say the same, at 100 seeds of each. Both forms name 546 runs where a hold ends 0.3 s late, and 835 where
+the core is held again as well. Where it ends 0.2 s late, they name 53 and 3. Where a term is stated in each of twenty
+holds of 0.25 s, both name 783, whether it is stated as a hold begins or as it ends.
 
 **A hold that nothing ends is a gap itself.** A collection's hold has a record where it begins, and at first it
 exempted its replica to the end of the run where nothing ended it. A node that never let a core go passed. Now such a
@@ -36204,17 +36193,21 @@ fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/5159358
 | a question goes to the configured addresses alone | `a_dropped_node_collects_on_the_read_of_a_leader_that_only_range_0_knows`. All of the suite passed with this before |
 | the node traces no hold | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go`, and 13 tests of `collection` |
 | it does not trace that it let one go, or traces it after a deletion too | the first of these, each |
-| the timer check knows no hold, or does not take it off the silence; the release ends none, nor does the deletion ([51813633834](https://github.com/pchrysostomou/ananke/actions/runs/51813633834) and [51814720291](https://github.com/pchrysostomou/ananke/actions/runs/51814720291), as all rows to the lost catch) | `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each |
-| the hold excuses the node's other ranges, or another node's replica, or what came before it; a second release counts and not the first | `the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it`, each |
-| the end of another range's hold, or of another node's, counts; a crash cuts no hold, or ends it, or cuts those of other nodes; a hold that nothing ends is not asked, or outlives its crash; every hold is asked, also one that ends; an append puts the gap off; a learner is excused; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
-| the next hold cuts none, or counts as an end; a hold that nothing ends goes by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
-| a hold has no bound, or one that is a window longer, that goes by a true clock or that is past itself; a message that comes in a hold counts from its beginning | `a_hold_excuses_its_replica_up_to_its_bound_and_not_at_all_past_it`, each |
-| the first of two holds excuses; one that was over as the replica campaigned counts, or one that still ran then does not; the second one's own record is not asked | `a_second_hold_in_one_silence_excuses_nothing`, each |
-| a hold begins, or is over, only where its record was traced; it is as long as up to where its end was decided | `a_hold_is_as_long_as_the_node_held_whenever_it_wrote_that_down`, each |
-| a hold counts to its end as soon as it begins; a replica that leads is asked | `a_hold_hides_no_silence_that_was_past_the_bound_and_none_after_leading`, each |
-| the replay takes a held replica out, or starts its clock at the release | `a_hold_for_a_deletion_changes_nothing_that_the_timer_replay_knows`, each |
-| a term that is stated in a hold is a start | `a_term_that_is_stated_in_a_hold_is_no_start` |
-| the reason of a lost catch is measured with the hold in the silence | `a_timer_catch_is_given_its_reason_where_a_hold_is_left_out` |
+| the timer check knows no hold, or does not end one | `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each, with 3 and 2 more |
+| the hold exempts the node's other ranges, or any release ends any hold | `the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it`, each |
+| the end of a hold is no decision that can move a verdict | `a_timer_catch_removed_by_the_hold_of_a_collection_at_the_flags_decision` |
+| a hold that nothing ends is exempt; every hold is asked for its length, also one that ends; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound` and `a_removed_voter_is_no_violation_and_is_counted`, each |
+| a crash ends a hold, or the end of the next hold counts for it; the end of another replica's hold does, four plants; a replica with no vote is excused; an append puts the gap off; the gap outlives a crash | the first of these two, each |
+| a hold is ended by the end of the replica's next one; the next one leaves the first counting, or does not start a count of its own; the hold of another range or another server cuts it | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
+| a hold that nothing ends is measured by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
+| a crash of another node cuts a hold, or forgets one that nothing ends | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
+| a hold has no bound, or one that is a window longer, that goes by a true clock or that is past itself; a message that comes in a hold counts from its beginning ([51800105750](https://github.com/pchrysostomou/ananke/actions/runs/51800105750)) | `a_hold_excuses_its_replica_up_to_its_bound_and_not_at_all_past_it`, each |
+| a hold that nothing ends is excused; the release starts the clock anew, or leaves the hold in the silence (the same run) | that one and `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each |
+| a second hold in one silence is excused too, or leaves the first one its excuse; a release is a sign of life, or a campaign is none (the same run) | `a_second_hold_in_one_silence_excuses_nothing`, each |
+| a hold with no excuse is forgotten when the next one comes (the same run) | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold` |
+| a term that is stated in a hold is a start ([51805957748](https://github.com/pchrysostomou/ananke/actions/runs/51805957748)) | `a_term_that_is_stated_in_a_hold_is_no_start` |
+| the release of a collection ends the hold of an install too (the same run) | `the_release_of_a_collection_ends_no_hold_of_an_install` |
+| a clock that is later only by a hold that was left out counts as one that was reset later (the same run) | `a_timer_catch_removed_by_the_flag_record_alone_where_a_hold_moves_the_clock` |
 | a deletion that the engine refuses counts as done; one whose switch fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
 | the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
@@ -42510,6 +42503,179 @@ half takes 2,004.8 and 1,929.2 CPU s, and its row says 2,026.1.
 Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membership::tests` and
 `ANANKE_SEEDS=10000 cargo test --profile sweep -p ananke-sim --all-features --test raft
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
+
+## D-179 — A node crashes at the write that applies a split, and comes back with both halves (`sim/split.rs` (iii); SHARD.md §5, §10, §12; Stage D; decided under the owner's delegation)
+
+**Question.** Every range of keys is a Raft group of its own. A split is an entry of the group's log. A voter
+that applies it writes four things in one batch: the group's applied index, the new key span of the left half,
+the span of the right half, and the first Raft state of the right half's group (SHARD.md §5). A crash there has
+to leave all four or none. SHARD.md §10 asks for a run that crashes a node at that write. No run did.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The run
+
+The simulator runs four nodes. P is the range that splits, R the right half that comes of it, and `s` the
+split's index in P's log.
+
+1. P moves from node 1 to node 4, so its voters are nodes 2, 3 and 4. Node 4 holds P and no other range. A
+   client writes one key of each half. Then nothing writes to P for a second.
+2. P's leader is asked for the split. Node 4 appends `s`, syncs it, and learns that `s` is committed. To learn
+   that writes nothing, and node 4 has nothing else to write. So the next sync of its log is the apply of `s`.
+3. The driver looks every 250 µs. At the first look that finds this sync it crashes node 4, which starts again
+   on the disk that is left (`Fault::CrashSplitting`). The seed draws where the looks fall and how long the node
+   is down, 100 to 400 ms, from a random stream of the fault's own, `split-crash` (D-031).
+4. Node 4 is given the lead of P. A client whose route is from before the split sends node 4 a write of a key
+   of the right half. After its answer node 4 is given the lead of R too, if it came back with R. Then a
+   second client asks for today's routes. It reads that key and the two keys of step 1, and writes and reads
+   each half.
+
+### What is asked on every seed
+
+That the run is of this shape is read off the trace, never taken from the driver (`SplitCrash::window`):
+
+- Node 4 held P with voters 2, 3 and 4 and no other range. It had applied everything before `s` at least a
+  heartbeat before the split was proposed.
+- It had `s` in its log before it learned that `s` is committed.
+- The first sync after that covered one record, the one after the last, and the crash came at most 250 µs later.
+
+Then the outcome. Node 4 comes back with P and R, both applied to `s`, each with its own span and voters. It
+names both to the first client. That client's write is proposed in R and nowhere else, and the second client
+reads it. Both halves serve, and node 4 itself is the one that proposes the second client's writes, in P and
+in R. Every check of a run with moves holds to the run's end, and the clients' history is linearizable.
+
+Node 4 has to lead R for this. Nodes 2 and 3 have R in any case. While node 4 was not asked, one of them led R
+on every seed, and a node 4 that named R at its start and did not run it passed.
+
+**Measured** over 1,000 seeds, all of which pass
+([51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886)). The sync came at most 3.9
+ms after the commit, and the crash at most 249.02 µs after the sync. No other sync fell between the commit and
+the crash. Node 4 did two more things there, and neither writes to the disk
+([51812086279](https://github.com/pchrysostomou/ananke/actions/runs/51812086279)):
+
+- On 64 seeds a message of R came before node 4's apply, and node 4 made the placeholder that waits for R.
+- On 14 seeds it refused a pre-vote of node 1 for P. Node 1 left P in step 1 and nobody has told it so. A
+  pre-vote, granted or refused, changes nothing that a server stores.
+
+A second sync is possible there. R's first election can reach node 4 right after the apply, and a vote is
+written. So the test prints how many runs had one, and does not ask for none.
+
+### The client of these runs
+
+The file had a scripted client, for the late copies of D-147. It went round nodes 1 to 3. Here node 1 has left
+P, and since D-195 a node without a range refuses at once. The client sent the same request to node 1 a thousand
+times in two seconds and gave up, on every seed
+([51809178043](https://github.com/pchrysostomou/ananke/actions/runs/51809178043)). Now a client has its own three
+servers, and goes on to the next one where a refusal does not name the range that it asked for. That is D-195's
+rule for the real client.
+
+The older tests see no change. Their late-copy runs have the same trace, byte for byte, before and after: 1,000
+seeds under each of four versions of the node. Every line that the older tests of the file print at 1,000 seeds
+is the same too
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51812107670),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51812086279)).
+
+### What was broken on purpose
+
+Each change was made alone, and the test of this shape failed at 20 seeds
+([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145), and
+[51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886) for the same tests with
+nothing broken):
+
+| Change | What the test said |
+|---|---|
+| The batch leaves out the span of R, or R's Raft state | a client gets no answer |
+| The start names R and does not run it | R's lead does not go to node 4 |
+| R starts with nodes 1 to 3 as its voters | R's lead does not go to node 4 |
+| The start deletes the keys in R's span | the history of a key of R has no order |
+| The answer to the old route leaves P out | the first client was told of R alone |
+| Node 4 is not given R's lead | another node proposed the second client's write in R |
+| It leaves out the new span of P | node 4 comes back with P's old span beside R |
+| It is written in two, as D-181's node does | node 4 comes back with P as it was before the split |
+| A server does not look at the key of a request when it takes it | the first client's write is proposed in P too |
+| The driver crashes node 4 a look later | the crash is more than 250 µs after the sync |
+| It crashes node 4 at the commit | no sync comes before the crash |
+| The writes to P go on until the split | node 4 applied an entry less than a heartbeat before it |
+| A refused client stays at the same server | the client does not end |
+
+A node that writes no Raft state for R breaks R on nodes 2 and 3 too, so that one says nothing about the
+crash. In [51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145) the case with
+nothing broken is red at 1,000 seeds, by a new question of D-181's test that knew only one order of two words.
+It passes in [51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886).
+
+The readings of the trace have tests of their own (`sim/split/crash.rs`). They change one part of a run's
+records at a time, and each change has to be told. With the conditions of a reading taken out, its test names
+the changes that go untold ([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145)).
+
+**Not covered.** The crash is at the sync, so the write is always whole on the disk. A crash before the sync
+ends, where the node has to apply `s` again from its log, is left to the random crashes of the sweeps.
+
+## D-181 — A split applied in two batches brings the old span back and loses a write: `SplitNotAtomicWithDescriptor` (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
+
+**Question.** D-179 crashes a node at the one batch that applies a split. Would its run see a node that uses two?
+SHARD.md §10 lists that broken node, and Stage D owes it.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The broken node
+
+`RangeVariant::SplitNotAtomicWithDescriptor` writes the applied index of P in a batch of its own and syncs it.
+The spans of both halves and R's Raft state follow in a second batch. All else is the correct node.
+
+A crash between the two leaves a P that has applied `s`, still has its old span, and has no R beside it. Raft
+does not repair this. The log of node 4 is complete and its applied index is past `s`, so nobody sends it `s`
+again and it does not apply it again.
+
+### What a client loses
+
+1. Node 4 leads P. A client whose route is from before the split sends it a write to `k15`, a key of R.
+2. By node 4's old span the key is P's. Node 4 proposes the write in P, applies it, and answers that it is done.
+   Nodes 2 and 3 apply the same entry as refused, because their P ends before that key.
+3. A client with today's routes reads `k15` from R, on node 2 or 3. It finds nothing. A write that was answered
+   is lost.
+
+### What sees it
+
+| Check | What it asks | Where it trips |
+|---|---|---|
+| 4, of Raft | an entry has the same effect on every replica | the stale write, which node 4 applies and nodes 2 and 3 refuse |
+| 7 | the replicas of a range have the same descriptor at the same applied index | node 4's start |
+| 8 | a voter that has applied a split holds the right half | the same start |
+| 9 | a range applies only what is in its span | node 4's apply of the stale write |
+| linearizability | the history of each key has an order | `k15` |
+
+SHARD.md §10 named 7, 8 and linearizability. Checks 4 and 9 trip on the same seeds, and its table says so now.
+
+**Measured.** On 990 of 1,000 seeds all five trip
+([51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886)). On the other ten the second
+batch was on the disk, though its sync had not returned. Those runs are asked what a run of the correct node
+is, and pass. The first twenty seeds all trip, and 98 of the first hundred.
+
+So the sweep's test asks for nine seeds in ten at every tier (D-061). The equivalence test, which feeds each
+check a run in pieces and as a whole and compares the two, holds checks 7, 8 and 9 to this variant at every
+tier, on at most 100 seeds. All three tripped on 98, and no other check of the range layer on any
+([51812578355](https://github.com/pchrysostomou/ananke/actions/runs/51812578355)).
+
+**The nightly's table** (D-206) has rows for the test of D-179 and the two of this entry. Beside `ranges`'
+test of the correct node, 28.62 s on the machine, D-179's took 24.73 s and the equivalence test 5.43 s. The
+sweep of this entry took 30.40 s on a machine where the same test took 38.39 s. Each ran alone. These are the
+times that the test harness prints and not CPU seconds, for all of them alike
+([51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886)).
+
+### What was broken on purpose
+
+| Change | What failed |
+|---|---|
+| The spans and R's Raft state go first, and the applied index second | the sweep: node 4 comes back with both halves, and P's index is before `s` |
+| Two batches only where `s` is even | the sweep: 7 seeds of 20, and it asks for 18 |
+| Check 7 asks nothing at a start | the sweep and the equivalence test |
+| Check 8 asks nothing at a start | the same two |
+| Check 9 asks nothing at an apply | the equivalence test |
+| The client goes on as it did before D-179 | the sweep: the second client does not end |
+
+Each ran 20 seeds ([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145)).
 
 ---
 

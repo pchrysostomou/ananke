@@ -3146,7 +3146,18 @@ impl<E: Environment> ServerApplier<E> {
                 quarantined,
                 &mut batch,
             );
-            store.apply(index, batch).await?;
+            if self
+                .range_variants
+                .contains(RangeVariant::SplitNotAtomicWithDescriptor)
+            {
+                // The applied index first, and all that the split writes after it: a crash
+                // between the two leaves P past the split with its old span, and no R.
+                // D-181
+                store.apply(index, WriteBatch::new()).await?;
+                store.engine().write(batch, true).await?;
+            } else {
+                store.apply(index, batch).await?;
+            }
         } else {
             // Not a voter of the parent's configuration at the split, or a node that has left
             // a later R (D-211): no right half here, and the right span's keys go, so this
