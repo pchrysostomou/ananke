@@ -1182,7 +1182,9 @@ can be split at `k` or below it. That answer can show that R was merged: another
 covers R's start key at a generation above R's. R's leader may not know that. Two nodes
 can leave L's voters before they have applied `m`. Their replicas of R still elect a
 leader, so neither falls silent, and no collector asks. A replica of R that gets this
-answer takes it as a collector takes its own (§7), by the second proof of D-208.
+answer takes it as a collector takes its own (§7), by the second proof of D-208. It is
+no proof while a replica of L on the same node has data and may still come to `m`: that
+one needs this R.
 
 **Resending range commands.** Every entry of the merge names its attempt and re-checks it
 at apply, so a copy applies as nothing, and the coordinator resends a command whose

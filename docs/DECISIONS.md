@@ -42902,7 +42902,12 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   learn that R was merged, and two replicas of R could go on without an end.
 - *A second proof for a collector.* A replica is collected on another range's descriptor only when that
   range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
-  generation than the replica's own. Without the last part a descriptor of any other range would do.
+  generation than the replica's own. Without the last part a descriptor of any other range would do. And no
+  replica of L on the same node may still need it: one that has data and has not applied `h` yet, or is still
+  `Merging` in that attempt. M2's model found this fourth part. L is split at `k` after the merge, and the new
+  right half moves off a node whose L has not come to `m` yet. Its leader's answer has the first three parts.
+  If the node then deleted R, its L would come to `m`, find no R and stand still, though no disk was lost.
+  With two such nodes L could be left without a leader for good.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
@@ -42945,7 +42950,7 @@ majority has answered.
   checkpoint of R, and no leader of R is left to tell it that it is out. Point 6 gives that proof (M2, M8a). A
   collector takes only a descriptor of its own range today. L's leader must give such an answer after a round
   and never by its lease, as D-211 asks of every answer to a collector. The mark says *never* after it, since
-  R has ended. That is for good, so all three conditions of the proof have to hold.
+  R has ended. That is for good, so all four parts of the proof have to hold.
 - **An install of R beside the merge** (D-214, D-220). An install into a placeholder asks the overlap rule again
   once it holds its range. An install onto a replica that is there asks it only before. A collection does not need
   more, because it runs in the same task. A merge runs in the `apply` task. So an install of R that waited for the
