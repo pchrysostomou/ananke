@@ -1362,6 +1362,18 @@ pub struct Slots {
     pub fed_after: Option<Duration>,
 }
 
+/// Which snapshot of [`ROUTED`] gave node 5 its route to node 4, as far as a run shows it.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToldBy {
+    /// The one that made the replica: node 5 answered node 4 before it installed another.
+    TheFirst,
+    /// One of two. Node 1 compacted its log again while it sent the first, so it sent a second,
+    /// and node 5 had installed both when it first answered node 4. The second goes onto a
+    /// replica that is there, and the node reads the addresses of that one in another place.
+    OneOfTwo,
+}
+
 /// Two streams that node 5 cannot answer, and then a third that it can, for `seed`.
 ///
 /// The voters of the two of [`UNROUTED`] are node 1 and nodes 4 and 5, and node 4 leads them.
@@ -1486,11 +1498,14 @@ impl ThreeStreams {
     /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
     /// has told it nothing. The other two follow.
     ///
+    /// Node 5 sends node 4 nothing until that snapshot is there. Which one its first answer
+    /// followed comes back too, since only [`ToldBy::TheFirst`] is about a new replica.
+    ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
     // D-NNN: a snapshot's configuration carries its voters' addresses.
-    pub fn told_by_a_snapshot(&self) -> Result<Slots, String> {
+    pub fn told_by_a_snapshot(&self) -> Result<(Slots, ToldBy), String> {
         let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots();
@@ -1503,9 +1518,38 @@ impl ThreeStreams {
         }
         told_by_a_snapshot_alone(&self.records, self.from, (STAYS, HOLDER), ROUTED)
             .map_err(|why| format!("seed {seed}: {why}"))?;
+        let routed = installed(records, ROUTED);
+        let answered = records.iter().position(|record| {
+            matches!(&record.event, TraceEvent::MessageSent { from, to, .. }
+                if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)))
+        });
+        if answered.is_some_and(|at| routed.is_none_or(|made| at < made)) {
+            return Err(format!(
+                "seed {seed}: node 5 had a route to node 4 before a snapshot gave it one"
+            ));
+        }
+        let again = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftSnapshot {
+                        server: HOLDER,
+                        range: ROUTED,
+                        taken: false,
+                        ..
+                    }
+                )
+            })
+            .nth(1);
+        let by = match (answered, again) {
+            (Some(answered), Some((again, _))) if again < answered => ToldBy::OneOfTwo,
+            _ => ToldBy::TheFirst,
+        };
         let [first, second] = UNROUTED.map(|range| installed(records, range));
-        match (installed(records, ROUTED), first, second) {
-            (Some(from), Some(first), Some(second)) if from < first.min(second) => Ok(slots),
+        match (routed, first, second) {
+            (Some(from), Some(first), Some(second)) if from < first.min(second) => Ok((slots, by)),
             fed => Err(format!(
                 "seed {seed}: node 5 was not fed range {ROUTED} and then the other two: {fed:?}"
             )),

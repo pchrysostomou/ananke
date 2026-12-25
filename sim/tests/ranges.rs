@@ -1334,13 +1334,31 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 /// snapshot of the third brings its address (D-NNN), and no entry past the snapshot does. So the
 /// node can answer the first two from there on and is fed them too, while range 0 has no
 /// leader. On every seed.
+///
+/// The leader may compact its log again while it sends that snapshot, and send a second one. A
+/// seed on which the node had both before its first answer does not say which of them was the
+/// route (`placeholder::ToldBy`). It is counted apart, and some seed has to say it.
 // D-NNN
 #[test]
 fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
-    let fed = each(share(), |seed| {
+    let told = each(share(), |seed| {
         let node = NodeVariants::correct();
         placeholder::three_streams(seed, node, Third::NamesTheLeader)?.told_by_a_snapshot()
     });
+    let (fed, by): (Vec<_>, Vec<_>) = told.into_iter().unzip();
+    let first = by
+        .iter()
+        .filter(|by| **by == placeholder::ToldBy::TheFirst)
+        .count();
+    println!(
+        "ranges: the snapshot that made the replica was the route on {first} of {} seeds, and on \
+         the others a second one was there before the first answer",
+        by.len()
+    );
+    assert!(
+        first > 0,
+        "on no seed was the snapshot that made the replica the route"
+    );
     slots("the third names the leader of the two", &fed);
 }
 
