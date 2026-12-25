@@ -337,6 +337,8 @@ struct Group {
     slow: u64,
     /// Whether messages can be very late, and are doubled often.
     late: bool,
+    /// Whether half of the messages come a second time, late.
+    echoes: bool,
     /// Raft's own checks over the trace, check 13 among them. Only in worlds without a snapshot,
     /// for the harness does not write what a snapshot task writes.
     checker: Option<Checker>,
@@ -376,7 +378,7 @@ impl Group {
             places: BTreeMap::new(),
             wire: Vec::new(),
             cut: BTreeSet::new(),
-            now: 100,
+            now: 1_000,
             numbers,
             dice,
             calm: true,
@@ -399,6 +401,7 @@ impl Group {
             quarter: 0,
             slow: 0,
             late: false,
+            echoes: false,
             checker: None,
             marked: BTreeMap::new(),
             fences: Vec::new(),
@@ -586,6 +589,7 @@ impl Group {
     /// which can have begun at any point of a tick.
     fn boot(&mut self, id: u64, first: bool) {
         let phase = self.dice.below(TICK);
+        let up = [0, 60, 250, 900][self.dice.at(4)];
         let rate = self.dice.below(1_001) as i64 - 500;
         let durable = self.dice.one_in(2);
         let time = self.time();
@@ -609,9 +613,11 @@ impl Group {
         place.waiting.clear();
         place.deposed = None;
         // A clock that reads 0 would make the stamps of an answer say that it has none.
-        place.base = if first { time - phase } else { time - 1_000 };
+        let before = if first { phase + up * TICK } else { 1_000 };
+        place.base = time - before;
         place.rate = rate;
-        place.ticker = Ticker::new(Instant::ZERO, Duration::from_nanos(TICK), variants);
+        let began = if first { up * TICK } else { 0 };
+        place.ticker = Ticker::new(Instant::ZERO + Duration::from_nanos(began), Duration::from_nanos(TICK), variants);
         for event in told {
             self.tell(id, &event);
         }
@@ -1368,9 +1374,9 @@ impl Group {
                 if self.dice.below(100) < self.lossy {
                     continue;
                 }
-                if self.dice.one_in(if self.late { 5 } else { 40 }) {
+                if self.dice.one_in(if self.echoes { 2 } else if self.late { 5 } else { 40 }) {
                     let mut copy = mail.clone();
-                    if self.late {
+                    if self.late || self.echoes {
                         copy.due = now + self.dice.below(60);
                     }
                     self.wire.push(copy);
@@ -1889,8 +1895,21 @@ fn edge(group: &mut Group, dice: &mut Dice) {
                 group.set_up(id, true);
             }
         }
+        // Much of what is sent now comes a second time, and late: a pre-vote that was granted
+        // long ago, a request of an earlier term. Often an election goes on meanwhile.
+        group.echoes = dice.one_in(2);
+        if let (true, Some(leader)) = (group.echoes && dice.one_in(2), group.newest_leader()) {
+            for &id in &all {
+                group.cut.insert((leader, id));
+                group.cut.insert((id, leader));
+            }
+            let ticks = 10 + dice.below(24);
+            group.pass(ticks, &all, &[]);
+            group.cut.clear();
+        }
         let ticks = 8 + dice.below(40);
         group.pass(ticks, &all, &[]);
+        group.echoes = false;
         let Some(mut leader) = group.newest_leader() else {
             continue;
         };
@@ -1911,7 +1930,7 @@ fn edge(group: &mut Group, dice: &mut Dice) {
                     mail.due = now + 12 + dice.below(50);
                 }
             }
-            let ticks = 30 + dice.below(40);
+            let ticks = 60 + dice.below(60);
             group.pass(ticks, &all, &[]);
             let Some(next) = group.newest_leader() else {
                 continue;
