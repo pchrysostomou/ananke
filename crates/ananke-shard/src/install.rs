@@ -5771,11 +5771,13 @@ pub(crate) mod tests {
     fn a_start_over_that_the_disk_draws_goes_back_to_its_chunk() {
         const FROM: ServerId = ServerId(4);
         /// The host each chunk came from, its take, its file, whether it is the last, and what it
-        /// is answered. No file can have the name of the second and the third.
-        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 5] = [
+        /// is answered. No file can have the name of the second and the third. The one behind them
+        /// begins the stream again, though the third was its last one (D-NNN).
+        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 6] = [
             (41, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (42, TAKE, b"\xff", false, SnapshotStatus::Restart),
             (43, TAKE, b"\xff", true, SnapshotStatus::Restart),
+            (46, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (44, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
             (45, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
         ];
