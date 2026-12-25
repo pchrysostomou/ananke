@@ -1558,16 +1558,29 @@ impl Raft {
     /// record of it. The joint entry carries the address and so does `C_new`, and with them it
     /// reaches every server that has the configuration.
     ///
-    /// It appends nothing itself. A joint entry that waited for this word alone goes out at
-    /// the next answer of a server that the change adds, a heartbeat away.
+    /// It appends nothing itself. The last word that a change waits for has each learner that
+    /// had caught up run one round more, from now to the leader's last index. The word may
+    /// have taken an hour, and a server that fell behind in it must not come into force
+    /// (thesis §4.2.1). One that kept up ends that round at its next answer, a heartbeat away,
+    /// and the joint entry goes out.
     // D-NNN: a configuration carries its voters' addresses.
     pub fn tell_address(&mut self, server: ServerId, address: Option<Bytes>) {
-        if let Some(change) = &mut self.change
-            && let Some(learner) = change.learners.get_mut(&server)
-        {
-            learner.located = true;
-            if let Some(address) = address {
-                change.addresses.entry(server).or_insert(address);
+        let (ticks, last) = (self.ticks, self.last_index());
+        let Some(change) = &mut self.change else {
+            return;
+        };
+        let Some(learner) = change.learners.get_mut(&server) else {
+            return;
+        };
+        let waited = !std::mem::replace(&mut learner.located, true);
+        if let Some(address) = address {
+            change.addresses.entry(server).or_insert(address);
+        }
+        if waited && change.learners.values().all(|l| l.located) {
+            for learner in change.learners.values_mut().filter(|l| l.caught_up) {
+                learner.caught_up = false;
+                learner.round_start = ticks;
+                learner.target = Some(last);
             }
         }
     }
@@ -3024,7 +3037,7 @@ impl Raft {
     /// shorter than the minimum election timeout ends the catch-up, and a longer one
     /// starts the next from this answer's match to the leader's current last index.
     /// Once every learner is caught up, and the host has said where each is, the joint entry
-    /// is proposed.
+    /// is proposed. A wait for the host's word ends in one round more ([`Raft::tell_address`]).
     ///
     /// The joint entry brings the new voters in force, and a fence that is open then needs
     /// a majority of them as well, which the learner is not in. Where a voter that stays is
@@ -3081,11 +3094,10 @@ impl Raft {
                     ticks: ticks - learner.round_start,
                     caught_up,
                 });
-                if caught_up {
-                    learner.caught_up = true;
-                } else {
+                learner.caught_up = caught_up;
+                learner.from_index = matched;
+                if !caught_up {
                     learner.round_start = ticks;
-                    learner.from_index = matched;
                     learner.target = Some(last);
                 }
             }

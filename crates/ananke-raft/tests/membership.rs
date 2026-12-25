@@ -1773,6 +1773,61 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
     assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[1, 2, 3])));
 }
 
+/// A server that had caught up and fell behind while its leader waited for the word on it does
+/// not come into force at its first answer (thesis §4.2.1).
+///
+/// Leader 1 takes on 4 and 5 for 2 and 3. Both catch up, and only the word on 4 stays away. In
+/// the wait 4 hears nothing, and the range takes eight writes. With the word both have one round
+/// more to run, to the eighth write. Server 5 ends its round at its next answer, and that brings
+/// no joint entry. The first answer of 4 acknowledges one write of the eight and brings none
+/// either. The entry goes out once 4 has them all.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
+    let mut group = group_that_is_told();
+    let tell = |group: &mut Group, n: u64| {
+        let leader = group.cores.get_mut(&s(1)).expect("the leader");
+        leader.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    };
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 4, 5])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    for n in [4, 5] {
+        assert_eq!(group.rounds(n), [(0, noop, true)], "{n} caught up");
+    }
+    tell(&mut group, 5);
+    for value in 0..8 {
+        group.step(s(1), Input::Propose(Bytes::from(vec![value])));
+    }
+    let without_4 = |from: ServerId, to: ServerId, _: &Message| from != s(4) && to != s(4);
+    group.settle_where(without_4);
+    tell(&mut group, 4);
+
+    let last = group.cores[&s(1)].last_index();
+    assert_eq!(last, noop + 8);
+    group.tick(s(1), 4);
+    group.settle_where(without_4);
+    assert_eq!(group.rounds(5), [(0, noop, true), (noop, last, true)]);
+    assert!(group.membership(s(1)).new_voters.is_none(), "4 is behind");
+
+    let first = std::cell::Cell::new(true);
+    group.settle_where(|from, to, _| from == s(4) || to == s(4) && first.replace(false));
+    assert_eq!(group.cores[&s(4)].last_index(), noop + 1, "one write of 8");
+    assert_eq!(group.rounds(4), [(0, noop, true)], "its round goes on");
+    assert!(group.membership(s(1)).new_voters.is_none(), "4 is behind");
+
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true), (noop, last, true)]);
+    assert_eq!(group.membership(s(1)).voters, ids(&[1, 4, 5]));
+    assert_eq!(group.membership(s(1)).addresses, addresses(&[4, 5]));
+    group.check_13().unwrap();
+}
+
 /// A joint entry that is taken back takes its addresses along, and the ones of the
 /// configuration before it are in force again.
 ///
