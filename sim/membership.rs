@@ -3029,6 +3029,59 @@ mod tests {
         }
     }
 
+    /// Trial only.
+    #[test]
+    fn look_at_the_long_hold_of_seed_33864() {
+        let report = run_on(Cluster::Node, 33_864, Variant::Correct);
+        let zero = Instant::from_nanos(0);
+        let mut open: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+        let mut holds = Vec::new();
+        for record in &report.records {
+            let node = record.node.map_or(0, |n| n.0);
+            match &record.event {
+                TraceEvent::RangeCollectionHeld { range, .. } => {
+                    open.insert((node, *range), record.at);
+                }
+                TraceEvent::RangeCollectionReleased { range, .. }
+                | TraceEvent::RangeRemoved { range, .. } => {
+                    if let Some(from) = open.remove(&(node, *range)) {
+                        holds.push((
+                            record.at.duration_since(from),
+                            node,
+                            *range,
+                            from,
+                            record.at,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        holds.sort();
+        for (long, node, range, from, to) in &holds {
+            eprintln!(
+                "LOOK hold {long:?} node {node} range {range} from {:?} to {:?}",
+                from.duration_since(zero),
+                to.duration_since(zero)
+            );
+        }
+        let Some((_, node, _, from, to)) = holds.last().cloned() else {
+            panic!("no hold");
+        };
+        for record in &report.records {
+            let near = record.at.as_nanos() + 6_000_000 >= from.as_nanos()
+                && record.at.as_nanos() <= to.as_nanos() + 6_000_000;
+            if near && record.node.map_or(0, |n| n.0) == node {
+                let text: String = format!("{:?}", record.event).chars().take(230).collect();
+                eprintln!(
+                    "LOOK {:?} (decided {:?}) {text}",
+                    record.at.duration_since(zero),
+                    record.decided.duration_since(zero)
+                );
+            }
+        }
+    }
+
     /// Seed 4088, pinned by its mechanism: after the heal its clients asked range 2 for one
     /// write, the network lost the request, and the range answered what it heard. The clause
     /// called that a wedge (nightly 51762051463, the only failure of its ten thousand). In
