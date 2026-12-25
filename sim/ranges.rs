@@ -1062,6 +1062,40 @@ pub fn refused_whole_restarted(
     (sim.trace(), dirs)
 }
 
+/// [`refused_whole_restarted`], where the store that the re-seed built is lost too before the
+/// node starts again. The trace begins at that second start.
+// D-NNN
+#[must_use]
+pub fn refused_whole_twice(
+    seed: u64,
+    for_: Duration,
+    node_variants: NodeVariants,
+) -> Vec<TraceRecord> {
+    let range_variants = RangeVariants::correct();
+    let (mut sim, at) = refused_sim(seed, for_, node_variants, range_variants);
+    sim.crash(at);
+    sim.restart(at);
+    let env = sim.env(at);
+    env.clone().spawn("lose", async move {
+        let built = ananke_shard::reseed::generation_dir(Path::new(DIR), 1);
+        mark_store_lost(&env, &built, "the store that the re-seed built is lost")
+            .await
+            .expect("the store is marked lost");
+    });
+    sim.run_for(Duration::from_millis(100));
+    let from = sim.trace().len();
+    spawn_node(
+        &sim,
+        at,
+        1,
+        Variants::default(),
+        node_variants,
+        range_variants,
+    );
+    sim.run_for(for_);
+    sim.trace().split_off(from)
+}
+
 /// What [`refused_whole`] is read for: the refusal, the replicas it took down, and the
 /// re-seeded replicas' marks, in the order the trace holds them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1579,6 +1613,7 @@ pub mod held;
 pub mod left;
 pub mod placeholder;
 pub mod queued;
+pub mod ways;
 
 #[cfg(test)]
 mod deposed;

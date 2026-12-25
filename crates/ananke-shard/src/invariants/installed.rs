@@ -59,10 +59,7 @@ struct Left {
     numbered: Instant,
     /// When the node read the keys.
     at: Instant,
-    /// Those that the switch left.
-    older: Vec<Bytes>,
-    /// Those written since the numbering.
-    newer: Vec<Bytes>,
+    keys: Vec<Bytes>,
     /// The install, in the violation's words.
     install: String,
 }
@@ -140,37 +137,24 @@ impl std::fmt::Display for InstallCounts {
 ///   its switch on, and the replica's applied index follows some time later. An install is
 ///   under way from its `SpanInstalled` to its own state.
 /// - An install's replica is applied at the snapshot's index or later. Below it, the install
-///   is a violation. An install whose replica has applied more may differ. Until D-220 the old
-///   core's last entries could apply beside an install (D-126), and under
-///   `JobsRunInsideTheSwitch` they still do.
+///   is a violation. A replica that has applied more may hold other keys: the old core's last
+///   entries can apply beside an install (D-126).
 /// - The engine shows an entry's write before the applied index has moved. Both happen at one
 ///   instant, and the entry's `RaftApply` with them. So an install that differs is a violation
 ///   once that instant is over and its replica has applied no later entry in it.
 ///
 /// **The part that an install gave up.** The switch replaces the whole span that the range had,
 /// and the snapshot's can be less. The node names each key that it reads in the rest
-/// (`RaftSnapshotLeft`), and says by the number of its write whether the switch left it. A key
-/// that the switch left is a violation, with a take in the trace or without one, whichever entry
-/// has named it since.
+/// (`RaftSnapshotLeft`). The switch left that key, or a job of the range wrote it there while the
+/// switch was made. Either is a violation, with a take in the trace or without one.
 ///
-/// A key written since is a violation if a job of the range wrote it there while the switch was
-/// made. But another range's entry can have, and on the correct node too. A replica that its log
-/// brings back after a lost store has no descriptor at first, so its entries are held to no span
-/// (#248, window 2). It can be of the range that this one was split off, and then writes in this
-/// one's span. The trace says which ranges' entries named the key: the `RaftApply`s on that node,
-/// up to the end of the instant of the read. They do not say which of them wrote it. A read is
-/// logged too, and a compare-and-set whose compare fails is applied and writes nothing. So the
-/// key is a violation where an entry of the range itself named it later than the numbering,
-/// whoever named it since. It is one as well where no other range's entry named it since the
-/// numbering. Otherwise it is no part of the install, and is counted.
-///
-/// An entry of the range at the instant of the numbering counts as one from before it, whose
-/// write the switch deleted.
-///
-/// Two things stay unseen here. A later write that no entry of the range names, with another
-/// range's entry on the same key behind it, passes for that entry's. And the engine serves the
-/// newest write of a key alone, so what the switch left of one is hidden once another range
-/// writes it.
+/// But another range's entry can have written it since the switch was numbered, and on the
+/// correct node too. A replica that its log brings back after a lost store has no descriptor
+/// at first, so its entries are held to no span (#248, window 2). It can be of the range that
+/// this one was split off, and then writes in this one's span. The trace says who wrote the
+/// key: the last `RaftApply` on that node that names it, up to the end of the instant of the
+/// read. If that is another range's, and no older than the numbering, the key is no part of
+/// the install and is counted.
 ///
 /// The installed span has no such exception. What an older range's entry writes over a key there
 /// makes the replica wrong.
@@ -196,8 +180,8 @@ pub(super) struct InstalledStates {
     /// The installs that differ from their take and the violation's words for each, until the
     /// instant of their read is over.
     differing: BTreeMap<Replica, (Installed, String)>,
-    /// When each range's last entry that named a user key was applied, by the node and the key.
-    named: BTreeMap<(u64, Bytes), BTreeMap<u64, Instant>>,
+    /// The last entry that named each user key on each node: its range, and when it was applied.
+    wrote: BTreeMap<(u64, Bytes), (u64, Instant)>,
     /// What stands in the part that a replica's install gave up, until the instant of the read
     /// is over.
     left: BTreeMap<Replica, Left>,
@@ -282,15 +266,13 @@ impl InstalledStates {
                 range,
                 last_index,
                 last_term,
-                older,
-                newer,
+                keys,
                 ..
             } => {
                 let left = Left {
                     numbered: record.decided,
                     at: record.at,
-                    older: older.clone(),
-                    newer: newer.clone(),
+                    keys: keys.clone(),
                     install: format!(
                         "installed state: node {node} installed range {range}'s snapshot at \
                          index {last_index} of term {last_term}"
@@ -306,8 +288,7 @@ impl InstalledStates {
                 ..
             } => {
                 if let (Some(key), ApplyEffect::Applied) = (key, effect) {
-                    let named = self.named.entry((node, key.clone())).or_default();
-                    named.insert(*range, record.at);
+                    self.wrote.insert((node, key.clone()), (*range, record.at));
                 }
                 let replica = (node, *range);
                 if self
@@ -354,29 +335,22 @@ impl InstalledStates {
     }
 
     /// What `node` read in the part of `range`'s span that its install gave up. A key there is
-    /// another range's if it was written since the engine numbered the switch, an entry of another
-    /// range named it no earlier than that, and none of `range` named it later.
+    /// another range's if the last entry on the node that named it is, and was applied no
+    /// earlier than the engine numbered the switch.
     fn gave_up(&mut self, node: u64, range: u64, left: &Left) {
         let of_another = |found: &&Bytes| {
-            let key = user_key_of(found).map(Bytes::copy_from_slice);
-            let Some(named) = key.and_then(|key| self.named.get(&(node, key))) else {
-                return false;
-            };
-            let own = named.get(&range).is_some_and(|at| *at > left.numbered);
-            let mut others = named.iter().filter(|(of, _)| **of != range);
-            !own && others.any(|(_, at)| *at >= left.numbered)
+            user_key_of(found)
+                .and_then(|key| self.wrote.get(&(node, Bytes::copy_from_slice(key))))
+                .is_some_and(|(of, at)| *of != range && *at >= left.numbered)
         };
-        let (others, own): (Vec<_>, Vec<_>) = left.newer.iter().partition(of_another);
+        let (others, own): (Vec<_>, Vec<_>) = left.keys.iter().partition(of_another);
         self.counts.of_others += others.len();
-        let keys: Vec<&Bytes> = left.older.iter().chain(own).collect();
-        if let Some(first) = keys.first() {
+        if let Some(first) = own.first() {
             let first = user_key_of(first).unwrap_or(first).escape_ascii();
             self.violation.get_or_insert(format!(
-                "{} and left {} keys in the span that it gave up, {} of them from before the \
-                 switch, the first \"{first}\"",
+                "{} and left {} keys in the span that it gave up, the first \"{first}\"",
                 left.install,
-                keys.len(),
-                left.older.len()
+                own.len()
             ));
         }
     }

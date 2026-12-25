@@ -1298,23 +1298,6 @@ impl<E: Environment> Engine<E> {
         range: Range<&[u8]>,
         snapshot: &Snapshot<E>,
     ) -> io::Result<Vec<(Bytes, Bytes)>> {
-        let found = self.scan_numbered(range, snapshot).await?;
-        let unnumbered = |(key, _, value)| (key, value);
-        Ok(found.into_iter().map(unnumbered).collect())
-    }
-
-    /// [`scan`](Self::scan), with the number of the write that each value is of. What an install
-    /// put into a span has the install's number, and its repair the one after it.
-    ///
-    /// # Errors
-    ///
-    /// A table read's error.
-    // D-216
-    pub async fn scan_numbered(
-        &self,
-        range: Range<&[u8]>,
-        snapshot: &Snapshot<E>,
-    ) -> io::Result<Vec<(Bytes, Seq, Bytes)>> {
         let mut merge = self.shared.merge_all();
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut out = Vec::new();
@@ -1329,7 +1312,7 @@ impl<E: Environment> Engine<E> {
             }
             last_user = Some(user.clone());
             if let Value::Live(bytes) = value {
-                out.push((user, seq, bytes));
+                out.push((user, bytes));
             }
         }
         Ok(out)
