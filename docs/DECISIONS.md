@@ -42092,12 +42092,14 @@ and 99th percentile:
 
 - **On an idle cluster a range is back later:** after 429 ms and not 45, at the median of the directed
   runs above. A snapshot has to be taken and installed where a short log was sent.
-- **The first commit through a returned replica comes later.** A node takes a limited number of snapshots
-  at once, and idle ranges use those places now too. A leader may have cut its log past a snapshot by the
-  time it is installed. The follower then needs the next one, and that one waits for a place. In the
-  scenario in which two of three stores are lost one after the other, the leader's first commit after the
-  follower's log matches comes 927 ms later at the median of 40 seeds. On the old node it came after
-  189 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/51806113861)).
+- **A returned replica takes up its leader's commits later.** A node takes a limited number of snapshots
+  at once, and idle ranges use those places now too. A leader may have cut its log past a snapshot by
+  the time it is installed. The follower then needs the next one, and that one waits for a place. In the
+  scenario in which two of three stores are lost one after the other, the first replica to come back
+  moves its own commit index 917 ms after its leader first matched its log, at the median of 40 seeds.
+  On the old node that took 184 ms
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51806113861)). The other follower is up
+  all that time, so the leader can commit without this one.
 - **A second loss can leave a range on one node.** If a second of three stores is lost before the first
   has the range back, the range stays on its last node in 17 of 40 runs. A replay brought it back in all
   but one. A right half always had this limit (19 of 40,
@@ -42187,9 +42189,9 @@ two schedules each:
 - The runs that cut a re-seed short do it between 4 and 32 ms. A re-seed takes 34 to 53 ms now, since it
   makes two ranges and not six. A crash can fall into the write that marks the new store whole. The next
   start refuses the store by that mark, and a pin on seed 0 holds it.
-- `RecordNeverQueued`, a node that never cuts its log, was caught on 79 of 100 seeds of the re-seed
-  shape. The shape asks now whether the two nodes that keep their stores have cut theirs, and catches it
-  on every seed.
+- By what the re-seed shape asked before, `RecordNeverQueued`, a node that never cuts its log, is caught
+  on 79 of 100 seeds (77 on the old node). The shape asks now whether the two nodes that keep their
+  stores have cut theirs, and catches it on every seed.
 
 Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges -- a_range_that_comes_back
 a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile sweep -p ananke-sim

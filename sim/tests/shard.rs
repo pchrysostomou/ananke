@@ -2572,23 +2572,24 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
     })
 }
 
-/// Seed 41, the first seed the sweep failed on (D-113, (a)): node 2 is refused, its placeholder
-/// of the right half 19 is installed, and then its re-seeded range 2 is, whose switch replaced
+/// Seed 41, the first seed the sweep failed on (D-113, (a)): node 2 is refused, its placeholder of
+/// the right half 19 is installed, and then its re-seeded range 2 is, whose switch replaced
 /// configuration's `[k, l)` and took 19's keys with it, so node 2 later led 19's right half and
-/// answered `k15` with nothing. Since #200 the switch replaces the snapshot's span and the run
-/// is green (D-128). Since D-NNN no re-seed makes range 2, and it comes back through a placeholder
-/// too, still after 19, and over the snapshot's span. The case `Worse` of `ranges::ways` has an
-/// install that removes a right half's keys, and check 8's install clause names it there. Since D-130 a right half made on a quarantined parent is quarantined, which
-/// moved this seed's schedule: a second store, node 1's, is refused after node 2's, and node 2's
-/// is the first and the one this pins.
+/// answered `k15` with nothing. Since #200 the switch replaces the snapshot's span and the run is
+/// green (D-128). The pin runs the node as it was found, whose re-seed makes range 2
+/// (`ReseedMakesUserRanges`, in [`node_as_found`]). The correct node's makes no user range (D-NNN).
+/// The case `Worse` of `ranges::ways` has an install that removes a right half's keys, and check
+/// 8's install clause names it there. Since D-130 a right half made on a quarantined parent is
+/// quarantined, which moved this seed's schedule: a second store, node 1's, is refused after node
+/// 2's, and node 2's is the first and the one this pins.
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: no store is refused on it now. So the
-/// pin runs the seed as it was found ([`as_found`]: such a request dropped, as before D-195), and
-/// asserts a right half installed on a refused node before the range it was split from, of any node
-/// and range (`a_right_half_installed_before_its_parent`), absent from the correct node's run on the
-/// same schedule, so that the day that run reaches it again this says so and the pin is upgraded
-/// back to it (CLAUDE.md).
+/// replica of, the clients' traffic and the schedule changed: node 2's store is not refused on it
+/// now. So the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before
+/// D-195), and asserts a right half installed on a refused node before the range it was split from,
+/// of any node and range (`a_right_half_installed_before_its_parent`), absent from the correct
+/// node's run on the same schedule, so that the day that run reaches it again this says so and the
+/// pin is upgraded back to it (CLAUDE.md).
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
@@ -2624,14 +2625,15 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     );
 }
 
-/// Seeds 128, 643 and 986, where the sweep found D-113's (b): a leader whose followers were
-/// both quarantined, reads no round could confirm, and each client's retry a registration, until
+/// Seeds 128, 643 and 986, where the sweep found D-113's (b): a leader whose followers were both
+/// quarantined, reads no round could confirm, and each client's retry a registration, until
 /// `READS_OUTSTANDING`. #200 moved 128 and 643 off it: with no right half's keys taken, each has
 /// one store refused where it had two, and D-130 left that as it was. D-130 moved 986 off it: with
-/// a right half made on a quarantined parent now quarantined, it has one store refused where it
-/// had two. So no leader on any of the three is left unable to confirm a read, and
+/// a right half made on a quarantined parent now quarantined, it has one store refused where it had
+/// two. So no leader on any of the three is left unable to confirm a read, and
 /// `UnconfirmableReadKept` has nothing to keep. The situation is absent, asserted, with those
-/// reasons; seed 463 carried it until PROPOSED D-127, and seed 1068 carries it now.
+/// reasons; seed 463 carried it until PROPOSED D-127, seed 1068 until D-NNN, and seed 657 carries
+/// it now.
 ///
 /// PROPOSED D-127 moved all three again: with the node answering the chunks it holds, none of
 /// them had a store refused at all, where each had one.
